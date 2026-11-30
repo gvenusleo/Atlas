@@ -189,7 +189,7 @@ func (a *App) checkTasks() {
 	changed := false
 	for i := range p.list {
 		task := &p.list[i]
-		if at, fire := task.Due(now); fire {
+		if at, fire := task.Due(now); fire && !a.branchSwitchPending(task.Cwd, "") {
 			task.Done(at)
 			changed = true
 			a.runTask(*task, at)
@@ -203,6 +203,10 @@ func (a *App) checkTasks() {
 // runTask 为任务的一次触发在后台建一个任务会话并发出用户消息，不切换当前会话。
 // 上一次触发的会话还在运行时跳过这一次。
 func (a *App) runTask(task schedule.Task, at time.Time) {
+	if a.branchSwitchPending(task.Cwd, "") {
+		a.toast = branchSwitchWait
+		return
+	}
 	p := &a.tasks
 	if a.worktreeBlocked(task.Cwd) {
 		p.errs[task.ID] = "工作树正在维护，已跳过这一次"

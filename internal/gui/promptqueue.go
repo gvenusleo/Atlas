@@ -155,6 +155,10 @@ func (a *App) deleteQueuedPrompt(ch *chat, item protocol.QueuedPrompt) {
 }
 
 func (a *App) resumePromptQueue(ch *chat) {
+	if a.branchSwitchPending(ch.cwd, ch.branch.dir) {
+		a.toast = branchSwitchWait
+		return
+	}
 	if a.worktreeBlocked(ch.cwd) {
 		a.toast = "工作树正在维护，请稍后再试"
 		return

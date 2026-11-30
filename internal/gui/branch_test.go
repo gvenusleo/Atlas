@@ -8,8 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gvenusleo/atlas/internal/protocol"
+	"github.com/gvenusleo/atlas/internal/schedule"
 )
 
 func testGit(t *testing.T, cwd string, args ...string) string {
@@ -55,6 +57,60 @@ func TestBranchBusyAcrossDirectories(t *testing.T) {
 		if got := a.branchBusy(idle); got != target.busy {
 			t.Errorf("工作目录 %s：禁止切换=%v，期望 %v", target.cwd, got, target.busy)
 		}
+	}
+}
+
+func TestBranchBusyWhileStartingTurn(t *testing.T) {
+	cwd := testRepo(t)
+	ch := &chat{cwd: cwd, branch: testBranch(t, cwd)}
+	other := &chat{cwd: cwd}
+	a := &App{chats: map[string]*chat{"other": other}}
+	for _, start := range []func(){
+		func() { other.submissions = []promptSubmission{{}} },
+		func() { other.resuming = true },
+		func() { a.tasks.launched = map[string]*chat{"task": {cwd: cwd, job: &taskRun{}}} },
+	} {
+		start()
+		if !a.branchBusy(ch) {
+			t.Error("同一工作树开始处理用户消息时仍可切换分支")
+		}
+		other.submissions, other.resuming, a.tasks.launched = nil, false, nil
+	}
+	if a.branchBusy(ch) {
+		t.Fatal("工作树空闲后仍无法切换分支")
+	}
+}
+
+func TestBranchSwitchBlocksNewTurns(t *testing.T) {
+	cwd := testRepo(t)
+	sub := filepath.Join(cwd, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(sub, alias); err != nil {
+		t.Fatal(err)
+	}
+	ch := &chat{cwd: alias, cwdGone: true}
+	a := &App{current: ch, switchingBranches: map[string]string{testBranch(t, cwd).dir: cwd}}
+	const waiting = "分支正在切换，请稍后再试"
+	if a.send(ch, "继续", false) || a.toast != waiting {
+		t.Error("切换期间发送入口未提示等待")
+	}
+	// 旧代码会在目录不可用时提前返回，避免向核心发起请求。
+	ch.cwd = filepath.Join(alias, "missing")
+	ch.cwdGone = true
+	a.toast = ""
+	a.resumePromptQueue(ch)
+	if a.toast != waiting || ch.resuming {
+		t.Error("切换期间恢复队列未提示等待")
+	}
+
+	a.tasks.errs, a.tasks.launched = make(map[string]string), make(map[string]*chat)
+	a.toast = ""
+	a.runTask(schedule.Task{ID: "task", Cwd: alias}, time.Now())
+	if a.toast != waiting || a.tasks.launched["task"] != nil {
+		t.Error("切换期间仍能手动运行定时任务")
 	}
 }
 
