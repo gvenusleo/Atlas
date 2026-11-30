@@ -7,10 +7,11 @@ import "time"
 // branchAge 是分支状态的缓存时长。
 const branchAge = 3 * time.Second
 
+const branchSwitchWait = "分支正在切换，请稍后再试"
+
 // branchState 是会话工作目录所在仓库的当前分支，以及可切换的分支。
 type branchState struct {
 	dir     string // 解析符号链接后的 Git 目录，独立 worktree 各不相同
-	name    string // 分支名；分离头指针时是短哈希
 	list    branchList
 	at      time.Time // 上次读到分支的时刻
 	loading bool      // 正在读
@@ -36,13 +37,9 @@ func (a *App) refreshBranch(ch *chat, force bool) {
 	cwd, starts := ch.cwd, ch.starts
 	go func() {
 		dir, err := gitDir(cwd)
-		var name string
 		var list branchList
 		if err == nil {
-			name, err = readBranch(cwd)
-		}
-		if err == nil {
-			list = readBranches(cwd)
+			list, err = readBranches(cwd)
 		}
 		a.win.Update(func() {
 			if ch.starts != starts { // 会话已重建或丢弃
@@ -53,7 +50,7 @@ func (a *App) refreshBranch(ch *chat, force bool) {
 				*b = branchState{at: time.Now()}
 				return
 			}
-			*b = branchState{dir: dir, name: name, list: list, at: time.Now()}
+			*b = branchState{dir: dir, list: list, at: time.Now()}
 			a.watchHead(ch)
 			if again {
 				a.refreshBranch(ch, true)
@@ -62,16 +59,54 @@ func (a *App) refreshBranch(ch *chat, force bool) {
 	}()
 }
 
-// branchBusy 检查同一工作树是否有会话正在运行，避免切换分支替换运行中的文件。
-// 运行会话的工作树尚未确定时，暂时禁止切换。
+// sameBranchWorktree 在 Git 目录尚未读出时，用最近的 .git 判断两个目录是否在同一工作树。
+func sameBranchWorktree(cwd, otherCwd string) bool {
+	if cwd == "" || otherCwd == "" {
+		return false
+	}
+	root := findGitRoot(resolveWorktreePath(cwd))
+	otherRoot := findGitRoot(resolveWorktreePath(otherCwd))
+	return insideWorktree(root, otherRoot) && insideWorktree(otherRoot, root)
+}
+
+// branchSwitchPending 在启动新一轮前检查切换，定时任务此时可能还没有会话。
+func (a *App) branchSwitchPending(cwd, dir string) bool {
+	if dir != "" {
+		return a.switchingBranches[dir] != ""
+	}
+	for _, switchingCwd := range a.switchingBranches {
+		if sameBranchWorktree(cwd, switchingCwd) {
+			return true
+		}
+	}
+	return false
+}
+
+// branchBusy 也检查尚未收到核心运行状态的请求，避免启动新一轮与切换分支交叠。
 func (a *App) branchBusy(ch *chat) bool {
-	if ch.run.Running || ch.branch.dir == "" || a.switchingBranches[ch.branch.dir] != "" ||
-		a.worktreeBlocked(ch.cwd) {
+	busy := func(other *chat) bool {
+		if !other.run.Running && len(other.submissions) == 0 && !other.resuming &&
+			(other.job == nil || !other.inFlight()) {
+			return false
+		}
+		if other == ch {
+			return true
+		}
+		if other.branch.dir != "" && ch.branch.dir != "" {
+			return other.branch.dir == ch.branch.dir
+		}
+		return sameBranchWorktree(ch.cwd, other.cwd)
+	}
+	if busy(ch) {
 		return true
 	}
 	for _, other := range a.chats {
-		if other.run.Running && other.inRepo() &&
-			(other.branch.dir == "" || other.branch.dir == ch.branch.dir) {
+		if busy(other) {
+			return true
+		}
+	}
+	for _, other := range a.tasks.launched {
+		if other.id == "" && busy(other) {
 			return true
 		}
 	}
@@ -81,9 +116,14 @@ func (a *App) branchBusy(ch *chat) bool {
 // chooseBranch 在后台切换分支，成功后刷新同一工作树的会话与更改面板。
 func (a *App) chooseBranch(ch *chat, name string, remote bool) {
 	if a.branchBusy(ch) {
+		a.toast = "会话进行中，不可切换分支"
 		return
 	}
 	cwd, starts, dir := ch.cwd, ch.starts, ch.branch.dir
+	if dir == "" || a.switchingBranches[dir] != "" || a.worktreeBlocked(cwd) {
+		a.toast = "工作树暂不可切换分支"
+		return
+	}
 	if a.switchingBranches == nil {
 		a.switchingBranches = make(map[string]string)
 	}

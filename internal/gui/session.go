@@ -575,6 +575,10 @@ func (a *App) closeSession(id string) {
 
 // send 记下按键时看到的轮次。运行中仍可继续输入，由 sendNext 按提交顺序交给核心。
 func (a *App) send(ch *chat, text string, nextTurn bool) bool {
+	if a.branchSwitchPending(ch.cwd, ch.branch.dir) {
+		a.toast = branchSwitchWait
+		return false
+	}
 	if a.worktreeBlocked(ch.cwd) {
 		a.toast = "工作树正在维护，请稍后再试"
 		return false

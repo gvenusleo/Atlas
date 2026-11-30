@@ -74,33 +74,30 @@ func shortPath(path string) string {
 	return path
 }
 
-// branchPick 是分支列表里的一项：分支名，以及它是不是远程分支。
-type branchPick struct {
-	name   string
-	remote bool
-}
-
-// branchPicker 是状态行里的分支下拉，与模型、思考深度是同一个控件：当前分支就是它的值，
-// 选项是本地与远程分支，选中即切换；同一工作树有会话运行时禁用。
+// branchPicker 用同一份分支列表显示当前项和可切换项。
 func (a *App) branchPicker(c *ui.Context, t *ui.Theme, ch *chat) {
-	b := ch.branch
-	if b.name == "" {
+	list := ch.branch.list
+	if len(list.options) == 0 {
 		return
 	}
-	options := make([]branchPick, 0, len(b.list.local)+len(b.list.remote))
-	for _, name := range b.list.local {
-		options = append(options, branchPick{name: name})
-	}
-	for _, name := range b.list.remote {
-		options = append(options, branchPick{name: name, remote: true})
-	}
-	value := branchPick{name: b.name}
-	dropdown(c, t, "分支", branchIcon, &value, options,
-		func(p branchPick) string { return p.name }, a.branchBusy(ch), func() {
-			if value.name != b.name { // 选了当前分支就不动
-				a.chooseBranch(ch, value.name, value.remote)
-			}
-		})
+	current := list.options[list.current]
+	value := current
+	sel := ui.SelectBase(c.Key("分支"), &value)
+	dropdownTrigger(c, t, sel.Trigger, "分支", branchIcon, value.name, false, func() {
+		if value != current {
+			a.chooseBranch(ch, value.name, value.kind == remoteBranch)
+		}
+	})
+	dropdownOptions(c, t, sel, &value, list.options, func(option branchOption) string {
+		switch option.kind {
+		case detachedHead:
+			return option.name + "（分离 HEAD）"
+		case remoteBranch:
+			return option.name + "（远程）"
+		default:
+			return option.name
+		}
+	})
 }
 
 // modelPicker 选择会话使用的模型，thinkingPicker 选择思考深度：都照着核心给的配置项画，
@@ -145,20 +142,26 @@ func dropdown[T comparable](
 	name func(T) string, disabled bool, onChange func(),
 ) {
 	sel := ui.SelectBase(c.Key(label), value)
+	dropdownTrigger(c, t, sel.Trigger, label, glyph, name(*value), disabled, onChange)
+	dropdownOptions(c, t, sel, value, options, name)
+}
+
+func dropdownTrigger(
+	c *ui.Context, t *ui.Theme, trigger ui.Element, label string, glyph *ui.SVG,
+	name string, disabled bool, onChange func(),
+) {
 	// 长名称允许收缩并省略，避免超出状态行宽度。
-	sel.Trigger.AlignItems(ui.Center).Gap(6).Padding(3, 6).Radius(controlRound).
+	trigger.AlignItems(ui.Center).Gap(6).Padding(3, 6).Radius(controlRound).
 		MinWidth(0).Shrink(1).Label(label).Disabled(disabled).DimDisabled(false).OnChange(onChange)
-	if sel.Trigger.Hovered() {
-		sel.Trigger.Background(rowFill(t))
+	if trigger.Hovered() {
+		trigger.Background(rowFill(t))
 	}
-	sel.Trigger.Children(func() {
+	trigger.Children(func() {
 		if glyph != nil {
 			ui.Icon(c, glyph).FontSize(smallIconSize).TextColor(t.TextMuted).Shrink(0)
 		}
-		ui.Text(c, name(*value)).FontSize(smallSize).TextColor(t.TextMuted).SingleLine().
-			MinWidth(0)
+		ui.Text(c, name).FontSize(smallSize).TextColor(t.TextMuted).SingleLine().MinWidth(0)
 	})
-	dropdownOptions(c, t, sel, value, options, name)
 }
 
 // dropdownOptions 画下拉展开后的选项，字号与其它弹出层的行一致；当前值用强调色。触发器由

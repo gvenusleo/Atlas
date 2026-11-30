@@ -58,19 +58,20 @@ type changeSet struct {
 	err       string // 读取失败的原因，多个仓库失败时每个一行
 }
 
-// findGit 报告 dir 或它的上层目录里有没有 .git（工作树与子模块里它是文件）。
-// 没有时不调用 git：macOS 上没装开发工具时，运行 git 会弹出安装提示。
-func findGit(dir string) bool {
-	for {
-		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
-			return true
+// findGitRoot 查找 cwd 所在的工作树。工作树和子模块的 .git 可以是文件。
+// 没有 .git 时避免调用 git，防止 macOS 弹出开发工具安装提示。
+func findGitRoot(cwd string) string {
+	for cwd != "" {
+		if _, err := os.Lstat(filepath.Join(cwd, ".git")); err == nil {
+			return cwd
 		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return false
+		parent := filepath.Dir(cwd)
+		if parent == cwd {
+			break
 		}
-		dir = parent
+		cwd = parent
 	}
+	return ""
 }
 
 // gitCheckAge 是“工作目录是不是 git 工作树”的结论用多久就要重查，之后运行 git init 的也认得。
@@ -87,7 +88,7 @@ type repoCheck struct {
 // inRepo 报告会话的工作目录是不是 git 工作树，分支栏据此决定显不显示。
 func (ch *chat) inRepo() bool {
 	if ch.repo.cwd != ch.cwd || time.Since(ch.repo.at) > gitCheckAge {
-		ch.repo = repoCheck{cwd: ch.cwd, at: time.Now(), ok: findGit(ch.cwd)}
+		ch.repo = repoCheck{cwd: ch.cwd, at: time.Now(), ok: findGitRoot(ch.cwd) != ""}
 	}
 	return ch.repo.ok
 }
@@ -123,7 +124,7 @@ const (
 // 否则是它的子仓库。找到仓库后不再进入其内部；跳过隐藏目录、node_modules 与符号链接，
 // 后者免得绕回上层。
 func findRepos(cwd string) []string {
-	if findGit(cwd) {
+	if findGitRoot(cwd) != "" {
 		return []string{"."}
 	}
 	var repos []string
@@ -329,57 +330,77 @@ func readChange(cwd string, c fileChange) (before, after, note string) {
 	return before, after, ""
 }
 
-// readBranch 读取当前分支；未提交的仓库也有符号引用，因此先读取 symbolic-ref，
-// 分离 HEAD 时再读取短哈希。
-func readBranch(cwd string) (string, error) {
+type branchKind uint8
+
+const (
+	localBranch branchKind = iota
+	remoteBranch
+	detachedHead
+)
+
+type branchOption struct {
+	name string
+	kind branchKind
+}
+
+// readCurrentBranch 先读取符号引用，以便在首次提交前也能取得当前分支名。
+func readCurrentBranch(cwd string) (branchOption, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
 	defer cancel()
-	if out, err := gitOut(ctx, cwd, "symbolic-ref", "--short", "-q", "HEAD"); err == nil {
-		return strings.TrimSpace(string(out)), nil
+	if out, err := gitOut(ctx, cwd, "symbolic-ref", "-q", "HEAD"); err == nil {
+		name := strings.TrimPrefix(strings.TrimSpace(string(out)), "refs/heads/")
+		return branchOption{name: name, kind: localBranch}, nil
 	}
 	out, err := gitOut(ctx, cwd, "rev-parse", "--short", "HEAD")
 	if err != nil {
-		return "", errors.New(gitError(err))
+		return branchOption{}, errors.New(gitError(err))
 	}
-	return strings.TrimSpace(string(out)), nil
+	return branchOption{name: strings.TrimSpace(string(out)), kind: detachedHead}, nil
 }
 
-// branchMax 是本地与远程各最多列出的分支数。
+// branchMax 是本地与远程各最多枚举的分支数。
 const branchMax = 200
 
-// branchList 是可切换的分支：本地与远程，各自最近提交的在前。
+// branchList 将当前检出包含在选项中，供按钮和菜单共用。
 type branchList struct {
-	local  []string // 如 main
-	remote []string // 带远程前缀，如 origin/main
+	options []branchOption
+	current int // 当前项在 options 中的位置
 }
 
-// readBranches 读出 cwd 所在仓库的本地与远程分支。
-func readBranches(cwd string) branchList {
+func readBranches(cwd string) (branchList, error) {
+	current, err := readCurrentBranch(cwd)
+	if err != nil {
+		return branchList{}, err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
 	defer cancel()
-	return branchList{
-		local:  refNames(ctx, cwd, "refs/heads"),
-		remote: refNames(ctx, cwd, "refs/remotes"),
+	options := readBranchOptions(ctx, cwd, "refs/heads", localBranch)
+	options = append(options, readBranchOptions(ctx, cwd, "refs/remotes", remoteBranch)...)
+	index := slices.Index(options, current)
+	if index < 0 {
+		// 首次提交前、分离头指针或达到枚举上限时，需要补上当前项。
+		options = append([]branchOption{current}, options...)
+		index = 0
 	}
+	return branchList{options: options, current: index}, nil
 }
 
-// refNames 返回 ns 下按最近提交排序的引用短名。限制数量以控制大型仓库的读取成本，
-// 并排除不代表分支的远程 HEAD 引用。
-func refNames(ctx context.Context, cwd, ns string) []string {
+// readBranchOptions 按最近提交排序，限制数量以控制大型仓库的读取成本。
+func readBranchOptions(ctx context.Context, cwd, ns string, kind branchKind) []branchOption {
 	out, err := gitOut(ctx, cwd, "for-each-ref", "--sort=-committerdate",
 		"--count="+strconv.Itoa(branchMax), "--format=%(refname)", ns)
 	if err != nil {
 		return nil
 	}
-	var names []string
+	var options []branchOption
 	for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
 		name, ok := strings.CutPrefix(line, ns+"/")
 		if !ok || strings.HasSuffix(name, "/HEAD") {
 			continue
 		}
-		names = append(names, name)
+		options = append(options, branchOption{name: name, kind: kind})
 	}
-	return names
+	return options
 }
 
 // switchBranch 切换到分支 name。remote 表示远程分支（如 origin/main）：本地存在同名分支时
