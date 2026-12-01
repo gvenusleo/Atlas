@@ -193,8 +193,10 @@ func (a *App) fileBody(c *ui.Context, t *ui.Theme, tb *fileTab) {
 	case tb.render:
 		ui.Scroll(c).TrackScroll(&tb.scroll).Grow(1).MinHeight(0).Children(func() {
 			ui.Column(c).Padding(4, 28, 28).Children(func() {
+				doc := tb.previewMarkdown()
 				o := a.useMarkdown(&a.mdFile, &tb.mdImages, &tb.anchor, filepath.Dir(tb.path))
-				markdown.View(c, tb.previewText(), o)
+				a.mermaid.useCodeBlocks(o, &doc.diagrams, &tb.scroll)
+				markdown.View(c, doc.text, o)
 			})
 		})
 	default:

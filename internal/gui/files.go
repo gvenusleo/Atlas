@@ -68,12 +68,12 @@ type fileTab struct {
 	gone         bool     // 文件在磁盘上没了
 	err          string   // 最近一次保存失败的原因
 
-	render   bool                 // 显示渲染后的样子（Markdown 与 SVG 的预览、CSV 表格），否则是源码
-	anchor   string               // Markdown 预览里点过、还没滚过去的 #标题 链接
-	scroll   ui.ScrollState       // 预览（Markdown、图片、SVG）滚到的位置，切走再回来时还在
-	edited   memo[uint64, bool]   // 有没有未保存的修改，按缓冲区的 version 缓存
-	md       memo[uint64, string] // Markdown 预览用的文本，按缓冲区的 version 缓存
+	render   bool               // 显示渲染后的样子（Markdown 与 SVG 的预览、CSV 表格），否则是源码
+	anchor   string             // Markdown 预览里点过、还没滚过去的 #标题 链接
+	scroll   ui.ScrollState     // 预览（Markdown、图片、SVG）滚到的位置，切走再回来时还在
+	edited   memo[uint64, bool] // 有没有未保存的修改，按缓冲区的 version 缓存
 	mdImages markdownImages
+	md       memo[uint64, *markdownPreview]
 	svg      memo[uint64, svgImage] // SVG 解析出来的图，按缓冲区的 version 缓存
 	csv      memo[uint64, csvTable] // 表格，按缓冲区的 version 缓存
 	order    memo[orderKey, []int]  // 表格要显示的行号，按内容与排序缓存
@@ -122,9 +122,16 @@ func (tb *fileTab) markSaved() {
 	tb.edited.forget()
 }
 
-// previewText 返回 Markdown 预览用的文本，缓冲区变了才重新取。
-func (tb *fileTab) previewText() string {
-	return tb.md.get(tb.ed.Buffer.Version(), tb.ed.Buffer.String)
+type markdownPreview struct {
+	text     string
+	diagrams mermaidLayouts
+}
+
+// previewMarkdown 在缓冲区变化前沿用解析所用的文本与图表布局。
+func (tb *fileTab) previewMarkdown() *markdownPreview {
+	return tb.md.get(tb.ed.Buffer.Version(), func() *markdownPreview {
+		return &markdownPreview{text: tb.ed.Buffer.String()}
+	})
 }
 
 // filesOpen 报告文件面板是否开着。
@@ -278,7 +285,7 @@ func (tb *fileTab) load(content tabContent) {
 	tb.loading, tb.note, tb.stat, tb.img = false, content.note, content.stat, content.img
 	tb.saveDiverged = false
 	tb.edited.forget() // 新的缓冲区，旧的缓存不能用
-	tb.md.forget()
+	tb.md = memo[uint64, *markdownPreview]{}
 	tb.mdImages.forgetLocalImages()
 	tb.svg.forget()
 	tb.csv.forget()

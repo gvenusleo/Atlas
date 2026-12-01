@@ -51,6 +51,7 @@ func (a *App) part(c *ui.Context, t *ui.Theme, items []*item) {
 	case itemAssistant:
 		ch := a.current
 		o := a.useMarkdown(&a.md, &ch.mdImages, &it.anchor, ch.cwd)
+		a.mermaid.useCodeBlocks(o, &it.mermaid, nil)
 		if it.done {
 			markdown.View(c, it.text, o)
 		} else {

@@ -25,6 +25,8 @@ func icon(name string) *ui.SVG {
 
 var (
 	plusIcon        = icon("lucide/plus")
+	minusIcon       = icon("lucide/minus")
+	rotateCCWIcon   = icon("lucide/rotate-ccw")
 	arrowUpIcon     = icon("lucide/arrow-up")
 	sendIcon        = arrowUpIcon
 	stopIcon        = icon("lucide/square")

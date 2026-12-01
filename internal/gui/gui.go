@@ -52,8 +52,9 @@ type App struct {
 	md             markdown.Options
 	mdNote         markdown.Options // 面板里的小号 Markdown，如压缩的摘要
 	mdFile         markdown.Options // 文件面板里的 Markdown 预览
-	code           *editor.Theme    // 代码高亮，内容不变时沿用同一个指针，Markdown 才不会每帧重算
-	keyNav         bool             // 侧栏正在用键盘操作：切换会话时输入框不抢走焦点
+	mermaid        mermaidRenderer
+	code           *editor.Theme // 代码高亮，内容不变时沿用同一个指针，Markdown 才不会每帧重算
+	keyNav         bool          // 侧栏正在用键盘操作：切换会话时输入框不抢走焦点
 	prefs          prefs
 	settings       settingsPage
 	tasks          tasksPage
@@ -152,6 +153,7 @@ func Run(
 			TrafficLightPosition: &mygo.Point{X: 16, Y: 16},
 			Content:              ui.View(a.view),
 		})
+		a.mermaid.update = a.win.Update
 		a.win.OnClose(a.closeWindow)
 		syncUpdate := func() {
 			a.hasUpdate = updater.AvailableVersion() != ""

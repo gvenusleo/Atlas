@@ -153,6 +153,7 @@ func (a *App) dialogs(c *ui.Context) {
 	a.unsavedDialog(c)
 	a.fileCreateDialog(c)
 	a.groupDeleteDialog(c)
+	a.mermaid.showPreview(c)
 }
 
 // groupDeleteDialog 提示将被永久删除的会话与未保存的文件修改。
