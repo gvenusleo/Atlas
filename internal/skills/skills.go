@@ -9,10 +9,13 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"iter"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"go.yaml.in/yaml/v4"
@@ -246,7 +249,7 @@ func validateName(name string) error {
 func Invoked(list []Skill, text string) []Skill {
 	var invoked []Skill
 	seen := make(map[string]bool)
-	for word := range strings.FieldsSeq(text) {
+	for word := range invocationFields(text) {
 		name, ok := strings.CutPrefix(word, "/")
 		if !ok || seen[name] {
 			continue
@@ -257,6 +260,36 @@ func Invoked(list []Skill, text string) []Skill {
 		}
 	}
 	return invoked
+}
+
+// invocationFields 按空白分词，并保留带引号的文件引用，免得路径内的斜杠被当成技能调用。
+func invocationFields(text string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		start := 0
+		var prev rune
+		for i := 0; i < len(text); {
+			r, width := utf8.DecodeRuneInString(text[i:])
+			if r == '@' && strings.HasPrefix(text[i+1:], `"`) &&
+				(prev >= utf8.RuneSelf || !unicode.IsLetter(prev) && !unicode.IsDigit(prev)) {
+				if quoted, err := strconv.QuotedPrefix(text[i+1:]); err == nil {
+					i += 1 + len(quoted)
+					prev = '"'
+					continue
+				}
+			}
+			if unicode.IsSpace(r) {
+				if start < i && !yield(text[start:i]) {
+					return
+				}
+				start = i + width
+			}
+			i += width
+			prev = r
+		}
+		if start < len(text) {
+			yield(text[start:])
+		}
+	}
 }
 
 // invocationPrefix 是技能块的开头，InvocationBlock 生成、ParseInvocationBlock 识别。

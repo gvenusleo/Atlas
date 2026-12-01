@@ -3,7 +3,9 @@ package gui
 import (
 	"cmp"
 	"path"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -154,11 +156,32 @@ func pathOption(p string) option {
 	if strings.HasSuffix(p, "/") {
 		name += "/"
 	}
-	mention := "@" + p
-	if strings.ContainsFunc(p, unicode.IsSpace) {
-		mention = `@"` + p + `"`
-	}
 	return option{
-		name: name, hint: strings.TrimSuffix(dir, "/"), icon: fileIcon(p), insert: mention + " ",
+		name: name, hint: strings.TrimSuffix(dir, "/"), icon: fileIcon(p), insert: pathMention(p) + " ",
 	}
+}
+
+func pathMention(p string) string {
+	if strings.ContainsRune(p, '"') || strings.ContainsFunc(p, unicode.IsSpace) {
+		p = strconv.Quote(p)
+	}
+	return "@" + p
+}
+
+func insertFileMentions(ch *chat, input ui.Element, paths []string) {
+	mentions := make([]string, len(paths))
+	for i, p := range paths {
+		mentions[i] = pathMention(filepath.ToSlash(relOrAbs(ch.cwd, p)))
+	}
+	text := strings.Join(mentions, " ") + " "
+	start, end := input.TextSelection()
+	runes := []rune(ch.input)
+	if start > 0 && !unicode.IsSpace(runes[start-1]) {
+		text = " " + text
+	}
+	// 复用选区后的空格，让光标落在分隔符之后。
+	if end < len(runes) && runes[end] == ' ' {
+		end++
+	}
+	input.ReplaceText(start, end, text).Focus()
 }
