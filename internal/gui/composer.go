@@ -42,9 +42,10 @@ func (a *App) composerInput(c *ui.Context, t *ui.Theme, ch *chat) (ui.Element, u
 	card := ui.Column(c.Key("composer-card")).Radius(inputRound).Background(t.Background).
 		Shadow(0, 1, 4, 0, ui.RGBA(0, 0, 0, 0.06))
 	border := fieldBorder(t)
-	if !locked {
+	var paths []string
+	if !locked && !ch.loading {
 		if files := card.DroppedFiles(); len(files) > 0 {
-			a.dropFiles(ch, files)
+			paths = a.dropFiles(ch, files)
 		}
 		if card.FileDragOver() {
 			border = t.Accent
@@ -59,6 +60,9 @@ func (a *App) composerInput(c *ui.Context, t *ui.Theme, ch *chat) (ui.Element, u
 			Padding(composerPad).Children(func() {
 			a.imageButton(c, t, ch, locked)
 			input = a.composerText(c, ch, locked)
+			if len(paths) > 0 {
+				insertFileMentions(ch, input, paths)
+			}
 			a.sendButton(c, t, ch)
 		})
 	})

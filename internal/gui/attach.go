@@ -27,11 +27,15 @@ const (
 // imageExts 是可以当作图片的文件的扩展名（小写，不带点）。
 var imageExts = []string{"png", "jpg", "jpeg", "webp", "gif"}
 
+// isImageFile 按扩展名判断路径是否可以当作图片。
+func isImageFile(path string) bool {
+	return slices.Contains(imageExts, strings.TrimPrefix(extOf(path), "."))
+}
+
 // imageFiles 取出这些路径里按扩展名是图片的。
 func imageFiles(paths []string) []string {
 	return slices.DeleteFunc(slices.Clone(paths), func(path string) bool {
-		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), ".")
-		return !slices.Contains(imageExts, ext)
+		return !isImageFile(path)
 	})
 }
 
@@ -94,13 +98,18 @@ func (a *App) addImageFiles(ch *chat, paths []string) {
 	}
 }
 
-// dropFiles 处理拖进输入框的文件：图片加进待发送图片，其余的忽略并提示。
-func (a *App) dropFiles(ch *chat, paths []string) {
-	images := imageFiles(paths)
-	if len(images) < len(paths) {
-		a.toast = "只能添加图片（" + strings.Join(imageExts, "、") + "）"
+// dropFiles 添加拖入的图片，并返回其余要写入草稿的路径。
+func (a *App) dropFiles(ch *chat, paths []string) []string {
+	var images, mentions []string
+	for _, path := range paths {
+		if isImageFile(path) {
+			images = append(images, path)
+		} else {
+			mentions = append(mentions, path)
+		}
 	}
 	a.addImageFiles(ch, images)
+	return mentions
 }
 
 // pasteImages 处理粘贴：剪贴板里有图片文件，或没有文字只有图片（如截图）时，把图片加进
