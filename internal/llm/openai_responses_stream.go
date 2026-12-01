@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/netproxy"
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
@@ -35,6 +36,7 @@ func OpenAIResponses(
 	client := openai.NewClient(
 		option.WithAPIKey(apiKey),
 		option.WithBaseURL(baseURL),
+		option.WithHeader("User-Agent", "Atlas/"+cmp.Or(mygo.App.Version(), "dev")),
 		option.WithHTTPClient(&http.Client{Transport: netproxy.Transport()}),
 		option.WithMaxRetries(0),
 	)
