@@ -37,6 +37,8 @@ type item struct {
 	skill  string // 技能的名称
 	anchor string // 正文的 Markdown 里点过、还没滚过去的 #标题 链接
 
+	mermaid mermaidLayouts
+
 	at       time.Time // 用户与助手消息的时间，未知时为零
 	copiedAt time.Time // 最近一次点复制的时刻，用来短暂显示“已复制”
 	seq      int64     // 用户消息的记录序号
