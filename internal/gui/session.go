@@ -331,18 +331,35 @@ func (a *App) refresh() {
 				return
 			}
 			if a.groupDrag.cwd != "" {
-				a.listDuringDrag = new(list.Sessions)
+				a.deferSessionList(list.Sessions)
 				return
 			}
-			if a.applySessionList(list.Sessions) {
+			if a.applySessionList(list.Sessions, nil) {
 				a.saveSessionGroupOrder()
 			}
 		})
 	}()
 }
 
+// deferSessionList 保持拖动中的布局，同时记住后续列表可能覆盖的清空结果。
+func (a *App) deferSessionList(infos []protocol.SessionInfo) {
+	a.listDuringDrag = new(infos)
+	present := make(map[string]bool, len(a.groups))
+	for _, info := range infos {
+		present[info.Cwd] = true
+	}
+	for _, g := range a.groups {
+		if !present[g.cwd] {
+			if a.groupDrag.emptied == nil {
+				a.groupDrag.emptied = make(map[string]bool)
+			}
+			a.groupDrag.emptied[g.cwd] = true
+		}
+	}
+}
+
 // applySessionList 先将新目录组置顶，再按保存顺序发布侧栏的数据。
-func (a *App) applySessionList(infos []protocol.SessionInfo) bool {
+func (a *App) applySessionList(infos []protocol.SessionInfo, emptied map[string]bool) bool {
 	groups := groupByDir(infos)
 	order := a.prefs.SessionGroupOrder
 	known := make(map[string]bool, len(order))
@@ -356,6 +373,14 @@ func (a *App) applySessionList(infos []protocol.SessionInfo) bool {
 		if !known[g.cwd] {
 			added = append(added, g.cwd)
 		}
+	}
+	collapsed := a.prefs.SessionGroupCollapsed
+	a.prefs.SessionGroupCollapsed = slices.DeleteFunc(collapsed, func(cwd string) bool {
+		_, ok := byDir[cwd]
+		return !ok || emptied[cwd]
+	})
+	if len(a.prefs.SessionGroupCollapsed) != len(collapsed) || a.collapseFailed {
+		a.win.Update(a.saveSessionGroupCollapsed)
 	}
 	if len(added) != 0 {
 		order = append(added, order...)

@@ -158,20 +158,22 @@ func statusDot(c *ui.Context, color ui.Color) {
 func (a *App) group(
 	c *ui.Context, t *ui.Theme, g group, selected string, first, canDrag bool,
 ) (ui.Element, bool, bool) {
-	open := a.sections[g.cwd]
-	if open == nil {
-		open = new(true)
-		a.sections[g.cwd] = open
-	}
 	tree := ui.TreeBase(c.Key(g.cwd))
 	section := tree.Root.Role(ui.RoleNone).FocusGroup(0).Gap(t.Space(0.5)).Shrink(0)
 	dragging, folding := false, false
 	section.Children(func() {
-		// 目录标题需要树节点的展开操作，会话行仍由 Sidebar 管理。
-		header := tree.Item(open).Row.TabStop(false)
-		var progress float32
-		progress, dragging, folding = a.groupHeader(c, t, section, header, g, open, canDrag)
-		a.groupSessions(c, t, g, selected, *open, progress)
+		wasOpen := !slices.Contains(a.prefs.SessionGroupCollapsed, g.cwd)
+		open := wasOpen
+		// 方向键和无障碍操作由目录标题的树节点处理。
+		header := tree.Item(&open).Row.TabStop(false)
+		if open != wasOpen {
+			a.setGroupOpen(g.cwd, open)
+		}
+		progress, displayOpen, active, closing := a.groupHeader(
+			c, t, section, header, g, open, canDrag,
+		)
+		dragging, folding = active, closing
+		a.groupSessions(c, t, g, selected, displayOpen, progress)
 	})
 	if !first {
 		section.Margin(t.Space(1.5), 0, 0, 0)
@@ -189,6 +191,20 @@ func (a *App) group(
 		}
 	})
 	return section, dragging, folding
+}
+
+func (a *App) setGroupOpen(cwd string, open bool) {
+	collapsed := a.prefs.SessionGroupCollapsed
+	i := slices.Index(collapsed, cwd)
+	if open == (i < 0) {
+		return
+	}
+	if open {
+		a.prefs.SessionGroupCollapsed = slices.Delete(collapsed, i, i+1)
+	} else {
+		a.prefs.SessionGroupCollapsed = append(collapsed, cwd)
+	}
+	a.win.Update(a.saveSessionGroupCollapsed)
 }
 
 func (a *App) groupSessions(
@@ -216,34 +232,30 @@ func (a *App) groupSessions(
 }
 
 func (a *App) groupHeader(
-	c *ui.Context, t *ui.Theme, section, header ui.Element, g group, open *bool, canDrag bool,
-) (float32, bool, bool) {
+	c *ui.Context, t *ui.Theme, section, header ui.Element, g group, open, canDrag bool,
+) (progress float32, displayOpen, dragging, folding bool) {
 	title := g.title
-	if !*open && a.groupDrag.restore != open {
+	if !open {
 		title += " · " + strconv.Itoa(len(g.infos))
 	}
 	header.Label(title).AlignItems(ui.Center).Padding(t.Space(1), t.Space(2)).Radius(t.Radius).
-		KeepFocus().OnClick(func() { *open = !*open })
-	dragging := false
-	if canDrag && a.groupDrag.drop == nil {
+		KeepFocus().OnClick(func() { a.setGroupOpen(g.cwd, !open) })
+	if canDrag && g.cwd != "" && a.groupDrag.drop == nil {
 		header.Drag(groupDragValue{g.cwd})
 		dragging = header.Dragging()
 		if dragging && a.groupDrag.cwd == "" {
 			a.groupDrag.cwd = g.cwd
-			if *open {
-				a.groupDrag.restore = open
-				*open = false
-			}
 		}
 	}
-	header.Expanded(*open)
+	dragged := a.groupDrag.cwd != "" && a.groupDrag.cwd == g.cwd
+	displayOpen = open && !dragged
+	header.Expanded(displayOpen)
 	target := float32(0)
-	if *open {
+	if displayOpen {
 		target = 1
 	}
-	progress := header.Animate("open", target, 200*time.Millisecond)
-	folding := a.groupDrag.cwd == g.cwd && (progress > 0 ||
-		section.LayoutBounds().H > header.LayoutBounds().H+0.5)
+	progress = header.Animate("open", target, 200*time.Millisecond)
+	folding = dragged && (progress > 0 || section.LayoutBounds().H > header.LayoutBounds().H+0.5)
 	if folding && progress == 0 {
 		// 动画到零时，上一帧提交的高度可能仍包含会话。
 		c.Services().Invalidate()
@@ -267,7 +279,7 @@ func (a *App) groupHeader(
 			groupTitle(c, t, title, progress, showArrow)
 		})
 	}
-	return progress, dragging, folding
+	return progress, displayOpen, dragging, folding
 }
 
 func groupTitle(c *ui.Context, t *ui.Theme, title string, progress float32, showArrow bool) {

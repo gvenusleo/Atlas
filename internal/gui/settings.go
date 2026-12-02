@@ -86,13 +86,25 @@ func (a *App) savePrefs() {
 }
 
 func (a *App) saveSessionGroupOrder() {
+	a.saveSessionGroupPaths(groupOrderKey, a.prefs.SessionGroupOrder, "保存目录组顺序失败")
+}
+
+func (a *App) saveSessionGroupCollapsed() {
+	a.collapseFailed = !a.saveSessionGroupPaths(
+		groupCollapsedKey, a.prefs.SessionGroupCollapsed, "保存目录组状态失败",
+	)
+}
+
+func (a *App) saveSessionGroupPaths(key string, paths []string, failure string) bool {
 	dir, err := config.Dir()
 	if err == nil {
-		err = saveSessionGroupOrder(dir, a.prefs.SessionGroupOrder)
+		err = saveSessionGroupPaths(dir, key, paths)
 	}
 	if err != nil {
-		a.toast = "保存目录组顺序失败：" + err.Error()
+		a.toast = failure + "：" + err.Error()
+		return false
 	}
+	return true
 }
 
 func (p prefs) worktreeDirectory() (string, error) {

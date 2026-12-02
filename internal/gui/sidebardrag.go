@@ -10,8 +10,8 @@ type groupDragValue struct{ cwd string }
 
 type groupDragState struct {
 	cwd     string
-	restore *bool // 收起前处于展开状态的目录组
-	drop    *int  // 松手时的插入位置，拖动结束前目录顺序固定
+	drop    *int // 松手时的插入位置，拖动结束前目录顺序固定
+	emptied map[string]bool
 }
 
 // sessionGroups 保留侧栏的会话导航，拖动时只调整目录组的显示位置。
@@ -72,15 +72,13 @@ func (a *App) finishGroupDrag(
 	return changed || added
 }
 
-// endGroupDrag 恢复拖动前的展开状态，再应用拖动期间收到的列表。
+// endGroupDrag 结束临时收起，再应用拖动期间收到的列表。
 func (a *App) endGroupDrag() bool {
-	if restore := a.groupDrag.restore; restore != nil {
-		*restore = true
-	}
+	emptied := a.groupDrag.emptied
 	a.groupDrag = groupDragState{}
 	if pending := a.listDuringDrag; pending != nil {
 		a.listDuringDrag = nil
-		return a.applySessionList(*pending)
+		return a.applySessionList(*pending, emptied)
 	}
 	return false
 }
