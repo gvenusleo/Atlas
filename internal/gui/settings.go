@@ -72,12 +72,26 @@ func (a *App) setPrefs(p prefs) {
 	}
 	a.prefs = p
 	a.applyFonts()
+	a.savePrefs()
+}
+
+func (a *App) savePrefs() {
 	dir, err := config.Dir()
 	if err == nil {
-		err = savePrefs(dir, p)
+		err = savePrefs(dir, a.prefs)
 	}
 	if err != nil {
 		a.toast = "保存偏好失败：" + err.Error()
+	}
+}
+
+func (a *App) saveSessionGroupOrder() {
+	dir, err := config.Dir()
+	if err == nil {
+		err = saveSessionGroupOrder(dir, a.prefs.SessionGroupOrder)
+	}
+	if err != nil {
+		a.toast = "保存目录组顺序失败：" + err.Error()
 	}
 }
 

@@ -40,8 +40,13 @@ type App struct {
 	service        protocol.Service
 	win            *mygo.Window
 	infos          []protocol.SessionInfo // 侧栏会话，按更新时间倒序
+	groups         []group                // 目录分组，按保存的顺序排列
 	listed         bool                   // 会话列表至少读到过一次；之前列表为空不说明没有会话
-	listRefresh    int                    // 只接受最后一次发起的侧栏刷新结果
+	listReading    bool
+	listReadAgain  bool
+	listDuringDrag *[]protocol.SessionInfo // 拖动期间最新的查询结果
+	sidebarScroll  ui.ScrollState
+	groupDrag      groupDragState
 	optionsRefresh int
 	chats          map[string]*chat // 已打开的会话，按会话 ID
 	current        *chat
@@ -249,6 +254,12 @@ func (a *App) applyNotification(ch *chat, n protocol.Notification) {
 		} else {
 			a.refresh()
 		}
+	case protocol.UserMessageChunk:
+		ch.apply(u)
+		if ch.job == nil && u.Seq > ch.listUserSeq {
+			ch.listUserSeq = u.Seq
+			a.refresh()
+		}
 	case protocol.RunStateUpdate:
 		if !ch.acceptsRunState(u) {
 			return
@@ -296,4 +307,7 @@ func (a *App) newChatAt(cwd string) bool {
 // toggleSidebar 显示或隐藏侧栏。
 func (a *App) toggleSidebar() {
 	a.sidebarHidden = !a.sidebarHidden
+	if a.sidebarHidden && a.endGroupDrag() {
+		a.saveSessionGroupOrder()
+	}
 }
