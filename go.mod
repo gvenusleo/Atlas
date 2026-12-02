@@ -5,7 +5,7 @@ go 1.27.4
 tool github.com/egoist/mygo/cmd/mygo
 
 require (
-	github.com/egoist/mygo v0.10.0
+	github.com/egoist/mygo v0.11.1
 	github.com/firede/limu v0.5.1
 	github.com/firede/limu/limumygo v0.5.1
 	github.com/openai/openai-go/v3 v3.102.0

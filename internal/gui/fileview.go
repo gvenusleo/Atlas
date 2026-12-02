@@ -16,6 +16,12 @@ import (
 // imageInset 是文件面板里图片四周的留白。
 const imageInset = 16
 
+// 宽表的初始列宽按列数决定，拖动面板时沿用同一列宽。
+const (
+	csvVirtualMinCols = 12
+	csvColumnWidth    = 120
+)
+
 // filesCard 是右侧栏里的文件面板卡片：顶部是标签栏，其下左边是文件树，右边是当前标签的内容。
 func (a *App) filesCard(c *ui.Context, t *ui.Theme, ch *chat, height float32) {
 	fp := ch.files
@@ -231,8 +237,8 @@ func (a *App) svgPreview(c *ui.Context, t *ui.Theme, tb *fileTab) {
 	imagePreview(c, tb, img.src)
 }
 
-// fileTable 画 CSV/TSV 的表格：首行作表头，只建视口里的行。解析结果按缓冲区版本缓存，
-// 在源码里改过、切回来就是新的；排序只改显示顺序，不碰缓冲区。
+// fileTable 画 CSV/TSV 的表格：首行作表头，只建视口附近的行，宽表也只建视口附近的列。
+// 解析结果按缓冲区版本缓存，在源码里改过、切回来就是新的。排序只改显示顺序。
 func (a *App) fileTable(c *ui.Context, t *ui.Theme, tb *fileTab) {
 	table := tb.csv.get(tb.ed.Buffer.Version(), func() csvTable {
 		return parseCSV(tb.ed.Buffer.String(), csvComma(tb.path))
@@ -267,8 +273,15 @@ func (a *App) fileTable(c *ui.Context, t *ui.Theme, tb *fileTab) {
 			}
 			return // 解析就失败了，原因上面已经写过
 		}
+		cols := tableColumns(table)
+		tb.table.VirtualColumns = len(cols) >= csvVirtualMinCols
+		if tb.table.VirtualColumns {
+			for i := range cols {
+				cols[i].Width = csvColumnWidth
+			}
+		}
 		// 顶上的那条线把表格与上面的内容分开，表头下面的一条是表格自己的。
-		ui.Table(c, &tb.table, tableColumns(table), len(order), func(row, col int) {
+		ui.Table(c, &tb.table, cols, len(order), func(row, col int) {
 			ui.Text(c, table.cell(order[row], col)).SingleLine()
 		}).Grow(1).MinHeight(0).BorderWidth(1, 0, 0, 0).BorderColor(t.Border)
 	})
