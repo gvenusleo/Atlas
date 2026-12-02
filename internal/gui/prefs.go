@@ -14,16 +14,18 @@ import (
 // prefsFile 是界面偏好的文件名，在配置目录下。
 const prefsFile = "gui.json"
 
+const sideLayoutSwitch = "switch"
+
 // prefs 是界面偏好，只有 gui 读写；空串表示默认：主题跟随系统，配色用 GitHub，
-// 界面字体用系统的，代码字体用 monoFamily，菜单栏里显示托盘图标（所以记的是隐藏，
-// 默认值才是零值）。
+// 界面字体用系统的，代码字体用 monoFamily，右侧面板平铺，菜单栏显示托盘图标。
 type prefs struct {
-	Theme       mygo.ThemeSource `json:"theme,omitempty"`
-	Palette     string           `json:"palette,omitempty"`
-	UIFont      string           `json:"ui_font,omitempty"`
-	CodeFont    string           `json:"code_font,omitempty"`
-	HideTray    bool             `json:"hide_tray,omitzero"`
-	WorktreeDir string           `json:"worktree_dir,omitempty"`
+	Theme           mygo.ThemeSource `json:"theme,omitempty"`
+	Palette         string           `json:"palette,omitempty"`
+	UIFont          string           `json:"ui_font,omitempty"`
+	CodeFont        string           `json:"code_font,omitempty"`
+	HideTray        bool             `json:"hide_tray,omitzero"`
+	WorktreeDir     string           `json:"worktree_dir,omitempty"`
+	SidePanelLayout string           `json:"side_panel_layout,omitempty"`
 }
 
 // loadPrefs 读取 dir 下的偏好。文件缺失、损坏或值不认识时用默认值，不阻止启动。
@@ -35,6 +37,9 @@ func loadPrefs(dir string) prefs {
 	}
 	if p.Theme != mygo.ThemeLight && p.Theme != mygo.ThemeDark {
 		p.Theme = ""
+	}
+	if p.SidePanelLayout != sideLayoutSwitch {
+		p.SidePanelLayout = ""
 	}
 	return p
 }

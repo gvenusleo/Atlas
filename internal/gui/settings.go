@@ -62,6 +62,14 @@ func (a *App) setPrefs(p prefs) {
 	if p.HideTray != a.prefs.HideTray {
 		a.win.Update(a.syncTray) // 同样不在构建视图的过程中增删托盘
 	}
+	if p.SidePanelLayout == sideLayoutSwitch && a.prefs.SidePanelLayout != sideLayoutSwitch {
+		for _, ch := range a.chats {
+			ch.preparePanelSwitching()
+		}
+		if a.chats[a.current.id] != a.current {
+			a.current.preparePanelSwitching()
+		}
+	}
 	a.prefs = p
 	a.applyFonts()
 	dir, err := config.Dir()
@@ -141,6 +149,7 @@ type settingsPage struct {
 	gen      int    // 打开的次数，后台取系统字体的结果据此作废
 	category int    // 左侧选中的分类，见 settingsCategories
 	theme    int    // 主题分段控件选中的一项，见 themeChoices
+	layout   int    // 右侧面板布局分段控件选中的一项
 	palette  string // 配色卡片选中的配色的 id，见 schemeChoices
 	// 开机时启动的开关取自系统的登录项，不在偏好里；设置失败的原因显示在开关下面。
 	loginOn  bool
@@ -165,6 +174,9 @@ func (a *App) openSettings() {
 		menuBar: !a.prefs.HideTray,
 		uiFont:  fontLabel(a.prefs.UIFont), codeFont: fontLabel(a.prefs.CodeFont),
 		uiFonts: []string{defaultFont}, codeFonts: []string{defaultFont},
+	}
+	if a.prefs.SidePanelLayout == sideLayoutSwitch {
+		s.layout = 1
 	}
 	a.loadFonts(s.gen)
 	a.loadInstructions()

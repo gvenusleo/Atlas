@@ -250,7 +250,7 @@ func (a *App) openFile(ch *chat, p string) {
 }
 
 func (a *App) showFile(ch *chat, p string) {
-	if !ch.filesOpen() || ch.expanded != noPanel && ch.expanded != filesPanel {
+	if !a.panelVisible(ch, filesPanel) {
 		a.toggleFiles()
 	}
 	a.openFile(ch, p)
