@@ -310,23 +310,66 @@ func (a *App) loadOlder(ch *chat) {
 	}()
 }
 
-// refresh 重新读取侧栏的会话列表。
+// refresh 重新读取侧栏会话。同一次查询期间收到的请求只补读一次。
 func (a *App) refresh() {
-	a.listRefresh++
-	gen := a.listRefresh
+	if a.listReading {
+		a.listReadAgain = true
+		return
+	}
+	a.listReading = true
 	go func() {
-		list, err := a.service.ListSessions(context.Background(), protocol.ListSessionsRequest{})
+		req := protocol.ListSessionsRequest{All: true}
+		list, err := a.service.ListSessions(context.Background(), req)
 		a.win.Update(func() {
-			if gen != a.listRefresh {
-				return
+			a.listReading = false
+			if a.listReadAgain {
+				a.listReadAgain = false
+				a.refresh()
 			}
 			if err != nil {
 				a.err = err.Error()
 				return
 			}
-			a.err, a.infos, a.listed = "", list.Sessions, true
+			if a.groupDrag.cwd != "" {
+				a.listDuringDrag = new(list.Sessions)
+				return
+			}
+			if a.applySessionList(list.Sessions) {
+				a.saveSessionGroupOrder()
+			}
 		})
 	}()
+}
+
+// applySessionList 先将新目录组置顶，再按保存顺序发布侧栏的数据。
+func (a *App) applySessionList(infos []protocol.SessionInfo) bool {
+	groups := groupByDir(infos)
+	order := a.prefs.SessionGroupOrder
+	known := make(map[string]bool, len(order))
+	for _, cwd := range order {
+		known[cwd] = true
+	}
+	byDir := make(map[string]group, len(groups))
+	var added []string
+	for _, g := range groups {
+		byDir[g.cwd] = g
+		if !known[g.cwd] {
+			added = append(added, g.cwd)
+		}
+	}
+	if len(added) != 0 {
+		order = append(added, order...)
+		a.prefs.SessionGroupOrder = order
+	}
+	ordered := make([]group, 0, len(groups))
+	for _, cwd := range order {
+		if g, ok := byDir[cwd]; ok {
+			ordered = append(ordered, g)
+			delete(byDir, cwd)
+		}
+	}
+	a.err, a.infos, a.groups, a.listed = "", infos, ordered, true
+	return len(added) != 0
 }
 
 // loadAllSessions 为启动器读取全部会话。请求失败时沿用侧栏列表，重开启动器后忽略旧结果。

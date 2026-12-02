@@ -106,7 +106,7 @@ cmd/atlas ── 组装：打开库，建核心，交给入口
 | --- | --- |
 | `NewSession{cwd, type?, ownerId?}` | 新建会话，返回 `sessionId`、配置项与当前状态。新会话只存在于内存，保存第一条用户消息时才写库；工作目录此后不变。`type` 缺省是 `interactive`，`scheduled` 必须带 `ownerId` |
 | `OpenSession{sessionId}` | 加载会话并订阅，返回配置项、当前状态与订阅时的历史末尾序号；历史用 `ListHistory` 分页读取 |
-| `ListSessions{cwd?, type?, ownerId?, cursor?, all?}` | 按更新时间倒序列出已保存的会话，返回 `sessionId`、`cwd`、`title`、`updatedAt`、`type`、`ownerId`。`type` 缺省为 `interactive`，`cwd` 与 `ownerId` 分别按工作目录与属主筛选。默认按游标分页，`all` 从同一数据库快照取全，不能与游标同时使用 |
+| `ListSessions{cwd?, type?, ownerId?, cursor?, all?}` | 按更新时间倒序列出已保存的会话，返回 `sessionId`、`cwd`、`title`、`updatedAt`、`type`、`ownerId`。保存历史记录时推进 `updatedAt`，改名和更换模型或思考深度只更新元信息。`type` 缺省为 `interactive`，`cwd` 与 `ownerId` 分别按工作目录与属主筛选。默认按游标分页，`all` 从同一数据库快照取全，不能与游标同时使用 |
 | `DeleteSession{sessionId}` | 删除空闲的会话，会话不存在时不报错 |
 | `CloseSession{sessionId}` | 取消当前连接的订阅。会话没有订阅者、空闲且队列为空时卸载 |
 | `RenameSession{sessionId, title}` | 修改标题 |
@@ -289,7 +289,10 @@ GUI 实现 `protocol.Subscriber`，把更新交给主线程。界面里只有两
 - 打开已有会话：`OpenSession` 后按返回的边界用 `ListHistory` 读最近一页，向上滚动继续读更早的页。等待期间保留实时更新，首次打开与恢复走同一条历史衔接路径。工作目录不可用时独立读历史，重新进入时提示恢复；有工作树恢复记录时按 Git 工作树恢复，其他目录只在原路径创建一级目录。失败原因留在对话框里。
 - 发送用 `SendPrompt`，运行中的投递方式由快捷键指定。队列由 `prompt_queue_update` 推进，对话由 `user_message_chunk` 推进。
 - 更换模型与思考深度用 `SetConfigOption`，运行中也可，按返回的配置项重绘选择器。
-- 侧栏用 `ListSessions`，在自身操作之后与收到 `session_info_update` 时重新读取。按目录删除前一次取全该目录中已保存的交互会话，用户确认后只删清单里的会话，忙碌或删除失败的保留。
+- 侧栏用 `ListSessions{all: true}` 读取已保存的交互会话，按工作目录分组。目录组顺序统一保存在 `gui.json` 的 `session_group_order` 中，每项是完整的工作目录路径。某个工作目录首次有已保存的交互会话时，将该目录加到顺序顶部并保存。一次查询发现多个新目录组时，按各组在查询结果中首次出现的顺序整体置顶。首次建立顺序时，现有目录组也按此规则纳入。
+- 已记录的目录组只通过拖动改变相对次序。从目录组标题拖动时移动整个组，折叠状态与选中会话跟随各自的标识。暂时没有会话的目录保留在保存顺序中的位置，再次出现时恢复原位。
+- 侧栏组内沿用 `ListSessions` 的更新时间倒序。启动、用户消息实际写入历史、会话恢复空闲、改名或删除时刷新。按会话及消息序号合并同一条用户消息的多块通知，查询期间收到的刷新请求合并为一次补读。流式输出、排队及打开会话沿用已有列表；拖动目录组期间暂缓应用查询结果，拖动结束后应用最新结果。
+- 按目录删除前一次取全该目录中已保存的交互会话，用户确认后只删清单里的会话，忙碌或删除失败的保留。
 - 关闭会话标签用 `CloseSession`；退出走核心的 `Close`（取消所有运行，等待收尾，关闭数据库）。
 
 ### 本地功能

@@ -207,16 +207,13 @@ func (d *DB) List(ctx context.Context, filter Filter, before *Cursor, limit int)
 
 // SetModel 记下会话选的模型与思考深度。
 func (d *DB) SetModel(ctx context.Context, id, model, thinking string) error {
-	return d.change(ctx, `UPDATE sessions SET model = ?, thinking = ?,
-        updated_at = max(updated_at, ?) WHERE id = ?`,
-		model, thinking, time.Now().UnixMilli(), id)
+	return d.change(ctx, "UPDATE sessions SET model = ?, thinking = ? WHERE id = ?",
+		model, thinking, id)
 }
 
 // Rename 改标题；空标题表示清除标题。
 func (d *DB) Rename(ctx context.Context, id, title string) error {
-	return d.change(ctx,
-		"UPDATE sessions SET title = ?, updated_at = max(updated_at, ?) WHERE id = ?",
-		title, time.Now().UnixMilli(), id)
+	return d.change(ctx, "UPDATE sessions SET title = ? WHERE id = ?", title, id)
 }
 
 // Delete 删除会话，消息由外键级联删除。

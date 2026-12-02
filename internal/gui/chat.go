@@ -90,6 +90,7 @@ type chat struct {
 	starts         int   // 让核心打开它的次数，用来认出过时的响应，见 App.start
 	oldest         int64 // 已加载的最早一条记录的 Seq；大于 1 表示前面还有更早的记录
 	historyEnd     int64 // 打开时历史已经覆盖到的记录序号
+	listUserSeq    int64 // 已请求刷新侧栏的最后一条用户消息
 	epoch          uint64
 	pendingUpdates []protocol.Notification
 	loading        bool // 正在加载最近一页历史

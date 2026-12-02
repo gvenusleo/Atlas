@@ -1,6 +1,7 @@
 package gui
 
 import (
+	"slices"
 	"strconv"
 
 	"github.com/egoist/mygo/ui"
@@ -31,6 +32,12 @@ const (
 	tabGap  = 2
 )
 
+// tabDragValue 带上标签栏，避免会话切换后把拖动投给同编号的标签。
+type tabDragValue struct {
+	bar *tabBar
+	id  int
+}
+
 // tabBar 是一个标签栏要跨帧记住的状态。
 type tabBar struct {
 	reveal int            // 要滚进可见范围的标签的标识，为 0 时没有；滚过之后清零，之后可以自由滚走
@@ -51,12 +58,22 @@ func (a *App) tabStrip(
 		strip.MaskLinearGradient(fade)
 	}
 	canDrag := move != nil && len(items) > 1
-	var drag tabDrag
+	from := -1
+	var drag orderDrag
 	if canDrag {
-		drag = trackTabDrag(c, strip, bar, items)
+		axis := dragAcross
+		if c.Direction() == ui.RightToLeft {
+			axis = dragAcrossRTL
+		}
+		var source tabDragValue
+		source, drag = trackOrderDrag(c, strip, axis, &bar.scroll,
+			func(value tabDragValue) bool { return value.bar == bar })
+		if source.id != 0 {
+			from = slices.IndexFunc(items, func(it tabItem) bool { return it.id == source.id })
+		}
 	}
 	var rows []ui.Element
-	if drag.id != 0 {
+	if from >= 0 {
 		rows = make([]ui.Element, 0, len(items))
 	}
 	var menuAction func()
@@ -96,7 +113,11 @@ func (a *App) tabStrip(
 	if menuAction != nil {
 		menuAction()
 	} else if rows != nil {
-		drag.applyTabDrag(rows, items, move)
+		if drag.dropped {
+			move(from, drag.gap(rows))
+		} else {
+			drag.preview(rows, from, tabGap)
+		}
 	}
 }
 

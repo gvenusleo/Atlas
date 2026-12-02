@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"time"
 
@@ -73,16 +74,8 @@ func (a *App) sidebar(c *ui.Context, t *ui.Theme) {
 		}
 		if a.listed && len(a.infos) == 0 {
 			emptySessions(c, t)
-		} else {
-			list := ui.Sidebar(c, &selected, func() {
-				for i, g := range groupByDir(a.infos) {
-					a.group(c, t, g, selected, i == 0)
-				}
-			}).Grow(1).Padding(4, 8, 4)
-			a.keyNav = list.FocusVisible()
-			if list.Changed() {
-				a.open(selected)
-			}
+		} else if a.sessionGroups(c, t, selected) {
+			a.win.Update(a.saveSessionGroupOrder)
 		}
 		if a.err != "" {
 			ui.Text(c, a.err).FontSize(smallSize).TextColor(t.Danger).Selectable().Padding(8)
@@ -160,26 +153,25 @@ func statusDot(c *ui.Context, color ui.Color) {
 }
 
 // group 构建一个目录分组：标题可折叠，折叠后标题尾部显示会话数；
-// 默认只列出最近的 groupLimit 个，其余在“显示更多”之后。
+// 默认列出最近的会话和当前会话，其余收在“显示更多”之后。
 // 悬停标题显示完整路径，右键菜单提供目录和会话操作。
-func (a *App) group(c *ui.Context, t *ui.Theme, g group, selected string, first bool) {
+func (a *App) group(
+	c *ui.Context, t *ui.Theme, g group, selected string, first, canDrag bool,
+) (ui.Element, bool, bool) {
 	open := a.sections[g.cwd]
 	if open == nil {
 		open = new(true)
 		a.sections[g.cwd] = open
 	}
-	title := g.title
-	if !*open {
-		title += " · " + strconv.Itoa(len(g.infos))
-	}
-	shown := a.visible(g, selected)
-	section := ui.SidebarSection(c.Key(g.cwd), title, open, func() {
-		for _, info := range shown {
-			a.session(c, t, info, selected)
-		}
-		if hidden := len(g.infos) - len(shown); hidden > 0 {
-			showMore(c, t, hidden, t.SurfaceHover, func() { a.more[g.cwd] = true })
-		}
+	tree := ui.TreeBase(c.Key(g.cwd))
+	section := tree.Root.Role(ui.RoleNone).FocusGroup(0).Gap(t.Space(0.5)).Shrink(0)
+	dragging, folding := false, false
+	section.Children(func() {
+		// 目录标题需要树节点的展开操作，会话行仍由 Sidebar 管理。
+		header := tree.Item(open).Row.TabStop(false)
+		var progress float32
+		progress, dragging, folding = a.groupHeader(c, t, section, header, g, open, canDrag)
+		a.groupSessions(c, t, g, selected, *open, progress)
 	})
 	if !first {
 		section.Margin(t.Space(1.5), 0, 0, 0)
@@ -196,17 +188,111 @@ func (a *App) group(c *ui.Context, t *ui.Theme, g group, selected string, first 
 			a.askDeleteGroup(g.cwd)
 		}
 	})
+	return section, dragging, folding
 }
 
-// visible 返回分组要列出的会话：默认只有最近的 groupLimit 个；点过“显示更多”，
-// 或当前会话排在限额之外时是全部，免得当前会话从列表里消失。
+func (a *App) groupSessions(
+	c *ui.Context, t *ui.Theme, g group, selected string, open bool, progress float32,
+) {
+	if !open && progress == 0 {
+		return
+	}
+	panel := ui.Column(c.Key("sessions")).Shrink(0)
+	panel.Children(func() {
+		rows := ui.Column(c).Shrink(0).Gap(t.Space(0.5)).AccessHidden(!open)
+		rows.Children(func() {
+			shown := a.visible(g, selected)
+			for _, info := range shown {
+				a.session(c, t, info, selected)
+			}
+			if hidden := len(g.infos) - len(shown); hidden > 0 {
+				showMore(c, t, hidden, t.SurfaceHover, func() { a.more[g.cwd] = true })
+			}
+		})
+		if progress < 1 {
+			panel.ClipY().Height(progress * rows.LayoutBounds().H)
+		}
+	})
+}
+
+func (a *App) groupHeader(
+	c *ui.Context, t *ui.Theme, section, header ui.Element, g group, open *bool, canDrag bool,
+) (float32, bool, bool) {
+	title := g.title
+	if !*open && a.groupDrag.restore != open {
+		title += " · " + strconv.Itoa(len(g.infos))
+	}
+	header.Label(title).AlignItems(ui.Center).Padding(t.Space(1), t.Space(2)).Radius(t.Radius).
+		KeepFocus().OnClick(func() { *open = !*open })
+	dragging := false
+	if canDrag && a.groupDrag.drop == nil {
+		header.Drag(groupDragValue{g.cwd})
+		dragging = header.Dragging()
+		if dragging && a.groupDrag.cwd == "" {
+			a.groupDrag.cwd = g.cwd
+			if *open {
+				a.groupDrag.restore = open
+				*open = false
+			}
+		}
+	}
+	header.Expanded(*open)
+	target := float32(0)
+	if *open {
+		target = 1
+	}
+	progress := header.Animate("open", target, 200*time.Millisecond)
+	folding := a.groupDrag.cwd == g.cwd && (progress > 0 ||
+		section.LayoutBounds().H > header.LayoutBounds().H+0.5)
+	if folding && progress == 0 {
+		// 动画到零时，上一帧提交的高度可能仍包含会话。
+		c.Services().Invalidate()
+	}
+	if dragging && !folding {
+		header.Background(pressFill(t)).Opacity(0)
+	}
+	showArrow := header.Hovered() || header.Focused()
+	header.Children(func() {
+		label := ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center)
+		if dragging && folding {
+			// 拖动副本先隐藏内容，标题留在原位等待会话收起。
+			label.Opacity(0)
+		}
+		label.Children(func() { groupTitle(c, t, title, progress, showArrow) })
+	})
+	if dragging && folding {
+		ui.Row(c.Key("folding-title")).Absolute().Top(0).Left(0).Right(0).
+			Height(header.LayoutBounds().H).AlignItems(ui.Center).Padding(t.Space(1), t.Space(2)).
+			IgnoreInput(true).AccessHidden(true).Children(func() {
+			groupTitle(c, t, title, progress, showArrow)
+		})
+	}
+	return progress, dragging, folding
+}
+
+func groupTitle(c *ui.Context, t *ui.Theme, title string, progress float32, showArrow bool) {
+	ui.Text(c, title).FontSize(t.FontSize - 1).Bold().TextColor(t.TextMuted).Grow(1).SingleLine()
+	glyph, turn := chevronIcon, float32(90)
+	if c.Direction() == ui.RightToLeft {
+		glyph, turn = chevronLeftIcon, -turn
+	}
+	arrow := ui.Icon(c, glyph).Size(12, 12).Shrink(0).TextColor(t.TextMuted).Rotate(turn * progress)
+	if !showArrow {
+		arrow.Opacity(0)
+	}
+}
+
+// visible 保留最近的会话和选中的旧会话。“显示更多”展开其余会话。
 func (a *App) visible(g group, selected string) []protocol.SessionInfo {
 	if len(g.infos) <= groupLimit || a.more[g.cwd] {
 		return g.infos
 	}
+	if selected == "" || a.chats[selected] != nil && a.chats[selected].cwd != g.cwd {
+		return g.infos[:groupLimit]
+	}
 	for _, info := range g.infos[groupLimit:] {
 		if info.SessionID == selected {
-			return g.infos
+			return append(slices.Clone(g.infos[:groupLimit]), info)
 		}
 	}
 	return g.infos[:groupLimit]
@@ -232,7 +318,7 @@ func showMore(c *ui.Context, t *ui.Theme, hidden int, hover ui.Color, click func
 
 // sidebarItem 构建一个侧栏项，外观换成 Atlas 的：行更紧凑，选中时是浅色底而不是强调色。
 func sidebarItem(c *ui.Context, t *ui.Theme, id, label, selected string) ui.Element {
-	row := ui.SidebarItem(c, id, nil, label).Padding(4, 8)
+	row := ui.SidebarItem(c, id, nil, label).Level(2).Padding(4, 8)
 	if id == selected {
 		row.Background(selectedFill(t)).TextColor(t.Text)
 	}

@@ -1,8 +1,12 @@
 package gui
 
 import (
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/egoist/mygo"
@@ -19,15 +23,15 @@ func TestPrefsFile(t *testing.T) {
 		}
 	}
 
-	if got := loadPrefs(dir); got != (prefs{}) {
+	if got := loadPrefs(dir); !reflect.DeepEqual(got, prefs{}) {
 		t.Errorf("文件缺失时 = %+v，期望默认值", got)
 	}
 	write("{坏的")
-	if got := loadPrefs(dir); got != (prefs{}) {
+	if got := loadPrefs(dir); !reflect.DeepEqual(got, prefs{}) {
 		t.Errorf("文件损坏时 = %+v，期望默认值", got)
 	}
 	write(`{"theme": "sepia", "code_font": "Menlo"}`)
-	if got := loadPrefs(dir); got != (prefs{CodeFont: "Menlo"}) {
+	if got := loadPrefs(dir); !reflect.DeepEqual(got, prefs{CodeFont: "Menlo"}) {
 		t.Errorf("主题不认识时 = %+v，期望只有代码字体", got)
 	}
 
@@ -37,7 +41,7 @@ func TestPrefsFile(t *testing.T) {
 		`{"code_font":"Menlo","side_panel_layout":"unknown"}`,
 	} {
 		write(content)
-		if got := loadPrefs(dir); got != (prefs{CodeFont: "Menlo"}) {
+		if got := loadPrefs(dir); !reflect.DeepEqual(got, prefs{CodeFont: "Menlo"}) {
 			t.Errorf("读取 %s 得到 %+v，期望保留代码字体并使用平铺布局", content, got)
 		}
 	}
@@ -45,12 +49,85 @@ func TestPrefsFile(t *testing.T) {
 	want := prefs{
 		Theme: mygo.ThemeDark, Palette: "claude", UIFont: "Inter",
 		CodeFont: "Menlo", HideTray: true, WorktreeDir: filepath.Join(dir, "worktrees"),
-		SidePanelLayout: sideLayoutSwitch,
+		SidePanelLayout:   sideLayoutSwitch,
+		SessionGroupOrder: []string{filepath.Join(dir, "B"), filepath.Join(dir, "A")},
 	}
 	if err := savePrefs(dir, want); err != nil {
 		t.Fatal(err)
 	}
-	if got := loadPrefs(dir); got != want {
+	if got := loadPrefs(dir); !reflect.DeepEqual(got, want) {
 		t.Errorf("读回 = %+v，期望 %+v", got, want)
+	}
+	stored, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var order struct {
+		Paths []string `json:"session_group_order"`
+	}
+	if err := json.Unmarshal(stored, &order); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(order.Paths, want.SessionGroupOrder) {
+		t.Fatalf("文件中的目录顺序 = %v，期望 %v", order.Paths, want.SessionGroupOrder)
+	}
+	order.Paths = append(slices.Clone(order.Paths), order.Paths[0], "relative")
+	data, err := json.Marshal(order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(string(data))
+	if got := loadPrefs(dir).SessionGroupOrder; !slices.Equal(got, want.SessionGroupOrder) {
+		t.Errorf("去除重复和无效目录后 = %v，期望 %v", got, want.SessionGroupOrder)
+	}
+}
+
+// TestSaveSessionGroupOrder 覆盖自动写入所用的文件格式及原文件保留行为。
+func TestSaveSessionGroupOrder(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, prefsFile)
+	order := []string{filepath.Join(dir, "A")}
+	if err := saveSessionGroupOrder(dir, order); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadPrefs(dir).SessionGroupOrder; !slices.Equal(got, order) {
+		t.Fatalf("首次写入后的排序 = %v，期望 %v", got, order)
+	}
+	for _, content := range []string{
+		`{"code_font":"Menlo","hide_tray":true,"session_group_order":"bad edit"}`,
+		`{"code_font":"Menlo",`,
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := saveSessionGroupOrder(dir, order); err == nil {
+			t.Errorf("无效偏好 %s 的自动写入成功", content)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != content {
+			t.Fatalf("无效偏好被改写为 %s，读取错误 %v", got, err)
+		}
+	}
+	content := `{"code_font":"Menlo","hide_tray":true,"other":{"value":1}}`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveSessionGroupOrder(dir, order); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadPrefs(dir); got.CodeFont != "Menlo" || !got.HideTray ||
+		!slices.Equal(got.SessionGroupOrder, order) {
+		t.Fatalf("更新排序后的偏好 = %+v", got)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]jsontext.Value
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(fields["other"]); got != `{"value":1}` {
+		t.Errorf("其他偏好 = %q，期望保留原值", got)
 	}
 }
