@@ -129,28 +129,31 @@ func (a *App) main(c *ui.Context, t *ui.Theme) {
 		return
 	}
 	ch := a.current
-	// 被扩展的面板关掉了（不论从哪条路），就不再扩展；之后重新打开时回到右侧栏。
-	if ch.expanded != noPanel && !ch.panelOpen(ch.expanded) {
-		ch.expanded = noPanel
-	}
 	if ch.expanded != noPanel {
 		a.expandedPanel(c, t, ch)
 		return
+	}
+	panels := ch.order
+	if a.prefs.SidePanelLayout == sideLayoutSwitch {
+		panels = nil
+		if ch.sideActive != noPanel {
+			panels = []sidePanel{ch.sideActive}
+		}
 	}
 	ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
 		ui.Column(c.Key("chat")).Grow(1).MinWidth(0).Children(func() {
 			a.conversation(c, t, ch)
 		})
-		if len(ch.order) > 0 {
+		if len(panels) > 0 {
 			a.sideHandle(c)
-			a.sideColumn(c, t, ch)
+			a.sideColumn(c, t, ch, panels)
 		}
 	})
 	// 右侧栏宽度限制在范围内，保证对话区不被挤得太窄。
 	window, _ := c.Size()
 	total := window - a.sidebarWidth*a.shown
 	least := float32(sideMin) // 三个面板时右侧栏有两列
-	if len(ch.order) > 2 {
+	if len(panels) > 2 {
 		least = 2*sideMin + handleWidth
 	}
 	a.sideWidth = min(max(a.sideWidth, least), max(total-chatMin-handleWidth, least))

@@ -128,7 +128,7 @@ func (a *App) settingsContent(c *ui.Context, t *ui.Theme) {
 	})
 }
 
-// appearance 画“外观”：主题、配色、界面字体、代码字体，以及按当前选择排版的预览。
+// appearance 画“外观”的偏好与字体预览。
 func (a *App) appearance(c *ui.Context, t *ui.Theme) {
 	s := &a.settings
 	settingRow(c, "主题", func() { a.themeSwitch(c, t) })
@@ -143,6 +143,7 @@ func (a *App) appearance(c *ui.Context, t *ui.Theme) {
 		a.comboBox(c, t, "代码字体", &s.codeFont, s.codeFonts, a.chooseFonts)
 	})
 	fontPreview(c, t)
+	settingRow(c, "右侧面板布局", func() { a.sidePanelLayoutSwitch(c, t) })
 }
 
 // system 画“系统”：开机时启动，在菜单栏显示 Atlas，当前版本与检查更新。
@@ -225,6 +226,22 @@ func (a *App) themeSwitch(c *ui.Context, t *ui.Theme) {
 			ui.Icon(c, themeChoices[i].icon).FontSize(iconSize).TextColor(color)
 		},
 		func(i int) string { return themeChoices[i].label })
+}
+
+func (a *App) sidePanelLayoutSwitch(c *ui.Context, t *ui.Theme) {
+	labels := [...]string{"平铺", "切换"}
+	selected := &a.settings.layout
+	segmented(c, t, "settings-side-panel-layout", "右侧面板布局", selected, len(labels), 0,
+		func() {
+			p := a.prefs
+			p.SidePanelLayout = ""
+			if *selected == 1 {
+				p.SidePanelLayout = sideLayoutSwitch
+			}
+			a.setPrefs(p)
+		},
+		func(i int, color ui.Color) { ui.Text(c, labels[i]).FontSize(textSize).TextColor(color) },
+		func(i int) string { return labels[i] })
 }
 
 // settingRow 画一项设置：左边是名称，右边是 control 画的控件。

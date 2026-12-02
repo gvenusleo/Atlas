@@ -465,7 +465,8 @@ func (a *App) setCwd(ch *chat, cwd string) {
 		return
 	}
 	ch.closePanels()
-	ch.files, ch.changes, ch.order, ch.expanded = nil, nil, nil, noPanel
+	ch.files, ch.changes, ch.order = nil, nil, nil
+	ch.expanded, ch.sideActive = noPanel, noPanel
 	if a.fileCreate != nil && a.fileCreate.ch == ch {
 		a.fileCreate = nil
 	}

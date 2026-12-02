@@ -25,37 +25,64 @@ func (ch *chat) openPanel(p sidePanel) {
 // closePanel 关闭面板 p，其余面板保持原来的先后。
 func (ch *chat) closePanel(p sidePanel) {
 	ch.order = slices.DeleteFunc(ch.order, func(q sidePanel) bool { return q == p })
+	if ch.sideActive == p {
+		ch.sideActive = noPanel
+	}
+	if ch.expanded == p {
+		ch.expanded = noPanel
+	}
 }
 
-// togglePanel 显示或收起当前会话的面板 p：别的面板被扩展时，p 已经开着就只还原，没开就还原后
-// 打开。open 在打开之后调用，close 在收起之后调用，都可以为 nil；最后让监视与面板一致。
+// preparePanelSwitching 选中切换布局的初始面板，并作废平铺打开面板时记下的宽度。
+func (ch *chat) preparePanelSwitching() {
+	ch.sideActive = ch.expanded
+	if ch.sideActive == noPanel && len(ch.order) > 0 {
+		ch.sideActive = ch.order[len(ch.order)-1]
+	}
+	if ch.files != nil {
+		ch.files.prevWidth = 0
+	}
+	if ch.changes != nil {
+		ch.changes.prevWidth = 0
+	}
+}
+
+// panelVisible 报告 p 是否显示。切换布局中，仍打开的面板也可以留在后台。
+func (a *App) panelVisible(ch *chat, p sidePanel) bool {
+	if ch.expanded != noPanel {
+		return ch.expanded == p
+	}
+	if a.prefs.SidePanelLayout == sideLayoutSwitch {
+		return ch.sideActive == p
+	}
+	return ch.panelOpen(p)
+}
+
+// togglePanel 收起当前显示的面板，或显示目标面板。open 和 close 只在打开状态变化时调用。
 func (a *App) togglePanel(p sidePanel, open, close func()) {
 	ch := a.current
-	if ch.restoreFor(p) {
-		return
-	}
-	if ch.panelOpen(p) {
+	if a.panelVisible(ch, p) {
 		ch.closePanel(p)
 		if close != nil {
 			close()
 		}
-	} else {
+		a.syncWatch(ch)
+		return
+	}
+	ch.expanded = noPanel
+	if a.prefs.SidePanelLayout == sideLayoutSwitch {
+		ch.sideActive = p
+		if p == termPanel {
+			ch.focusTerm()
+		}
+	}
+	if !ch.panelOpen(p) {
 		ch.openPanel(p)
 		if open != nil {
 			open()
 		}
+		a.syncWatch(ch)
 	}
-	a.syncWatch(ch)
-}
-
-// restoreFor 在打开或显示面板 p 之前，把被扩展的另一个面板还原；p 本来就开着时返回 true，
-// 此时还原就够了，调用方不必再开合它。
-func (ch *chat) restoreFor(p sidePanel) bool {
-	if ch.expanded == noPanel || ch.expanded == p {
-		return false
-	}
-	ch.expanded = noPanel
-	return ch.panelOpen(p)
 }
 
 // toggleExpand 把面板 p 扩展到整个主区，已经扩展了就还原。终端换了位置，键盘交还给它。

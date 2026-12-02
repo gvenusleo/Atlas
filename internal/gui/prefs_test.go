@@ -8,7 +8,7 @@ import (
 	"github.com/egoist/mygo"
 )
 
-// 偏好文件缺失、损坏时用默认值，主题不认识时只重置主题；写进去再读出来是同样的。
+// 偏好文件缺失或损坏时使用默认值，未知的单项取默认，其余仍可读取。
 func TestPrefsFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, prefsFile)
@@ -31,9 +31,21 @@ func TestPrefsFile(t *testing.T) {
 		t.Errorf("主题不认识时 = %+v，期望只有代码字体", got)
 	}
 
+	for _, content := range []string{
+		`{"code_font":"Menlo"}`,
+		`{"code_font":"Menlo","side_panel_layout":"tile"}`,
+		`{"code_font":"Menlo","side_panel_layout":"unknown"}`,
+	} {
+		write(content)
+		if got := loadPrefs(dir); got != (prefs{CodeFont: "Menlo"}) {
+			t.Errorf("读取 %s 得到 %+v，期望保留代码字体并使用平铺布局", content, got)
+		}
+	}
+
 	want := prefs{
 		Theme: mygo.ThemeDark, Palette: "claude", UIFont: "Inter",
 		CodeFont: "Menlo", HideTray: true, WorktreeDir: filepath.Join(dir, "worktrees"),
+		SidePanelLayout: sideLayoutSwitch,
 	}
 	if err := savePrefs(dir, want); err != nil {
 		t.Fatal(err)

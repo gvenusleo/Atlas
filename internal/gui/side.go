@@ -11,13 +11,13 @@ import (
 func (a *App) panelButtons(c *ui.Context, t *ui.Theme) {
 	ch := a.current
 	slot := 0
-	panelButton(c, t, slot, folderIcon, "文件", ch.filesOpen(), a.toggleFiles)
+	panelButton(c, t, slot, folderIcon, "文件", a.panelVisible(ch, filesPanel), a.toggleFiles)
 	slot++
 	if a.hasRepos(ch) {
-		panelButton(c, t, slot, diffIcon, "更改", ch.panelOpen(changesPanel), a.toggleChanges)
+		panelButton(c, t, slot, diffIcon, "更改", a.panelVisible(ch, changesPanel), a.toggleChanges)
 		slot++
 	}
-	panelButton(c, t, slot, terminalIcon, "终端", ch.panelOpen(termPanel), a.toggleTerminal)
+	panelButton(c, t, slot, terminalIcon, "终端", a.panelVisible(ch, termPanel), a.toggleTerminal)
 	slot++
 	if ch.hasOutline() {
 		a.outlineButton(c, t, ch, slot)
@@ -29,7 +29,7 @@ func (a *App) panelButtons(c *ui.Context, t *ui.Theme) {
 func panelButton(
 	c *ui.Context, t *ui.Theme, slot int, glyph *ui.SVG, label string, open bool, click func(),
 ) {
-	btn := ui.ToggleBase(c, &open)
+	btn := ui.ToggleBase(c.Key(label), &open)
 	styleBarButton(c, t, btn, slot, glyph, label, open)
 	btn.OnClick(click)
 }
@@ -90,13 +90,13 @@ func (a *App) columnHandle(c *ui.Context) {
 	}
 }
 
-// sideColumn 是主区右侧的一栏：面板的卡片按打开的先后排布。一个占满整栏，两个上下排；
-// 三个时前两个上下排在左列，第三个占满右列。
-func (a *App) sideColumn(c *ui.Context, t *ui.Theme, ch *chat) {
+// sideColumn 排布当前可见的面板。一个占满整栏，两个上下排；三个时前两个上下排在左列，
+// 第三个占满右列。
+func (a *App) sideColumn(c *ui.Context, t *ui.Theme, ch *chat, panels []sidePanel) {
 	top := cardTop(c)
-	if len(ch.order) < 3 {
+	if len(panels) < 3 {
 		ui.Column(c.Key("side")).Width(a.sideWidth).Shrink(0).Margin(top, edge, edge, 0).
-			Children(func() { a.cardStack(c, t, ch, ch.order, top) })
+			Children(func() { a.cardStack(c, t, ch, panels, top) })
 		return
 	}
 	// 左列的宽度限制在范围内，两列都留得下最小宽度。
@@ -105,11 +105,11 @@ func (a *App) sideColumn(c *ui.Context, t *ui.Theme, ch *chat) {
 	ui.Row(c.Key("side")).Width(a.sideWidth).Shrink(0).Margin(top, edge, edge, 0).
 		AlignItems(ui.Stretch).Children(func() {
 		ui.Column(c.Key("side-left")).Width(a.leftWidth).Shrink(0).Children(func() {
-			a.cardStack(c, t, ch, ch.order[:2], top)
+			a.cardStack(c, t, ch, panels[:2], top)
 		})
 		a.columnHandle(c)
 		ui.Column(c.Key("side-right")).Grow(1).MinWidth(0).Children(func() {
-			a.panelCard(c, t, ch, ch.order[2], 0)
+			a.panelCard(c, t, ch, panels[2], 0)
 		})
 	})
 }
@@ -142,18 +142,17 @@ func (a *App) panelCard(c *ui.Context, t *ui.Theme, ch *chat, p sidePanel, heigh
 	}
 }
 
-// widenSide 把右侧栏拉到 filesMin 宽，放得下文件树与内容；原来更窄时记在 prev 里，供
-// restoreSide 还原。
+// widenSide 在平铺布局中拉宽右侧栏，为文件树和内容留出空间。
 func (a *App) widenSide(prev *float32) {
 	*prev = 0
-	if a.sideWidth < filesMin {
+	if a.prefs.SidePanelLayout != sideLayoutSwitch && a.sideWidth < filesMin {
 		*prev, a.sideWidth = a.sideWidth, filesMin
 	}
 }
 
 // restoreSide 在右侧栏没被再拖过的情况下，还原 widenSide 之前的宽度。
 func (a *App) restoreSide(prev *float32) {
-	if *prev != 0 && a.sideWidth == filesMin {
+	if a.prefs.SidePanelLayout != sideLayoutSwitch && *prev != 0 && a.sideWidth == filesMin {
 		a.sideWidth = *prev
 	}
 	*prev = 0
