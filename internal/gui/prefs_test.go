@@ -87,7 +87,7 @@ func TestSaveSessionGroupOrder(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, prefsFile)
 	order := []string{filepath.Join(dir, "A")}
-	if err := saveSessionGroupOrder(dir, order); err != nil {
+	if err := saveSessionGroupPaths(dir, groupOrderKey, order); err != nil {
 		t.Fatal(err)
 	}
 	if got := loadPrefs(dir).SessionGroupOrder; !slices.Equal(got, order) {
@@ -100,7 +100,7 @@ func TestSaveSessionGroupOrder(t *testing.T) {
 		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := saveSessionGroupOrder(dir, order); err == nil {
+		if err := saveSessionGroupPaths(dir, groupOrderKey, order); err == nil {
 			t.Errorf("无效偏好 %s 的自动写入成功", content)
 		}
 		got, err := os.ReadFile(path)
@@ -112,7 +112,7 @@ func TestSaveSessionGroupOrder(t *testing.T) {
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := saveSessionGroupOrder(dir, order); err != nil {
+	if err := saveSessionGroupPaths(dir, groupOrderKey, order); err != nil {
 		t.Fatal(err)
 	}
 	if got := loadPrefs(dir); got.CodeFont != "Menlo" || !got.HideTray ||
@@ -129,5 +129,55 @@ func TestSaveSessionGroupOrder(t *testing.T) {
 	}
 	if got := string(fields["other"]); got != `{"value":1}` {
 		t.Errorf("其他偏好 = %q，期望保留原值", got)
+	}
+}
+
+func TestSaveSessionGroupCollapsed(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, prefsFile)
+	cwd := filepath.Join(dir, "A")
+	want := prefs{CodeFont: "Menlo", SessionGroupOrder: []string{cwd}}
+	data, err := json.Marshal(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]jsontext.Value
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	fields["other"] = jsontext.Value(`true`)
+	fields[groupCollapsedKey] = jsontext.Value(`"损坏的状态"`)
+	data, err = json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadPrefs(dir); !reflect.DeepEqual(got, want) {
+		t.Fatalf("收起记录损坏时读取到 %+v，期望 %+v", got, want)
+	}
+
+	for _, collapsed := range [][]string{{cwd}, nil} {
+		if err := saveSessionGroupPaths(dir, groupCollapsedKey, collapsed); err != nil {
+			t.Fatal(err)
+		}
+		got := loadPrefs(dir)
+		if !slices.Equal(got.SessionGroupCollapsed, collapsed) ||
+			!slices.Equal(got.SessionGroupOrder, want.SessionGroupOrder) ||
+			got.CodeFont != want.CodeFont {
+			t.Fatalf("保存收起记录 %v 后读取到 %+v", collapsed, got)
+		}
+	}
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields = nil
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(fields["other"]); got != `true` {
+		t.Errorf("未知偏好 = %q，期望保留原值", got)
 	}
 }

@@ -47,6 +47,7 @@ type App struct {
 	listDuringDrag *[]protocol.SessionInfo // 拖动期间最新的查询结果
 	sidebarScroll  ui.ScrollState
 	groupDrag      groupDragState
+	collapseFailed bool // 收起记录上次保存失败，刷新后重试
 	optionsRefresh int
 	chats          map[string]*chat // 已打开的会话，按会话 ID
 	current        *chat
@@ -67,12 +68,11 @@ type App struct {
 	fromTasks      bool // 当前会话是从定时任务视图打开的：标题栏的面包屑通向视图
 	crumb          int  // 面包屑上刚点的一项
 	launch         launcher
-	sections       map[string]*bool // 各目录分组是否展开，缺省为展开
-	more           map[string]bool  // 已点“显示更多”的目录分组
-	sideWidth      float32          // 右侧栏的宽度，各面板共用
-	stackHeight    float32          // 两个面板上下叠放时，上面那张卡片的高度；0 时各占一半
-	leftWidth      float32          // 三个面板时左列的宽度；0 时两列各占一半
-	shells         int              // 已创建的终端数，用作终端标签的标识
+	more           map[string]bool // 已点“显示更多”的目录分组
+	sideWidth      float32         // 右侧栏的宽度，各面板共用
+	stackHeight    float32         // 两个面板上下叠放时，上面那张卡片的高度；0 时各占一半
+	leftWidth      float32         // 三个面板时左列的宽度；0 时两列各占一半
+	shells         int             // 已创建的终端数，用作终端标签的标识
 	sidebarHidden  bool
 	hasUpdate      bool
 	err            string
@@ -176,7 +176,7 @@ func Run(
 // newApp 创建应用状态，打开一个空白的新会话。
 func newApp() *App {
 	a := &App{chats: map[string]*chat{}, sidebarWidth: sidebarDefault, shown: 1,
-		sections: map[string]*bool{}, more: map[string]bool{}, sideWidth: sideDefault}
+		more: map[string]bool{}, sideWidth: sideDefault}
 	// 按词显示以空格为界，中文没有空格，一段会整个冒出来；按字符才是匀速的。
 	a.md.Reveal = &markdown.Reveal{Unit: markdown.ByCharacter}
 	// 模型常把公式写在单个美元符之间；默认的扩展只认 $$ 与 \( \)。

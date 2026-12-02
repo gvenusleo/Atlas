@@ -19,18 +19,20 @@ const prefsFile = "gui.json"
 
 const sideLayoutSwitch = "switch"
 const groupOrderKey = "session_group_order"
+const groupCollapsedKey = "session_group_collapsed"
 
 // prefs 是界面偏好，只有 gui 读写；空串表示默认：主题跟随系统，配色用 GitHub，
 // 界面字体用系统的，代码字体用 monoFamily，右侧面板平铺，菜单栏显示托盘图标。
 type prefs struct {
-	Theme             mygo.ThemeSource `json:"theme,omitempty"`
-	Palette           string           `json:"palette,omitempty"`
-	UIFont            string           `json:"ui_font,omitempty"`
-	CodeFont          string           `json:"code_font,omitempty"`
-	HideTray          bool             `json:"hide_tray,omitzero"`
-	WorktreeDir       string           `json:"worktree_dir,omitempty"`
-	SidePanelLayout   string           `json:"side_panel_layout,omitempty"`
-	SessionGroupOrder []string         `json:"session_group_order,omitempty"`
+	Theme                 mygo.ThemeSource `json:"theme,omitempty"`
+	Palette               string           `json:"palette,omitempty"`
+	UIFont                string           `json:"ui_font,omitempty"`
+	CodeFont              string           `json:"code_font,omitempty"`
+	HideTray              bool             `json:"hide_tray,omitzero"`
+	WorktreeDir           string           `json:"worktree_dir,omitempty"`
+	SidePanelLayout       string           `json:"side_panel_layout,omitempty"`
+	SessionGroupOrder     []string         `json:"session_group_order,omitempty"`
+	SessionGroupCollapsed []string         `json:"session_group_collapsed,omitempty"`
 }
 
 // loadPrefs 读取 dir 下的偏好。文件缺失、损坏或值不认识时用默认值，不阻止启动。
@@ -41,12 +43,17 @@ func loadPrefs(dir string) prefs {
 	}
 	var p prefs
 	if json.Unmarshal(data, &p) != nil {
-		// 顺序可由会话列表重建，单项损坏时仍读取其他偏好。
+		// 目录组偏好可独立恢复，单项损坏时仍读取其余字段。
 		var fields map[string]jsontext.Value
-		if json.Unmarshal(data, &fields) != nil || len(fields[groupOrderKey]) == 0 {
+		if json.Unmarshal(data, &fields) != nil {
 			return prefs{}
 		}
-		delete(fields, groupOrderKey)
+		for _, key := range []string{groupOrderKey, groupCollapsedKey} {
+			var paths []string
+			if value, ok := fields[key]; ok && json.Unmarshal(value, &paths) != nil {
+				delete(fields, key)
+			}
+		}
 		data, err = json.Marshal(fields)
 		p = prefs{}
 		if err != nil || json.Unmarshal(data, &p) != nil {
@@ -59,15 +66,20 @@ func loadPrefs(dir string) prefs {
 	if p.SidePanelLayout != sideLayoutSwitch {
 		p.SidePanelLayout = ""
 	}
-	seen := make(map[string]bool, len(p.SessionGroupOrder))
-	p.SessionGroupOrder = slices.DeleteFunc(p.SessionGroupOrder, func(cwd string) bool {
+	p.SessionGroupOrder = validGroupPaths(p.SessionGroupOrder)
+	p.SessionGroupCollapsed = validGroupPaths(p.SessionGroupCollapsed)
+	return p
+}
+
+func validGroupPaths(paths []string) []string {
+	seen := make(map[string]bool, len(paths))
+	return slices.DeleteFunc(paths, func(cwd string) bool {
 		if seen[cwd] || !filepath.IsAbs(cwd) {
 			return true
 		}
 		seen[cwd] = true
 		return false
 	})
-	return p
 }
 
 // savePrefs 把偏好写进 dir。
@@ -79,8 +91,8 @@ func savePrefs(dir string, p prefs) error {
 	return writePrefs(dir, data)
 }
 
-// saveSessionGroupOrder 只更新顺序，避免自动写入覆盖其他偏好或损坏的原文件。
-func saveSessionGroupOrder(dir string, order []string) error {
+// saveSessionGroupPaths 只更新指定字段，保留其他偏好和无法读取的原文件。
+func saveSessionGroupPaths(dir, key string, paths []string) error {
 	path := filepath.Join(dir, prefsFile)
 	fields := make(map[string]jsontext.Value)
 	data, err := os.ReadFile(path)
@@ -92,20 +104,21 @@ func saveSessionGroupOrder(dir string, order []string) error {
 	case !errors.Is(err, os.ErrNotExist):
 		return err
 	}
-	value, err := json.Marshal(order)
-	if err != nil {
-		return err
-	}
-	if previous := fields[groupOrderKey]; len(previous) != 0 {
+	if previous, ok := fields[key]; ok {
 		var saved []string
-		if err := json.Unmarshal(previous, &saved); err != nil {
+		err := json.Unmarshal(previous, &saved)
+		if err != nil && key == groupOrderKey {
 			return fmt.Errorf("无法读取 %s 中的目录组顺序：%w", path, err)
 		}
-		if slices.Equal(saved, order) {
+		if err == nil && slices.Equal(saved, paths) {
 			return nil
 		}
 	}
-	fields[groupOrderKey] = value
+	value, err := json.Marshal(paths)
+	if err != nil {
+		return err
+	}
+	fields[key] = value
 	data, err = json.Marshal(fields)
 	if err != nil {
 		return err
