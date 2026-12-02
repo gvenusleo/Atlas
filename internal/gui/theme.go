@@ -115,14 +115,14 @@ func pressFill(t *ui.Theme) ui.Color    { return t.Text.Alpha(0.12) }
 func activeFill(t *ui.Theme) ui.Color   { return accentFg(t).Alpha(0.15) }
 func fieldBorder(t *ui.Theme) ui.Color  { return t.Text.Alpha(0.12) }
 
-// quietRows 让 fn 里创建的列表类部件（Outline、Tree 等）用本应用安静的行样式：选中的行是
-// SurfaceHover 的淡底、字色不变，悬停是更淡的 rowFill，与文件树一致。MyGo 的部件在创建时
-// 从主题取色，选中行用强调色，所以临时换一份主题。InactiveAccent 设成同一个淡底：留零时
-// 窗口不在前台，MyGo 会把选中行换成由 AccentText（这里是正文色）推出的中灰，反而更重。
+// quietRows 让树的选中行沿用 SurfaceHover 的淡底和正文色，悬停用更淡的 rowFill。
+// MyGo 在树失焦时改用 SurfacePressed，窗口不在前台时会用 InactiveAccent，
+// 因此局部主题将两者都设为同一淡底。
 func quietRows(c *ui.Context, t *ui.Theme, fn func()) {
 	local := *t
 	local.Accent, local.AccentText = t.SurfaceHover, t.Text
 	local.InactiveAccent = local.Accent
+	local.SurfacePressed = local.Accent
 	local.SurfaceHover = rowFill(t)
 	c.SetTheme(&local)
 	fn()
