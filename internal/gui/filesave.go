@@ -184,9 +184,7 @@ func (tb *fileTab) reload(content tabContent, force bool) bool {
 		tb.load(content)
 		tb.changed, tb.gone = false, false
 	}
-	if tb.position != nil {
-		tb.showPosition(*tb.position)
-	}
+	tb.applyFileLocation()
 	return true
 }
 

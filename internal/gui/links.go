@@ -19,8 +19,8 @@ import (
 
 // 链接里指向文件中某一行的两种写法，模型与 GitHub 都常用。
 var (
-	lineFragment = regexp.MustCompile(`^L(\d+)`)          // a.go#L12、a.go#L12-L20
-	lineSuffix   = regexp.MustCompile(`:(\d+)(?::\d+)?$`) // a.go:12、a.go:12:3
+	lineFragment = regexp.MustCompile(`^L(\d+)(?:-L?\d+)?$`) // a.go#L12、a.go#L12-L20
+	lineSuffix   = regexp.MustCompile(`:(\d+)(?::\d+)?$`)    // a.go:12、a.go:12:3
 )
 
 // useLinks 在构建视图前填入链接处理。锚点与点击在构建时读取，右键菜单在打开时读取。
@@ -31,6 +31,7 @@ var (
 func (a *App) useLinks(o *markdown.Options, anchor *string, base string) *markdown.Options {
 	o.OnLink = func(dest string) { a.followLink(anchor, base, dest) }
 	o.LinkMenu = func(m *ui.Menu, dest string) { a.linkMenu(m, base, dest) }
+	o.CodeLink = codeLink
 	o.Anchor, *anchor = *anchor, ""
 	return o
 }
@@ -45,8 +46,8 @@ func (a *App) followLink(anchor *string, base, dest string) {
 		*anchor = dest
 		return
 	}
-	if p, line, ok := linkTarget(base, dest); ok {
-		a.openLinkPath(p, line)
+	if p, line, heading, ok := linkTarget(base, dest); ok {
+		a.openLinkPath(p, line, heading)
 		return
 	}
 	if !ui.SafeToOpen(dest) {
@@ -58,8 +59,8 @@ func (a *App) followLink(anchor *string, base, dest string) {
 	}
 }
 
-// openLinkPath 在文件面板打开链接指向的文件，有行号时定位到该行。目录在文件管理器中显示。
-func (a *App) openLinkPath(p string, line int) {
+// openLinkPath 在文件面板打开链接指向的文件，定位到源码或预览。目录在文件管理器中显示。
+func (a *App) openLinkPath(p string, line int, heading string) {
 	info, err := os.Stat(p)
 	if err != nil {
 		a.toast = "文件不存在：" + p
@@ -71,15 +72,18 @@ func (a *App) openLinkPath(p string, line int) {
 	}
 	ch := a.current
 	a.showFile(ch, p)
+	tb := ch.files.tabs[ch.files.active]
 	if line > 0 {
-		ch.files.tabs[ch.files.active].showPosition(editor.Pos{Line: line - 1})
+		tb.showPosition(editor.Pos{Line: line - 1})
+	} else if heading != "" && isMarkdown(tb.path) {
+		tb.showHeading(heading)
 	}
 }
 
 // linkMenu 是链接的右键菜单：文件路径用 pathItems，其中的相对路径与文件树一样相对工作目录；
 // 其余是网址的菜单项。链接的菜单取代了外面的那个，所以末尾补上选中文字的复制与全选。
 func (a *App) linkMenu(m *ui.Menu, base, dest string) {
-	if p, _, ok := linkTarget(base, dest); ok {
+	if p, _, _, ok := linkTarget(base, dest); ok {
 		cwd := a.current.cwd
 		rel := relOrAbs(cwd, p)
 		if filepath.IsAbs(rel) {
@@ -106,23 +110,58 @@ func (a *App) urlItems(m *ui.Menu, dest string) {
 	}
 }
 
-// linkTarget 解析指向文件的链接：绝对路径，以及行号（从 1 起，0 为没有）。相对路径以 base
-// 为基准；没有协议或是 file: 的按网址解码（%20 等），解析不了的原样当路径。带其他协议的
-// 不是文件，ok 为假。
-func linkTarget(base, dest string) (p string, line int, ok bool) {
-	p, frag, _ := strings.Cut(dest, "#")
-	if m := lineFragment.FindStringSubmatch(frag); m != nil {
+// codeLink 只识别带行号的文件引用，文件是否存在留到点击时检查。
+func codeLink(code string) (string, bool) {
+	if strings.ContainsAny(code, " \t\r\n") {
+		return "", false
+	}
+	p, _, line := splitLinkLocation(code)
+	if p == "" || line < 1 {
+		return "", false
+	}
+	if filepath.VolumeName(p) == "" {
+		u, err := url.Parse(p)
+		if err != nil || u.Scheme != "" || u.Host != "" || u.RawQuery != "" {
+			return "", false
+		}
+	}
+	if !os.IsPathSeparator(p[len(p)-1]) &&
+		(filepath.Base(p) != p || editor.LanguageFor(p) != nil) {
+		return code, true
+	}
+	return "", false
+}
+
+// splitLinkLocation 区分源码行号与 Markdown 标题。路径末尾的行号优先。
+func splitLinkLocation(dest string) (p, heading string, line int) {
+	p, heading, _ = strings.Cut(dest, "#")
+	if m := lineFragment.FindStringSubmatch(heading); m != nil {
 		line, _ = strconv.Atoi(m[1])
+		heading = ""
+	} else if decoded, err := url.PathUnescape(heading); err == nil {
+		heading = decoded
 	}
 	if m := lineSuffix.FindStringSubmatchIndex(p); m != nil {
 		line, _ = strconv.Atoi(p[m[2]:m[3]])
-		p = p[:m[0]]
+		p, heading = p[:m[0]], ""
 	}
-	if u, err := url.Parse(p); err == nil {
-		if u.Scheme != "" && u.Scheme != "file" {
-			return "", 0, false
+	return p, heading, line
+}
+
+// linkTarget 解析文件绝对路径与定位请求。相对路径以 base 为基准，路径按网址解码。
+func linkTarget(base, dest string) (p string, line int, heading string, ok bool) {
+	p, heading, line = splitLinkLocation(dest)
+	if filepath.VolumeName(p) == "" {
+		if u, err := url.Parse(p); err == nil {
+			if u.Scheme != "" && u.Scheme != "file" {
+				return "", 0, "", false
+			}
+			p = u.Path
+			if u.Scheme == "file" && strings.HasPrefix(p, "/") &&
+				filepath.VolumeName(p[1:]) != "" {
+				p = p[1:]
+			}
 		}
-		p = u.Path
 	}
 	if !filepath.IsAbs(p) && base != "" {
 		if !os.IsPathSeparator(base[len(base)-1]) {
@@ -136,5 +175,5 @@ func linkTarget(base, dest string) (p string, line int, ok bool) {
 			p = resolved
 		}
 	}
-	return p, line, true
+	return p, line, heading, true
 }

@@ -17,7 +17,13 @@ func (a *App) useMarkdown(
 	}
 	// MyGo 在构建段落时调用 Block。图片在这里逐张处理，地址尚未写完的只显示占位。
 	o.Block = func(c *ui.Context, d *parser.Document, i int) bool {
-		if d.Block(i).Kind != parser.Paragraph {
+		block := d.Block(i)
+		if block.Kind == parser.MathBlock && block.Open && o.Math != nil {
+			// 开放的公式块仍会继续增长，闭合后再交给排版器。
+			showMathSource(c, o, strings.TrimRight(d.Lines(i), "\n"))
+			return true
+		}
+		if block.Kind != parser.Paragraph {
 			return false
 		}
 		in := d.Inlines(i)
