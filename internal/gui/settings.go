@@ -158,7 +158,7 @@ func (a *App) setWorktreeDirectory(cwd string) {
 func (a *App) applyFonts() {
 	codeFont.Family = a.prefs.codeFamily()
 	termFont.Family = codeFont.Family
-	for _, theme := range []*markdown.Theme{a.md.Theme, a.mdNote.Theme, a.mdFile.Theme} {
+	for _, theme := range []*markdown.Theme{a.md.Theme, a.mdNote.Theme} {
 		theme.CodeFont = codeFont.Family
 	}
 }

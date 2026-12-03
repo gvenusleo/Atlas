@@ -20,7 +20,6 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
-	"github.com/egoist/mygo/ui/markdown/parser"
 
 	"github.com/gvenusleo/atlas/internal/protocol"
 	"github.com/gvenusleo/atlas/internal/shellenv"
@@ -60,7 +59,7 @@ type App struct {
 	sidebarWidth   float32
 	shown          float32 // 侧栏展开程度：1 完全展开，0 完全收起，动画中取中间值
 	md             markdown.Options
-	mdNote         markdown.Options // 面板里的小号 Markdown，如压缩的摘要
+	mdNote         markdown.Options // 思考详情、压缩摘要与技能正文使用较小的字号
 	mdFile         markdown.Options // 文件面板里的 Markdown 预览
 	mermaid        mermaidRenderer
 	code           *editor.Theme // 代码高亮，内容不变时沿用同一个指针，Markdown 才不会每帧重算
@@ -181,47 +180,7 @@ func Run(
 func newApp() *App {
 	a := &App{chats: map[string]*chat{}, sidebarWidth: sidebarDefault, shown: 1,
 		more: map[string]bool{}, sideWidth: sideDefault}
-	// 按词显示以空格为界，中文没有空格，一段会整个冒出来；按字符才是匀速的。
-	a.md.Reveal = &markdown.Reveal{Unit: markdown.ByCharacter}
-	// 模型常把公式写在单个美元符之间；默认的扩展只认 $$ 与 \( \)。
-	a.md.Extensions = parser.Default | parser.ExtDollarMath
-	a.mdNote.Extensions = a.md.Extensions
-	a.md.Theme = &markdown.Theme{
-		FontSize:     bodySize,
-		CodeFont:     monoFamily,
-		CodeSize:     float32(codeSize) / bodySize,
-		LineHeight:   1.6,
-		BlockSpacing: 0.7,
-		Headings: [6]markdown.HeadingStyle{
-			{Size: 1.55, Weight: 600, Rule: true},
-			{Size: 1.35, Weight: 600, Rule: true},
-			{Size: 1.15, Weight: 600},
-			{Size: 1.0, Weight: 600},
-			{Size: 0.95, Weight: 600},
-			{Size: 0.9, Weight: 600},
-		},
-	}
-	// 面板里的 Markdown 正文与面板里的其他字一样大，行距与间距更紧凑。各处的代码都是
-	// codeSize，所以 CodeSize 按各自的正文字号折算。
-	note := markdown.Theme{
-		FontSize:     textSize,
-		CodeFont:     monoFamily,
-		CodeSize:     float32(codeSize) / textSize,
-		LineHeight:   1.5,
-		BlockSpacing: 0.5,
-		Headings: [6]markdown.HeadingStyle{
-			{Size: 1.25, Weight: 600}, {Size: 1.15, Weight: 600}, {Size: 1.05, Weight: 600},
-			{Size: 1, Weight: 600}, {Size: 1, Weight: 600}, {Size: 1, Weight: 600},
-		},
-	}
-	a.mdNote.Theme = &note
-	// 文件预览是整篇文档，标题用对话的；H5、H6 与 H4 同大，免得小于 smallSize。
-	file := note
-	file.Headings = a.md.Theme.Headings
-	file.Headings[4], file.Headings[5] = file.Headings[3], file.Headings[3]
-	a.mdFile.Theme = &file
-	a.mdFile.EnableFrontmatter()
-	a.initMarkdownMath()
+	a.initMarkdown()
 	a.prefs = loadAppPrefs()
 	useScheme(a.prefs.Palette)
 	a.applyFonts()

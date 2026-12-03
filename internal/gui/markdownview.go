@@ -9,9 +9,40 @@ import (
 	"github.com/egoist/mygo/ui/markdown/parser"
 )
 
+func (a *App) initMarkdown() {
+	a.md.Theme = &markdown.Theme{
+		FontSize:     bodySize,
+		CodeSize:     float32(codeSize) / bodySize,
+		LineHeight:   1.6,
+		BlockSpacing: 0.7,
+		Headings: [6]markdown.HeadingStyle{
+			{Size: 1.55, Weight: 600, Rule: true},
+			{Size: 1.35, Weight: 600, Rule: true},
+			{Size: 1.15, Weight: 600},
+			{Size: 1.0, Weight: 600},
+			{Size: 0.95, Weight: 600},
+			{Size: 0.9, Weight: 600},
+		},
+	}
+	a.mdNote.Theme = new(*a.md.Theme)
+	a.mdNote.Theme.FontSize = textSize
+	// 代码字号用正文字号的比例表示，各处都折算为相同的字号。
+	a.mdNote.Theme.CodeSize = float32(codeSize) / textSize
+	a.mdFile.Theme = a.md.Theme
+	// 按字显示，让没有词间空格的中文也能匀速出现。
+	reveal := &markdown.Reveal{Unit: markdown.ByCharacter}
+	for _, o := range []*markdown.Options{&a.md, &a.mdNote, &a.mdFile} {
+		o.Reveal = reveal
+		o.Extensions = parser.Default | parser.ExtDollarMath
+		o.EnableFrontmatter()
+	}
+	a.initMarkdownMath()
+}
+
 func (a *App) useMarkdown(
 	o *markdown.Options, images *markdownImages, anchor *string, base string,
-) *markdown.Options {
+	layouts *mermaidLayouts, scroll *ui.ScrollState,
+) {
 	if images.base != base {
 		*images = markdownImages{base: base}
 	}
@@ -37,7 +68,8 @@ func (a *App) useMarkdown(
 		images.showParagraph(c, in, size)
 		return true
 	}
-	return a.useLinks(o, anchor, base)
+	a.mermaid.useCodeBlocks(o, layouts, scroll)
+	a.useLinks(o, anchor, base)
 }
 
 // isImageParagraph 沿用 MyGo 对图片段落的判定，混有文字的段落交给默认渲染器。

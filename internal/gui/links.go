@@ -28,12 +28,11 @@ var (
 // base 是相对路径链接的基准目录：对话里是工作目录，文件预览里是文件所在的目录。
 // anchor 是这个视图点过、还没滚过去的 #标题。它只填一次就清空：MyGo 在文档换了内容或重新
 // 显示时会再滚到 Anchor，留着它，文件被改或预览切回来时就会跳回那个标题。
-func (a *App) useLinks(o *markdown.Options, anchor *string, base string) *markdown.Options {
+func (a *App) useLinks(o *markdown.Options, anchor *string, base string) {
 	o.OnLink = func(dest string) { a.followLink(anchor, base, dest) }
 	o.LinkMenu = func(m *ui.Menu, dest string) { a.linkMenu(m, base, dest) }
 	o.CodeLink = codeLink
 	o.Anchor, *anchor = *anchor, ""
-	return o
 }
 
 // followLink 处理点击。路径不交给系统程序打开，网址也只打开 ui.SafeToOpen 认可的，免得
