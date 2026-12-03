@@ -2,7 +2,6 @@ package gui
 
 import (
 	"fmt"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -121,7 +120,7 @@ func statusDot(c *ui.Context, color ui.Color) {
 
 // group 构建一个目录分组：标题可折叠，折叠后标题尾部显示会话数；
 // 默认列出最近的会话和当前会话，其余收在“显示更多”之后。
-// 悬停标题显示完整路径，右键菜单提供目录和会话操作。
+// 悬停标题显示目录路径，标题与会话行分别提供各自的操作。
 func (a *App) group(
 	c *ui.Context, t *ui.Theme, g group, selected string, first, canDrag bool,
 ) (ui.Element, bool, bool) {
@@ -132,7 +131,7 @@ func (a *App) group(
 		wasOpen := !slices.Contains(a.prefs.SessionGroupCollapsed, g.key)
 		open := wasOpen
 		// 方向键和无障碍操作由目录标题的树节点处理。
-		header := tree.Item(&open).Row.TabStop(false)
+		header := tree.Item(&open).Row.TabStop(false).Tooltip(g.cwd).ContextMenu(a.groupMenu(g))
 		if open != wasOpen {
 			a.setGroupOpen(g.key, open)
 		}
@@ -145,16 +144,23 @@ func (a *App) group(
 	if !first {
 		section.Margin(t.Space(1.5), 0, 0, 0)
 	}
-	if g.cwd != "" {
-		section.Tooltip(g.cwd).ContextMenu(func(m *ui.Menu) {
-			if m.Item("在此目录新建对话").Chosen() {
+	return section, dragging, folding
+}
+
+func (a *App) groupMenu(g group) func(*ui.Menu) {
+	return func(m *ui.Menu) {
+		if g.cwd != "" {
+			if m.Item("在此组内新建会话").Chosen() {
 				a.newChatAt(g.cwd)
 			}
 			m.Separator()
 			dirItems(m, g.cwd)
-		})
+			m.Separator()
+		}
+		if m.Item("删除组内所有会话…").Disabled(len(a.groupDelete.ids) > 0).Chosen() {
+			a.askDeleteGroup(g)
+		}
 	}
-	return section, dragging, folding
 }
 
 func (a *App) setGroupOpen(key string, open bool) {
@@ -183,7 +189,7 @@ func (a *App) groupSessions(
 		rows.Children(func() {
 			shown := a.visible(g, selected)
 			for _, info := range shown {
-				a.session(c, t, info, selected)
+				a.session(c, t, info, g.cwd, selected)
 			}
 			if hidden := len(g.infos) - len(shown); hidden > 0 {
 				showMore(c, t, hidden, t.SurfaceHover, func() { a.more[g.key] = true })
@@ -304,12 +310,14 @@ func sidebarItem(c *ui.Context, t *ui.Theme, id, label, selected string) ui.Elem
 // session 构建一个会话项：标题之后是行尾；行尾平时是相对时间，运行中是脉动的指示器，
 // 出错或运行结束还没看过时是一个状态点，悬停时换成 ⋯ 菜单。右键菜单与 ⋯ 相同；
 // 悬停提示给出完整标题、目录与更新时间。
-func (a *App) session(c *ui.Context, t *ui.Theme, info protocol.SessionInfo, selected string) {
+func (a *App) session(
+	c *ui.Context, t *ui.Theme, info protocol.SessionInfo, groupCwd, selected string,
+) {
 	label := info.Title
 	if label == "" {
 		label = "新会话"
 	}
-	menu := a.sessionMenu(info)
+	menu := a.sessionMenu(info, groupCwd)
 	tip := label + "\n" + info.Cwd + "\n" + info.UpdatedAt.Local().Format("2006-01-02 15:04")
 	row := sidebarItem(c, t, info.SessionID, label, selected).ContextMenu(menu).Tooltip(tip)
 	hovered := row.Hovered()
@@ -388,20 +396,18 @@ func ago(at time.Time) string {
 }
 
 // sessionMenu 是会话的菜单，右键与行尾的 ⋯ 共用。
-func (a *App) sessionMenu(info protocol.SessionInfo) func(*ui.Menu) {
+func (a *App) sessionMenu(info protocol.SessionInfo, groupCwd string) func(*ui.Menu) {
 	return func(m *ui.Menu) {
 		if m.Item("重命名…").Chosen() {
 			a.renameID, a.renameText, a.renameOpen = info.SessionID, info.Title, true
 		}
-		m.Separator()
-		dirItems(m, info.Cwd)
-		m.Separator()
-		if m.Item("删除").Chosen() {
-			a.deleteID, a.deleteOpen = info.SessionID, true
+		if info.Cwd != "" && info.Cwd != groupCwd {
+			m.Separator()
+			dirItems(m, info.Cwd)
 		}
-		if m.Item("删除此目录所有会话…").
-			Disabled(!filepath.IsAbs(info.Cwd) || a.directoryDelete.cwd != "").Chosen() {
-			a.askDeleteDirectory(info.Cwd)
+		m.Separator()
+		if m.Item("删除此会话…").Chosen() {
+			a.deleteID, a.deleteOpen = info.SessionID, true
 		}
 	}
 }

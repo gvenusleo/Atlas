@@ -451,57 +451,32 @@ func (a *App) dropChat(id string) {
 	}
 }
 
-// directoryDeletion 保存按实际工作目录查询到的待确认会话。
-type directoryDeletion struct {
-	cwd      string
+// groupDeletion 固定待确认的会话，侧栏刷新不会改变删除范围。
+type groupDeletion struct {
+	title    string
 	ids      []string
+	cwdCount int
 	open     bool
 	deleting bool
 }
 
-// askDeleteDirectory 先取完整清单，确认后按其中的会话标识删除。
-func (a *App) askDeleteDirectory(cwd string) {
-	if !filepath.IsAbs(cwd) || a.directoryDelete.cwd != "" {
+func (a *App) askDeleteGroup(g group) {
+	if len(a.groupDelete.ids) > 0 || len(g.infos) == 0 {
 		return
 	}
-	a.directoryDelete.cwd = cwd
-	go func() {
-		ids, err := listDirectorySessions(a.service, cwd)
-		a.win.Update(func() {
-			switch {
-			case err != nil:
-				a.directoryDelete = directoryDeletion{}
-				a.toast = "读取目录会话失败：" + err.Error()
-			case len(ids) == 0:
-				a.directoryDelete = directoryDeletion{}
-				a.toast = "此目录没有可删除的会话"
-				a.refresh()
-			default:
-				a.directoryDelete.ids, a.directoryDelete.open = ids, true
-			}
-		})
-	}()
+	ids := make([]string, 0, len(g.infos))
+	cwds := make(map[string]struct{})
+	for _, info := range g.infos {
+		ids = append(ids, info.SessionID)
+		cwds[info.Cwd] = struct{}{}
+	}
+	a.groupDelete = groupDeletion{title: g.title, ids: ids, cwdCount: len(cwds), open: true}
 }
 
-func listDirectorySessions(service protocol.Service, cwd string) ([]string, error) {
-	req := protocol.ListSessionsRequest{Cwd: cwd, Type: protocol.SessionInteractive, All: true}
-	list, err := service.ListSessions(context.Background(), req)
-	if err != nil {
-		return nil, err
-	}
-	var ids []string
-	for _, info := range list.Sessions {
-		if info.Cwd == cwd {
-			ids = append(ids, info.SessionID)
-		}
-	}
-	return ids, nil
-}
-
-// deleteDirectorySessions 逐个删除已经确认的会话，让忙碌会话或单条失败不影响其余会话。
-func (a *App) deleteDirectorySessions() {
-	a.directoryDelete.deleting = true
-	ids := a.directoryDelete.ids
+// deleteGroupSessions 逐个删除已经确认的会话，让忙碌会话或单条失败不影响其余会话。
+func (a *App) deleteGroupSessions() {
+	a.groupDelete.deleting = true
+	ids := a.groupDelete.ids
 	go func() {
 		ctx := context.Background()
 		var deleted, reasons []string
@@ -517,7 +492,7 @@ func (a *App) deleteDirectorySessions() {
 			for _, id := range deleted {
 				a.dropChat(id)
 			}
-			a.directoryDelete = directoryDeletion{}
+			a.groupDelete = groupDeletion{}
 			a.refresh()
 			if len(reasons) > 0 {
 				a.toast = fmt.Sprintf("已删除 %d 个会话，保留 %d 个：%s",

@@ -152,15 +152,15 @@ func (a *App) dialogs(c *ui.Context) {
 	a.reopenDialog(c)
 	a.unsavedDialog(c)
 	a.fileCreateDialog(c)
-	a.directoryDeleteDialog(c)
+	a.groupDeleteDialog(c)
 	a.mermaid.showPreview(c)
 }
 
-// directoryDeleteDialog 提示将被永久删除的会话与未保存的文件修改。
-func (a *App) directoryDeleteDialog(c *ui.Context) {
-	p := &a.directoryDelete
+// groupDeleteDialog 让用户核对删除范围，并提示文件标签里的未保存修改。
+func (a *App) groupDeleteDialog(c *ui.Context) {
+	p := &a.groupDelete
 	if p.deleting {
-		showAlert(c, "directory-delete-progress", &p.deleting, "正在删除会话…", "", "")
+		showAlert(c, "group-delete-progress", &p.deleting, "正在删除会话…", "", "")
 		return
 	}
 	if !p.open {
@@ -173,15 +173,15 @@ func (a *App) directoryDeleteDialog(c *ui.Context) {
 		}
 	}
 	title := fmt.Sprintf("永久删除 %d 个会话？", len(p.ids))
-	message := "会话记录删除后无法恢复。文件和运行中的会话将保留。"
+	message := fmt.Sprintf("「%s」组涉及 %d 个工作目录。\n", p.title, p.cwdCount) +
+		"会话记录删除后无法恢复。文件和运行中的会话将保留"
 	if dirty > 0 {
-		message += fmt.Sprintf("\n有 %d 个文件标签尚未保存，删除对应会话会丢失这些修改。", dirty)
+		message += fmt.Sprintf("。\n有 %d 个文件标签尚未保存，删除对应会话会丢失这些修改", dirty)
 	}
-	message += "\n工作目录：" + p.cwd
-	if showAlert(c, "directory-delete", &p.open, title, message, "删除会话") {
-		a.deleteDirectorySessions()
+	if showAlert(c, "group-delete", &p.open, title, message, "删除会话") {
+		a.deleteGroupSessions()
 	} else if !p.open {
-		*p = directoryDeletion{}
+		*p = groupDeletion{}
 	}
 }
 
