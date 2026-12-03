@@ -86,7 +86,7 @@ type App struct {
 	renameOpen           bool
 	deleteID             string
 	deleteOpen           bool
-	directoryDelete      directoryDeletion
+	groupDelete          groupDeletion
 
 	// 工作目录不存在时的提示：指向打不开的会话，以及上一次新建目录失败的原因。
 	cwdGoneChat *chat
