@@ -89,14 +89,12 @@ func (a *App) branchPicker(c *ui.Context, t *ui.Theme, ch *chat) {
 		}
 	})
 	dropdownOptions(c, t, sel, &value, list.options, func(option branchOption) string {
-		switch option.kind {
-		case detachedHead:
+		if option.kind == detachedHead {
 			return option.name + "（分离 HEAD）"
-		case remoteBranch:
-			return option.name + "（远程）"
-		default:
-			return option.name
 		}
+		return option.name
+	}, func(previous, next branchOption) bool {
+		return previous.kind == localBranch && next.kind == remoteBranch
 	})
 }
 
@@ -143,7 +141,7 @@ func dropdown[T comparable](
 ) {
 	sel := ui.SelectBase(c.Key(label), value)
 	dropdownTrigger(c, t, sel.Trigger, label, glyph, name(*value), disabled, onChange)
-	dropdownOptions(c, t, sel, value, options, name)
+	dropdownOptions(c, t, sel, value, options, name, nil)
 }
 
 func dropdownTrigger(
@@ -164,15 +162,19 @@ func dropdownTrigger(
 	})
 }
 
-// dropdownOptions 画下拉展开后的选项，字号与其它弹出层的行一致；当前值用强调色。触发器由
-// 调用方画。
+// dropdownOptions 画下拉展开后的选项，字号与其它弹出层的行一致；当前值用强调色。
+// separate 可为空，用于判断是否在相邻两项之间画分割线。
 func dropdownOptions[T comparable](
 	c *ui.Context, t *ui.Theme, sel ui.SelectParts[T], value *T, options []T, name func(T) string,
+	separate func(T, T) bool,
 ) {
 	sel.Popup(func(panel ui.Element) {
 		popupPanel(panel, t).Margin(6, 0, 6, 0).Children(func() {
 			ui.Scroll(c).MaxHeight(dropdownMaxHeight).Children(func() {
-				for _, option := range options {
+				for i, option := range options {
+					if separate != nil && i > 0 && separate(options[i-1], option) {
+						ui.Divider(c.Key(option)).Margin(4, 6)
+					}
 					item := popupItem(sel.Item(option), t)
 					item.Children(func() {
 						text := ui.Text(c, name(option)).FontSize(textSize).SingleLine()
