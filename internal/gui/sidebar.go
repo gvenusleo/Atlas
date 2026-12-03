@@ -27,40 +27,7 @@ const (
 	runningSize = 16
 )
 
-// group 是侧栏中同一工作目录下的会话。
-type group struct {
-	cwd   string
-	title string
-	infos []protocol.SessionInfo
-}
-
-// groupByDir 按工作目录分组，目录名为组名；组与组内会话都保持 infos 的顺序（最近更新在前）。
-// 同名的不同目录用上一级目录区分。
-func groupByDir(infos []protocol.SessionInfo) []group {
-	var groups []group
-	index := map[string]int{}
-	for _, info := range infos {
-		i, ok := index[info.Cwd]
-		if !ok {
-			i = len(groups)
-			index[info.Cwd] = i
-			groups = append(groups, group{cwd: info.Cwd, title: filepath.Base(info.Cwd)})
-		}
-		groups[i].infos = append(groups[i].infos, info)
-	}
-	names := map[string]int{}
-	for _, g := range groups {
-		names[g.title]++
-	}
-	for i, g := range groups {
-		if names[g.title] > 1 {
-			groups[i].title = filepath.Base(filepath.Dir(g.cwd)) + "/" + g.title
-		}
-	}
-	return groups
-}
-
-// sidebar 构建左栏：顶部是搜索框与入口，其下按工作目录分组列出会话；
+// sidebar 构建左栏：顶部是搜索框与入口，其下分组列出会话；
 // 选择与键盘操作由 ui.Sidebar 负责。
 func (a *App) sidebar(c *ui.Context, t *ui.Theme) {
 	ui.Column(c).Fill().Background(t.Surface).Children(func() {
@@ -75,7 +42,7 @@ func (a *App) sidebar(c *ui.Context, t *ui.Theme) {
 		if a.listed && len(a.infos) == 0 {
 			emptySessions(c, t)
 		} else if a.sessionGroups(c, t, selected) {
-			a.win.Update(a.saveSessionGroupOrder)
+			a.win.Update(a.saveSessionGroups)
 		}
 		if a.err != "" {
 			ui.Text(c, a.err).FontSize(smallSize).TextColor(t.Danger).Selectable().Padding(8)
@@ -158,16 +125,16 @@ func statusDot(c *ui.Context, color ui.Color) {
 func (a *App) group(
 	c *ui.Context, t *ui.Theme, g group, selected string, first, canDrag bool,
 ) (ui.Element, bool, bool) {
-	tree := ui.TreeBase(c.Key(g.cwd))
+	tree := ui.TreeBase(c.Key(g.key))
 	section := tree.Root.Role(ui.RoleNone).FocusGroup(0).Gap(t.Space(0.5)).Shrink(0)
 	dragging, folding := false, false
 	section.Children(func() {
-		wasOpen := !slices.Contains(a.prefs.SessionGroupCollapsed, g.cwd)
+		wasOpen := !slices.Contains(a.prefs.SessionGroupCollapsed, g.key)
 		open := wasOpen
 		// 方向键和无障碍操作由目录标题的树节点处理。
 		header := tree.Item(&open).Row.TabStop(false)
 		if open != wasOpen {
-			a.setGroupOpen(g.cwd, open)
+			a.setGroupOpen(g.key, open)
 		}
 		progress, displayOpen, active, closing := a.groupHeader(
 			c, t, section, header, g, open, canDrag,
@@ -178,31 +145,29 @@ func (a *App) group(
 	if !first {
 		section.Margin(t.Space(1.5), 0, 0, 0)
 	}
-	section.Tooltip(g.cwd).ContextMenu(func(m *ui.Menu) {
-		if m.Item("在此目录新建对话").Chosen() {
-			a.cwd = g.cwd
-			a.newChat()
-		}
-		m.Separator()
-		dirItems(m, g.cwd)
-		m.Separator()
-		if m.Item("删除此目录所有会话").Disabled(g.cwd == "" || a.groupDelete.cwd != "").Chosen() {
-			a.askDeleteGroup(g.cwd)
-		}
-	})
+	if g.cwd != "" {
+		section.Tooltip(g.cwd).ContextMenu(func(m *ui.Menu) {
+			if m.Item("在此目录新建对话").Chosen() {
+				a.cwd = g.cwd
+				a.newChat()
+			}
+			m.Separator()
+			dirItems(m, g.cwd)
+		})
+	}
 	return section, dragging, folding
 }
 
-func (a *App) setGroupOpen(cwd string, open bool) {
+func (a *App) setGroupOpen(key string, open bool) {
 	collapsed := a.prefs.SessionGroupCollapsed
-	i := slices.Index(collapsed, cwd)
+	i := slices.Index(collapsed, key)
 	if open == (i < 0) {
 		return
 	}
 	if open {
 		a.prefs.SessionGroupCollapsed = slices.Delete(collapsed, i, i+1)
 	} else {
-		a.prefs.SessionGroupCollapsed = append(collapsed, cwd)
+		a.prefs.SessionGroupCollapsed = append(collapsed, key)
 	}
 	a.win.Update(a.saveSessionGroupCollapsed)
 }
@@ -222,7 +187,7 @@ func (a *App) groupSessions(
 				a.session(c, t, info, selected)
 			}
 			if hidden := len(g.infos) - len(shown); hidden > 0 {
-				showMore(c, t, hidden, t.SurfaceHover, func() { a.more[g.cwd] = true })
+				showMore(c, t, hidden, t.SurfaceHover, func() { a.more[g.key] = true })
 			}
 		})
 		if progress < 1 {
@@ -239,15 +204,15 @@ func (a *App) groupHeader(
 		title += " · " + strconv.Itoa(len(g.infos))
 	}
 	header.Label(title).AlignItems(ui.Center).Padding(t.Space(1), t.Space(2)).Radius(t.Radius).
-		KeepFocus().OnClick(func() { a.setGroupOpen(g.cwd, !open) })
-	if canDrag && g.cwd != "" && a.groupDrag.drop == nil {
-		header.Drag(groupDragValue{g.cwd})
+		KeepFocus().OnClick(func() { a.setGroupOpen(g.key, !open) })
+	if canDrag && g.key != "" && a.groupDrag.drop == nil {
+		header.Drag(groupDragValue{g.key})
 		dragging = header.Dragging()
-		if dragging && a.groupDrag.cwd == "" {
-			a.groupDrag.cwd = g.cwd
+		if dragging && a.groupDrag.key == "" {
+			a.groupDrag.key = g.key
 		}
 	}
-	dragged := a.groupDrag.cwd != "" && a.groupDrag.cwd == g.cwd
+	dragged := a.groupDrag.key != "" && a.groupDrag.key == g.key
 	displayOpen = open && !dragged
 	header.Expanded(displayOpen)
 	target := float32(0)
@@ -296,10 +261,10 @@ func groupTitle(c *ui.Context, t *ui.Theme, title string, progress float32, show
 
 // visible 保留最近的会话和选中的旧会话。“显示更多”展开其余会话。
 func (a *App) visible(g group, selected string) []protocol.SessionInfo {
-	if len(g.infos) <= groupLimit || a.more[g.cwd] {
+	if len(g.infos) <= groupLimit || a.more[g.key] {
 		return g.infos
 	}
-	if selected == "" || a.chats[selected] != nil && a.chats[selected].cwd != g.cwd {
+	if selected == "" {
 		return g.infos[:groupLimit]
 	}
 	for _, info := range g.infos[groupLimit:] {
@@ -434,6 +399,10 @@ func (a *App) sessionMenu(info protocol.SessionInfo) func(*ui.Menu) {
 		m.Separator()
 		if m.Item("删除").Chosen() {
 			a.deleteID, a.deleteOpen = info.SessionID, true
+		}
+		if m.Item("删除此目录所有会话…").
+			Disabled(!filepath.IsAbs(info.Cwd) || a.directoryDelete.cwd != "").Chosen() {
+			a.askDeleteDirectory(info.Cwd)
 		}
 	}
 }

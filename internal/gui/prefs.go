@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/egoist/mygo"
 )
@@ -71,13 +72,14 @@ func loadPrefs(dir string) prefs {
 	return p
 }
 
+// validGroupPaths 保留普通目录和带类型的 Git 公共目录标识。
 func validGroupPaths(paths []string) []string {
 	seen := make(map[string]bool, len(paths))
-	return slices.DeleteFunc(paths, func(cwd string) bool {
-		if seen[cwd] || !filepath.IsAbs(cwd) {
+	return slices.DeleteFunc(paths, func(path string) bool {
+		if seen[path] || !filepath.IsAbs(strings.TrimPrefix(path, repositoryGroupPrefix)) {
 			return true
 		}
-		seen[cwd] = true
+		seen[path] = true
 		return false
 	})
 }
@@ -91,8 +93,8 @@ func savePrefs(dir string, p prefs) error {
 	return writePrefs(dir, data)
 }
 
-// saveSessionGroupPaths 只更新指定字段，保留其他偏好和无法读取的原文件。
-func saveSessionGroupPaths(dir, key string, paths []string) error {
+// saveSessionGroupPaths 同时保存分组偏好，保留其他字段和无法读取的原文件。
+func saveSessionGroupPaths(dir string, pathsByKey map[string][]string) error {
 	path := filepath.Join(dir, prefsFile)
 	fields := make(map[string]jsontext.Value)
 	data, err := os.ReadFile(path)
@@ -104,21 +106,28 @@ func saveSessionGroupPaths(dir, key string, paths []string) error {
 	case !errors.Is(err, os.ErrNotExist):
 		return err
 	}
-	if previous, ok := fields[key]; ok {
-		var saved []string
-		err := json.Unmarshal(previous, &saved)
-		if err != nil && key == groupOrderKey {
-			return fmt.Errorf("无法读取 %s 中的目录组顺序：%w", path, err)
+	changed := false
+	for key, paths := range pathsByKey {
+		if previous, ok := fields[key]; ok {
+			var saved []string
+			err := json.Unmarshal(previous, &saved)
+			if err != nil && key == groupOrderKey {
+				return fmt.Errorf("无法读取 %s 中的目录组顺序：%w", path, err)
+			}
+			if err == nil && slices.Equal(saved, paths) {
+				continue
+			}
 		}
-		if err == nil && slices.Equal(saved, paths) {
-			return nil
+		value, err := json.Marshal(paths)
+		if err != nil {
+			return err
 		}
+		fields[key] = value
+		changed = true
 	}
-	value, err := json.Marshal(paths)
-	if err != nil {
-		return err
+	if !changed {
+		return nil
 	}
-	fields[key] = value
 	data, err = json.Marshal(fields)
 	if err != nil {
 		return err
