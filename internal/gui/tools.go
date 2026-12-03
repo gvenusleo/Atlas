@@ -198,7 +198,7 @@ func (a *App) thinkStep(c *ui.Context, t *ui.Theme, it *item, card bool) {
 		ui.Text(c, label).FontSize(bodySize).TextColor(t.TextMuted).SingleLine()
 	}, func() {
 		panelBody(c, t, card, func() {
-			scrolled(c, func() { note(c, it.text, textSize, t.TextMuted) })
+			scrolled(c, func() { a.showItemMarkdown(c, it) })
 		})
 	})
 }

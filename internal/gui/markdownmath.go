@@ -39,6 +39,7 @@ func (a *App) initMarkdownMath() {
 		return
 	}
 	bindMarkdownMath(r, &a.md)
+	bindMarkdownMath(r, &a.mdNote)
 	bindMarkdownMath(r, &a.mdFile)
 }
 

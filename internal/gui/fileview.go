@@ -241,12 +241,14 @@ func (a *App) markdownFile(c *ui.Context, ch *chat, tb *fileTab) {
 	scroll.Children(func() {
 		ui.Column(c).Padding(4, 28, 28).Children(func() {
 			doc := tb.previewMarkdown()
-			a.useMarkdown(o, &tb.mdImages, &tb.anchor, filepath.Dir(tb.path))
+			a.useMarkdown(
+				o, &tb.mdImages, &tb.anchor, filepath.Dir(tb.path),
+				&doc.diagrams, &tb.scroll,
+			)
 			if o.Anchor != "" {
 				tb.anchorVersion++
 			}
 			o.AnchorVersion = tb.anchorVersion
-			a.mermaid.useCodeBlocks(o, &doc.diagrams, &tb.scroll)
 			markdown.View(c, doc.text, o)
 		})
 	})

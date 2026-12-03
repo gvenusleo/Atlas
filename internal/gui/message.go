@@ -49,14 +49,7 @@ func (a *App) part(c *ui.Context, t *ui.Theme, items []*item) {
 	it := items[0]
 	switch it.kind {
 	case itemAssistant:
-		ch := a.current
-		o := a.useMarkdown(&a.md, &ch.mdImages, &it.anchor, ch.cwd)
-		a.mermaid.useCodeBlocks(o, &it.mermaid, nil)
-		if it.done {
-			markdown.View(c, it.text, o)
-		} else {
-			markdown.Stream(c, it.text, o)
-		}
+		a.showItemMarkdown(c, it)
 	case itemThinking, itemTool:
 		a.stepGroup(c, t, items)
 	case itemNotice:
@@ -65,6 +58,20 @@ func (a *App) part(c *ui.Context, t *ui.Theme, items []*item) {
 		a.compaction(c, t, it)
 	case itemSkill:
 		a.skillRow(c, t, it)
+	}
+}
+
+func (a *App) showItemMarkdown(c *ui.Context, it *item) {
+	ch := a.current
+	o := &a.mdNote
+	if it.kind == itemAssistant {
+		o = &a.md
+	}
+	a.useMarkdown(o, &ch.mdImages, &it.anchor, ch.cwd, &it.mermaid, nil)
+	if it.done {
+		markdown.View(c, it.text, o)
+	} else {
+		markdown.Stream(c, it.text, o)
 	}
 }
 
@@ -82,9 +89,7 @@ func (a *App) compaction(c *ui.Context, t *ui.Theme, it *item) {
 		ui.Text(c, label).FontSize(bodySize).TextColor(t.TextMuted).SingleLine()
 	}, func() {
 		panelBody(c, t, false, func() {
-			ch := a.current
-			o := a.useMarkdown(&a.mdNote, &ch.mdImages, &it.anchor, ch.cwd)
-			scrolled(c, func() { markdown.View(c, it.text, o) })
+			scrolled(c, func() { a.showItemMarkdown(c, it) })
 		})
 	})
 }
@@ -96,9 +101,7 @@ func (a *App) skillRow(c *ui.Context, t *ui.Theme, it *item) {
 		ui.Text(c, it.skill).FontSize(bodySize).SingleLine()
 	}, func() {
 		panelBody(c, t, false, func() {
-			ch := a.current
-			o := a.useMarkdown(&a.mdNote, &ch.mdImages, &it.anchor, ch.cwd)
-			scrolled(c, func() { markdown.View(c, it.text, o) })
+			scrolled(c, func() { a.showItemMarkdown(c, it) })
 		})
 	})
 }

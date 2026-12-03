@@ -174,7 +174,7 @@ func (a *App) applyTheme(c *ui.Context) *ui.Theme {
 	if code := codeTheme(&t); a.code == nil || *a.code != *code {
 		a.code = code
 	}
-	for _, theme := range []*markdown.Theme{a.md.Theme, a.mdNote.Theme, a.mdFile.Theme} {
+	for _, theme := range []*markdown.Theme{a.md.Theme, a.mdNote.Theme} {
 		theme.Link, theme.CodeColors = p.accentFg, a.code
 	}
 	c.SetTheme(&t)
