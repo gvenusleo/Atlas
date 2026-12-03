@@ -40,14 +40,15 @@ type App struct {
 	service        protocol.Service
 	win            *mygo.Window
 	infos          []protocol.SessionInfo // 侧栏会话，按更新时间倒序
-	groups         []group                // 目录分组，按保存的顺序排列
+	groups         []group                // 侧栏分组，按保存的顺序排列
 	listed         bool                   // 会话列表至少读到过一次；之前列表为空不说明没有会话
 	listReading    bool
 	listReadAgain  bool
-	listDuringDrag *[]protocol.SessionInfo // 拖动期间最新的查询结果
+	listDuringDrag *sessionList // 拖动期间最新的查询结果
 	sidebarScroll  ui.ScrollState
 	groupDrag      groupDragState
-	collapseFailed bool // 收起记录上次保存失败，刷新后重试
+	groupSaveRetry bool // 分组偏好上次保存失败，刷新后重试
+	foldSaveRetry  bool
 	optionsRefresh int
 	chats          map[string]*chat // 已打开的会话，按会话 ID
 	current        *chat
@@ -83,7 +84,7 @@ type App struct {
 	renameOpen           bool
 	deleteID             string
 	deleteOpen           bool
-	groupDelete          groupDeletion
+	directoryDelete      directoryDeletion
 
 	// 工作目录不存在时的提示：指向打不开的会话，以及上一次新建目录失败的原因。
 	cwdGoneChat *chat
@@ -310,6 +311,6 @@ func (a *App) newChatAt(cwd string) bool {
 func (a *App) toggleSidebar() {
 	a.sidebarHidden = !a.sidebarHidden
 	if a.sidebarHidden && a.endGroupDrag() {
-		a.saveSessionGroupOrder()
+		a.saveSessionGroups()
 	}
 }

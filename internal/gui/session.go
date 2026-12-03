@@ -317,9 +317,9 @@ func (a *App) refresh() {
 		return
 	}
 	a.listReading = true
+	recoveries := maps.Clone(a.worktreeRecoveries)
 	go func() {
-		req := protocol.ListSessionsRequest{All: true}
-		list, err := a.service.ListSessions(context.Background(), req)
+		list, err := readSessionList(a.service, recoveries)
 		a.win.Update(func() {
 			a.listReading = false
 			if a.listReadAgain {
@@ -330,71 +330,71 @@ func (a *App) refresh() {
 				a.err = err.Error()
 				return
 			}
-			if a.groupDrag.cwd != "" {
-				a.deferSessionList(list.Sessions)
+			if a.groupDrag.key != "" {
+				a.deferSessionList(list)
 				return
 			}
-			if a.applySessionList(list.Sessions, nil) {
-				a.saveSessionGroupOrder()
+			if a.applySessionList(list, nil) {
+				a.saveSessionGroups()
+			}
+			if a.foldSaveRetry {
+				a.saveSessionGroupCollapsed()
 			}
 		})
 	}()
 }
 
 // deferSessionList 保持拖动中的布局，同时记住后续列表可能覆盖的清空结果。
-func (a *App) deferSessionList(infos []protocol.SessionInfo) {
-	a.listDuringDrag = new(infos)
-	present := make(map[string]bool, len(a.groups))
-	for _, info := range infos {
-		present[info.Cwd] = true
+func (a *App) deferSessionList(list sessionList) {
+	a.listDuringDrag = new(list)
+	present := make(map[string]bool, len(list.groups))
+	for _, g := range list.groups {
+		present[g.key] = true
 	}
 	for _, g := range a.groups {
-		if !present[g.cwd] {
+		if !present[g.key] && canClearGroupFold(list, g.key) {
 			if a.groupDrag.emptied == nil {
 				a.groupDrag.emptied = make(map[string]bool)
 			}
-			a.groupDrag.emptied[g.cwd] = true
+			a.groupDrag.emptied[g.key] = true
 		}
 	}
 }
 
-// applySessionList 先将新目录组置顶，再按保存顺序发布侧栏的数据。
-func (a *App) applySessionList(infos []protocol.SessionInfo, emptied map[string]bool) bool {
-	groups := groupByDir(infos)
-	order := a.prefs.SessionGroupOrder
+// applySessionList 先将新组置顶，再按保存顺序发布侧栏的数据。
+func (a *App) applySessionList(list sessionList, emptied map[string]bool) bool {
+	order, collapsed := migrateSessionGroups(
+		list, a.prefs.SessionGroupOrder, a.prefs.SessionGroupCollapsed,
+	)
 	known := make(map[string]bool, len(order))
-	for _, cwd := range order {
-		known[cwd] = true
+	for _, key := range order {
+		known[key] = true
 	}
-	byDir := make(map[string]group, len(groups))
+	byKey := make(map[string]group, len(list.groups))
 	var added []string
-	for _, g := range groups {
-		byDir[g.cwd] = g
-		if !known[g.cwd] {
-			added = append(added, g.cwd)
+	for _, g := range list.groups {
+		byKey[g.key] = g
+		if !known[g.key] {
+			added = append(added, g.key)
 		}
 	}
-	collapsed := a.prefs.SessionGroupCollapsed
-	a.prefs.SessionGroupCollapsed = slices.DeleteFunc(collapsed, func(cwd string) bool {
-		_, ok := byDir[cwd]
-		return !ok || emptied[cwd]
+	collapsed = slices.DeleteFunc(collapsed, func(key string) bool {
+		_, ok := byKey[key]
+		return emptied[key] || !ok && canClearGroupFold(list, key)
 	})
-	if len(a.prefs.SessionGroupCollapsed) != len(collapsed) || a.collapseFailed {
-		a.win.Update(a.saveSessionGroupCollapsed)
-	}
-	if len(added) != 0 {
-		order = append(added, order...)
-		a.prefs.SessionGroupOrder = order
-	}
-	ordered := make([]group, 0, len(groups))
-	for _, cwd := range order {
-		if g, ok := byDir[cwd]; ok {
+	order = append(added, order...)
+	ordered := make([]group, 0, len(list.groups))
+	for _, key := range order {
+		if g, ok := byKey[key]; ok {
 			ordered = append(ordered, g)
-			delete(byDir, cwd)
+			delete(byKey, key)
 		}
 	}
-	a.err, a.infos, a.groups, a.listed = "", infos, ordered, true
-	return len(added) != 0
+	changed := !slices.Equal(order, a.prefs.SessionGroupOrder) ||
+		!slices.Equal(collapsed, a.prefs.SessionGroupCollapsed)
+	a.prefs.SessionGroupOrder, a.prefs.SessionGroupCollapsed = order, collapsed
+	a.err, a.infos, a.groups, a.listed = "", list.infos, ordered, true
+	return changed || a.groupSaveRetry
 }
 
 // loadAllSessions 为启动器读取全部会话。请求失败时沿用侧栏列表，重开启动器后忽略旧结果。
@@ -438,47 +438,57 @@ func (a *App) dropChat(id string) {
 	}
 }
 
-// groupDeletion 记录一次批量删除的确认范围与执行状态。cwd 非空表示操作尚未结束。
-type groupDeletion struct {
+// directoryDeletion 保存按实际工作目录查询到的待确认会话。
+type directoryDeletion struct {
 	cwd      string
 	ids      []string
 	open     bool
 	deleting bool
 }
 
-// askDeleteGroup 先读齐会话再打开确认框，避免侧栏的显示上限缩小删除范围。
-func (a *App) askDeleteGroup(cwd string) {
-	if cwd == "" || a.groupDelete.cwd != "" {
+// askDeleteDirectory 先取完整清单，确认后按其中的会话标识删除。
+func (a *App) askDeleteDirectory(cwd string) {
+	if !filepath.IsAbs(cwd) || a.directoryDelete.cwd != "" {
 		return
 	}
-	a.groupDelete.cwd = cwd
+	a.directoryDelete.cwd = cwd
 	go func() {
-		req := protocol.ListSessionsRequest{Cwd: cwd, Type: protocol.SessionInteractive, All: true}
-		list, err := a.service.ListSessions(context.Background(), req)
-		ids := make([]string, 0, len(list.Sessions))
-		for _, info := range list.Sessions {
-			ids = append(ids, info.SessionID)
-		}
+		ids, err := listDirectorySessions(a.service, cwd)
 		a.win.Update(func() {
 			switch {
 			case err != nil:
-				a.groupDelete = groupDeletion{}
+				a.directoryDelete = directoryDeletion{}
 				a.toast = "读取目录会话失败：" + err.Error()
 			case len(ids) == 0:
-				a.groupDelete = groupDeletion{}
+				a.directoryDelete = directoryDeletion{}
 				a.toast = "此目录没有可删除的会话"
 				a.refresh()
 			default:
-				a.groupDelete.ids, a.groupDelete.open = ids, true
+				a.directoryDelete.ids, a.directoryDelete.open = ids, true
 			}
 		})
 	}()
 }
 
-// deleteGroup 逐个删除已经确认的会话，让忙碌会话或单条失败不影响其余会话。
-func (a *App) deleteGroup() {
-	a.groupDelete.deleting = true
-	ids := a.groupDelete.ids
+func listDirectorySessions(service protocol.Service, cwd string) ([]string, error) {
+	req := protocol.ListSessionsRequest{Cwd: cwd, Type: protocol.SessionInteractive, All: true}
+	list, err := service.ListSessions(context.Background(), req)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, info := range list.Sessions {
+		if info.Cwd == cwd {
+			ids = append(ids, info.SessionID)
+		}
+	}
+	return ids, nil
+}
+
+// deleteDirectorySessions 逐个删除已经确认的会话，让忙碌会话或单条失败不影响其余会话。
+func (a *App) deleteDirectorySessions() {
+	a.directoryDelete.deleting = true
+	ids := a.directoryDelete.ids
 	go func() {
 		ctx := context.Background()
 		var deleted, reasons []string
@@ -494,7 +504,7 @@ func (a *App) deleteGroup() {
 			for _, id := range deleted {
 				a.dropChat(id)
 			}
-			a.groupDelete = groupDeletion{}
+			a.directoryDelete = directoryDeletion{}
 			a.refresh()
 			if len(reasons) > 0 {
 				a.toast = fmt.Sprintf("已删除 %d 个会话，保留 %d 个：%s",

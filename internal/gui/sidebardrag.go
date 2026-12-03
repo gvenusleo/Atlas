@@ -6,10 +6,10 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-type groupDragValue struct{ cwd string }
+type groupDragValue struct{ key string }
 
 type groupDragState struct {
-	cwd     string
+	key     string
 	drop    *int // 松手时的插入位置，拖动结束前目录顺序固定
 	emptied map[string]bool
 }
@@ -25,7 +25,7 @@ func (a *App) sessionGroups(c *ui.Context, t *ui.Theme, selected string) bool {
 	list := ui.Sidebar(c.Key("session-groups"), &selected, func() {
 		for i, g := range a.groups {
 			row, dragging, closing := a.group(c, t, g, selected, i == 0, canDrag)
-			if g.cwd == a.groupDrag.cwd {
+			if g.key == a.groupDrag.key {
 				from, active, folding = i, dragging, closing
 			}
 			if canDrag {
@@ -41,11 +41,11 @@ func (a *App) sessionGroups(c *ui.Context, t *ui.Theme, selected string) bool {
 		return false
 	}
 	source, drag := trackOrderDrag(c, list, dragDown, &a.sidebarScroll,
-		func(value groupDragValue) bool { return value.cwd != "" && value.cwd == a.groupDrag.cwd })
+		func(value groupDragValue) bool { return value.key != "" && value.key == a.groupDrag.key })
 	if from < 0 {
 		return false
 	}
-	return a.finishGroupDrag(c, rows, from, t.Space(2), drag, source.cwd != "", active, folding)
+	return a.finishGroupDrag(c, rows, from, t.Space(2), drag, source.key != "", active, folding)
 }
 
 func (a *App) finishGroupDrag(
@@ -96,13 +96,13 @@ func (a *App) moveGroup(from, gap int) bool {
 	// 只重排可见目录所占的位置，暂时没有会话的目录仍可回到原来的位置。
 	visible := make(map[string]bool, len(a.groups))
 	for _, g := range a.groups {
-		visible[g.cwd] = true
+		visible[g.key] = true
 	}
 	order := slices.Clone(a.prefs.SessionGroupOrder)
 	next := 0
-	for i, cwd := range order {
-		if visible[cwd] {
-			order[i] = a.groups[next].cwd
+	for i, key := range order {
+		if visible[key] {
+			order[i] = a.groups[next].key
 			next++
 		}
 	}
