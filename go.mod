@@ -5,6 +5,8 @@ go 1.27.4
 tool github.com/egoist/mygo/cmd/mygo
 
 require (
+	github.com/caelyreth/untie v0.5.1
+	github.com/caelyreth/untie/contrib/mygo v0.5.1
 	github.com/egoist/mygo v0.11.1
 	github.com/firede/limu v0.5.1
 	github.com/firede/limu/limumygo v0.5.1
@@ -21,6 +23,7 @@ require (
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/ebitengine/purego v0.11.3 // indirect
 	github.com/go-text/typesetting v0.3.5 // indirect
+	github.com/go-typeset/bidi v0.3.1 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/klauspost/compress v1.18.6 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect

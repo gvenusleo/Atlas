@@ -216,6 +216,8 @@ func newApp() *App {
 	file.Headings = a.md.Theme.Headings
 	file.Headings[4], file.Headings[5] = file.Headings[3], file.Headings[3]
 	a.mdFile.Theme = &file
+	a.mdFile.EnableFrontmatter()
+	a.initMarkdownMath()
 	a.prefs = loadAppPrefs()
 	useScheme(a.prefs.Palette)
 	a.applyFonts()

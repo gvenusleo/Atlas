@@ -103,7 +103,7 @@ func (a *App) fileContent(c *ui.Context, t *ui.Theme, ch *chat) {
 		ui.Column(c.Key("file-" + strconv.Itoa(tb.id))).Grow(1).MinHeight(0).Children(func() {
 			fileHeader(c, t, relOrAbs(ch.cwd, tb.path), tb)
 			a.fileBanner(c, t, tb)
-			a.fileBody(c, t, tb)
+			a.fileBody(c, t, ch, tb)
 		})
 	})
 }
@@ -176,7 +176,7 @@ func (a *App) fileBanner(c *ui.Context, t *ui.Theme, tb *fileTab) {
 }
 
 // fileBody 画标签的内容：读取中、图片、不能预览的原因、表格、Markdown 的预览，或编辑器。
-func (a *App) fileBody(c *ui.Context, t *ui.Theme, tb *fileTab) {
+func (a *App) fileBody(c *ui.Context, t *ui.Theme, ch *chat, tb *fileTab) {
 	switch {
 	case tb.loading:
 		loading.Ring(c, loading.Options{Color: t.TextMuted}).Margin(ui.Auto)
@@ -197,14 +197,7 @@ func (a *App) fileBody(c *ui.Context, t *ui.Theme, tb *fileTab) {
 	case tb.render && isSVG(tb.path):
 		a.svgPreview(c, t, tb)
 	case tb.render:
-		ui.Scroll(c).TrackScroll(&tb.scroll).Grow(1).MinHeight(0).Children(func() {
-			ui.Column(c).Padding(4, 28, 28).Children(func() {
-				doc := tb.previewMarkdown()
-				o := a.useMarkdown(&a.mdFile, &tb.mdImages, &tb.anchor, filepath.Dir(tb.path))
-				a.mermaid.useCodeBlocks(o, &doc.diagrams, &tb.scroll)
-				markdown.View(c, doc.text, o)
-			})
-		})
+		a.markdownFile(c, ch, tb)
 	default:
 		theme := codeTheme(t)
 		theme.Background = t.Background
@@ -213,6 +206,50 @@ func (a *App) fileBody(c *ui.Context, t *ui.Theme, tb *fileTab) {
 		tb.ed.ReadOnly = a.worktreeBlocked(tb.path)
 		editor.View(c, tb.ed).Grow(1).MinHeight(0)
 	}
+}
+
+func (a *App) markdownFile(c *ui.Context, ch *chat, tb *fileTab) {
+	scroll := ui.Scroll(c).TrackScroll(&tb.scroll).Grow(1).MinHeight(0)
+	o := &a.mdFile
+	o.OnTask = nil
+	if a.canEditMarkdown(ch, tb) {
+		buf := tb.ed.Buffer
+		version := buf.Version()
+		ext := o.Extensions
+		o.OnTask = func(line int, checked bool) {
+			a.win.Update(func() {
+				if a.canEditMarkdown(ch, tb) && tb.ed.Buffer == buf && buf.Version() == version {
+					editMarkdownTask(buf, ext, line, checked)
+				}
+			})
+		}
+		scroll.OnShortcut(ui.Cmd, ui.KeyZ, func() {
+			if a.canEditMarkdown(ch, tb) {
+				buf.Undo()
+			}
+		}).OnShortcut(ui.Cmd|ui.Shift, ui.KeyZ, func() {
+			if a.canEditMarkdown(ch, tb) {
+				buf.Redo()
+			}
+		})
+	}
+	scroll.OnShortcut(ui.Cmd, ui.KeyS, func() {
+		if tb.dirty() && a.canEditMarkdown(ch, tb) {
+			tb.onSave()
+		}
+	})
+	scroll.Children(func() {
+		ui.Column(c).Padding(4, 28, 28).Children(func() {
+			doc := tb.previewMarkdown()
+			a.useMarkdown(o, &tb.mdImages, &tb.anchor, filepath.Dir(tb.path))
+			if o.Anchor != "" {
+				tb.anchorVersion++
+			}
+			o.AnchorVersion = tb.anchorVersion
+			a.mermaid.useCodeBlocks(o, &doc.diagrams, &tb.scroll)
+			markdown.View(c, doc.text, o)
+		})
+	})
 }
 
 // imagePreview 在标签的可滚动区域里画一张图：按面板宽度等比缩放，不放大。

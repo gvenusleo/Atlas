@@ -59,6 +59,7 @@ type fileTab struct {
 	img       ui.ImageSource // 图片；文本与不能预览时为空
 	note      string         // 不能预览的原因
 	position  *editor.Pos    // 异步读完后需要定位到的源码位置
+	heading   string         // 异步读完后需要定位到的预览标题
 
 	onSave       func()   // 保存这个标签的文件，在编辑器里按 Cmd+S 时调用
 	stat         fileStat // 打开或保存时磁盘上的文件，用来发现外部修改
@@ -68,18 +69,20 @@ type fileTab struct {
 	gone         bool     // 文件在磁盘上没了
 	err          string   // 最近一次保存失败的原因
 
-	render   bool               // 显示渲染后的样子（Markdown 与 SVG 的预览、CSV 表格），否则是源码
-	anchor   string             // Markdown 预览里点过、还没滚过去的 #标题 链接
-	scroll   ui.ScrollState     // 预览（Markdown、图片、SVG）滚到的位置，切走再回来时还在
-	edited   memo[uint64, bool] // 有没有未保存的修改，按缓冲区的 version 缓存
-	mdImages markdownImages
-	md       memo[uint64, *markdownPreview]
-	svg      memo[uint64, svgImage] // SVG 解析出来的图，按缓冲区的 version 缓存
-	csv      memo[uint64, csvTable] // 表格，按缓冲区的 version 缓存
-	order    memo[orderKey, []int]  // 表格要显示的行号，按内容与排序缓存
-	table    ui.ListState           // 表格视图的选中与滚动
-	sort     ui.SortOrder           // 表格按哪一列排，零值是不排
-	sorted   ui.SortOrder           // 表格现在按哪个排序显示，用来发现排序变了
+	// 同时有源码和预览的格式默认显示预览。
+	render        bool
+	anchor        string             // Markdown 预览下一帧要定位的标题
+	anchorVersion uint64             // 同一标题连续跳转也要滚动
+	scroll        ui.ScrollState     // 预览（Markdown、图片、SVG）滚到的位置，切走再回来时还在
+	edited        memo[uint64, bool] // 有没有未保存的修改，按缓冲区的 version 缓存
+	mdImages      markdownImages
+	md            memo[uint64, *markdownPreview]
+	svg           memo[uint64, svgImage] // SVG 解析出来的图，按缓冲区的 version 缓存
+	csv           memo[uint64, csvTable] // 表格，按缓冲区的 version 缓存
+	order         memo[orderKey, []int]  // 表格要显示的行号，按内容与排序缓存
+	table         ui.ListState           // 表格视图的选中与滚动
+	sort          ui.SortOrder           // 表格按哪一列排，零值是不排
+	sorted        ui.SortOrder           // 表格现在按哪个排序显示，用来发现排序变了
 }
 
 // fileStat 是磁盘上一个文件的修改时间与大小，一样就当作没有变过。
@@ -291,7 +294,7 @@ func (tb *fileTab) load(content tabContent) {
 	tb.csv.forget()
 	tb.order.forget()
 	if content.note != "" || content.img != nil {
-		tb.ed, tb.position = nil, nil
+		tb.ed, tb.position, tb.heading, tb.anchor = nil, nil, "", ""
 		return
 	}
 	buf := editor.NewBuffer(content.text)
@@ -309,21 +312,36 @@ func (tb *fileTab) load(content tabContent) {
 			return false
 		},
 	}
-	if tb.position != nil {
-		tb.showPosition(*tb.position)
-	}
+	tb.applyFileLocation()
 }
 
 // showPosition 在源码中定位；文件尚未读完时保留请求，读完后再定位。
 func (tb *fileTab) showPosition(pos editor.Pos) {
+	tb.position, tb.heading, tb.anchor = &pos, "", ""
+	tb.applyFileLocation()
+}
+
+// showHeading 让 Markdown 链接即使从源码模式进入，也在预览中定位。
+func (tb *fileTab) showHeading(heading string) {
+	tb.position, tb.heading, tb.anchor = nil, heading, ""
+	tb.applyFileLocation()
+}
+
+func (tb *fileTab) applyFileLocation() {
 	if tb.loading || tb.reloading {
-		tb.position = &pos
 		return
 	}
-	tb.position = nil
-	if tb.ed != nil {
+	pos, heading := tb.position, tb.heading
+	tb.position, tb.heading = nil, ""
+	if tb.ed == nil {
+		return
+	}
+	if pos != nil {
 		tb.render = false
-		tb.ed.GoTo(pos)
+		tb.ed.GoTo(*pos)
+	} else if heading != "" {
+		tb.render = true
+		tb.anchor = heading
 	}
 }
 
