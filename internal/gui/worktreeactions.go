@@ -142,6 +142,7 @@ func (a *App) finishWorktreeCreate(d *worktreePicker, target string, fresh bool,
 }
 
 func (a *App) canChangeDirectory(ch *chat) bool {
-	return a.switchingBranches[ch.branch.dir] == "" && ch.dirtyTabs() == 0 && !ch.savingTab() &&
+	return !ch.choosing && a.switchingBranches[ch.branch.dir] == "" &&
+		ch.dirtyTabs() == 0 && !ch.savingTab() &&
 		(a.fileCreate == nil || a.fileCreate.ch != ch || !a.fileCreate.creating)
 }

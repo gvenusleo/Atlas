@@ -104,7 +104,7 @@ cmd/atlas ── 组装：打开库，建核心，交给入口
 
 | 方法 | 做什么 |
 | --- | --- |
-| `NewSession{cwd, type?, ownerId?}` | 新建会话，返回 `sessionId`、配置项与当前状态。新会话只存在于内存，保存第一条用户消息时才写库；工作目录此后不变。`type` 缺省是 `interactive`，`scheduled` 必须带 `ownerId` |
+| `NewSession{cwd, type?, ownerId?, model?, thinking?}` | 新建会话，返回 `sessionId`、配置项与当前状态。新会话只存在于内存，保存第一条用户消息时才写库；工作目录此后不变。`type` 缺省是 `interactive`，`scheduled` 必须带 `ownerId`。可选的 `model` 和 `thinking` 优先采用，无法使用时由核心选择默认值 |
 | `OpenSession{sessionId}` | 加载会话并订阅，返回配置项、当前状态与订阅时的历史末尾序号；历史用 `ListHistory` 分页读取 |
 | `ListSessions{cwd?, type?, ownerId?, cursor?, all?}` | 按更新时间倒序列出已保存的会话，返回 `sessionId`、`cwd`、`title`、`updatedAt`、`type`、`ownerId`。保存历史记录时推进 `updatedAt`，改名和更换模型或思考深度只更新元信息。`type` 缺省为 `interactive`，`cwd` 与 `ownerId` 分别按工作目录与属主筛选。默认按游标分页，`all` 从同一数据库快照取全，不能与游标同时使用 |
 | `DeleteSession{sessionId}` | 删除空闲的会话，会话不存在时不报错 |
@@ -285,7 +285,8 @@ GUI 实现 `protocol.Subscriber`，把更新交给主线程。界面里只有两
 
 ### 会话
 
-- 新建会话用 `NewSession`；更换工作目录用新目录再调一次 `NewSession`，丢弃尚未发过消息的旧会话。
+- GUI 在本次运行期间记住新建页选择的工作目录、模型和思考深度。已有会话的目录和配置独立保存。普通「新建」使用记住的选择；指定目录的新建入口只更换工作目录。模型和思考深度由 `NewSession` 校验，配置项以核心响应为准。
+- 更换工作目录时用新目录和记住的模型配置调用 `NewSession`，替换核心里的新会话。第一条用户消息写入历史后，侧栏列出该会话。再次点「新建」打开空白会话并沿用记住的选择。
 - 打开已有会话：`OpenSession` 后按返回的边界用 `ListHistory` 读最近一页，向上滚动继续读更早的页。等待期间保留实时更新，首次打开与恢复走同一条历史衔接路径。工作目录不可用时独立读历史，重新进入时提示恢复；有工作树恢复记录时按 Git 工作树恢复，其他目录只在原路径创建一级目录。失败原因留在对话框里。
 - 发送用 `SendPrompt`，运行中的投递方式由快捷键指定。队列由 `prompt_queue_update` 推进，对话由 `user_message_chunk` 推进。
 - 更换模型与思考深度用 `SetConfigOption`，运行中也可，按返回的配置项重绘选择器。

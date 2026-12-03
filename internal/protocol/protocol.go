@@ -83,8 +83,10 @@ type NewSessionRequest struct {
 	Cwd string `json:"cwd"` // 绝对路径
 	// Type 缺省是 SessionInteractive。OwnerID 是会话的属主：SessionScheduled 的会话必须带，
 	// 是定时任务的标识；普通会话没有属主。
-	Type    SessionType `json:"type,omitempty"`
-	OwnerID string      `json:"ownerId,omitempty"`
+	Type     SessionType `json:"type,omitempty"`
+	OwnerID  string      `json:"ownerId,omitempty"`
+	Model    string      `json:"model,omitempty"`    // 优先选用的模型引用
+	Thinking string      `json:"thinking,omitempty"` // 优先选用的思考深度
 }
 
 type NewSessionResponse struct {

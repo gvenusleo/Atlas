@@ -148,8 +148,7 @@ func (a *App) group(
 	if g.cwd != "" {
 		section.Tooltip(g.cwd).ContextMenu(func(m *ui.Menu) {
 			if m.Item("在此目录新建对话").Chosen() {
-				a.cwd = g.cwd
-				a.newChat()
+				a.newChatAt(g.cwd)
 			}
 			m.Separator()
 			dirItems(m, g.cwd)

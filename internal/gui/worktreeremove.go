@@ -356,6 +356,9 @@ func (a *App) finishWorktreeRemoval(
 		if pathWithin(record.Root, a.cwd) || slices.Contains(cwds, a.cwd) {
 			a.cwd = record.Main
 		}
+		if pathWithin(record.Root, a.newCwd) || slices.Contains(cwds, a.newCwd) {
+			a.newCwd = record.Main
+		}
 		a.markWorktreeMissing(record, cwds)
 	}
 	if err != nil {

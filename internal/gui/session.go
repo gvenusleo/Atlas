@@ -60,7 +60,8 @@ func (a *App) openSession(info protocol.SessionInfo) bool {
 		return true
 	}
 	a.keys++
-	ch := &chat{key: "chat-" + strconv.Itoa(a.keys), id: id, cwd: info.Cwd, title: info.Title}
+	ch := &chat{key: "chat-" + strconv.Itoa(a.keys), id: id, cwd: info.Cwd,
+		title: info.Title, saved: true}
 	a.chats[id], a.current = ch, ch
 	a.openSaved(ch)
 	return true
@@ -88,6 +89,7 @@ func (a *App) openSaved(ch *chat) {
 		return
 	}
 	ch.ready, ch.loading, ch.choosing = false, true, false
+	ch.refreshingOptions = 0
 	ch.starts++
 	id, gen, cwd := ch.id, ch.starts, ch.cwd
 	record, blocked := a.worktreeRecoveries[id], a.worktreeBlocked(cwd)
@@ -162,7 +164,7 @@ func (a *App) start(ch *chat) {
 		return
 	}
 	ch.starts++
-	ch.choosing = false
+	ch.choosing, ch.refreshingOptions = false, 0
 	if err := requireWorktreeRecovery(a.worktreeRecoveries[ch.id], ch.cwd); err != nil {
 		ch.err = err.Error()
 		a.askCwdGone(ch)
@@ -172,12 +174,9 @@ func (a *App) start(ch *chat) {
 	ch.branch = branchState{}
 	ch.stopWatchHead()
 	a.refreshBranch(ch, true)
-	gen := ch.starts
-	req := protocol.NewSessionRequest{Cwd: ch.cwd}
+	gen, optionsGen := ch.starts, a.optionsRefresh
+	req := a.newSessionRequest(ch)
 	launchTask := ch.job != nil
-	if launchTask {
-		req.Type, req.OwnerID = protocol.SessionScheduled, ch.job.task.ID
-	}
 	endOpen := a.trackSessionOpen(req.Cwd)
 	go func() {
 		resp, err := a.service.NewSession(context.Background(), req)
@@ -209,8 +208,22 @@ func (a *App) start(ch *chat) {
 			if a.current == ch {
 				a.cwd = resp.State.Cwd
 			}
+			if optionsGen != a.optionsRefresh {
+				a.refreshDraftOptions(ch)
+			}
 		})
 	}()
+}
+
+func (a *App) newSessionRequest(ch *chat) protocol.NewSessionRequest {
+	req := protocol.NewSessionRequest{Cwd: ch.cwd}
+	switch {
+	case ch.job != nil:
+		req.Type, req.OwnerID = protocol.SessionScheduled, ch.job.task.ID
+	default:
+		req.Model, req.Thinking = a.newModel, a.newThinking
+	}
+	return req
 }
 
 // trackSessionOpen 按请求发起时的目录跟踪打开操作，切换目录或丢弃会话后也要等请求结束。
@@ -425,7 +438,7 @@ func (a *App) dropChat(id string) {
 	ch.closePanels()
 	delete(a.chats, id)
 	if a.current == ch {
-		showTasks, cwd := a.showTasks, a.cwd
+		showTasks, cwd := a.showTasks, a.newCwd
 		if a.worktreeBlocked(cwd) {
 			cwd = ch.cwd
 			if cwdMissing(cwd) || cwd == "" || a.worktreeBlocked(cwd) {
@@ -516,24 +529,42 @@ func (a *App) deleteDirectorySessions() {
 
 // choose 让核心保存选择，由配置项更新重绘选择器。等待响应期间串行处理两种选择。
 func (a *App) choose(ch *chat, id, value string) {
-	if !ch.ready || ch.choosing {
+	if !ch.ready || ch.choosing || ch.refreshingOptions != 0 {
 		return
 	}
 	ch.choosing = true
-	starts := ch.starts
+	starts, optionsGen := ch.starts, a.optionsRefresh
+	newChat := ch.job == nil && ch.fresh()
 	req := protocol.SetConfigOptionRequest{SessionID: ch.id, ConfigID: id, Value: value}
 	go func() {
-		_, err := a.service.SetConfigOption(context.Background(), req)
+		resp, err := a.service.SetConfigOption(context.Background(), req)
 		a.win.Update(func() {
 			if ch.starts != starts {
 				return
 			}
 			ch.choosing = false
-			if err != nil && ch.ready {
+			if err == nil && newChat {
+				a.rememberNewOptions(resp.ConfigOptions)
+			} else if err != nil && ch.ready {
 				ch.err = err.Error()
+			}
+			if newChat && optionsGen != a.optionsRefresh {
+				a.refreshDraftOptions(ch)
 			}
 		})
 	}()
+}
+
+func (a *App) rememberNewOptions(options []protocol.ConfigOption) {
+	a.newThinking = ""
+	for _, opt := range options {
+		switch opt.ID {
+		case protocol.ConfigModel:
+			a.newModel = opt.CurrentValue
+		case protocol.ConfigThinking:
+			a.newThinking = opt.CurrentValue
+		}
+	}
 }
 
 // setCwd 给还没发过消息的新会话换工作目录：工作目录在建会话时就定了，所以丢掉原来的，
@@ -548,7 +579,7 @@ func (a *App) setCwd(ch *chat, cwd string) {
 	if a.fileCreate != nil && a.fileCreate.ch == ch {
 		a.fileCreate = nil
 	}
-	ch.cwd, a.cwd = cwd, cwd
+	ch.cwd, a.newCwd, a.cwd = cwd, cwd, cwd
 	a.restart(ch)
 }
 
@@ -558,6 +589,7 @@ func (a *App) restart(ch *chat) {
 		a.discard(ch)
 	}
 	ch.id, ch.ready, ch.err, ch.options, ch.commands = "", false, "", nil, nil
+	ch.cwdGone = false
 	ch.usage = protocol.Usage{}
 	a.start(ch)
 }
@@ -571,8 +603,8 @@ func (a *App) refreshOptions() {
 		if ch.job != nil || !ch.ready || a.worktreeBlocked(ch.cwd) {
 			continue
 		}
-		if ch.fresh() {
-			a.refreshDraftOptions(ch, gen)
+		if !ch.saved {
+			a.refreshDraftOptions(ch)
 			continue
 		}
 		id, epoch, starts := ch.id, ch.epoch, ch.starts
@@ -600,14 +632,23 @@ func (a *App) refreshOptions() {
 }
 
 // refreshDraftOptions 用最新设置重建还未发送的会话，建成之前保留原会话。
-func (a *App) refreshDraftOptions(ch *chat, gen int) {
-	id, starts, cwd := ch.id, ch.starts, ch.cwd
-	endOpen := a.trackSessionOpen(cwd)
+func (a *App) refreshDraftOptions(ch *chat) {
+	if !ch.ready || !ch.fresh() || ch.choosing || a.worktreeBlocked(ch.cwd) {
+		return
+	}
+	id, starts, gen := ch.id, ch.starts, a.optionsRefresh
+	ch.refreshingOptions = gen
+	req := a.newSessionRequest(ch)
+	endOpen := a.trackSessionOpen(req.Cwd)
 	go func() {
-		resp, err := a.service.NewSession(context.Background(), protocol.NewSessionRequest{Cwd: cwd})
+		resp, err := a.service.NewSession(context.Background(), req)
 		a.win.Update(func() {
 			endOpen()
-			if gen != a.optionsRefresh || a.chats[id] != ch || ch.starts != starts || !ch.fresh() {
+			if ch.refreshingOptions == gen {
+				ch.refreshingOptions = 0
+			}
+			if gen != a.optionsRefresh || a.chats[id] != ch || ch.starts != starts ||
+				!ch.ready || !ch.fresh() {
 				if err == nil {
 					a.closeSession(resp.SessionID)
 				}
