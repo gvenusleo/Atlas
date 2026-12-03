@@ -2,6 +2,7 @@ package gui
 
 import (
 	"cmp"
+	"runtime"
 	"time"
 
 	"github.com/egoist/mygo/plugins/loading"
@@ -15,7 +16,9 @@ func (a *App) view(c *ui.Context) {
 	c.OnShortcut(ui.Cmd, ui.KeyB, a.toggleSidebar)
 	c.OnShortcut(ui.Cmd, ui.KeyN, a.newChat)
 	c.OnShortcut(ui.Cmd, ui.KeyK, a.openLauncher)
-	c.OnShortcut(ui.Cmd, ui.KeyComma, a.openSettings)
+	if runtime.GOOS != "darwin" {
+		c.OnShortcut(ui.Cmd, ui.KeyComma, a.openSettings)
+	}
 	c.OnShortcut(ui.Ctrl, ui.KeyBackquote, a.toggleTerminal)
 	ui.Column(c).Fill().Children(func() {
 		a.panes(c, t)

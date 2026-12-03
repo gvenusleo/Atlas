@@ -161,6 +161,7 @@ func Run(
 			TrafficLightPosition: &mygo.Point{X: 16, Y: 16},
 			Content:              ui.View(a.view),
 		})
+		a.installAppMenu()
 		a.mermaid.update = a.win.Update
 		a.win.OnClose(a.closeWindow)
 		syncUpdate := func() {

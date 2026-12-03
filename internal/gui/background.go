@@ -3,6 +3,7 @@ package gui
 import (
 	_ "embed"
 	"log"
+	"runtime"
 
 	"github.com/egoist/mygo"
 )
@@ -23,14 +24,22 @@ func (a *App) startTray() {
 			}
 		}
 	}
+	settings := &mygo.MenuItem{Label: "设置…", Click: onMain(func() {
+		a.reveal()
+		a.openSettings()
+	})}
+	quit := &mygo.MenuItem{
+		Label: "退出 Atlas", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() },
+	}
+	if runtime.GOOS == "darwin" {
+		settings.Accelerator = "Cmd+,"
+		quit.Accelerator = "Cmd+Q"
+	}
 	menu := mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "打开 Atlas", Click: onMain(a.reveal)},
-		{Label: "设置", Click: onMain(func() {
-			a.reveal()
-			a.openSettings()
-		})},
+		settings,
 		mygo.Separator(),
-		{Label: "退出", Click: func(*mygo.MenuItem, *mygo.Window) { mygo.App.Quit() }},
+		quit,
 	})
 	tray, err := mygo.NewTray(mygo.TrayOptions{
 		ID: "main", Icon: trayIcon, IconIsTemplate: true, ToolTip: "Atlas", Menu: menu,
