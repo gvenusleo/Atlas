@@ -57,13 +57,12 @@ type busy struct {
 }
 
 // create 建一个新会话：选好模型，按工作目录组装系统提示词与工具，还只在内存里，也还没有登记。
-func (c *Core) create(
-	cwd string, sessionType protocol.SessionType, ownerID string,
-) (*session, error) {
+func (c *Core) create(req protocol.NewSessionRequest) (*session, error) {
+	cwd := req.Cwd
 	if err := checkCwd(cwd); err != nil {
 		return nil, err
 	}
-	sessionType, err := checkSessionType(sessionType, ownerID)
+	sessionType, err := checkSessionType(req.Type, req.OwnerID)
 	if err != nil {
 		return nil, err
 	}
@@ -75,10 +74,11 @@ func (c *Core) create(
 	if err != nil {
 		return nil, err
 	}
-	thinking, model := chooseModel(settings, "", "")
+	thinking, model := chooseModel(settings, req.Model, agent.ThinkingLevel(req.Thinking))
 	return &session{id: uuid.NewV7().String(), core: c, cwd: cwd, sessionType: sessionType,
-		ownerID: ownerID, model: model, thinking: thinking, systemPrompt: resources.SystemPrompt,
-		tools: toolset(cwd), skills: resources.Skills, diagnostics: resources.Diagnostics}, nil
+		ownerID: req.OwnerID, model: model, thinking: thinking,
+		systemPrompt: resources.SystemPrompt, tools: toolset(cwd), skills: resources.Skills,
+		diagnostics: resources.Diagnostics}, nil
 }
 
 // checkSessionType 检查建会话请求里的类型与属主：类型缺省是普通会话；定时任务的会话必须有

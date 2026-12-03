@@ -52,7 +52,10 @@ type App struct {
 	optionsRefresh int
 	chats          map[string]*chat // 已打开的会话，按会话 ID
 	current        *chat
-	cwd            string // 新会话默认的工作目录
+	newCwd         string // 新建页选择的工作目录
+	newModel       string // 新建页选择的模型，未选择时由核心决定
+	newThinking    string // 新建页选择的思考深度
+	cwd            string // 定时任务表单的默认工作目录
 	keys           int
 	sidebarWidth   float32
 	shown          float32 // 侧栏展开程度：1 完全展开，0 完全收起，动画中取中间值
@@ -225,6 +228,7 @@ func newApp() *App {
 	a.loadTasks()
 	a.loadWorktreeRecovery()
 	a.cwd, _ = os.UserHomeDir()
+	a.newCwd = a.cwd
 	a.newChat()
 	return a
 }
@@ -292,12 +296,13 @@ func (a *App) applyNotification(ch *chat, n protocol.Notification) {
 }
 
 // newChat 切换到一个新会话：先是空白的，会话在后台建好才能发送。
-func (a *App) newChat() { a.newChatAt(a.cwd) }
+func (a *App) newChat() { a.newChatAt(a.newCwd) }
 
 func (a *App) newChatAt(cwd string) bool {
 	if a.worktreeBlocked(cwd) || !a.leave() {
 		return false
 	}
+	a.newCwd = cwd
 	a.worktrees = nil
 	a.cwdGoneOpen, a.reopenOpen = false, false
 	a.showTasks, a.fromTasks = false, false

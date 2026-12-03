@@ -166,6 +166,10 @@ func (a *App) leave() bool {
 	if ch == nil || !ch.fresh() {
 		return true
 	}
+	if ch.choosing {
+		a.toast = "请等待模型配置完成"
+		return false
+	}
 	if n := ch.dirtyTabs(); n > 0 {
 		a.toast = fmt.Sprintf("文件面板里有 %d 个未保存的修改，先保存或关闭它们", n)
 		return false

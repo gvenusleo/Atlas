@@ -69,6 +69,7 @@ type chat struct {
 
 	// 会话的视图。
 	ready       bool // 核心已经打开了这个会话
+	saved       bool // 已从历史打开，或收到首条用户消息入库后的会话信息
 	title       string
 	options     []protocol.ConfigOption
 	commands    []protocol.Command
@@ -85,6 +86,8 @@ type chat struct {
 	// 界面自己的状态。
 	needsReopen     bool // 核心已使会话失效，错误只在恢复对话框中显示
 	diagnosticsOpen bool
+
+	refreshingOptions int // 正在刷新的模型清单版本，零表示空闲
 
 	cwdGone        bool  // 工作目录已不存在：由打开或发送的错误判断写入，只用来决定是否提示
 	starts         int   // 让核心打开它的次数，用来认出过时的响应，见 App.start
@@ -138,13 +141,14 @@ type chat struct {
 
 // fresh 报告会话是不是还没发过消息的新会话：它还没写进库，换工作目录就是换一个新会话。
 func (ch *chat) fresh() bool {
-	return !ch.loading && !ch.run.Running && len(ch.submissions) == 0 &&
+	return !ch.saved && !ch.loading && !ch.run.Running && len(ch.submissions) == 0 &&
 		ch.oldest == 0 && len(ch.items) == 0
 }
 
-// canSend 报告输入是否就绪。空闲时要先等上一条普通发送完成受理。
+// canSend 报告输入是否就绪。新会话先等配置项就绪，再发首条消息。
 func (ch *chat) canSend() bool {
 	return ch.id != "" && !ch.loading && ch.queueEditing == nil && ch.preparing == 0 &&
+		(!ch.choosing || !ch.fresh()) &&
 		(ch.run.Running || len(ch.submissions) == 0 && !ch.resuming)
 }
 
@@ -348,7 +352,7 @@ func (ch *chat) apply(u protocol.Update) {
 	case protocol.UsageUpdate:
 		ch.usage = u.Usage
 	case protocol.SessionInfoUpdate:
-		ch.title = u.Title
+		ch.title, ch.saved = u.Title, true
 	case protocol.ConfigOptionUpdate:
 		ch.options = u.ConfigOptions
 	case protocol.PromptQueueUpdate:

@@ -125,7 +125,8 @@ func (a *App) configPicker(c *ui.Context, t *ui.Theme, ch *chat, id string) {
 		return value
 	}
 	value := opt.CurrentValue
-	dropdown(c, t, opt.Name, nil, &value, values, name, !ch.ready || ch.choosing, func() {
+	disabled := !ch.ready || ch.choosing || ch.refreshingOptions != 0
+	dropdown(c, t, opt.Name, nil, &value, values, name, disabled, func() {
 		a.choose(ch, id, value)
 	})
 }

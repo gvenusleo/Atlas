@@ -41,7 +41,7 @@ func (c *conn) NewSession(
 		return protocol.NewSessionResponse{}, err
 	}
 	defer end()
-	s, err := c.core.create(req.Cwd, req.Type, req.OwnerID)
+	s, err := c.core.create(req)
 	if err != nil {
 		return protocol.NewSessionResponse{}, err
 	}
