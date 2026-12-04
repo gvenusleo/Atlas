@@ -97,7 +97,7 @@ func readFile(ctx context.Context, cwd string, params jsontext.Value) (agent.Too
 		return agent.ToolResult{
 			Content: []agent.Content{
 				agent.TextContent{Text: fmt.Sprintf("读取图片 %s (%s)", path, img.MIMEType)},
-				img,
+				agent.ImageContent{Data: img.Data, MIMEType: img.MIMEType},
 			},
 		}, nil
 	case !errors.Is(err, imaging.ErrUnsupported):
