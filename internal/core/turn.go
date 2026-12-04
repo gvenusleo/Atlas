@@ -46,8 +46,12 @@ func (s *session) sendPrompt(req protocol.SendPromptRequest) error {
 }
 
 func (s *session) startTurn(blocks []protocol.ContentBlock) error {
+	trimmed := strings.TrimSpace(agent.TextOf(userMessage(blocks).Content))
+	if trimmed == "" {
+		return errors.New("请输入消息或添加图片")
+	}
 	kind := protocol.RunConversation
-	if strings.TrimSpace(agent.TextOf(userMessage(blocks).Content)) == "/compact" {
+	if trimmed == "/compact" {
 		kind = protocol.RunCompaction
 	}
 	s.mu.Lock()
@@ -104,8 +108,7 @@ func (s *session) prepareTurn(
 		}
 		return in, agent.UserMessage{}, t.ctx.Err()
 	}
-	checkImages := t.queued.ID != 0 && !in.Model.Images
-	user, err := s.prepareUserPrompt(blocks, checkImages)
+	user, err := s.prepareUserPrompt(blocks, !in.Model.Images)
 	if err == nil {
 		err = t.ctx.Err()
 	}

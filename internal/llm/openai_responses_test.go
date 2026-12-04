@@ -39,7 +39,7 @@ func TestResponsesStreamsToolArgumentsAndReplaysReasoning(t *testing.T) {
 		}
 	}))
 	t.Cleanup(server.Close)
-	stream := OpenAIResponses(server.URL, "fixture", "a", false, 0)
+	stream := OpenAIResponses(server.URL, "fixture", "a", false, 0, Options{})
 	user := agent.UserMessage{Content: []agent.Content{agent.TextContent{Text: "问题"}}}
 	req := agent.StreamRequest{Model: "p/a", Messages: []agent.Message{user}, ThinkingLevel: agent.ThinkingLow}
 	var deltas []string

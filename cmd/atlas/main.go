@@ -2,10 +2,15 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"log"
+	"net/http"
 	"path/filepath"
 	"time"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/netproxy"
 
 	"github.com/gvenusleo/atlas/internal/config"
 	"github.com/gvenusleo/atlas/internal/core"
@@ -23,7 +28,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	c := core.New(db)
+	// 默认的传输层只认 HTTP(S)_PROXY 环境变量，而从 Dock 启动的应用拿不到 shell 里设的；
+	// netproxy 在没有环境变量时按系统设置里的代理走，与浏览器一致。不设整体超时，流可以很长。
+	c := core.New(db, core.Options{
+		HTTPClient: &http.Client{Transport: netproxy.Transport()},
+		UserAgent:  "Atlas/" + cmp.Or(mygo.App.Version(), "dev"),
+	})
 	go func() {
 		if err := tools.PruneShellLogs(time.Now()); err != nil {
 			log.Printf("清理命令日志失败: %v", err)

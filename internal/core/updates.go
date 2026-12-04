@@ -76,11 +76,15 @@ func (t *translator) delta(d agent.Delta) []protocol.Update {
 func (t *translator) end(m agent.Message, seq int64) []protocol.Update {
 	switch m := m.(type) {
 	case agent.AssistantMessage:
-		if len(m.Content) == 0 {
-			return nil // 取消或请求失败时，保留之前已经显示的文字。
+		var out []protocol.Update
+		if t.compaction != "" {
+			out = append(out, t.finish()...)
 		}
-		return []protocol.Update{protocol.AssistantMessageSaved{
-			MessageID: t.msg, Updates: assistantUpdates(m, t.msg)}}
+		if len(m.Content) == 0 {
+			return out // 取消或请求失败时，保留之前已经显示的文字。
+		}
+		return append(out, protocol.AssistantMessageSaved{
+			MessageID: t.msg, Updates: assistantUpdates(m, t.msg)})
 	case agent.SystemMessage:
 		if t.compaction == "" {
 			break
@@ -98,13 +102,15 @@ func (t *translator) end(m agent.Message, seq int64) []protocol.Update {
 	return updatesOf(m, seq, t.s.newID())
 }
 
-// finish 在一轮结束时收尾：还在进行的压缩是被取消了。
+// finish 在一轮结束或临时恢复摘要作废时收尾，并清除进行中的压缩标识。
 func (t *translator) finish() []protocol.Update {
 	if t.compaction == "" {
 		return nil
 	}
+	id := t.compaction
+	t.compaction = ""
 	return []protocol.Update{protocol.CompactionUpdate{
-		CompactionID: t.compaction, Status: protocol.CompactionCancelled,
+		CompactionID: id, Status: protocol.CompactionCancelled,
 	}}
 }
 

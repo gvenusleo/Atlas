@@ -98,7 +98,7 @@ func open(t *testing.T, path string) *Core {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := New(db)
+	c := New(db, Options{})
 	t.Cleanup(func() { _ = c.Close(context.Background()) })
 	return c
 }
@@ -566,7 +566,11 @@ func TestCloseSessionDoesNotStopTurn(t *testing.T) {
 // 图片外置到 blob 里，读出时还原；压缩之后上下文的起点前移，重新打开只带摘要和保留的消息，
 // 之前的消息不再进入上下文。
 func TestImagesAndCompactionAcrossReopen(t *testing.T) {
-	c := open(t, home(t, settingsJSON))
+	const imageSettings = `{"model": "p/a", "providers": {"p": {"api": "openai-responses",
+		"base_url": "http://x", "models": {"a": {
+		"modalities": {"input": ["text", "image"]},
+		"reasoning_options": [{"type": "effort", "values": ["low", "high"]}]}}}}}`
+	c := open(t, home(t, imageSettings))
 	r := newRecorder()
 	a := c.Connect(r)
 	resp, err := a.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: t.TempDir()})
@@ -741,8 +745,24 @@ func assertFailedReplayPreservesContext(t *testing.T, c *Core, client protocol.S
 		return agent.AssistantMessage{StopReason: agent.StopReasonError,
 			ErrorKind: agent.ErrorKindContextOverflow, ErrorMessage: "上下文不足"}
 	})
+	r.mu.Lock()
+	start := len(r.updates)
+	r.mu.Unlock()
 	if end := sayAndWait(t, client, r, id, "无法继续"); end.Error == "" || replies != 2 {
 		t.Fatalf("重发应超限且结束，请求次数 %d，状态 %+v", replies, end)
+	}
+	r.mu.Lock()
+	var compactions []protocol.CompactionUpdate
+	for _, u := range r.updates[start:] {
+		if c, ok := u.(protocol.CompactionUpdate); ok {
+			compactions = append(compactions, c)
+		}
+	}
+	r.mu.Unlock()
+	if len(compactions) != 2 || compactions[0].Status != protocol.CompactionInProgress ||
+		compactions[1].Status != protocol.CompactionCancelled ||
+		compactions[0].CompactionID != compactions[1].CompactionID {
+		t.Fatalf("重发超限后的压缩状态应完整收尾，收到 %+v", compactions)
 	}
 	after, err := c.db.Get(t.Context(), id)
 	if err != nil || after.ContextFrom != contextFrom {
