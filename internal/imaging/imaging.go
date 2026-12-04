@@ -16,9 +16,13 @@ import (
 
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp" // image.Decode 识别 WebP
-
-	"github.com/gvenusleo/atlas/internal/agent"
 )
+
+// Image 是整理好、可直接发送或外置存储的图片数据。
+type Image struct {
+	Data     string // base64 编码的图片数据
+	MIMEType string
+}
 
 // 图片的限制。每次请求都会把历史里的图片重传一遍，所以进来时就要缩小。
 const (
@@ -35,26 +39,26 @@ var formats = []string{"png", "jpeg", "webp", "gif"}
 // ErrUnsupported 表示数据不是接受的图片格式。
 var ErrUnsupported = errors.New("不支持的图片格式，只收 PNG、JPEG、WebP 与 GIF")
 
-// Prepare 把用户给的图片整理成发给模型的图片块：只收 PNG、JPEG、WebP 与 GIF。
+// Prepare 把用户给的图片整理成可直接使用的图片数据：只收 PNG、JPEG、WebP 与 GIF。
 // 太大的图缩到长边 maxEdge 以内，不透明的编成 JPEG，有透明度的编成 PNG；带旋转标记的
 // JPEG 转正；GIF 只取首帧。不需要处理的图原样保留。
-func Prepare(r io.Reader) (agent.ImageContent, error) {
+func Prepare(r io.Reader) (Image, error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxSource+1))
 	if err != nil {
-		return agent.ImageContent{}, fmt.Errorf("读取图片失败: %w", err)
+		return Image{}, fmt.Errorf("读取图片失败: %w", err)
 	}
 	if len(data) > maxSource {
-		return agent.ImageContent{}, fmt.Errorf("图片超过 %d MB", maxSource>>20)
+		return Image{}, fmt.Errorf("图片超过 %d MB", maxSource>>20)
 	}
 	size, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if errors.Is(err, image.ErrFormat) {
-		return agent.ImageContent{}, ErrUnsupported
+		return Image{}, ErrUnsupported
 	}
 	if err != nil {
-		return agent.ImageContent{}, fmt.Errorf("无法读取图片: %w", err)
+		return Image{}, fmt.Errorf("无法读取图片: %w", err)
 	}
 	if !slices.Contains(formats, format) {
-		return agent.ImageContent{}, ErrUnsupported
+		return Image{}, ErrUnsupported
 	}
 	if format != "gif" && len(data) <= keepBytes && max(size.Width, size.Height) <= maxEdge &&
 		exifOrientation(data) == 1 {
@@ -62,11 +66,11 @@ func Prepare(r io.Reader) (agent.ImageContent, error) {
 	}
 	img, err := Decode(data, maxEdge)
 	if err != nil {
-		return agent.ImageContent{}, err
+		return Image{}, err
 	}
 	out, mime, err := reencode(img)
 	if err != nil {
-		return agent.ImageContent{}, fmt.Errorf("编码图片失败: %w", err)
+		return Image{}, fmt.Errorf("编码图片失败: %w", err)
 	}
 	return block(out, mime), nil
 }
@@ -88,9 +92,9 @@ func Decode(data []byte, edge int) (image.Image, error) {
 	return orient(fit(img, edge), exifOrientation(data)), nil
 }
 
-// block 把图片数据包成图片块。
-func block(data []byte, mime string) agent.ImageContent {
-	return agent.ImageContent{Data: base64.StdEncoding.EncodeToString(data), MIMEType: mime}
+// block 把图片数据编码成 Image。
+func block(data []byte, mime string) Image {
+	return Image{Data: base64.StdEncoding.EncodeToString(data), MIMEType: mime}
 }
 
 // reencode 重新编码图片：不透明的用 JPEG，有透明度的用 PNG。

@@ -68,8 +68,9 @@ type chat struct {
 	cwd string // 会话的工作目录，建会话时定下
 
 	// 会话的视图。
-	ready       bool // 核心已经打开了这个会话
-	saved       bool // 已从历史打开，或收到首条用户消息入库后的会话信息
+	used        uint64 // 最近一次被查看的序号，用于后台空闲会话回收
+	ready       bool   // 核心已经打开了这个会话
+	saved       bool   // 已从历史打开，或收到首条用户消息入库后的会话信息
 	title       string
 	options     []protocol.ConfigOption
 	commands    []protocol.Command

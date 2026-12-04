@@ -25,10 +25,10 @@ import (
 // 所以会话打不开（比如工作目录没了）也能看。
 func (a *App) open(id string) {
 	info := protocol.SessionInfo{SessionID: id}
-	if i := slices.IndexFunc(a.infos, func(s protocol.SessionInfo) bool {
+	if i := slices.IndexFunc(a.nav.infos, func(s protocol.SessionInfo) bool {
 		return s.SessionID == id
 	}); i >= 0 {
-		info = a.infos[i]
+		info = a.nav.infos[i]
 	}
 	a.openSession(info)
 }
@@ -46,12 +46,15 @@ func (a *App) openSession(info protocol.SessionInfo) bool {
 	if !a.leave() {
 		return false
 	}
-	a.worktrees = nil
+	a.wt.picker = nil
 	a.showTasks, a.fromTasks = false, false
-	a.cwdGoneOpen, a.cwdGoneErr, a.reopenOpen = false, "", false
+	a.dialog.clearTransient()
 	id := info.SessionID
+	badge := a.takeBadge(id)
 	if ch := a.chats[id]; ch != nil {
 		a.current, ch.unread = ch, false
+		a.touchChat(ch)
+		a.evictIdleChats()
 		if ch.cwdGone && !ch.loading { // 目录可能已经恢复，重新打开一次
 			a.openSaved(ch)
 		} else if ch.needsReopen {
@@ -61,8 +64,10 @@ func (a *App) openSession(info protocol.SessionInfo) bool {
 	}
 	a.keys++
 	ch := &chat{key: "chat-" + strconv.Itoa(a.keys), id: id, cwd: info.Cwd,
-		title: info.Title, saved: true}
+		title: info.Title, saved: true, err: badge.err}
 	a.chats[id], a.current = ch, ch
+	a.touchChat(ch)
+	a.evictIdleChats()
 	a.openSaved(ch)
 	return true
 }
@@ -71,7 +76,7 @@ func (a *App) openSession(info protocol.SessionInfo) bool {
 func (a *App) askReopen(ch *chat) {
 	ch.ready, ch.needsReopen = false, true
 	if a.current == ch && !a.showTasks {
-		a.reopenChat, a.reopenOpen = ch, true
+		a.dialog.reopenChat, a.dialog.reopenOpen = ch, true
 	}
 }
 
@@ -92,9 +97,11 @@ func (a *App) openSaved(ch *chat) {
 	ch.refreshingOptions = 0
 	ch.starts++
 	id, gen, cwd := ch.id, ch.starts, ch.cwd
-	record, blocked := a.worktreeRecoveries[id], a.worktreeBlocked(cwd)
+	record, blocked := a.wt.recoveries[id], a.worktreeBlocked(cwd)
 	endOpen := a.trackSessionOpen(cwd)
+	waitOp, finishOp := a.queueSessionOp(id)
 	go func() {
+		defer finishOp()
 		ctx := context.Background()
 		openErr := requireWorktreeRecovery(record, cwd)
 		if blocked {
@@ -102,8 +109,10 @@ func (a *App) openSaved(ch *chat) {
 		}
 		var resp protocol.OpenSessionResponse
 		if openErr == nil {
+			waitOp()
 			resp, openErr = a.service.OpenSession(ctx, protocol.OpenSessionRequest{SessionID: id})
 		}
+		finishOp()
 		req := protocol.ListHistoryRequest{SessionID: id, Limit: historyPage}
 		if openErr == nil {
 			req.Before = resp.LastSeq + 1
@@ -128,15 +137,18 @@ func (a *App) finishOpen(
 ) {
 	pending := ch.pendingUpdates
 	ch.loading, ch.pendingUpdates = false, nil
-	ch.err = ""
+	// 首次打开被回收的出错会话时，保留从状态点恢复的运行错误；重开恢复成功时清空旧错。
+	if openErr != nil || historyErr != nil || ch.starts != 1 {
+		ch.err = ""
+	}
 	if historyErr == nil {
 		ch.seekSeq = 0
 		ch.load(history.Updates, history.Oldest)
 		ch.historyEnd = resp.LastSeq
 	}
 	if openErr == nil {
-		if a.reopenChat == ch {
-			a.reopenOpen = false
+		if a.dialog.reopenChat == ch {
+			a.dialog.reopenOpen = false
 		}
 		ch.attach(resp.ConfigOptions, resp.State)
 		if a.current == ch {
@@ -144,8 +156,8 @@ func (a *App) finishOpen(
 		}
 		a.refreshBranch(ch, true)
 	} else if errors.Is(openErr, fs.ErrNotExist) {
-		if a.askCwdGone(ch) && a.reopenChat == ch {
-			a.reopenOpen = false
+		if a.askCwdGone(ch) && a.dialog.reopenChat == ch {
+			a.dialog.reopenOpen = false
 		}
 	} else if ch.needsReopen {
 		a.askReopen(ch)
@@ -156,6 +168,9 @@ func (a *App) finishOpen(
 	for _, n := range pending {
 		a.applyNotification(ch, n)
 	}
+	if a.current != ch {
+		a.evictIdleChats()
+	}
 }
 
 // start 为新会话请求核心。工作目录变更后，旧请求返回的会话需要关闭。
@@ -165,7 +180,7 @@ func (a *App) start(ch *chat) {
 	}
 	ch.starts++
 	ch.choosing, ch.refreshingOptions = false, 0
-	if err := requireWorktreeRecovery(a.worktreeRecoveries[ch.id], ch.cwd); err != nil {
+	if err := requireWorktreeRecovery(a.wt.recoveries[ch.id], ch.cwd); err != nil {
 		ch.err = err.Error()
 		a.askCwdGone(ch)
 		return
@@ -242,9 +257,9 @@ func (a *App) trackSessionOpen(cwd string) func() {
 
 // askCwdGone 确认工作目录是否仍需恢复。只在用户正在查看该会话时显示恢复对话框。
 func (a *App) askCwdGone(ch *chat) bool {
-	ch.cwdGone = a.worktreeRecoveries[ch.id].Root != "" || cwdMissing(ch.cwd)
+	ch.cwdGone = a.wt.recoveries[ch.id].Root != "" || cwdMissing(ch.cwd)
 	if ch.cwdGone && a.current == ch && !a.showTasks {
-		a.cwdGoneChat, a.cwdGoneErr, a.cwdGoneOpen = ch, "", true
+		a.dialog.cwdGoneChat, a.dialog.cwdGoneErr, a.dialog.cwdGoneOpen = ch, "", true
 	}
 	return ch.cwdGone
 }
@@ -261,11 +276,11 @@ func cwdMissing(cwd string) bool {
 // createCwd 在会话原来的路径上建目录，建好后重新打开。只建一级：父目录不在时多半是磁盘
 // 没挂载，多建几级会造出一个空目录。失败时把原因留给对话框，用户改完可以再试。
 func (a *App) createCwd(ch *chat) {
-	if a.worktreeBlocked(ch.cwd) || a.worktreeRecoveries[ch.id].Root != "" {
+	if a.worktreeBlocked(ch.cwd) || a.wt.recoveries[ch.id].Root != "" {
 		return
 	}
 	done := func() {
-		ch.cwdGone, a.cwdGoneOpen, a.cwdGoneErr = false, false, ""
+		ch.cwdGone, a.dialog.cwdGoneOpen, a.dialog.cwdGoneErr = false, false, ""
 		if ch.id == "" {
 			a.start(ch)
 			return
@@ -278,14 +293,14 @@ func (a *App) createCwd(ch *chat) {
 		done()
 	case errors.Is(err, fs.ErrExist):
 		if info, statErr := os.Stat(ch.cwd); statErr != nil || !info.IsDir() {
-			a.cwdGoneErr = "同名文件已存在，请先处理它"
+			a.dialog.cwdGoneErr = "同名文件已存在，请先处理它"
 			return
 		}
 		done()
 	case errors.Is(err, fs.ErrNotExist):
-		a.cwdGoneErr = "父目录不存在，请检查磁盘是否已挂载"
+		a.dialog.cwdGoneErr = "父目录不存在，请检查磁盘是否已挂载"
 	default:
-		a.cwdGoneErr = "新建目录失败：" + err.Error()
+		a.dialog.cwdGoneErr = "新建目录失败：" + err.Error()
 	}
 }
 
@@ -325,32 +340,32 @@ func (a *App) loadOlder(ch *chat) {
 
 // refresh 重新读取侧栏会话。同一次查询期间收到的请求只补读一次。
 func (a *App) refresh() {
-	if a.listReading {
-		a.listReadAgain = true
+	if a.nav.reading {
+		a.nav.readAgain = true
 		return
 	}
-	a.listReading = true
-	recoveries := maps.Clone(a.worktreeRecoveries)
+	a.nav.reading = true
+	recoveries := maps.Clone(a.wt.recoveries)
 	go func() {
 		list, err := readSessionList(a.service, recoveries)
 		a.win.Update(func() {
-			a.listReading = false
-			if a.listReadAgain {
-				a.listReadAgain = false
+			a.nav.reading = false
+			if a.nav.readAgain {
+				a.nav.readAgain = false
 				a.refresh()
 			}
 			if err != nil {
 				a.err = err.Error()
 				return
 			}
-			if a.groupDrag.key != "" {
+			if a.nav.drag.key != "" {
 				a.deferSessionList(list)
 				return
 			}
 			if a.applySessionList(list, nil) {
 				a.saveSessionGroups()
 			}
-			if a.foldSaveRetry {
+			if a.nav.foldSaveRetry {
 				a.saveSessionGroupCollapsed()
 			}
 		})
@@ -359,17 +374,17 @@ func (a *App) refresh() {
 
 // deferSessionList 保持拖动中的布局，同时记住后续列表可能覆盖的清空结果。
 func (a *App) deferSessionList(list sessionList) {
-	a.listDuringDrag = new(list)
+	a.nav.duringDrag = new(list)
 	present := make(map[string]bool, len(list.groups))
 	for _, g := range list.groups {
 		present[g.key] = true
 	}
-	for _, g := range a.groups {
+	for _, g := range a.nav.groups {
 		if !present[g.key] && canClearGroupFold(list, g.key) {
-			if a.groupDrag.emptied == nil {
-				a.groupDrag.emptied = make(map[string]bool)
+			if a.nav.drag.emptied == nil {
+				a.nav.drag.emptied = make(map[string]bool)
 			}
-			a.groupDrag.emptied[g.key] = true
+			a.nav.drag.emptied[g.key] = true
 		}
 	}
 }
@@ -406,8 +421,8 @@ func (a *App) applySessionList(list sessionList, emptied map[string]bool) bool {
 	changed := !slices.Equal(order, a.prefs.SessionGroupOrder) ||
 		!slices.Equal(collapsed, a.prefs.SessionGroupCollapsed)
 	a.prefs.SessionGroupOrder, a.prefs.SessionGroupCollapsed = order, collapsed
-	a.err, a.infos, a.groups, a.listed = "", list.infos, ordered, true
-	return changed || a.groupSaveRetry
+	a.err, a.nav.infos, a.nav.groups, a.nav.listed = "", list.infos, ordered, true
+	return changed || a.nav.groupSaveRetry
 }
 
 // loadAllSessions 为启动器读取全部会话。请求失败时沿用侧栏列表，重开启动器后忽略旧结果。
@@ -431,6 +446,7 @@ func (a *App) loadAllSessions(gen int) {
 // dropChat 在会话被删除后关闭本地面板。若删的是当前会话，清空它再新建，避免已确认
 // 丢弃的未保存修改再次拦截切换。定时任务视图仍保持打开。
 func (a *App) dropChat(id string) {
+	a.clearBadge(id)
 	ch := a.chats[id]
 	if ch == nil {
 		return
@@ -442,7 +458,7 @@ func (a *App) dropChat(id string) {
 		if a.worktreeBlocked(cwd) {
 			cwd = ch.cwd
 			if cwdMissing(cwd) || cwd == "" || a.worktreeBlocked(cwd) {
-				cwd = filepath.Dir(a.mutatingWorktree)
+				cwd = filepath.Dir(a.wt.mutating)
 			}
 		}
 		a.current = nil
@@ -461,7 +477,7 @@ type groupDeletion struct {
 }
 
 func (a *App) askDeleteGroup(g group) {
-	if len(a.groupDelete.ids) > 0 || len(g.infos) == 0 {
+	if len(a.dialog.groupDelete.ids) > 0 || len(g.infos) == 0 {
 		return
 	}
 	ids := make([]string, 0, len(g.infos))
@@ -470,13 +486,15 @@ func (a *App) askDeleteGroup(g group) {
 		ids = append(ids, info.SessionID)
 		cwds[info.Cwd] = struct{}{}
 	}
-	a.groupDelete = groupDeletion{title: g.title, ids: ids, cwdCount: len(cwds), open: true}
+	a.dialog.groupDelete = groupDeletion{
+		title: g.title, ids: ids, cwdCount: len(cwds), open: true,
+	}
 }
 
 // deleteGroupSessions 逐个删除已经确认的会话，让忙碌会话或单条失败不影响其余会话。
 func (a *App) deleteGroupSessions() {
-	a.groupDelete.deleting = true
-	ids := a.groupDelete.ids
+	a.dialog.groupDelete.deleting = true
+	ids := a.dialog.groupDelete.ids
 	go func() {
 		ctx := context.Background()
 		var deleted, reasons []string
@@ -492,7 +510,7 @@ func (a *App) deleteGroupSessions() {
 			for _, id := range deleted {
 				a.dropChat(id)
 			}
-			a.groupDelete = groupDeletion{}
+			a.dialog.groupDelete = groupDeletion{}
 			a.refresh()
 			if len(reasons) > 0 {
 				a.toast = fmt.Sprintf("已删除 %d 个会话，保留 %d 个：%s",
@@ -583,13 +601,24 @@ func (a *App) refreshOptions() {
 			continue
 		}
 		id, epoch, starts := ch.id, ch.epoch, ch.starts
+		ch.refreshingOptions = gen
 		endOpen := a.trackSessionOpen(ch.cwd)
+		waitOp, finishOp := a.queueSessionOp(id)
 		go func() {
+			defer finishOp()
+			waitOp()
 			resp, err := a.service.OpenSession(context.Background(),
 				protocol.OpenSessionRequest{SessionID: id})
+			finishOp()
 			a.win.Update(func() {
 				endOpen()
+				if ch.refreshingOptions == gen {
+					ch.refreshingOptions = 0
+				}
 				if gen != a.optionsRefresh || a.chats[id] != ch || ch.starts != starts {
+					if err == nil && a.chats[id] == nil {
+						a.closeSession(id)
+					}
 					return
 				}
 				if err == nil && resp.State.Epoch != epoch {
@@ -601,6 +630,9 @@ func (a *App) refreshOptions() {
 					return
 				}
 				ch.options = resp.ConfigOptions
+				if a.current != ch {
+					a.evictIdleChats()
+				}
 			})
 		}()
 	}
@@ -662,7 +694,13 @@ func (a *App) discard(ch *chat) {
 
 // closeSession 在后台通知核心，这个界面不再订阅会话 id。
 func (a *App) closeSession(id string) {
+	if a.service == nil || id == "" {
+		return
+	}
+	waitOp, finishOp := a.queueSessionOp(id)
 	go func() {
+		defer finishOp()
+		waitOp()
 		_ = a.service.CloseSession(context.Background(),
 			protocol.CloseSessionRequest{SessionID: id})
 	}()
@@ -723,13 +761,22 @@ func (a *App) send(ch *chat, text string, nextTurn bool) bool {
 func (a *App) sendNext(ch *chat) {
 	submission := ch.submissions[0]
 	id, ready, gen, cwd := ch.id, ch.ready, ch.starts, ch.cwd
-	record := a.worktreeRecoveries[id]
+	record := a.wt.recoveries[id]
+	var waitOp, finishOp func()
+	if !ready {
+		waitOp, finishOp = a.queueSessionOp(id)
+	}
 	go func() {
+		if finishOp != nil {
+			defer finishOp()
+		}
 		ctx := context.Background()
 		err := requireWorktreeRecovery(record, cwd)
 		if err == nil && !ready {
+			waitOp()
 			var resp protocol.OpenSessionResponse
 			resp, err = a.service.OpenSession(ctx, protocol.OpenSessionRequest{SessionID: id})
+			finishOp()
 			if err == nil {
 				// 打开时的快照须先于此次发送产生的更新进入主线程队列。
 				a.win.Update(func() {
@@ -789,7 +836,7 @@ func (a *App) finish(ch *chat, err error) {
 func (a *App) pickDir(ch *chat) {
 	a.pickDirectory(ch, func(cwd string) {
 		d := &worktreePicker{ch: ch, starts: ch.starts, cwd: ch.cwd}
-		a.worktrees = d
+		a.wt.picker = d
 		a.useWorktree(d, cwd)
 	})
 }

@@ -80,6 +80,9 @@ func (cp *changePanel) reset(cwd string) {
 
 // refreshChanges 在后台重新读取更改；正在读时记下，读完后再读一次，不并发地跑两个 git。
 func (a *App) refreshChanges(ch *chat) {
+	if !a.chatActive(ch) {
+		return
+	}
 	a.refreshBranch(ch, false)
 	cp := ch.changes
 	if cp.loading {
@@ -91,7 +94,7 @@ func (a *App) refreshChanges(ch *chat) {
 	go func() {
 		set := loadChanges(cwd)
 		a.win.Update(func() {
-			if cp.gen != gen { // 读的时候换了工作目录的，结果作废
+			if cp.gen != gen || !a.chatActive(ch) { // 读的时候换了工作目录或会话已关闭，结果作废
 				return
 			}
 			cp.loading = false

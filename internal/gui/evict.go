@@ -1,0 +1,190 @@
+package gui
+
+import (
+	"cmp"
+	"slices"
+	"sync"
+
+	"github.com/egoist/mygo/ui"
+)
+
+// maxIdleChats 是内存里最多保留的后台空闲普通会话数；超出后按最近使用顺序回收，
+// 避免后台常驻时历史会话、图片位图与目录监视器无界增长。
+const maxIdleChats = 12
+
+// sessionBadge 在后台会话被回收后保留侧栏与任务历史的轻量状态点，
+// 以及未写入历史的运行错误，重开时恢复显示。
+type sessionBadge struct {
+	err       string
+	unread    bool
+	scheduled bool
+}
+
+func badgeOf(ch *chat) (sessionBadge, bool) {
+	if ch == nil || ch.err == "" && !ch.unread {
+		return sessionBadge{}, false
+	}
+	return sessionBadge{err: ch.err, unread: ch.unread, scheduled: ch.job != nil}, true
+}
+
+func (b sessionBadge) dotColor(t *ui.Theme) (ui.Color, bool) {
+	switch {
+	case b.err != "":
+		return t.Danger, true
+	case b.unread:
+		return accentFg(t), true
+	default:
+		return ui.Color{}, false
+	}
+}
+
+func (a *App) touchChat(ch *chat) {
+	if ch == nil {
+		return
+	}
+	a.chatUse++
+	ch.used = a.chatUse
+}
+
+func (a *App) takeBadge(id string) sessionBadge {
+	b := a.badges[id]
+	delete(a.badges, id)
+	return b
+}
+
+func (a *App) clearBadge(id string) {
+	delete(a.badges, id)
+}
+
+func (a *App) sessionDot(t *ui.Theme, id string, ch *chat) (ui.Color, bool) {
+	if ch != nil {
+		if b, ok := badgeOf(ch); ok {
+			return b.dotColor(t)
+		}
+		return ui.Color{}, false
+	}
+	return a.badges[id].dotColor(t)
+}
+
+// evictIdleChats 回收不再需要常驻内存的后台空闲会话：已结束的定时任务会话立即回收，
+// 普通会话只保留最近使用过的 maxIdleChats 个。
+func (a *App) evictIdleChats() {
+	var idle []*chat
+	for _, ch := range a.chats {
+		if !a.canEvictChat(ch) {
+			continue
+		}
+		if ch.job != nil {
+			a.evictChat(ch)
+			continue
+		}
+		idle = append(idle, ch)
+	}
+	if len(idle) <= maxIdleChats {
+		return
+	}
+	slices.SortFunc(idle, func(x, y *chat) int {
+		return cmp.Or(cmp.Compare(x.used, y.used), cmp.Compare(x.id, y.id))
+	})
+	for _, ch := range idle[:len(idle)-maxIdleChats] {
+		a.evictChat(ch)
+	}
+}
+
+func (a *App) canEvictChat(ch *chat) bool {
+	if ch == nil || ch == a.current || ch.id == "" || !ch.saved {
+		return false
+	}
+	if ch.run.Running || ch.loading || ch.paging || ch.choosing ||
+		ch.refreshingOptions != 0 || ch.resuming || ch.preparing != 0 {
+		return false
+	}
+	if len(ch.submissions) != 0 || len(ch.failedDrafts) != 0 ||
+		len(ch.queue.Items) != 0 || ch.queueEditing != nil || ch.hasDraft() {
+		return false
+	}
+	if ch.job != nil && (ch.job.sending || !ch.job.titled && ch.err == "") {
+		return false
+	}
+	if len(ch.terms) != 0 || ch.busyFiles() {
+		return false
+	}
+	return !a.chatReferenced(ch)
+}
+
+func (a *App) chatReferenced(ch *chat) bool {
+	if a.unsaved.ch == ch || a.fileCreate != nil && a.fileCreate.ch == ch {
+		return true
+	}
+	if a.wt.picker != nil && a.wt.picker.ch == ch {
+		return true
+	}
+	if a.dialog.reopenOpen && a.dialog.reopenChat == ch ||
+		a.dialog.cwdGoneOpen && a.dialog.cwdGoneChat == ch {
+		return true
+	}
+	return false
+}
+
+func (a *App) chatActive(ch *chat) bool {
+	if ch == nil {
+		return false
+	}
+	if ch == a.current {
+		return true
+	}
+	if ch.id != "" {
+		return a.chats[ch.id] == ch
+	}
+	for _, other := range a.chats {
+		if other == ch {
+			return true
+		}
+	}
+	return false
+}
+
+// queueSessionOp 保证同一会话的打开、刷新与关闭按主线程发起顺序串行执行，
+// 避免回收发起的 CloseSession 晚于重开的 OpenSession 到达核心而取消新订阅。
+func (a *App) queueSessionOp(id string) (wait, finish func()) {
+	if id == "" {
+		return func() {}, func() {}
+	}
+	if a.sessionOps == nil {
+		a.sessionOps = map[string]chan struct{}{}
+	}
+	prev := a.sessionOps[id]
+	done := make(chan struct{})
+	a.sessionOps[id] = done
+	finish = sync.OnceFunc(func() {
+		close(done)
+		if a.win != nil {
+			a.win.Update(func() {
+				if a.sessionOps[id] == done {
+					delete(a.sessionOps, id)
+				}
+			})
+		}
+	})
+	wait = func() {
+		if prev != nil {
+			<-prev
+		}
+	}
+	return wait, finish
+}
+
+func (a *App) evictChat(ch *chat) {
+	if b, ok := badgeOf(ch); ok {
+		if a.badges == nil {
+			a.badges = map[string]sessionBadge{}
+		}
+		a.badges[ch.id] = b
+	}
+	if ch.job != nil && a.tasks.launched[ch.job.task.ID] == ch {
+		delete(a.tasks.launched, ch.job.task.ID)
+	}
+	ch.closePanels()
+	delete(a.chats, ch.id)
+	a.closeSession(ch.id)
+}

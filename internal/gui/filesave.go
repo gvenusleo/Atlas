@@ -22,7 +22,7 @@ func (a *App) saveTab(ch *chat, tb *fileTab, then func(string)) {
 		return
 	}
 	path := tb.path
-	if a.worktreeRecoveries[ch.id].Root != "" || !a.beginFileWrite(path) {
+	if a.wt.recoveries[ch.id].Root != "" || !a.beginFileWrite(path) {
 		tb.err = "工作树不可用，请稍后再试或先恢复工作树"
 		if then != nil {
 			then(tb.err)

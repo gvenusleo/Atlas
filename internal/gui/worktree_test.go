@@ -191,9 +191,9 @@ func TestWorktreeCreateResultAfterSessionChange(t *testing.T) {
 	original := &chat{cwd: "/repo", starts: 1}
 	current := &chat{cwd: "/other"}
 	d := &worktreePicker{ch: original, starts: 1, cwd: original.cwd, createOpen: true}
-	a := &App{current: current, worktrees: d, creatingWorktree: true}
+	a := &App{current: current, wt: worktreeState{picker: d, creating: true}}
 	a.finishWorktreeCreate(d, "/worktree", true, nil)
-	if a.current != current || original.cwd != "/repo" || a.creatingWorktree ||
+	if a.current != current || original.cwd != "/repo" || a.wt.creating ||
 		!strings.Contains(a.toast, "/worktree") {
 		t.Fatalf("过期结果改变了会话或未报告结果，提示为 %q", a.toast)
 	}
@@ -261,7 +261,7 @@ func TestWorktreeRemovalGuardsInFlightOperations(t *testing.T) {
 		t.Fatal("未拦截已有的文件写入")
 	}
 	a.endFileWrite(file)
-	a.mutatingWorktree = root
+	a.wt.mutating = root
 	if a.beginFileWrite(file) || a.newChatAt(alias) {
 		t.Fatal("移除期间接受了新的文件写入或会话")
 	}

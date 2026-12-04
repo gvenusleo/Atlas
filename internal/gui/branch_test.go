@@ -92,7 +92,10 @@ func TestBranchSwitchBlocksNewTurns(t *testing.T) {
 		t.Fatal(err)
 	}
 	ch := &chat{cwd: alias, cwdGone: true}
-	a := &App{current: ch, switchingBranches: map[string]string{testBranch(t, cwd).dir: cwd}}
+	a := &App{
+		current: ch,
+		wt:      worktreeState{switching: map[string]string{testBranch(t, cwd).dir: cwd}},
+	}
 	const waiting = "分支正在切换，请稍后再试"
 	if a.send(ch, "继续", false) || a.toast != waiting {
 		t.Error("切换期间发送入口未提示等待")

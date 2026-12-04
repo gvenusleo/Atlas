@@ -74,7 +74,7 @@ func updateWorktreeRecoveries(dir string, update func(map[string]worktreeRecover
 func (a *App) loadWorktreeRecovery() {
 	dir, err := config.Dir()
 	if err == nil {
-		a.worktreeRecoveries, err = loadWorktreeRecoveries(dir)
+		a.wt.recoveries, err = loadWorktreeRecoveries(dir)
 	}
 	if err != nil {
 		a.toast = "读取工作树恢复记录失败：" + err.Error()
@@ -182,7 +182,7 @@ func (a *App) restoreCwdWorktree(ch *chat, record worktreeRecovery) {
 		return
 	}
 	id, cwd, starts := ch.id, ch.cwd, ch.starts
-	a.mutatingWorktree, a.cwdGoneErr = record.Root, ""
+	a.wt.mutating, a.dialog.cwdGoneErr = record.Root, ""
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), worktreeWriteTimeout)
 		defer cancel()
@@ -191,21 +191,21 @@ func (a *App) restoreCwdWorktree(ch *chat, record worktreeRecovery) {
 			err = restoreWorktreeSession(ctx, dir, id, cwd, record)
 		}
 		a.win.Update(func() {
-			a.mutatingWorktree = ""
+			a.wt.mutating = ""
 			if err == nil {
-				delete(a.worktreeRecoveries, id)
+				delete(a.wt.recoveries, id)
 			}
-			if a.current != ch || ch.starts != starts || !a.cwdGoneOpen {
+			if a.current != ch || ch.starts != starts || !a.dialog.cwdGoneOpen {
 				if err == nil {
 					a.toast = "已恢复工作树：" + shortPath(record.Root)
 				}
 				return
 			}
 			if err != nil {
-				a.cwdGoneErr = "恢复工作树失败：" + err.Error()
+				a.dialog.cwdGoneErr = "恢复工作树失败：" + err.Error()
 				return
 			}
-			ch.cwdGone, a.cwdGoneOpen = false, false
+			ch.cwdGone, a.dialog.cwdGoneOpen = false, false
 			a.openSaved(ch)
 		})
 	}()

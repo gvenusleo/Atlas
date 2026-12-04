@@ -86,9 +86,10 @@ func (a *App) saveTasks() {
 
 // openTasks 把主区换成定时任务视图，先看到列表。
 func (a *App) openTasks() {
-	a.worktrees = nil
-	a.cwdGoneOpen, a.reopenOpen = false, false
+	a.wt.picker = nil
+	a.dialog.clearTransient()
 	a.showTasks, a.tasks.form, a.tasks.detail = true, nil, ""
+	a.evictIdleChats()
 	a.scopeHistory("")
 }
 
@@ -114,6 +115,11 @@ func (a *App) scopeHistory(owner string) {
 func (a *App) tasksNeedLook() bool {
 	for _, ch := range a.chats {
 		if ch.job != nil && ch.unread {
+			return true
+		}
+	}
+	for _, b := range a.badges {
+		if b.scheduled && b.unread {
 			return true
 		}
 	}
@@ -198,6 +204,7 @@ func (a *App) checkTasks() {
 	if changed {
 		a.saveTasks()
 	}
+	a.evictIdleChats()
 }
 
 // runTask 为任务的一次触发在后台建一个任务会话并发出用户消息，不切换当前会话。
@@ -245,7 +252,9 @@ func (a *App) sendTask(ch *chat) {
 			ch.job.sending = false
 			if err != nil {
 				a.failTask(ch, err)
+				return
 			}
+			a.evictIdleChats()
 		})
 	}()
 }
@@ -291,6 +300,7 @@ func (a *App) titleTask(ch *chat) {
 				a.toast = "任务会话改标题失败：" + err.Error()
 			}
 			a.refreshHistory()
+			a.evictIdleChats()
 		})
 	}()
 }

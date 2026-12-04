@@ -86,16 +86,16 @@ func (a *App) savePrefs() {
 }
 
 func (a *App) saveSessionGroups() {
-	if a.groupSaveRetry = !a.saveSessionGroupPaths(map[string][]string{
+	if a.nav.groupSaveRetry = !a.saveSessionGroupPaths(map[string][]string{
 		groupOrderKey:     a.prefs.SessionGroupOrder,
 		groupCollapsedKey: a.prefs.SessionGroupCollapsed,
-	}); !a.groupSaveRetry {
-		a.foldSaveRetry = false
+	}); !a.nav.groupSaveRetry {
+		a.nav.foldSaveRetry = false
 	}
 }
 
 func (a *App) saveSessionGroupCollapsed() {
-	a.foldSaveRetry = !a.saveSessionGroupPaths(map[string][]string{
+	a.nav.foldSaveRetry = !a.saveSessionGroupPaths(map[string][]string{
 		groupCollapsedKey: a.prefs.SessionGroupCollapsed,
 	})
 }

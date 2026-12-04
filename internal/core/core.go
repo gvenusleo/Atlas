@@ -12,16 +12,25 @@ package core
 
 import (
 	"context"
+	"net/http"
 	"sync"
 	"sync/atomic"
 
+	"github.com/gvenusleo/atlas/internal/llm"
 	"github.com/gvenusleo/atlas/internal/protocol"
 	"github.com/gvenusleo/atlas/internal/store"
 )
 
+// Options 是核心的传输配置，零值使用默认 HTTP 客户端与开发版标识。
+type Options struct {
+	HTTPClient *http.Client
+	UserAgent  string
+}
+
 // Core 是一个进程里的核心，一个数据库只用一个。
 type Core struct {
 	db     *store.DB
+	llm    llm.Options
 	ctx    context.Context // Close 时取消，所有一轮都随之取消
 	cancel context.CancelFunc
 
@@ -40,10 +49,16 @@ type sessionGate struct {
 }
 
 // New 用打开的数据库建核心。
-func New(db *store.DB) *Core {
+func New(db *store.DB, opts Options) *Core {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Core{db: db, ctx: ctx, cancel: cancel, sessions: make(map[string]*session),
-		opening: make(map[string]*sessionGate)}
+	return &Core{
+		db:       db,
+		llm:      llm.Options{HTTPClient: opts.HTTPClient, UserAgent: opts.UserAgent},
+		ctx:      ctx,
+		cancel:   cancel,
+		sessions: make(map[string]*session),
+		opening:  make(map[string]*sessionGate),
+	}
 }
 
 // Connect 为一个客户端建连接：它订阅的会话的更新都推给 sub。

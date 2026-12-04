@@ -13,7 +13,7 @@ import (
 // （HintsOnly）：不给整棵树做快照，工作目录是家目录这样的大目录时也不费事，而我们本来就只是
 // 重读读过的目录、核对所有标签。目录太大监视不了时不监视，只在打开面板与切换标签时核对。
 func (a *App) watchFiles(ch *chat) {
-	cwd := ch.cwd
+	cwd, starts := ch.cwd, ch.starts
 	ch.stopWatch()
 	ctx, cancel := context.WithCancel(context.Background())
 	ch.unwatch = cancel
@@ -29,7 +29,12 @@ func (a *App) watchFiles(ch *chat) {
 			if err != nil {
 				return
 			}
-			a.win.Update(func() { a.filesChanged(ch, cwd, events) })
+			a.win.Update(func() {
+				if ctx.Err() != nil || ch.starts != starts || !a.chatActive(ch) {
+					return
+				}
+				a.filesChanged(ch, cwd, events)
+			})
 		}
 	}()
 }
@@ -54,7 +59,7 @@ func (a *App) watchHead(ch *chat) {
 				return
 			}
 			a.win.Update(func() {
-				if ctx.Err() != nil || ch.starts != starts {
+				if ctx.Err() != nil || ch.starts != starts || !a.chatActive(ch) {
 					return
 				}
 				a.refreshBranch(ch, true)
@@ -103,6 +108,9 @@ func watchSkips(p string, isDir bool) bool {
 // 有变化的重新读，打开的文件核对一遍。事件的 Path 是“其中或其下有变化”的目录，"." 是整个
 // 工作目录。
 func (a *App) filesChanged(ch *chat, cwd string, events []mygo.FileEvent) {
+	if !a.chatActive(ch) {
+		return
+	}
 	if cp := ch.changes; cp != nil && ch.panelOpen(changesPanel) && cp.cwd == cwd {
 		a.refreshChanges(ch)
 	}

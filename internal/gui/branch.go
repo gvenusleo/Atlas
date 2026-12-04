@@ -21,7 +21,10 @@ type branchState struct {
 // refreshBranch 在后台重新读取分支；force 为假时使用未过期的缓存。
 // 工作目录变更或会话被丢弃后，通过 chat.starts 丢弃在途结果。
 func (a *App) refreshBranch(ch *chat, force bool) {
-	if a.worktreeRecoveries[ch.id].Root != "" || !ch.inRepo() {
+	if !a.chatActive(ch) {
+		return
+	}
+	if a.wt.recoveries[ch.id].Root != "" || !ch.inRepo() {
 		ch.branch = branchState{}
 		return
 	}
@@ -42,7 +45,7 @@ func (a *App) refreshBranch(ch *chat, force bool) {
 			list, err = readBranches(cwd)
 		}
 		a.win.Update(func() {
-			if ch.starts != starts { // 会话已重建或丢弃
+			if ch.starts != starts || !a.chatActive(ch) { // 会话已重建、丢弃或回收
 				return
 			}
 			again := b.again
@@ -72,9 +75,9 @@ func sameBranchWorktree(cwd, otherCwd string) bool {
 // branchSwitchPending 在启动新一轮前检查切换，定时任务此时可能还没有会话。
 func (a *App) branchSwitchPending(cwd, dir string) bool {
 	if dir != "" {
-		return a.switchingBranches[dir] != ""
+		return a.wt.switching[dir] != ""
 	}
-	for _, switchingCwd := range a.switchingBranches {
+	for _, switchingCwd := range a.wt.switching {
 		if sameBranchWorktree(cwd, switchingCwd) {
 			return true
 		}
@@ -120,18 +123,18 @@ func (a *App) chooseBranch(ch *chat, name string, remote bool) {
 		return
 	}
 	cwd, starts, dir := ch.cwd, ch.starts, ch.branch.dir
-	if dir == "" || a.switchingBranches[dir] != "" || a.worktreeBlocked(cwd) {
+	if dir == "" || a.wt.switching[dir] != "" || a.worktreeBlocked(cwd) {
 		a.toast = "工作树暂不可切换分支"
 		return
 	}
-	if a.switchingBranches == nil {
-		a.switchingBranches = make(map[string]string)
+	if a.wt.switching == nil {
+		a.wt.switching = make(map[string]string)
 	}
-	a.switchingBranches[dir] = cwd
+	a.wt.switching[dir] = cwd
 	go func() {
 		err := switchBranch(cwd, name, remote)
 		a.win.Update(func() {
-			delete(a.switchingBranches, dir)
+			delete(a.wt.switching, dir)
 			if ch.starts != starts {
 				return
 			}

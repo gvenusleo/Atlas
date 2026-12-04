@@ -50,8 +50,9 @@ func (a *App) startDecode(p *picture) {
 		return
 	}
 	p.started = true
+	data, edge := p.data, p.edge
 	go func() {
-		bitmap, err := decodePicture(p.data, p.edge)
+		bitmap, err := decodePicture(data, edge)
 		a.win.Update(func() {
 			p.bitmap, p.data = bitmap, protocol.ContentBlock{}
 			if err != nil {

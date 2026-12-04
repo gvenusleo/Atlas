@@ -74,7 +74,7 @@ func (c *Core) create(req protocol.NewSessionRequest) (*session, error) {
 	if err != nil {
 		return nil, err
 	}
-	thinking, model := chooseModel(settings, req.Model, agent.ThinkingLevel(req.Thinking))
+	thinking, model := c.chooseModel(settings, req.Model, agent.ThinkingLevel(req.Thinking))
 	return &session{id: uuid.NewV7().String(), core: c, cwd: cwd, sessionType: sessionType,
 		ownerID: req.OwnerID, model: model, thinking: thinking,
 		systemPrompt: resources.SystemPrompt, tools: toolset(cwd), skills: resources.Skills,
@@ -121,7 +121,7 @@ func (c *Core) load(ctx context.Context, id string) (*session, error) {
 	if err != nil {
 		return nil, err
 	}
-	thinking, model := chooseModel(settings, info.Model, agent.ThinkingLevel(info.Thinking))
+	thinking, model := c.chooseModel(settings, info.Model, agent.ThinkingLevel(info.Thinking))
 	if model.Ref != info.Model || string(thinking) != info.Thinking {
 		if err := c.db.SetModel(ctx, id, model.Ref, string(thinking)); err != nil {
 			return nil, mapStoreError(err)

@@ -69,14 +69,14 @@ func pickModel(
 
 // chooseModel 选出会话该用的模型并配好（见 pickModel）。一个可用的模型都没有时 ref 为空，配不起来
 // （缺凭据等）时 model 只有引用，都不算失败：会话照常打开，要运行时再试一次并报原因。
-func chooseModel(
+func (c *Core) chooseModel(
 	settings *config.Settings, preferred string, thinking agent.ThinkingLevel,
 ) (agent.ThinkingLevel, agent.Model) {
 	ref, level, err := pickModel(settings, preferred, thinking)
 	if err != nil {
 		return thinking, agent.Model{Ref: preferred}
 	}
-	model, err := modelConfig(settings, ref, level)
+	model, err := c.modelConfig(settings, ref, level)
 	if err != nil {
 		return level, agent.Model{Ref: ref}
 	}
@@ -153,7 +153,7 @@ func configOptions(
 }
 
 // modelConfig 校验协议和思考取值、加载凭据并创建客户端，不发起模型请求。
-func modelConfig(
+func (c *Core) modelConfig(
 	settings *config.Settings, modelRef string, thinkingLevel agent.ThinkingLevel,
 ) (agent.Model, error) {
 	if modelRef == "" {
@@ -179,7 +179,7 @@ func modelConfig(
 		return agent.Model{}, err
 	}
 	stream, err := llm.NewStream(string(provider.WireAPI), provider.BaseURL, key, modelID,
-		metadata.Modalities.AcceptsImages(), metadata.MaxOutput)
+		metadata.Modalities.AcceptsImages(), metadata.MaxOutput, c.llm)
 	if err != nil {
 		return agent.Model{}, err
 	}
@@ -237,7 +237,7 @@ func (s *session) setConfig(
 	default:
 		return nil, errors.New("未知的配置项 " + id)
 	}
-	model, err := modelConfig(settings, ref, thinking)
+	model, err := s.core.modelConfig(settings, ref, thinking)
 	if err != nil {
 		return nil, err
 	}
@@ -291,7 +291,7 @@ func (s *session) ensureModel(ctx context.Context) error {
 	if ref, thinking, err = pickModel(settings, ref, thinking); err != nil {
 		return err
 	}
-	model, err := modelConfig(settings, ref, thinking)
+	model, err := s.core.modelConfig(settings, ref, thinking)
 	if err != nil {
 		return err
 	}
