@@ -32,7 +32,7 @@ const (
 type modelsPage struct {
 	cfg        *config.Settings // 打开设置页时读到的，之后每次保存成功才换成新的；读不了时为空
 	snapshot   []byte           // 与 cfg 同时读取的原始内容，用于保存时检查冲突
-	keys       map[string]bool  // 各服务在 auth.json 里有没有 key
+	keys       map[string]bool  // 各服务有没有可用的 API key（auth.json 或内联 api_key）
 	pick       string           // 默认模型下拉里选中的引用，空表示自动
 	loadErr    string           // cfg 为空时，读不了的原因
 	saveErr    string           // 最近一次保存失败的原因
@@ -58,12 +58,12 @@ func (a *App) loadModels() {
 	p.refreshKeys(dir)
 }
 
-// refreshKeys 重新查各服务在 auth.json 里有没有 key。
+// refreshKeys 重新查各服务有没有可用的 API key（auth.json 或服务条目里的内联 api_key）。
 func (p *modelsPage) refreshKeys(dir string) {
 	p.keys = map[string]bool{}
 	keys, _ := config.ReadAPIKeys(dir)
-	for name := range p.cfg.Providers {
-		p.keys[name] = keys[name] != ""
+	for name, prov := range p.cfg.Providers {
+		p.keys[name] = keys[name] != "" || prov.APIKey != ""
 	}
 }
 
@@ -142,6 +142,7 @@ type serviceForm struct {
 	apis          []config.WireAPI // 接口类型的各个选项
 	baseURL       string
 	key           string            // API key 框里的内容，编辑时一开始是现有的 key
+	inlineKey     string            // 编辑的服务在 settings.json 里的原内联 api_key
 	keys          map[string]string // 打开表单时读取，用于检查改名后的目标条目
 	keysErr       error
 	showKey       bool // API key 框显示明文；平时遮蔽
@@ -181,7 +182,7 @@ func newServiceForm() *serviceForm {
 // 用的，免得保存时把它换掉。
 func formOfService(name string, prov config.Provider) *serviceForm {
 	f := newServiceForm()
-	f.orig, f.name, f.baseURL = name, name, prov.BaseURL
+	f.orig, f.name, f.baseURL, f.inlineKey = name, name, prov.BaseURL, prov.APIKey
 	if prov.WireAPI != "" {
 		f.api = prov.WireAPI
 		if !slices.Contains(f.apis, prov.WireAPI) {
@@ -359,6 +360,9 @@ func (f *serviceForm) provider(cfg *config.Settings) (string, config.Provider, e
 		return bad("接口地址要以 http:// 或 https:// 开头")
 	}
 	prov := config.Provider{WireAPI: f.api, BaseURL: base, Models: map[string]config.Model{}}
+	if f.keepInline() {
+		prov.APIKey = f.inlineKey
+	}
 	for _, row := range f.models {
 		id := strings.TrimSpace(row.id)
 		if id == "" {
@@ -424,10 +428,22 @@ func (f *serviceForm) originalKey(name string) *string {
 	return nil
 }
 
+// keepInline 报告此次保存是否保留原内联 api_key：未改过表单里的凭据框就原样保留。
+func (f *serviceForm) keepInline() bool {
+	return f.inlineKey != "" && strings.TrimSpace(f.key) == cmp.Or(f.keys[f.orig], f.inlineKey)
+}
+
 func (f *serviceForm) keyChanges(name string, renamed bool) ([]config.KeyChange, error) {
 	key := strings.TrimSpace(f.key)
-	if f.keysErr != nil && (key != "" || renamed) {
+	inlineOnly := f.keepInline() && f.keys[f.orig] == ""
+	if f.keysErr != nil && (!inlineOnly && key != "" || renamed) {
 		return nil, f.keysErr
+	}
+	if inlineOnly {
+		if renamed && f.keys[name] != "" {
+			return []config.KeyChange{{Name: name, Before: f.originalKey(name)}}, nil
+		}
+		return nil, nil
 	}
 	var changes []config.KeyChange
 	if key != "" && (renamed || key != f.keys[f.orig]) {
@@ -450,7 +466,7 @@ func (a *App) editService(name string) {
 	if err == nil {
 		f.keys, err = config.ReadAPIKeys(dir)
 	}
-	f.key, f.keysErr = f.keys[name], err
+	f.key, f.keysErr = cmp.Or(f.keys[name], f.inlineKey), err
 	p.form = f
 }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 )
@@ -50,6 +51,12 @@ func SaveSettings(dir string, s *Settings, original []byte, changes ...KeyChange
 	perm := os.FileMode(0o644)
 	if info, err := os.Stat(path); err == nil {
 		perm = info.Mode().Perm()
+	}
+	for prov := range maps.Values(s.Providers) {
+		if prov.APIKey != "" {
+			perm &= 0o600
+			break
+		}
 	}
 	data, err := writeJSON(path, s, perm, original)
 	if err != nil {
