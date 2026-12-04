@@ -21,6 +21,9 @@ type branchState struct {
 // refreshBranch 在后台重新读取分支；force 为假时使用未过期的缓存。
 // 工作目录变更或会话被丢弃后，通过 chat.starts 丢弃在途结果。
 func (a *App) refreshBranch(ch *chat, force bool) {
+	if !a.chatActive(ch) {
+		return
+	}
 	if a.wt.recoveries[ch.id].Root != "" || !ch.inRepo() {
 		ch.branch = branchState{}
 		return
@@ -42,7 +45,7 @@ func (a *App) refreshBranch(ch *chat, force bool) {
 			list, err = readBranches(cwd)
 		}
 		a.win.Update(func() {
-			if ch.starts != starts { // 会话已重建或丢弃
+			if ch.starts != starts || !a.chatActive(ch) { // 会话已重建、丢弃或回收
 				return
 			}
 			again := b.again

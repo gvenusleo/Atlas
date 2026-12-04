@@ -42,7 +42,8 @@ type App struct {
 	optionsRefresh int
 	chats          map[string]*chat // 已打开的会话，按会话 ID
 	chatUse        uint64
-	badges         map[string]sessionBadge // 已回收会话的轻量状态点
+	badges         map[string]sessionBadge  // 已回收会话的轻量状态点
+	sessionOps     map[string]chan struct{} // 同一会话的打开与关闭按发起顺序串行
 	current        *chat
 	newCwd         string // 新建页选择的工作目录
 	newModel       string // 新建页选择的模型，未选择时由核心决定

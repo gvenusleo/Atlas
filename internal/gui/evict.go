@@ -3,6 +3,7 @@ package gui
 import (
 	"cmp"
 	"slices"
+	"sync"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -123,6 +124,54 @@ func (a *App) chatReferenced(ch *chat) bool {
 		return true
 	}
 	return false
+}
+
+func (a *App) chatActive(ch *chat) bool {
+	if ch == nil {
+		return false
+	}
+	if ch == a.current {
+		return true
+	}
+	if ch.id != "" {
+		return a.chats[ch.id] == ch
+	}
+	for _, other := range a.chats {
+		if other == ch {
+			return true
+		}
+	}
+	return false
+}
+
+// queueSessionOp 保证同一会话的打开、刷新与关闭按主线程发起顺序串行执行，
+// 避免回收发起的 CloseSession 晚于重开的 OpenSession 到达核心而取消新订阅。
+func (a *App) queueSessionOp(id string) (wait, finish func()) {
+	if id == "" {
+		return func() {}, func() {}
+	}
+	if a.sessionOps == nil {
+		a.sessionOps = map[string]chan struct{}{}
+	}
+	prev := a.sessionOps[id]
+	done := make(chan struct{})
+	a.sessionOps[id] = done
+	finish = sync.OnceFunc(func() {
+		close(done)
+		if a.win != nil {
+			a.win.Update(func() {
+				if a.sessionOps[id] == done {
+					delete(a.sessionOps, id)
+				}
+			})
+		}
+	})
+	wait = func() {
+		if prev != nil {
+			<-prev
+		}
+	}
+	return wait, finish
 }
 
 func (a *App) evictChat(ch *chat) {

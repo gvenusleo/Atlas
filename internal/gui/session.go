@@ -99,7 +99,9 @@ func (a *App) openSaved(ch *chat) {
 	id, gen, cwd := ch.id, ch.starts, ch.cwd
 	record, blocked := a.wt.recoveries[id], a.worktreeBlocked(cwd)
 	endOpen := a.trackSessionOpen(cwd)
+	waitOp, finishOp := a.queueSessionOp(id)
 	go func() {
+		defer finishOp()
 		ctx := context.Background()
 		openErr := requireWorktreeRecovery(record, cwd)
 		if blocked {
@@ -107,8 +109,10 @@ func (a *App) openSaved(ch *chat) {
 		}
 		var resp protocol.OpenSessionResponse
 		if openErr == nil {
+			waitOp()
 			resp, openErr = a.service.OpenSession(ctx, protocol.OpenSessionRequest{SessionID: id})
 		}
+		finishOp()
 		req := protocol.ListHistoryRequest{SessionID: id, Limit: historyPage}
 		if openErr == nil {
 			req.Before = resp.LastSeq + 1
@@ -163,6 +167,9 @@ func (a *App) finishOpen(
 	}
 	for _, n := range pending {
 		a.applyNotification(ch, n)
+	}
+	if a.current != ch {
+		a.evictIdleChats()
 	}
 }
 
@@ -594,13 +601,24 @@ func (a *App) refreshOptions() {
 			continue
 		}
 		id, epoch, starts := ch.id, ch.epoch, ch.starts
+		ch.refreshingOptions = gen
 		endOpen := a.trackSessionOpen(ch.cwd)
+		waitOp, finishOp := a.queueSessionOp(id)
 		go func() {
+			defer finishOp()
+			waitOp()
 			resp, err := a.service.OpenSession(context.Background(),
 				protocol.OpenSessionRequest{SessionID: id})
+			finishOp()
 			a.win.Update(func() {
 				endOpen()
+				if ch.refreshingOptions == gen {
+					ch.refreshingOptions = 0
+				}
 				if gen != a.optionsRefresh || a.chats[id] != ch || ch.starts != starts {
+					if err == nil && a.chats[id] == nil {
+						a.closeSession(id)
+					}
 					return
 				}
 				if err == nil && resp.State.Epoch != epoch {
@@ -612,6 +630,9 @@ func (a *App) refreshOptions() {
 					return
 				}
 				ch.options = resp.ConfigOptions
+				if a.current != ch {
+					a.evictIdleChats()
+				}
 			})
 		}()
 	}
@@ -673,10 +694,13 @@ func (a *App) discard(ch *chat) {
 
 // closeSession 在后台通知核心，这个界面不再订阅会话 id。
 func (a *App) closeSession(id string) {
-	if a.service == nil {
+	if a.service == nil || id == "" {
 		return
 	}
+	waitOp, finishOp := a.queueSessionOp(id)
 	go func() {
+		defer finishOp()
+		waitOp()
 		_ = a.service.CloseSession(context.Background(),
 			protocol.CloseSessionRequest{SessionID: id})
 	}()
@@ -738,12 +762,21 @@ func (a *App) sendNext(ch *chat) {
 	submission := ch.submissions[0]
 	id, ready, gen, cwd := ch.id, ch.ready, ch.starts, ch.cwd
 	record := a.wt.recoveries[id]
+	var waitOp, finishOp func()
+	if !ready {
+		waitOp, finishOp = a.queueSessionOp(id)
+	}
 	go func() {
+		if finishOp != nil {
+			defer finishOp()
+		}
 		ctx := context.Background()
 		err := requireWorktreeRecovery(record, cwd)
 		if err == nil && !ready {
+			waitOp()
 			var resp protocol.OpenSessionResponse
 			resp, err = a.service.OpenSession(ctx, protocol.OpenSessionRequest{SessionID: id})
+			finishOp()
 			if err == nil {
 				// 打开时的快照须先于此次发送产生的更新进入主线程队列。
 				a.win.Update(func() {

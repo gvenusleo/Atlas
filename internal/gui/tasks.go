@@ -204,6 +204,7 @@ func (a *App) checkTasks() {
 	if changed {
 		a.saveTasks()
 	}
+	a.evictIdleChats()
 }
 
 // runTask 为任务的一次触发在后台建一个任务会话并发出用户消息，不切换当前会话。
@@ -251,7 +252,9 @@ func (a *App) sendTask(ch *chat) {
 			ch.job.sending = false
 			if err != nil {
 				a.failTask(ch, err)
+				return
 			}
+			a.evictIdleChats()
 		})
 	}()
 }

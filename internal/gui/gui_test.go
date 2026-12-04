@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
+
 	"github.com/gvenusleo/atlas/internal/protocol"
 	"github.com/gvenusleo/atlas/internal/schedule"
 )
@@ -176,5 +178,118 @@ func assertClosedSessions(t *testing.T, ch <-chan string, want ...string) {
 	slices.Sort(got)
 	if !slices.Equal(got, want) {
 		t.Fatalf("关闭的会话 = %v，期望 %v", got, want)
+	}
+}
+
+type orderedSessionService struct {
+	protocol.Service
+	mu           sync.Mutex
+	events       []string
+	closeEntered chan struct{}
+	releaseClose chan struct{}
+	openEntered  chan struct{}
+}
+
+func (s *orderedSessionService) CloseSession(
+	_ context.Context, _ protocol.CloseSessionRequest,
+) error {
+	close(s.closeEntered)
+	<-s.releaseClose
+	s.mu.Lock()
+	s.events = append(s.events, "close")
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *orderedSessionService) OpenSession(
+	_ context.Context, _ protocol.OpenSessionRequest,
+) (protocol.OpenSessionResponse, error) {
+	s.mu.Lock()
+	s.events = append(s.events, "open")
+	s.mu.Unlock()
+	select {
+	case s.openEntered <- struct{}{}:
+	default:
+	}
+	return protocol.OpenSessionResponse{}, nil
+}
+
+func (s *orderedSessionService) ListHistory(
+	_ context.Context, _ protocol.ListHistoryRequest,
+) (protocol.ListHistoryResponse, error) {
+	return protocol.ListHistoryResponse{}, nil
+}
+
+// 回收会话的 CloseSession 未完成前，同一会话的 OpenSession 不得抢先执行。
+func TestEvictReopenWaitsForClose(t *testing.T) {
+	svc := &orderedSessionService{
+		closeEntered: make(chan struct{}),
+		releaseClose: make(chan struct{}),
+		openEntered:  make(chan struct{}, 1),
+	}
+	t.Cleanup(func() {
+		select {
+		case <-svc.releaseClose:
+		default:
+			close(svc.releaseClose)
+		}
+	})
+	cwd := t.TempDir()
+	ch := &chat{id: "s1", cwd: cwd, saved: true}
+	a := &App{
+		win:     &mygo.Window{},
+		service: svc,
+		chats:   map[string]*chat{"s1": ch},
+		current: &chat{id: "other", cwd: cwd, saved: true},
+	}
+	a.evictChat(ch)
+	select {
+	case <-svc.closeEntered:
+	case <-time.After(time.Second):
+		t.Fatal("回收未发起 CloseSession")
+	}
+	a.openSession(protocol.SessionInfo{SessionID: "s1", Cwd: cwd})
+	select {
+	case <-svc.openEntered:
+		t.Fatal("OpenSession 在旧的 CloseSession 完成前抢先执行")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(svc.releaseClose)
+	select {
+	case <-svc.openEntered:
+	case <-time.After(time.Second):
+		t.Fatal("CloseSession 完成后未执行 OpenSession")
+	}
+	svc.mu.Lock()
+	got := slices.Clone(svc.events)
+	svc.mu.Unlock()
+	if !slices.Equal(got, []string{"close", "open"}) {
+		t.Fatalf("请求顺序 = %v，期望 [close open]", got)
+	}
+}
+
+// 刷新已保存会话配置期间不得被回收；已回收会话收到迟到文件事件时不得重启更改或分支刷新。
+func TestEvictedChatGuardsRefreshAndWatch(t *testing.T) {
+	cwd := testRepo(t)
+	openEntered := make(chan struct{}, 1)
+	releaseOpen := make(chan struct{})
+	t.Cleanup(func() { close(releaseOpen) })
+	svc := &blockedSessionOpen{entered: openEntered, release: releaseOpen}
+	ch := &chat{id: "s1", cwd: cwd, saved: true, ready: true}
+	a := &App{
+		win:     &mygo.Window{},
+		service: svc,
+		chats:   map[string]*chat{"s1": ch},
+		current: &chat{id: "other", cwd: cwd, saved: true},
+	}
+	a.refreshOptions()
+	if a.canEvictChat(ch) {
+		t.Fatal("已保存会话正在刷新配置，不应允许回收")
+	}
+	evicted := &chat{id: "gone", cwd: cwd, saved: true, changes: &changePanel{cwd: cwd}}
+	evicted.openPanel(changesPanel)
+	a.filesChanged(evicted, cwd, []mygo.FileEvent{{Path: "."}})
+	if evicted.changes.loading || evicted.branch.loading {
+		t.Fatal("已回收会话收到迟到文件事件后重启了更改或分支刷新")
 	}
 }
