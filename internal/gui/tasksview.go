@@ -66,7 +66,7 @@ func (a *App) tasksView(c *ui.Context, t *ui.Theme) {
 func (a *App) tasksBar(c *ui.Context, t *ui.Theme, open bool) {
 	bar := c.TitleBar()
 	// 侧栏收起时，标题栏的内容让开悬浮的侧栏开关；随展开程度平滑过渡。
-	left := gutter + (1-a.shown)*max(bar.Left+40-gutter, 0)
+	left := gutter + (1-a.nav.shown)*max(bar.Left+40-gutter, 0)
 	ui.Row(c).Height(titleBarHeight(c)).AlignItems(ui.Center).
 		Padding(0, bar.Right+barInset, 0, left).DragWindow().Children(func() {
 		if !open {
@@ -323,7 +323,7 @@ func (a *App) historyRow(c *ui.Context, t *ui.Theme, info protocol.SessionInfo, 
 	row.OnClick(func() { a.openRun(info) })
 	menu := func(m *ui.Menu) {
 		if m.Item("删除").Chosen() {
-			a.deleteID, a.deleteOpen = info.SessionID, true
+			a.dialog.deleteID, a.dialog.deleteOpen = info.SessionID, true
 		}
 	}
 	row.Children(func() {
@@ -334,7 +334,7 @@ func (a *App) historyRow(c *ui.Context, t *ui.Theme, info protocol.SessionInfo, 
 		} else {
 			ui.Text(c, when).FontSize(textSize).SingleLine().Grow(1).MinWidth(0)
 		}
-		trail(c, t, info.UpdatedAt, ch, hovered, menu)
+		a.trail(c, t, info.SessionID, info.UpdatedAt, ch, hovered, menu)
 	})
 }
 

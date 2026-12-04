@@ -171,7 +171,7 @@ func cardTop(c *ui.Context) float32 {
 // 带上仍能拖动窗口。
 func (a *App) expandedPanel(c *ui.Context, t *ui.Theme, ch *chat) {
 	top := cardTop(c)
-	top += (1 - a.shown) * max(titleBarHeight(c)-top, 0)
+	top += (1 - a.nav.shown) * max(titleBarHeight(c)-top, 0)
 	ui.Column(c.Key("expanded")).Fill().Children(func() {
 		ui.Row(c).Height(top).Shrink(0).DragWindow()
 		ui.Column(c).Grow(1).MinHeight(0).Margin(0, edge, edge, edge).Children(func() {

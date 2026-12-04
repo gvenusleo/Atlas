@@ -90,7 +90,7 @@ func (a *App) composerText(c *ui.Context, ch *chat, locked bool) ui.Element {
 	case ch.focusInput && !ch.loading:
 		input.Focus()
 		ch.focusInput = false
-	case !a.keyNav && !a.panelVisible(ch, termPanel):
+	case !a.nav.keyNav && !a.panelVisible(ch, termPanel):
 		input.AutoFocus()
 	}
 	return input

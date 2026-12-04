@@ -170,7 +170,7 @@ func (a *App) resumePromptQueue(ch *chat) {
 	ch.resuming = true
 	req := protocol.ResumePromptQueueRequest{SessionID: ch.id}
 	cwd := ch.cwd
-	record := a.worktreeRecoveries[ch.id]
+	record := a.wt.recoveries[ch.id]
 	go func() {
 		err := requireWorktreeRecovery(record, cwd)
 		if err == nil {

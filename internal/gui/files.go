@@ -140,6 +140,16 @@ func (tb *fileTab) previewMarkdown() *markdownPreview {
 // filesOpen 报告文件面板是否开着。
 func (ch *chat) filesOpen() bool { return ch.panelOpen(filesPanel) }
 
+// busyFiles 报告会话的文件面板里是否有未保存修改或正在读写的标签。
+func (ch *chat) busyFiles() bool {
+	if ch.files == nil {
+		return false
+	}
+	return slices.ContainsFunc(ch.files.tabs, func(tb *fileTab) bool {
+		return tb.saving || tb.loading || tb.reloading || tb.dirty()
+	})
+}
+
 // dirtyTabs 返回会话的文件面板里有未保存修改的标签数。
 func (ch *chat) dirtyTabs() int {
 	if ch.files == nil {

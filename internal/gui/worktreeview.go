@@ -9,7 +9,7 @@ import (
 )
 
 func (a *App) worktreeMenu(c *ui.Context, t *ui.Theme, ch *chat, anchor ui.Element) {
-	d := a.worktrees
+	d := a.wt.picker
 	if d == nil || d.ch != ch || !d.open || !a.worktreePickerCurrent(d) {
 		return
 	}
@@ -84,7 +84,7 @@ func directoryMenuItem(c *ui.Context, t *ui.Theme, label string, run func()) ui.
 }
 
 func (a *App) worktreeDialogs(c *ui.Context) {
-	d := a.worktrees
+	d := a.wt.picker
 	if d == nil || !a.worktreePickerCurrent(d) {
 		return
 	}
@@ -127,7 +127,7 @@ func (a *App) worktreeCreateDialog(c *ui.Context, d *worktreePicker) {
 		}
 		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
 			cancel, label := "取消", "创建"
-			if a.creatingWorktree {
+			if a.wt.creating {
 				cancel, label = "关闭", "正在创建…"
 			}
 			ui.Button(c.Key("cancel"), cancel).OnClick(func() { d.createOpen = false })

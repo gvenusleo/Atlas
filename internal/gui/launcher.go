@@ -78,7 +78,7 @@ func matchAll(s string, terms []string) bool {
 func (a *App) sessionResults(terms []string) []result {
 	infos := a.launch.infos
 	if infos == nil {
-		infos = a.infos
+		infos = a.nav.infos
 	}
 	limit := launcherGroup
 	if len(terms) == 0 {

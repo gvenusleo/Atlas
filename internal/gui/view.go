@@ -12,7 +12,7 @@ import (
 // view 构建主窗口：左侧会话列表，右侧当前会话，以及重命名与删除的对话框。
 func (a *App) view(c *ui.Context) {
 	t := a.applyTheme(c)
-	a.keyNav = false
+	a.nav.keyNav = false
 	c.OnShortcut(ui.Cmd, ui.KeyB, a.toggleSidebar)
 	c.OnShortcut(ui.Cmd, ui.KeyN, a.newChat)
 	c.OnShortcut(ui.Cmd, ui.KeyK, a.openLauncher)
@@ -48,25 +48,25 @@ func clampSidebar(w float32) float32 {
 //   - 完全收起时只有主区。
 func (a *App) panes(c *ui.Context, t *ui.Theme) {
 	target := float32(1)
-	if a.sidebarHidden {
+	if a.nav.hidden {
 		target = 0
 	}
 	// 动画值挂在一个不占位的元素上；只动画“展开程度”，拖动宽度时不受动画影响。
 	probe := ui.Box(c.Key("sidebar-anim")).Size(0, 0)
-	a.shown = probe.AnimateTo("shown", target, ui.Animation{Duration: 200 * time.Millisecond})
+	a.nav.shown = probe.AnimateTo("shown", target, ui.Animation{Duration: 200 * time.Millisecond})
 
-	a.sidebarWidth = clampSidebar(a.sidebarWidth)
+	a.nav.width = clampSidebar(a.nav.width)
 	switch {
-	case a.shown >= 1:
-		ui.Split(c, &a.sidebarWidth, func() { a.sidebar(c, t) }, func() { a.main(c, t) }).
+	case a.nav.shown >= 1:
+		ui.Split(c, &a.nav.width, func() { a.sidebar(c, t) }, func() { a.main(c, t) }).
 			SplitReset(sidebarDefault).Fill()
 		// Split 只保证两侧各留 40，宽度范围在这里限制，拖动结束的同一帧生效。
-		a.sidebarWidth = clampSidebar(a.sidebarWidth)
-	case a.shown > 0:
+		a.nav.width = clampSidebar(a.nav.width)
+	case a.nav.shown > 0:
 		ui.Row(c).Grow(1).AlignItems(ui.Stretch).Children(func() {
-			ui.Column(c.Key("sidebar")).Width(a.sidebarWidth*a.shown).Shrink(0).ClipX().
+			ui.Column(c.Key("sidebar")).Width(a.nav.width*a.nav.shown).Shrink(0).ClipX().
 				BorderWidth(0, 1, 0, 0).BorderColor(t.Border).Children(func() {
-				ui.Column(c).Width(a.sidebarWidth).Shrink(0).Grow(1).Children(func() {
+				ui.Column(c).Width(a.nav.width).Shrink(0).Grow(1).Children(func() {
 					a.sidebar(c, t)
 				})
 			})
@@ -103,7 +103,7 @@ func (a *App) sidebarToggle(c *ui.Context, t *ui.Theme) {
 func (a *App) titleBar(c *ui.Context, t *ui.Theme, title string) ui.Element {
 	bar := c.TitleBar()
 	// 侧栏收起时，标题让开悬浮的侧栏开关；随展开程度平滑过渡。
-	left := gutter + (1-a.shown)*max(bar.Left+40-gutter, 0)
+	left := gutter + (1-a.nav.shown)*max(bar.Left+40-gutter, 0)
 	right := bar.Right + barInset + barSlots*barButton + (barSlots-1)*barGap + 8
 	return ui.Row(c).Height(titleBarHeight(c)).AlignItems(ui.Center).Gap(8).
 		Padding(0, right, 0, left).DragWindow().Children(func() {
@@ -154,7 +154,7 @@ func (a *App) main(c *ui.Context, t *ui.Theme) {
 	})
 	// 右侧栏宽度限制在范围内，保证对话区不被挤得太窄。
 	window, _ := c.Size()
-	total := window - a.sidebarWidth*a.shown
+	total := window - a.nav.width*a.nav.shown
 	least := float32(sideMin) // 三个面板时右侧栏有两列
 	if len(panels) > 2 {
 		least = 2*sideMin + handleWidth

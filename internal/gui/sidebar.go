@@ -26,6 +26,25 @@ const (
 	runningSize = 16
 )
 
+// sidebarState 集中管理侧栏会话列表、分组拖动、展开动画与布局状态。
+type sidebarState struct {
+	infos          []protocol.SessionInfo // 侧栏会话，按更新时间倒序
+	groups         []group                // 侧栏分组，按保存的顺序排列
+	listed         bool                   // 会话列表至少读到过一次；之前列表为空不说明没有会话
+	reading        bool
+	readAgain      bool
+	duringDrag     *sessionList // 拖动期间最新的查询结果
+	scroll         ui.ScrollState
+	drag           groupDragState
+	groupSaveRetry bool // 分组偏好上次保存失败，刷新后重试
+	foldSaveRetry  bool
+	more           map[string]bool // 已点“显示更多”的目录分组
+	width          float32
+	shown          float32 // 侧栏展开程度：1 完全展开，0 完全收起，动画中取中间值
+	hidden         bool
+	keyNav         bool // 侧栏正在用键盘操作：切换会话时输入框不抢走焦点
+}
+
 // sidebar 构建左栏：顶部是搜索框与入口，其下分组列出会话；
 // 选择与键盘操作由 ui.Sidebar 负责。
 func (a *App) sidebar(c *ui.Context, t *ui.Theme) {
@@ -38,7 +57,7 @@ func (a *App) sidebar(c *ui.Context, t *ui.Theme) {
 		if a.showTasks {
 			selected = "" // 主区显示的是定时任务视图，没有哪个会话被选中
 		}
-		if a.listed && len(a.infos) == 0 {
+		if a.nav.listed && len(a.nav.infos) == 0 {
 			emptySessions(c, t)
 		} else if a.sessionGroups(c, t, selected) {
 			a.win.Update(a.saveSessionGroups)
@@ -157,7 +176,7 @@ func (a *App) groupMenu(g group) func(*ui.Menu) {
 			dirItems(m, g.cwd)
 			m.Separator()
 		}
-		if m.Item("删除组内所有会话…").Disabled(len(a.groupDelete.ids) > 0).Chosen() {
+		if m.Item("删除组内所有会话…").Disabled(len(a.dialog.groupDelete.ids) > 0).Chosen() {
 			a.askDeleteGroup(g)
 		}
 	}
@@ -192,7 +211,7 @@ func (a *App) groupSessions(
 				a.session(c, t, info, g.cwd, selected)
 			}
 			if hidden := len(g.infos) - len(shown); hidden > 0 {
-				showMore(c, t, hidden, t.SurfaceHover, func() { a.more[g.key] = true })
+				showMore(c, t, hidden, t.SurfaceHover, func() { a.nav.more[g.key] = true })
 			}
 		})
 		if progress < 1 {
@@ -210,14 +229,14 @@ func (a *App) groupHeader(
 	}
 	header.Label(title).AlignItems(ui.Center).Padding(t.Space(1), t.Space(2)).Radius(t.Radius).
 		KeepFocus().OnClick(func() { a.setGroupOpen(g.key, !open) })
-	if canDrag && g.key != "" && a.groupDrag.drop == nil {
+	if canDrag && g.key != "" && a.nav.drag.drop == nil {
 		header.Drag(groupDragValue{g.key})
 		dragging = header.Dragging()
-		if dragging && a.groupDrag.key == "" {
-			a.groupDrag.key = g.key
+		if dragging && a.nav.drag.key == "" {
+			a.nav.drag.key = g.key
 		}
 	}
-	dragged := a.groupDrag.key != "" && a.groupDrag.key == g.key
+	dragged := a.nav.drag.key != "" && a.nav.drag.key == g.key
 	displayOpen = open && !dragged
 	header.Expanded(displayOpen)
 	target := float32(0)
@@ -266,7 +285,7 @@ func groupTitle(c *ui.Context, t *ui.Theme, title string, progress float32, show
 
 // visible 保留最近的会话和选中的旧会话。“显示更多”展开其余会话。
 func (a *App) visible(g group, selected string) []protocol.SessionInfo {
-	if len(g.infos) <= groupLimit || a.more[g.key] {
+	if len(g.infos) <= groupLimit || a.nav.more[g.key] {
 		return g.infos
 	}
 	if selected == "" {
@@ -322,20 +341,7 @@ func (a *App) session(
 	row := sidebarItem(c, t, info.SessionID, label, selected).ContextMenu(menu).Tooltip(tip)
 	hovered := row.Hovered()
 	ch := a.chats[info.SessionID]
-	row.Children(func() { trail(c, t, info.UpdatedAt, ch, hovered, menu) })
-}
-
-// dotColor 是会话行尾状态点的颜色：出错是红点，运行结束但还没看过是蓝点；没有状态点时
-// ok 为假。运行中由行尾的指示器表示，不在这里。
-func dotColor(t *ui.Theme, ch *chat) (color ui.Color, ok bool) {
-	switch {
-	case ch == nil:
-	case ch.err != "":
-		return t.Danger, true
-	case ch.unread:
-		return accentFg(t), true
-	}
-	return ui.Color{}, false
+	row.Children(func() { a.trail(c, t, info.SessionID, info.UpdatedAt, ch, hovered, menu) })
 }
 
 // trail 画行尾：定宽的槽里平时是相对时间，运行中换成脉动的指示器，出错或未看过换成状态点，
@@ -343,13 +349,14 @@ func dotColor(t *ui.Theme, ch *chat) (color ui.Color, ok bool) {
 // 按钮始终存在，不悬停时只是零尺寸且禁用：菜单的选择要在它所在的下一帧回报，
 // 那时指针已在菜单上，悬停的状态可能已经没了。它用固定的键标识，因为它前面的时间、
 // 指示器或状态点时有时无，按位置算的标识会变，选择就找不到它了。
-func trail(
-	c *ui.Context, t *ui.Theme, updated time.Time, ch *chat, hovered bool, menu func(*ui.Menu),
+func (a *App) trail(
+	c *ui.Context, t *ui.Theme, id string, updated time.Time, ch *chat,
+	hovered bool, menu func(*ui.Menu),
 ) {
 	ui.Row(c).Width(timeWidth).Height(moreSize).Shrink(0).Justify(ui.End).AlignItems(ui.Center).
 		Children(func() {
 			size := float32(0)
-			dot, hasDot := dotColor(t, ch)
+			dot, hasDot := a.sessionDot(t, id, ch)
 			switch {
 			case hovered:
 				size = moreSize
@@ -399,7 +406,8 @@ func ago(at time.Time) string {
 func (a *App) sessionMenu(info protocol.SessionInfo, groupCwd string) func(*ui.Menu) {
 	return func(m *ui.Menu) {
 		if m.Item("重命名…").Chosen() {
-			a.renameID, a.renameText, a.renameOpen = info.SessionID, info.Title, true
+			a.dialog.renameID, a.dialog.renameText, a.dialog.renameOpen =
+				info.SessionID, info.Title, true
 		}
 		if info.Cwd != "" && info.Cwd != groupCwd {
 			m.Separator()
@@ -407,7 +415,7 @@ func (a *App) sessionMenu(info protocol.SessionInfo, groupCwd string) func(*ui.M
 		}
 		m.Separator()
 		if m.Item("删除此会话…").Chosen() {
-			a.deleteID, a.deleteOpen = info.SessionID, true
+			a.dialog.deleteID, a.dialog.deleteOpen = info.SessionID, true
 		}
 	}
 }

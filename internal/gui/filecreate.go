@@ -60,7 +60,7 @@ func (a *App) createEntry(f *fileCreateForm) {
 	}
 	rel := path.Join(f.parent, name)
 	abs, dir := filepath.Join(f.cwd, rel), f.dir
-	if a.worktreeRecoveries[f.ch.id].Root != "" || !a.beginFileWrite(abs) {
+	if a.wt.recoveries[f.ch.id].Root != "" || !a.beginFileWrite(abs) {
 		f.err = "工作树不可用，请稍后再试或先恢复工作树"
 		return
 	}

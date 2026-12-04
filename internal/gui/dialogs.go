@@ -121,31 +121,54 @@ func (a *App) remove(id string) {
 	}()
 }
 
+// sessionDialogs 集中管理会话相关的模态对话框状态。
+type sessionDialogs struct {
+	renameID, renameText string
+	renameOpen           bool
+	deleteID             string
+	deleteOpen           bool
+	groupDelete          groupDeletion
+
+	// 工作目录不存在时的提示：指向打不开的会话，以及上一次新建目录失败的原因。
+	cwdGoneChat *chat
+	cwdGoneErr  string
+	cwdGoneOpen bool
+
+	reopenChat *chat
+	reopenOpen bool
+}
+
+// clearTransient 关闭只针对当前会话的提示框。
+func (d *sessionDialogs) clearTransient() {
+	d.cwdGoneOpen, d.cwdGoneErr, d.reopenOpen = false, "", false
+}
+
 // dialogs 构建重命名对话框和删除确认。
 func (a *App) dialogs(c *ui.Context) {
-	compactModal(c, "rename-session", &a.renameOpen, func() {
+	d := &a.dialog
+	compactModal(c, "rename-session", &d.renameOpen, func() {
 		ui.Text(c, "重命名会话").FontSize(dialogSize).Bold()
-		submit := ui.TextInput(c, &a.renameText).AutoFocus().Width(320).Submitted()
+		submit := ui.TextInput(c, &d.renameText).AutoFocus().Width(320).Submitted()
 		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
 			cancel := ui.Button(c, "取消").Clicked()
 			save := ui.PrimaryButton(c, "保存").Clicked()
 			if save || submit {
-				a.rename(a.renameID, a.renameText)
+				a.rename(d.renameID, d.renameText)
 			}
 			if cancel || save || submit {
-				a.renameOpen = false
+				d.renameOpen = false
 			}
 		})
 	})
 	message := "删除后无法恢复"
-	if ch := a.chats[a.deleteID]; ch != nil {
+	if ch := a.chats[d.deleteID]; ch != nil {
 		if n := ch.dirtyTabs(); n > 0 {
 			message = fmt.Sprintf("删除后无法恢复，文件面板里 %d 个未保存的修改也会丢掉", n)
 		}
 	}
-	if showAlert(c, "delete-session", &a.deleteOpen,
+	if showAlert(c, "delete-session", &d.deleteOpen,
 		"删除这个会话？", message, "删除会话") {
-		a.remove(a.deleteID)
+		a.remove(d.deleteID)
 	}
 	a.cwdGoneDialog(c)
 	a.worktreeDialogs(c)
@@ -158,7 +181,7 @@ func (a *App) dialogs(c *ui.Context) {
 
 // groupDeleteDialog 让用户核对删除范围，并提示文件标签里的未保存修改。
 func (a *App) groupDeleteDialog(c *ui.Context) {
-	p := &a.groupDelete
+	p := &a.dialog.groupDelete
 	if p.deleting {
 		showAlert(c, "group-delete-progress", &p.deleting, "正在删除会话…", "", "")
 		return
@@ -187,16 +210,17 @@ func (a *App) groupDeleteDialog(c *ui.Context) {
 
 // reopenDialog 让用户在会话失效后显式恢复，失败时保留对话框供再次尝试。
 func (a *App) reopenDialog(c *ui.Context) {
-	ch := a.reopenChat
+	d := &a.dialog
+	ch := d.reopenChat
 	if ch == nil || a.current != ch || a.showTasks || a.chats[ch.id] != ch {
-		a.reopenOpen = false
+		d.reopenOpen = false
 		return
 	}
-	compactModal(c, "reopen-dialog", &a.reopenOpen, func() {
+	compactModal(c, "reopen-dialog", &d.reopenOpen, func() {
 		ui.Text(c, "需要重新打开会话").FontSize(dialogSize).Bold()
 		ui.Text(c, ch.err).TextColor(c.Theme().TextMuted).Width(360)
 		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-			ui.Button(c, "取消").OnClick(func() { a.reopenOpen = false })
+			ui.Button(c, "取消").OnClick(func() { d.reopenOpen = false })
 			ui.PrimaryButton(c, "重新打开").
 				Disabled(ch.run.Running || ch.loading || ch.paging).
 				OnClick(func() { a.reopen(ch) })
@@ -206,15 +230,16 @@ func (a *App) reopenDialog(c *ui.Context) {
 
 // cwdGoneDialog 提供原工作树或普通目录的恢复入口；取消后仍可查看历史。
 func (a *App) cwdGoneDialog(c *ui.Context) {
-	ch := a.cwdGoneChat
-	if !a.cwdGoneOpen || ch == nil || a.current != ch || a.showTasks ||
+	d := &a.dialog
+	ch := d.cwdGoneChat
+	if !d.cwdGoneOpen || ch == nil || a.current != ch || a.showTasks ||
 		(ch.id != "" && a.chats[ch.id] != ch) {
-		a.cwdGoneOpen = false
+		d.cwdGoneOpen = false
 		return
 	}
 	t := c.Theme()
-	record := a.worktreeRecoveries[ch.id]
-	compactModal(c, "missing-cwd", &a.cwdGoneOpen, func() {
+	record := a.wt.recoveries[ch.id]
+	compactModal(c, "missing-cwd", &d.cwdGoneOpen, func() {
 		ui.Text(c, "工作目录不可用").FontSize(dialogSize).Bold()
 		message := "工作目录 " + shortPath(ch.cwd) + " 已不存在。可以在原路径新建一个空目录"
 		action := "新建目录"
@@ -223,8 +248,8 @@ func (a *App) cwdGoneDialog(c *ui.Context) {
 			action = "恢复工作树"
 		}
 		ui.Text(c, message).TextColor(t.TextMuted).Width(360)
-		if a.cwdGoneErr != "" {
-			ui.Text(c, a.cwdGoneErr).TextColor(t.Danger).Width(360)
+		if d.cwdGoneErr != "" {
+			ui.Text(c, d.cwdGoneErr).TextColor(t.Danger).Width(360)
 		}
 		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
 			cancel := ui.Button(c, "取消").Clicked()
@@ -240,10 +265,10 @@ func (a *App) cwdGoneDialog(c *ui.Context) {
 			case rebuild:
 				a.createCwd(ch)
 			case del:
-				a.cwdGoneOpen, a.cwdGoneErr = false, ""
-				a.deleteID, a.deleteOpen = ch.id, true
+				d.cwdGoneOpen, d.cwdGoneErr = false, ""
+				d.deleteID, d.deleteOpen = ch.id, true
 			case cancel:
-				a.cwdGoneOpen, a.cwdGoneErr = false, ""
+				d.cwdGoneOpen, d.cwdGoneErr = false, ""
 			}
 		})
 	})

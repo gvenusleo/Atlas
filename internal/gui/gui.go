@@ -38,32 +38,22 @@ const (
 type App struct {
 	service        protocol.Service
 	win            *mygo.Window
-	infos          []protocol.SessionInfo // 侧栏会话，按更新时间倒序
-	groups         []group                // 侧栏分组，按保存的顺序排列
-	listed         bool                   // 会话列表至少读到过一次；之前列表为空不说明没有会话
-	listReading    bool
-	listReadAgain  bool
-	listDuringDrag *sessionList // 拖动期间最新的查询结果
-	sidebarScroll  ui.ScrollState
-	groupDrag      groupDragState
-	groupSaveRetry bool // 分组偏好上次保存失败，刷新后重试
-	foldSaveRetry  bool
+	nav            sidebarState
 	optionsRefresh int
 	chats          map[string]*chat // 已打开的会话，按会话 ID
+	chatUse        uint64
+	badges         map[string]sessionBadge // 已回收会话的轻量状态点
 	current        *chat
 	newCwd         string // 新建页选择的工作目录
 	newModel       string // 新建页选择的模型，未选择时由核心决定
 	newThinking    string // 新建页选择的思考深度
 	cwd            string // 定时任务表单的默认工作目录
 	keys           int
-	sidebarWidth   float32
-	shown          float32 // 侧栏展开程度：1 完全展开，0 完全收起，动画中取中间值
 	md             markdown.Options
 	mdNote         markdown.Options // 思考详情、压缩摘要与技能正文使用较小的字号
 	mdFile         markdown.Options // 文件面板里的 Markdown 预览
 	mermaid        mermaidRenderer
 	code           *editor.Theme // 代码高亮，内容不变时沿用同一个指针，Markdown 才不会每帧重算
-	keyNav         bool          // 侧栏正在用键盘操作：切换会话时输入框不抢走焦点
 	prefs          prefs
 	settings       settingsPage
 	tasks          tasksPage
@@ -71,37 +61,18 @@ type App struct {
 	fromTasks      bool // 当前会话是从定时任务视图打开的：标题栏的面包屑通向视图
 	crumb          int  // 面包屑上刚点的一项
 	launch         launcher
-	more           map[string]bool // 已点“显示更多”的目录分组
-	sideWidth      float32         // 右侧栏的宽度，各面板共用
-	stackHeight    float32         // 两个面板上下叠放时，上面那张卡片的高度；0 时各占一半
-	leftWidth      float32         // 三个面板时左列的宽度；0 时两列各占一半
-	shells         int             // 已创建的终端数，用作终端标签的标识
-	sidebarHidden  bool
+	sideWidth      float32 // 右侧栏的宽度，各面板共用
+	stackHeight    float32 // 两个面板上下叠放时，上面那张卡片的高度；0 时各占一半
+	leftWidth      float32 // 三个面板时左列的宽度；0 时两列各占一半
+	shells         int     // 已创建的终端数，用作终端标签的标识
 	hasUpdate      bool
 	err            string
 	toast          string // 待显示的一次性提示，下一帧弹出后清空
 
-	// 重命名与删除对话框的状态。
-	renameID, renameText string
-	renameOpen           bool
-	deleteID             string
-	deleteOpen           bool
-	groupDelete          groupDeletion
+	dialog sessionDialogs
 
-	// 工作目录不存在时的提示：指向打不开的会话，以及上一次新建目录失败的原因。
-	cwdGoneChat *chat
-	cwdGoneErr  string
-	cwdGoneOpen bool
+	wt worktreeState
 
-	worktrees            *worktreePicker
-	creatingWorktree     bool
-	switchingBranches    map[string]string // Git 目录对应正在切换分支的工作目录
-	mutatingWorktree     string
-	mutatingWorktreeCwds []string
-	worktreeRecoveries   map[string]worktreeRecovery
-
-	reopenChat      *chat
-	reopenOpen      bool
 	openingSessions map[string]int // 工作目录对应尚未完成的核心会话打开请求
 
 	fileCreate *fileCreateForm
@@ -179,8 +150,12 @@ func Run(
 
 // newApp 创建应用状态，打开一个空白的新会话。
 func newApp() *App {
-	a := &App{chats: map[string]*chat{}, sidebarWidth: sidebarDefault, shown: 1,
-		more: map[string]bool{}, sideWidth: sideDefault}
+	a := &App{
+		chats:     map[string]*chat{},
+		badges:    map[string]sessionBadge{},
+		nav:       sidebarState{width: sidebarDefault, shown: 1, more: map[string]bool{}},
+		sideWidth: sideDefault,
+	}
 	a.initMarkdown()
 	a.prefs = loadAppPrefs()
 	useScheme(a.prefs.Palette)
@@ -244,6 +219,10 @@ func (a *App) applyNotification(ch *chat, n protocol.Notification) {
 			} else {
 				a.refresh()
 			}
+			a.evictIdleChats()
+			if a.chats[ch.id] != ch {
+				return
+			}
 			// Agent 可能用 git 提交或暂存过，文件监视看不到 .git 里的变化。
 			if ch.changes != nil && ch.panelOpen(changesPanel) {
 				a.refreshChanges(ch)
@@ -263,19 +242,21 @@ func (a *App) newChatAt(cwd string) bool {
 		return false
 	}
 	a.newCwd = cwd
-	a.worktrees = nil
-	a.cwdGoneOpen, a.reopenOpen = false, false
+	a.wt.picker = nil
+	a.dialog.clearTransient()
 	a.showTasks, a.fromTasks = false, false
 	a.keys++
 	a.current = &chat{key: "chat-" + strconv.Itoa(a.keys), cwd: cwd}
+	a.touchChat(a.current)
+	a.evictIdleChats()
 	a.start(a.current)
 	return true
 }
 
 // toggleSidebar 显示或隐藏侧栏。
 func (a *App) toggleSidebar() {
-	a.sidebarHidden = !a.sidebarHidden
-	if a.sidebarHidden && a.endGroupDrag() {
+	a.nav.hidden = !a.nav.hidden
+	if a.nav.hidden && a.endGroupDrag() {
 		a.saveSessionGroups()
 	}
 }

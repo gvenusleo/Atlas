@@ -1,11 +1,16 @@
 package gui
 
 import (
+	"context"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gvenusleo/atlas/internal/protocol"
+	"github.com/gvenusleo/atlas/internal/schedule"
 )
 
 // 一轮对话的实时更新，与它保存后回放的历史：核心流式发出的是一段段增量与工具调用的状态，
@@ -83,5 +88,93 @@ func TestAssistantFinalizationKeepsHistoryOrder(t *testing.T) {
 	}
 	if ch.items[1].id != id {
 		t.Fatal("已显示的工具卡片丢失了原标识")
+	}
+}
+
+type evictService struct {
+	protocol.Service
+	mu     sync.Mutex
+	closed chan string
+}
+
+func (s *evictService) CloseSession(_ context.Context, req protocol.CloseSessionRequest) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed <- req.SessionID
+	return nil
+}
+
+// 后台空闲普通会话超过上限时按最近使用顺序回收，有活跃状态或本地资源的会话不回收；
+// 已结束的定时任务会话立即回收并保留状态点。
+func TestEvictIdleChats(t *testing.T) {
+	svc := &evictService{closed: make(chan string, 16)}
+	a := &App{
+		service: svc, chats: map[string]*chat{}, badges: map[string]sessionBadge{},
+		tasks: tasksPage{launched: map[string]*chat{}, errs: map[string]string{}},
+	}
+	watchStopped := false
+	add := func(id string, used uint64) *chat {
+		ch := &chat{id: id, saved: true, used: used}
+		a.chats[id] = ch
+		return ch
+	}
+	a.current = add("current", 100)
+	add("idle-0", 1).unwatchHead = func() { watchStopped = true }
+	for i := 1; i <= maxIdleChats; i++ {
+		add("idle-"+strconv.Itoa(i), uint64(i+1))
+	}
+	add("draft", 0).input = "未发送"
+	add("term", 0).terms = []*shell{{id: 1}}
+	add("running", 0).run.Running = true
+	taskChat := add("task-run", 0)
+	taskChat.unread = true
+	taskChat.err = "模型调用失败"
+	taskChat.job = &taskRun{task: schedule.Task{ID: "job-1"}, titled: true}
+	a.tasks.launched["job-1"] = taskChat
+	seenErr := add("task-seen-err", 0)
+	seenErr.err = "上次出错"
+	seenErr.job = &taskRun{task: schedule.Task{ID: "job-2"}, titled: true}
+
+	a.evictIdleChats()
+
+	if a.chats["idle-0"] != nil || !watchStopped {
+		t.Fatal("最久未使用的空闲会话未被回收或未停止监视")
+	}
+	if a.chats["task-run"] != nil || a.chats["task-seen-err"] != nil ||
+		a.tasks.launched["job-1"] != nil {
+		t.Fatal("已结束的定时任务会话未被及时回收")
+	}
+	if !a.tasksNeedLook() || a.badges["task-run"].err != "模型调用失败" ||
+		!a.badges["task-run"].unread || a.badges["task-seen-err"].unread {
+		t.Fatalf("定时任务会话回收后的状态点不正确：%+v", a.badges)
+	}
+	for _, keep := range []string{"current", "idle-1", "draft", "term", "running"} {
+		if a.chats[keep] == nil {
+			t.Fatalf("不应回收会话 %s", keep)
+		}
+	}
+	assertClosedSessions(t, svc.closed, "idle-0", "task-run", "task-seen-err")
+	if b := a.takeBadge("task-run"); b.err != "模型调用失败" {
+		t.Fatalf("取出状态点时丢失错误原因：%+v", b)
+	}
+	if a.tasksNeedLook() {
+		t.Fatal("已查看过的出错任务会话不应触发未读提示")
+	}
+}
+
+func assertClosedSessions(t *testing.T, ch <-chan string, want ...string) {
+	t.Helper()
+	got := make([]string, 0, len(want))
+	for range len(want) {
+		select {
+		case id := <-ch:
+			got = append(got, id)
+		case <-time.After(time.Second):
+			t.Fatalf("等待 CloseSession 超时，已收到 %v", got)
+		}
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("关闭的会话 = %v，期望 %v", got, want)
 	}
 }

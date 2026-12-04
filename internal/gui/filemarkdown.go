@@ -14,7 +14,7 @@ func (a *App) canEditMarkdown(ch *chat, tb *fileTab) bool {
 		ch.files.tabs[ch.files.active] == tb && a.panelVisible(ch, filesPanel) &&
 		tb.ed != nil && tb.render && isMarkdown(tb.path) &&
 		!tb.loading && !tb.reloading && !tb.saving && !tb.changed && !tb.gone &&
-		a.unsaved.ch == nil && a.worktreeRecoveries[ch.id].Root == "" && !a.worktreeBlocked(tb.path)
+		a.unsaved.ch == nil && a.wt.recoveries[ch.id].Root == "" && !a.worktreeBlocked(tb.path)
 }
 
 // editMarkdownTask 以解析结果定位清单标记，引用和嵌套列表可能有多个前缀。

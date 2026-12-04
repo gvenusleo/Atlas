@@ -16,32 +16,32 @@ type groupDragState struct {
 
 // sessionGroups 保留侧栏的会话导航，拖动时只调整目录组的显示位置。
 func (a *App) sessionGroups(c *ui.Context, t *ui.Theme, selected string) bool {
-	canDrag := len(a.groups) > 1 && !a.sidebarHidden
+	canDrag := len(a.nav.groups) > 1 && !a.nav.hidden
 	var rows []ui.Element
 	if canDrag {
-		rows = make([]ui.Element, 0, len(a.groups))
+		rows = make([]ui.Element, 0, len(a.nav.groups))
 	}
 	from, active, folding := -1, false, false
 	list := ui.Sidebar(c.Key("session-groups"), &selected, func() {
-		for i, g := range a.groups {
+		for i, g := range a.nav.groups {
 			row, dragging, closing := a.group(c, t, g, selected, i == 0, canDrag)
-			if g.key == a.groupDrag.key {
+			if g.key == a.nav.drag.key {
 				from, active, folding = i, dragging, closing
 			}
 			if canDrag {
 				rows = append(rows, row)
 			}
 		}
-	}).Grow(1).Padding(4, 8, 4).TrackScroll(&a.sidebarScroll)
-	a.keyNav = list.FocusVisible()
+	}).Grow(1).Padding(4, 8, 4).TrackScroll(&a.nav.scroll)
+	a.nav.keyNav = list.FocusVisible()
 	if list.Changed() {
 		a.open(selected)
 	}
 	if !canDrag {
 		return false
 	}
-	source, drag := trackOrderDrag(c, list, dragDown, &a.sidebarScroll,
-		func(value groupDragValue) bool { return value.key != "" && value.key == a.groupDrag.key })
+	source, drag := trackOrderDrag(c, list, dragDown, &a.nav.scroll,
+		func(value groupDragValue) bool { return value.key != "" && value.key == a.nav.drag.key })
 	if from < 0 {
 		return false
 	}
@@ -52,14 +52,14 @@ func (a *App) finishGroupDrag(
 	c *ui.Context, rows []ui.Element, from int, spacing float32,
 	drag orderDrag, over, active, folding bool,
 ) bool {
-	if drag.dropped && a.groupDrag.drop == nil {
-		a.groupDrag.drop = new(drag.gap(rows))
+	if drag.dropped && a.nav.drag.drop == nil {
+		a.nav.drag.drop = new(drag.gap(rows))
 	}
-	if folding && (active || a.groupDrag.drop != nil) {
+	if folding && (active || a.nav.drag.drop != nil) {
 		return false
 	}
 	changed := false
-	if drop := a.groupDrag.drop; drop != nil {
+	if drop := a.nav.drag.drop; drop != nil {
 		changed = a.moveGroup(from, *drop)
 	} else if active {
 		if over {
@@ -74,10 +74,10 @@ func (a *App) finishGroupDrag(
 
 // endGroupDrag 结束临时收起，再应用拖动期间收到的列表。
 func (a *App) endGroupDrag() bool {
-	emptied := a.groupDrag.emptied
-	a.groupDrag = groupDragState{}
-	if pending := a.listDuringDrag; pending != nil {
-		a.listDuringDrag = nil
+	emptied := a.nav.drag.emptied
+	a.nav.drag = groupDragState{}
+	if pending := a.nav.duringDrag; pending != nil {
+		a.nav.duringDrag = nil
 		return a.applySessionList(*pending, emptied)
 	}
 	return false
@@ -87,22 +87,22 @@ func (a *App) moveGroup(from, gap int) bool {
 	if gap == from || gap == from+1 {
 		return false
 	}
-	moved := a.groups[from]
+	moved := a.nav.groups[from]
 	if gap > from {
 		gap--
 	}
-	a.groups = slices.Insert(slices.Delete(a.groups, from, from+1), gap, moved)
+	a.nav.groups = slices.Insert(slices.Delete(a.nav.groups, from, from+1), gap, moved)
 
 	// 只重排可见目录所占的位置，暂时没有会话的目录仍可回到原来的位置。
-	visible := make(map[string]bool, len(a.groups))
-	for _, g := range a.groups {
+	visible := make(map[string]bool, len(a.nav.groups))
+	for _, g := range a.nav.groups {
 		visible[g.key] = true
 	}
 	order := slices.Clone(a.prefs.SessionGroupOrder)
 	next := 0
 	for i, key := range order {
 		if visible[key] {
-			order[i] = a.groups[next].key
+			order[i] = a.nav.groups[next].key
 			next++
 		}
 	}

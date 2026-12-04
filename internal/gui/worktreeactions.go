@@ -7,6 +7,16 @@ import (
 
 const worktreeWriteTimeout = 2 * time.Minute
 
+// worktreeState 集中管理工作树选择、创建、移除、分支切换互斥与恢复记录。
+type worktreeState struct {
+	picker       *worktreePicker
+	creating     bool
+	switching    map[string]string // Git 目录对应正在切换分支的工作目录
+	mutating     string
+	mutatingCwds []string
+	recoveries   map[string]worktreeRecovery
+}
+
 type worktreePicker struct {
 	ch         *chat
 	starts     int
@@ -25,12 +35,12 @@ func (a *App) openWorktrees(ch *chat) {
 	if a.current != ch || a.showTasks {
 		return
 	}
-	if d := a.worktrees; d != nil && a.worktreePickerCurrent(d) && (d.open || d.list == nil) {
-		a.worktrees = nil
+	if d := a.wt.picker; d != nil && a.worktreePickerCurrent(d) && (d.open || d.list == nil) {
+		a.wt.picker = nil
 		return
 	}
 	d := &worktreePicker{ch: ch, starts: ch.starts, cwd: ch.cwd}
-	a.worktrees = d
+	a.wt.picker = d
 	cwd := d.cwd
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), worktreeReadTimeout)
@@ -50,7 +60,7 @@ func (a *App) openWorktrees(ch *chat) {
 }
 
 func (a *App) worktreePickerCurrent(d *worktreePicker) bool {
-	return a.worktrees == d && a.current == d.ch && !a.showTasks &&
+	return a.wt.picker == d && a.current == d.ch && !a.showTasks &&
 		d.ch.starts == d.starts && d.ch.cwd == d.cwd
 }
 
@@ -114,7 +124,7 @@ func (a *App) createWorktree(d *worktreePicker) {
 	cwd, common, name, branch := d.cwd, d.list.common, d.name, d.branch
 	fresh := ch.fresh()
 	d.createErr = ""
-	a.creatingWorktree = true
+	a.wt.creating = true
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), worktreeWriteTimeout)
 		defer cancel()
@@ -124,7 +134,7 @@ func (a *App) createWorktree(d *worktreePicker) {
 }
 
 func (a *App) finishWorktreeCreate(d *worktreePicker, target string, fresh bool, err error) {
-	a.creatingWorktree = false
+	a.wt.creating = false
 	current := a.worktreePickerCurrent(d) && d.createOpen
 	if err != nil {
 		if current {
@@ -142,7 +152,7 @@ func (a *App) finishWorktreeCreate(d *worktreePicker, target string, fresh bool,
 }
 
 func (a *App) canChangeDirectory(ch *chat) bool {
-	return !ch.choosing && a.switchingBranches[ch.branch.dir] == "" &&
+	return !ch.choosing && a.wt.switching[ch.branch.dir] == "" &&
 		ch.dirtyTabs() == 0 && !ch.savingTab() &&
 		(a.fileCreate == nil || a.fileCreate.ch != ch || !a.fileCreate.creating)
 }

@@ -43,12 +43,12 @@ func worktreeRemoveReason(list worktreeList, entry worktreeEntry) string {
 }
 
 func (a *App) worktreeBusy() bool {
-	return a.creatingWorktree || a.mutatingWorktree != ""
+	return a.wt.creating || a.wt.mutating != ""
 }
 
 func (a *App) worktreeBlocked(cwd string) bool {
-	root := a.mutatingWorktree
-	return root != "" && (insideWorktree(root, cwd) || slices.Contains(a.mutatingWorktreeCwds, cwd))
+	root := a.wt.mutating
+	return root != "" && (insideWorktree(root, cwd) || slices.Contains(a.wt.mutatingCwds, cwd))
 }
 
 func (ch *chat) savingTab() bool {
@@ -78,7 +78,7 @@ func (a *App) worktreeUseReason(root string) string {
 			return "这棵工作树里的定时任务正在启动或运行"
 		}
 	}
-	for _, cwd := range a.switchingBranches {
+	for _, cwd := range a.wt.switching {
 		if insideWorktree(root, cwd) {
 			return "请等待分支切换完成"
 		}
@@ -200,7 +200,7 @@ func (a *App) inspectWorktreeRemoval(d *worktreePicker, entry worktreeEntry) {
 	p := &worktreeRemoval{entry: entry, loading: true}
 	d.removal = p
 	cwd, common := d.cwd, d.list.common
-	recovering := maps.Clone(a.worktreeRecoveries)
+	recovering := maps.Clone(a.wt.recoveries)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), worktreeReadTimeout)
 		defer cancel()
@@ -243,8 +243,8 @@ func (a *App) removeWorktree(d *worktreePicker, p *worktreeRemoval) {
 			crossCwds = append(crossCwds, ch.cwd)
 		}
 	}
-	a.mutatingWorktree, a.mutatingWorktreeCwds = entry.cwd, crossCwds
-	recovering := maps.Clone(a.worktreeRecoveries)
+	a.wt.mutating, a.wt.mutatingCwds = entry.cwd, crossCwds
+	recovering := maps.Clone(a.wt.recoveries)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), worktreeWriteTimeout)
 		defer cancel()
@@ -342,14 +342,14 @@ func removeWorktreeRegistration(ctx context.Context, cwd, staged string) error {
 func (a *App) finishWorktreeRemoval(
 	record, saved worktreeRecovery, refs []protocol.SessionInfo, err error,
 ) {
-	cwds := a.mutatingWorktreeCwds
-	a.mutatingWorktree, a.mutatingWorktreeCwds = "", nil
+	cwds := a.wt.mutatingCwds
+	a.wt.mutating, a.wt.mutatingCwds = "", nil
 	if saved.Root != "" {
-		if a.worktreeRecoveries == nil {
-			a.worktreeRecoveries = make(map[string]worktreeRecovery)
+		if a.wt.recoveries == nil {
+			a.wt.recoveries = make(map[string]worktreeRecovery)
 		}
 		for _, ref := range refs {
-			a.worktreeRecoveries[ref.SessionID] = saved
+			a.wt.recoveries[ref.SessionID] = saved
 		}
 	}
 	if err == nil || saved.Root != "" {
