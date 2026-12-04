@@ -1,6 +1,7 @@
 package config
 
 import (
+	"cmp"
 	"encoding/json/v2"
 	"fmt"
 	"path/filepath"
@@ -8,14 +9,14 @@ import (
 
 const authFile = "auth.json"
 
-// APIKey 读取 provider 在 auth.json 里的凭据，没有时报错并说明怎么加。
-// 凭据只从这个文件来，不读环境变量，行为不随应用从终端还是 Dock 启动而变。
-func APIKey(dir, provider string) (string, error) {
+// APIKey 读取 provider 的凭据：优先读 auth.json，缺失时回退到 fallback（来自 settings.json 的内联
+// api_key）。凭据只从配置文件来，不读环境变量，行为不随应用从终端还是 Dock 启动而变。
+func APIKey(dir, provider, fallback string) (string, error) {
 	keys, err := ReadAPIKeys(dir)
 	if err != nil {
 		return "", err
 	}
-	if key := keys[provider]; key != "" {
+	if key := cmp.Or(keys[provider], fallback); key != "" {
 		return key, nil
 	}
 	return "", fmt.Errorf("未找到 provider %q 的 API key：请在 %s 中添加 %q 条目",

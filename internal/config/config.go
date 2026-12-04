@@ -1,5 +1,5 @@
 // Package config 读取 ~/.atlas/ 下的 settings.json 与 auth.json。
-// settings.json 管接入配置（可展示、可备份），auth.json 管 API key（永不共享）。
+// settings.json 管接入配置，auth.json 管 API key；服务条目也可带可选的内联 api_key 作回退。
 package config
 
 import "slices"
@@ -12,7 +12,7 @@ const (
 	WireAPIOpenAICompletions WireAPI = "openai-completions"
 )
 
-// Settings 是 settings.json 的结构，不含任何凭据。
+// Settings 是 settings.json 的结构。
 type Settings struct {
 	Model     string              `json:"model,omitempty"` // 当前选用："provider/model-id"
 	Providers map[string]Provider `json:"providers,omitempty"`
@@ -22,6 +22,7 @@ type Settings struct {
 type Provider struct {
 	WireAPI WireAPI          `json:"api,omitempty"`      // wire 协议方言
 	BaseURL string           `json:"base_url,omitempty"` // 接入端点
+	APIKey  string           `json:"api_key,omitempty"`  // 可选内联凭据，auth.json 缺失时回退使用
 	Models  map[string]Model `json:"models,omitempty"`   // 该 provider 的模型清单
 }
 

@@ -174,7 +174,7 @@ func (c *Core) modelConfig(
 	if err != nil {
 		return agent.Model{}, err
 	}
-	key, err := config.APIKey(dir, providerID)
+	key, err := config.APIKey(dir, providerID, provider.APIKey)
 	if err != nil {
 		return agent.Model{}, err
 	}
