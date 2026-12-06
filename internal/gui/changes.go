@@ -2,70 +2,82 @@ package gui
 
 import (
 	"cmp"
+	"context"
+	"fmt"
 	"maps"
+	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 )
 
-// changePanel 是会话的更改面板：工作目录下相对 HEAD 的更改文件树，以及选中文件的对比。
-type changePanel struct {
-	cwd       string // set 对应的工作目录
-	gen       int    // 换一次工作目录加一，读到的结果据此判断是否过时
-	set       changeSet
-	loaded    bool    // 至少读完过一次
-	loading   bool    // 正在读
-	again     bool    // 读的时候又有变化：读完后再读一次
-	prevWidth float32 // 打开时右侧栏被拉宽过：拉宽之前的宽度，关闭时还原；0 为没拉宽
-
-	// 更改树，见 tree.go。条目是相对工作目录的路径。
-	roots  []string                // 顶层的条目
-	kids   map[string][]string     // 目录里的条目，文件没有
-	files  map[string]fileChange   // 文件的更改
-	seen   map[string]bool         // 展开过的目录：新出现的默认展开，用户收起的不再自动展开
-	tree   ui.OutlineState[string] // 展开着的目录与滚动位置
-	chosen ui.Selection[string]    // 选中的条目
-
-	selected   string // 对比里显示的文件；没有时为空
-	view       *changeView
-	views      map[string]*changeView // 保留读过的文件的阅读位置
-	paths      []string               // 与文件树一致的文件顺序，包含收起目录里的文件
-	reveal     bool                   // 下次显示文件树时将选中文件滚入可见范围
-	focus      ui.Handle
-	treeHidden bool
-	treeWidth  float32 // 文件树与对比之间分隔条的位置
-	split      bool    // 对比并排显示，否则上下合并
+type revertRequest struct {
+	ch      *chat
+	cp      *changePanel
+	file    fileChange
+	hunk    int // 小于零时还原整个文件
+	version int
+	open    bool
 }
 
-// changeView 是选中文件的对比。
+// changePanel 是会话的更改面板：工作目录下相对 HEAD 的更改文件树，以及选中文件的对比与提交栏。
+type changePanel struct {
+	cwd     string
+	gen     int
+	set     changeSet
+	loaded  bool
+	loading bool
+	again   bool
+
+	roots  []string
+	kids   map[string][]string
+	files  map[string]fileChange
+	seen   map[string]bool
+	tree   ui.OutlineState[string]
+	chosen ui.Selection[string]
+
+	selected   string
+	view       *changeView
+	views      map[string]*changeView
+	paths      []string
+	reveal     bool
+	focus      ui.Handle
+	treeHidden bool
+	treeWidth  float32
+	split      bool
+
+	commitMsg  string
+	committing bool
+}
+
 type changeView struct {
 	path             string
-	seq              int               // 读过几次，后读的结果才有效
-	note             string            // 不能显示的原因
-	diff             *editor.DiffState // 不能显示或还没读到时为空
+	seq              int
+	version          int
+	note             string
+	stat             fileStat
+	diff             *editor.DiffState
 	firstHunkPending bool
 }
 
-// toggleChanges 显示或收起当前会话的更改面板；第一次打开时建面板，右侧栏不够宽时拉宽，
-// 关闭时在没被再拖过的情况下还原，打开时重新读取更改。
-func (a *App) toggleChanges() {
-	ch := a.current
+func (a *App) toggleChanges() { a.togglePanel(changesPanel) }
+
+func (a *App) openChangesPanel(ch *chat) {
 	if ch.changes == nil {
 		ch.changes = &changePanel{treeWidth: treeDefault}
 	}
 	cp := ch.changes
-	a.togglePanel(changesPanel, func() {
-		a.widenSide(&cp.prevWidth)
-		if cp.cwd == ch.cwd { // 之前开过：面板收起期间可能变过，没开过的由卡片第一次画时读
-			a.refreshChanges(ch)
-		}
-	}, func() { a.restoreSide(&cp.prevWidth) })
+	if cp.views == nil || cp.cwd != ch.cwd {
+		cp.reset(ch.cwd)
+	}
+	a.refreshChanges(ch)
 }
 
-// reset 在换了工作目录时清掉已读到的内容。
 func (cp *changePanel) reset(cwd string) {
 	cp.cwd = cwd
 	cp.gen++
@@ -76,9 +88,9 @@ func (cp *changePanel) reset(cwd string) {
 	cp.selected, cp.view, cp.paths = "", nil, nil
 	cp.views = map[string]*changeView{}
 	cp.reveal = false
+	cp.commitMsg, cp.committing = "", false
 }
 
-// refreshChanges 在后台重新读取更改；正在读时记下，读完后再读一次，不并发地跑两个 git。
 func (a *App) refreshChanges(ch *chat) {
 	if !a.chatActive(ch) {
 		return
@@ -94,7 +106,7 @@ func (a *App) refreshChanges(ch *chat) {
 	go func() {
 		set := loadChanges(cwd)
 		a.win.Update(func() {
-			if cp.gen != gen || !a.chatActive(ch) { // 读的时候换了工作目录或会话已关闭，结果作废
+			if cp.gen != gen || !a.chatActive(ch) {
 				return
 			}
 			cp.loading = false
@@ -109,7 +121,6 @@ func (a *App) refreshChanges(ch *chat) {
 	}()
 }
 
-// choose 在树里选中 rel；为空时不选。
 func (cp *changePanel) choose(rel string) {
 	cp.chosen.Clear()
 	if rel != "" {
@@ -117,7 +128,6 @@ func (cp *changePanel) choose(rel string) {
 	}
 }
 
-// showChosen 显示用户在树里选中的文件的对比；选的是目录，或文件已经显示着时什么也不做。
 func (a *App) showChosen(ch *chat) {
 	cp := ch.changes
 	for item := range cp.chosen.All() {
@@ -129,7 +139,6 @@ func (a *App) showChosen(ch *chat) {
 	}
 }
 
-// stepFile 按文件树顺序选择相邻文件：delta 为 -1 表示前一项，为 1 表示后一项；到达边界时保持不变。
 func (a *App) stepFile(ch *chat, delta int) {
 	cp := ch.changes
 	index := slices.Index(cp.paths, cp.selected) + delta
@@ -142,7 +151,6 @@ func (a *App) stepFile(ch *chat, delta int) {
 	a.loadDiff(ch)
 }
 
-// openChangeFile 在文件面板中打开当前对比文件，并定位到对比中的源码位置；已删除文件不可打开。
 func (a *App) openChangeFile(ch *chat) {
 	v := ch.changes.view
 	chg, ok := ch.changes.files[ch.changes.selected]
@@ -156,7 +164,163 @@ func (a *App) openChangeFile(ch *chat) {
 	}
 }
 
-// loadDiff 在后台读出选中文件的对比。是同一个文件时保留已有的对比，只换文本，滚动位置不变。
+func (a *App) quoteDiffToComposer(ch *chat, v *changeView) {
+	if v == nil || v.diff == nil {
+		return
+	}
+	r, ok := v.diff.SelectedLines()
+	if !ok {
+		a.toast = "请先点击或拖选代码行号，再引用到对话"
+		return
+	}
+	if r.Side != editor.DiffNew {
+		a.toast = "请选择工作区一侧的行号，再引用到对话"
+		return
+	}
+	start, end := r.Start+1, r.End+1
+	ref := pathMention(fmt.Sprintf("%s#L%d", v.path, start))
+	if end > start {
+		ref = pathMention(fmt.Sprintf("%s#L%d-L%d", v.path, start, end))
+	}
+	if ch.input != "" && !strings.HasSuffix(ch.input, " ") && !strings.HasSuffix(ch.input, "\n") {
+		ch.input += " "
+	}
+	ch.input += ref + " "
+	ch.focusInput = true
+	ch.inspectorExpanded = false
+}
+
+func (a *App) confirmRevert(req *revertRequest) {
+	ch, cp, file := req.ch, req.cp, req.file
+	v := cp.views[file.path]
+	current := cp.files[file.path]
+	if ch != a.current || ch.changes != cp || cp.cwd != ch.cwd ||
+		file.repo != current.repo || !file.sameTarget(current) ||
+		req.hunk >= 0 && (v == nil || v.version != req.version) {
+		a.toast = "更改已刷新，请重新选择要还原的内容"
+		return
+	}
+	abs := filepath.Join(cp.cwd, file.path)
+	if a.wt.recoveries[ch.id].Root != "" || a.branchSwitchPending(ch.cwd, ch.branch.dir) ||
+		a.branchHasWrites(filepath.Dir(abs)) || !a.beginFileWrite(abs) {
+		a.toast = "工作树不可用，请稍后再试或先恢复工作树"
+		return
+	}
+	cwd := cp.cwd
+	var apply func() error
+	if req.hunk < 0 {
+		apply = func() error { return restoreChange(cwd, file, mygo.Shell.TrashItem) }
+	} else {
+		apply = v.hunkRevert(cwd, file, req.hunk)
+	}
+	go func() {
+		err := apply()
+		a.win.Update(func() {
+			a.endFileWrite(abs)
+			if err != nil {
+				a.toast = "还原失败：" + err.Error()
+			} else {
+				a.toast = "已还原 " + path.Base(file.path)
+			}
+			if a.chatActive(ch) && ch.changes == cp {
+				a.refreshChanges(ch)
+			}
+		})
+	}()
+}
+
+func (v *changeView) hunkRevert(cwd string, file fileChange, index int) func() error {
+	if v.diff == nil || v.diff.Comparing() || index < 0 || index >= len(v.diff.Hunks()) {
+		return func() error { return errChanged }
+	}
+	before, after, stat := v.diff.Old.Snapshot(), v.diff.New.Snapshot(), v.stat
+	hunk := v.diff.Hunks()[index]
+	return func() error {
+		abs := filepath.Join(cwd, file.path)
+		info, err := os.Lstat(abs)
+		if err != nil || !info.Mode().IsRegular() || !stat.same(info) {
+			return errChanged
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
+		defer cancel()
+		head, err := readRepoHead(ctx, filepath.Join(cwd, file.repo))
+		if err != nil {
+			return err
+		}
+		if head == "" || head != file.head {
+			return errChanged
+		}
+		oldText, newText, note, _ := readChange(cwd, file)
+		if note != "" || !snapshotMatches(before, oldText) || !snapshotMatches(after, newText) {
+			return errChanged
+		}
+		// 在副本上应用改动块，写入失败时保留原对比。
+		diff := &editor.DiffState{Old: editor.NewBuffer(oldText), New: editor.NewBuffer(newText)}
+		hunks := diff.Hunks()
+		if index >= len(hunks) || hunks[index] != hunk {
+			return errChanged
+		}
+		diff.Revert(index)
+		_, err = writeFileSnapshot(abs, diff.New.Snapshot(), stat, true)
+		return err
+	}
+}
+
+func snapshotMatches(snap editor.Snapshot, text string) bool {
+	var b strings.Builder
+	_, _ = snap.WriteTo(&b)
+	return b.String() == text
+}
+
+func (a *App) commitAll(ch *chat) {
+	cp := ch.changes
+	if cp == nil || cp.committing || cp.loading {
+		return
+	}
+	msg := strings.TrimSpace(cp.commitMsg)
+	if msg == "" || len(cp.set.files) == 0 {
+		return
+	}
+	cwd, gen := ch.cwd, cp.gen
+	repos := changesByRepository(cp.set.files)
+	var dirs []string
+	for repo := range repos {
+		dir := filepath.Join(cwd, repo)
+		if a.worktreeBlocked(dir) || a.branchSwitchPending(dir, "") || a.branchHasWrites(dir) {
+			a.toast = "工作树不可用，请稍后再试"
+			return
+		}
+		dirs = append(dirs, dir)
+	}
+	if a.wt.recoveries[ch.id].Root != "" {
+		a.toast = "请先恢复工作树"
+		return
+	}
+	for _, dir := range dirs {
+		a.beginFileWrite(dir)
+	}
+	cp.committing = true
+	go func() {
+		message, complete := commitChanges(cwd, msg, repos)
+		a.win.Update(func() {
+			for _, dir := range dirs {
+				a.endFileWrite(dir)
+			}
+			if cp.gen == gen {
+				cp.committing = false
+				if complete {
+					cp.commitMsg = ""
+				}
+			}
+			a.toast = message
+			if a.chatActive(ch) && ch.changes == cp {
+				a.refreshChanges(ch)
+				a.refreshBranch(ch, true)
+			}
+		})
+	}()
+}
+
 func (a *App) loadDiff(ch *chat) {
 	cp := ch.changes
 	chg, ok := cp.files[cp.selected]
@@ -176,18 +340,20 @@ func (a *App) loadDiff(ch *chat) {
 	view.seq++
 	seq := view.seq
 	go func() {
-		before, after, note := readChange(cwd, chg)
+		before, after, note, stat := readChange(cwd, chg)
 		a.win.Update(func() {
-			if cp.gen != gen || cp.view != view || view.seq != seq { // 读的时候又换了的，结果作废
+			if cp.gen != gen || cp.view != view || view.seq != seq || !a.chatActive(ch) ||
+				ch.changes != cp {
 				return
 			}
+			view.stat = stat
 			view.show(before, after, note)
 		})
 	}()
 }
 
-// show 用读到的文本换掉对比里的；note 不空时不能显示。
 func (v *changeView) show(before, after, note string) {
+	v.version++
 	v.note = note
 	if note != "" {
 		v.diff = nil
@@ -208,11 +374,11 @@ func (v *changeView) show(before, after, note string) {
 	text.SetLanguage(lang)
 	v.diff = &editor.DiffState{
 		Old: old, New: text, Wrap: true, Font: codeFont, ScrollPastEnd: true,
+		LineSelection: true,
 	}
 	v.firstHunkPending = true
 }
 
-// navigateDiff 在命令成功后将焦点交给对比视图，便于继续用键盘审阅。
 func (v *changeView) navigateDiff(command editor.Command) {
 	d := v.diff
 	if !v.firstHunkPending && !d.Comparing() && d.Run(command) {
@@ -220,7 +386,6 @@ func (v *changeView) navigateDiff(command editor.Command) {
 	}
 }
 
-// findSourcePosition 将旧版本中的位置映射到工作区；删除的行落在改动起点。
 func (v *changeView) findSourcePosition() editor.Pos {
 	d := v.diff
 	pos := d.CursorPos()
@@ -241,11 +406,9 @@ func (v *changeView) findSourcePosition() editor.Pos {
 	return pos
 }
 
-// buildTree 由读到的更改建出树：目录在前、文件在后，各自按名称不分大小写排序。第一次见到
-// 的目录默认展开。
 func (cp *changePanel) buildTree() {
 	cp.kids, cp.files = map[string][]string{}, map[string]fileChange{}
-	linked := map[string]bool{} // 已经挂到上一层的条目
+	linked := map[string]bool{}
 	var top []string
 	for _, f := range cp.set.files {
 		cp.files[f.path] = f
@@ -282,7 +445,6 @@ func (cp *changePanel) buildTree() {
 	}
 }
 
-// updateFiles 更新文件树与审阅顺序（paths）；当前文件不再存在时，沿原顺序选择下一项。
 func (cp *changePanel) updateFiles() {
 	cp.buildTree()
 	_, present := cp.files[cp.selected]
@@ -304,8 +466,6 @@ func (cp *changePanel) updateFiles() {
 	cp.choose(cp.selected)
 }
 
-// findRemainingFile 沿刷新前的顺序找选中文件之后还在的下一项，没有时向前回退，避免批量移除
-// 导致下标错位。
 func (cp *changePanel) findRemainingFile() string {
 	index := slices.Index(cp.paths, cp.selected)
 	for _, rel := range cp.paths[index+1:] {
@@ -322,7 +482,6 @@ func (cp *changePanel) findRemainingFile() string {
 	return ""
 }
 
-// appendFiles 按文件树顺序追加 items 中的文件，递归遍历目录，不受折叠状态影响。
 func (cp *changePanel) appendFiles(items []string) {
 	for _, item := range items {
 		if kids := cp.kids[item]; kids != nil {
@@ -333,7 +492,6 @@ func (cp *changePanel) appendFiles(items []string) {
 	}
 }
 
-// revealFile 展开选中文件的祖先目录；文件树收起时延后滚动。
 func (cp *changePanel) revealFile() {
 	if cp.selected == "" {
 		return
@@ -344,5 +502,4 @@ func (cp *changePanel) revealFile() {
 	cp.reveal = true
 }
 
-// children 返回条目 item 的子项，文件没有（nil）。
 func (cp *changePanel) children(item string) []string { return cp.kids[item] }

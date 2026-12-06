@@ -7,7 +7,7 @@ import (
 )
 
 // defaultScheme 是偏好里没有配色、或配色不认识时用的配色的 id。
-const defaultScheme = "github"
+const defaultScheme = "atlas"
 
 // schemeChoice 是 schemeChoices 里的一项：id 存进偏好，name 显示在设置页里。
 type schemeChoice struct {
@@ -15,8 +15,46 @@ type schemeChoice struct {
 	scheme   scheme
 }
 
-// schemeChoices 是设置页里可选的配色，按名称的字母顺序排列。
+// schemeChoices 是设置页里可选的配色，专属默认配色在最前，其余按名称的字母顺序排列。
 var schemeChoices = []schemeChoice{
+	{"atlas", "Atlas", scheme{
+		light: palette{
+			canvas: ui.Hex("#FCFCFD"), subtle: ui.Hex("#F3F4F6"),
+			border: ui.Hex("#E2E5EA"),
+			text:   ui.Hex("#17191E"), muted: ui.Hex("#5F6672"),
+			accent: ui.Hex("#255C99"), accentFg: ui.Hex("#1F518A"),
+			onAccent: ui.Hex("#FFFFFF"),
+			danger:   ui.Hex("#B83B3B"), success: ui.Hex("#23744F"), running: ui.Hex("#966618"),
+		},
+		dark: palette{
+			canvas: ui.Hex("#16171A"), subtle: ui.Hex("#1E2025"),
+			border: ui.Hex("#2F323A"),
+			text:   ui.Hex("#E8EAEE"), muted: ui.Hex("#9299A6"),
+			accent: ui.Hex("#3D72AC"), accentFg: ui.Hex("#7CB0E8"),
+			onAccent: ui.Hex("#FFFFFF"),
+			danger:   ui.Hex("#E06C6C"), success: ui.Hex("#5BB985"), running: ui.Hex("#DFB05C"),
+		},
+		lightANSI: [16]ui.Color{
+			ui.Hex("#17191E"), ui.Hex("#B83B3B"), ui.Hex("#23744F"), ui.Hex("#966618"),
+			ui.Hex("#255C99"), ui.Hex("#74459E"), ui.Hex("#1E6E78"), ui.Hex("#6E7582"),
+			ui.Hex("#525866"), ui.Hex("#CC4B4B"), ui.Hex("#2C8A5F"), ui.Hex("#AF7A1E"),
+			ui.Hex("#3370B3"), ui.Hex("#8958B5"), ui.Hex("#278591"), ui.Hex("#F3F4F6"),
+		},
+		darkANSI: [16]ui.Color{
+			ui.Hex("#252830"), ui.Hex("#E06C6C"), ui.Hex("#5BB985"), ui.Hex("#DFB05C"),
+			ui.Hex("#679FD9"), ui.Hex("#AC88D6"), ui.Hex("#5AB5BC"), ui.Hex("#C9CFD9"),
+			ui.Hex("#676E7D"), ui.Hex("#E88A8A"), ui.Hex("#79CA9D"), ui.Hex("#E8C178"),
+			ui.Hex("#86B8EB"), ui.Hex("#C0A2E3"), ui.Hex("#78C7CD"), ui.Hex("#EEF0F4"),
+		},
+		lightTokens: [6]ui.Color{
+			ui.Hex("#B83B3B"), ui.Hex("#23744F"), ui.Hex("#255C99"),
+			ui.Hex("#74459E"), ui.Hex("#966618"), ui.Hex("#1E6E78"),
+		},
+		darkTokens: [6]ui.Color{
+			ui.Hex("#E38585"), ui.Hex("#76C79A"), ui.Hex("#84B6EB"),
+			ui.Hex("#B895DF"), ui.Hex("#E4BA6C"), ui.Hex("#6EC2C8"),
+		},
+	}},
 	{"adwaita", "Adwaita", scheme{
 		light: palette{
 			canvas: ui.Hex("#FFFFFF"), subtle: ui.Hex("#F6F5F4"),

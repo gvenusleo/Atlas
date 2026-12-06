@@ -18,9 +18,8 @@ import (
 
 // filePanel 是会话的文件面板：文件树、筛选，以及打开的文件标签。
 type filePanel struct {
-	treeHidden bool    // 文件树收起了，只显示文件内容
-	treeWidth  float32 // 文件树与内容之间分隔条的位置
-	prevWidth  float32 // 打开时右侧栏被拉宽过：拉宽之前的宽度，关闭时还原；0 为没拉宽
+	treeHidden bool
+	treeWidth  float32
 
 	// 文件树，见 tree.go。条目是相对工作目录的路径。
 	cwd    string                  // kids 对应的工作目录
@@ -52,6 +51,7 @@ type fileEntry struct {
 type fileTab struct {
 	id        int
 	path      string         // 绝对路径
+	preview   bool           // 单击文件树打开的临时预览页签，编辑或双击后固定
 	loading   bool           // 还在读
 	reloading bool           // 正在重读，期间继续显示已有内容
 	resync    bool           // 重读期间收到文件变化，完成后再次读取
@@ -164,20 +164,20 @@ func (ch *chat) dirtyTabs() int {
 	return n
 }
 
-// toggleFiles 显示或收起当前会话的文件面板；第一次打开时建面板，右侧栏不够宽时拉宽，
-// 关闭时在没被再拖过的情况下还原，打开时核对已打开的文件。
-func (a *App) toggleFiles() {
-	ch := a.current
+func (a *App) toggleFiles() { a.togglePanel(filesPanel) }
+
+func (a *App) openFilesPanel(ch *chat) {
 	if ch.files == nil {
 		ch.files = &filePanel{treeWidth: treeDefault}
 	}
 	fp := ch.files
-	a.togglePanel(filesPanel, func() {
-		a.widenSide(&fp.prevWidth)
-		for _, tb := range fp.tabs {
-			a.syncTab(tb)
-		}
-	}, func() { a.restoreSide(&fp.prevWidth) })
+	if fp.kids == nil || fp.cwd != ch.cwd {
+		fp.reset(ch.cwd)
+		a.readDir(ch, "")
+	}
+	for _, tb := range fp.tabs {
+		a.syncTab(tb)
+	}
 }
 
 // reset 在换了工作目录时清掉文件树。
@@ -239,33 +239,78 @@ func readEntries(dir string) []fileEntry {
 	return entries
 }
 
-// openFile 打开文件标签。p 可以是绝对路径，也可以相对工作目录；已有标签按绝对路径复用。
+// openFile 以固定页签形式打开文件；若该文件已作为预览页签存在，则固定之。
 func (a *App) openFile(ch *chat, p string) {
+	a.openFileMode(ch, p, false)
+}
+
+// openPreviewFile 以预览页签（斜体）形式打开文件，复用当前未修改的预览页签。
+func (a *App) openPreviewFile(ch *chat, p string) {
+	a.openFileMode(ch, p, true)
+}
+
+func (a *App) openFileMode(ch *chat, p string, preview bool) {
 	fp := ch.files
 	abs := p
 	if !filepath.IsAbs(abs) {
 		abs = filepath.Join(ch.cwd, abs)
 	}
 	if i := slices.IndexFunc(fp.tabs, func(tb *fileTab) bool { return tb.path == abs }); i >= 0 {
+		if !preview {
+			fp.tabs[i].preview = false
+		}
 		fp.active, fp.bar.reveal = i, fp.tabs[i].id
 		a.syncTab(fp.tabs[i])
 		return
 	}
-	fp.next++
-	tb := &fileTab{id: fp.next, path: abs, loading: true}
-	tb.onSave = func() { a.saveTab(ch, tb, nil) }
-	fp.tabs = append(fp.tabs, tb)
-	fp.active, fp.bar.reveal = len(fp.tabs)-1, tb.id
+	var tb *fileTab
+	if preview {
+		if i := slices.IndexFunc(fp.tabs, func(tab *fileTab) bool {
+			return tab.preview && !tab.dirty() && !tab.saving
+		}); i >= 0 {
+			fp.next++
+			tb = &fileTab{id: fp.next, path: abs, loading: true, preview: true}
+			tb.onSave = func() { a.saveTab(ch, tb, nil) }
+			fp.tabs[i] = tb
+			fp.active, fp.bar.reveal = i, tb.id
+		}
+	}
+	if tb == nil {
+		fp.next++
+		tb = &fileTab{id: fp.next, path: abs, loading: true, preview: preview}
+		tb.onSave = func() { a.saveTab(ch, tb, nil) }
+		fp.tabs = append(fp.tabs, tb)
+		fp.active, fp.bar.reveal = len(fp.tabs)-1, tb.id
+	}
 	go func() {
 		content := readTab(abs)
 		a.win.Update(func() { tb.load(content) })
 	}()
 }
 
-func (a *App) showFile(ch *chat, p string) {
-	if !a.panelVisible(ch, filesPanel) {
-		a.toggleFiles()
+// tabLabels 为同名文件标签补充上级目录名用于消歧。
+func (fp *filePanel) tabLabels() []string {
+	counts := make(map[string]int, len(fp.tabs))
+	for _, tb := range fp.tabs {
+		counts[filepath.Base(tb.path)]++
 	}
+	labels := make([]string, len(fp.tabs))
+	for i, tb := range fp.tabs {
+		base := filepath.Base(tb.path)
+		if counts[base] > 1 {
+			parent := filepath.Base(filepath.Dir(tb.path))
+			if parent != "" && parent != "." && parent != string(filepath.Separator) {
+				labels[i] = parent + "/" + base
+				continue
+			}
+		}
+		labels[i] = base
+	}
+	return labels
+}
+
+func (a *App) showFile(ch *chat, p string) {
+	a.switchInspectorTab(ch, filesPanel)
 	a.openFile(ch, p)
 }
 

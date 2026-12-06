@@ -3,15 +3,13 @@ package gui
 import (
 	"encoding/base64"
 
+	"github.com/egoist/mygo/plugins/loading"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/imaging"
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
-// 图片预览的尺寸，单位为 DIP：pictureWidth、pictureHeight 是工具结果里预览的最大尺寸，
-// userPictureWidth、userPictureHeight 是用户消息里的（小一些，几张并排），都按比例缩小，
-// 不放大。解码时长边缩到显示宽度的两倍（像素），高分屏够用，位图也不会比显示的大太多。
 const (
 	pictureWidth      = 640
 	pictureHeight     = 360
@@ -22,16 +20,19 @@ const (
 	userPictureEdge = 2 * userPictureWidth
 )
 
-// picture 是消息或工具结果里的图片，以及它在后台解码的结果。
-type picture struct {
-	data    protocol.ContentBlock // 解码完成后清空，不再占着 base64
-	edge    int                   // 解码后长边的上限（像素）
-	started bool                  // 已经开始解码
-	bitmap  *ui.Bitmap            // 解码成功时才有
-	err     string                // 解码失败或图片太大时的原因
+type imageLightbox struct {
+	src   ui.ImageSource
+	title string
 }
 
-// decodePicture 解码图片，长边缩到 edge 以内。在后台调用。
+type picture struct {
+	data    protocol.ContentBlock
+	edge    int
+	started bool
+	bitmap  *ui.Bitmap
+	err     string
+}
+
 func decodePicture(img protocol.ContentBlock, edge int) (*ui.Bitmap, error) {
 	data, err := base64.StdEncoding.DecodeString(img.Data)
 	if err != nil {
@@ -44,7 +45,6 @@ func decodePicture(img protocol.ContentBlock, edge int) (*ui.Bitmap, error) {
 	return ui.NewBitmap(decoded), nil
 }
 
-// startDecode 在后台解码图片，只启动一次；完成后回到主线程记下结果。
 func (a *App) startDecode(p *picture) {
 	if p.started {
 		return
@@ -62,30 +62,40 @@ func (a *App) startDecode(p *picture) {
 	}()
 }
 
-// userPicture 画用户消息里的图片：按比例缩到不超过 userPictureWidth×userPictureHeight，
-// 不放大。解码完成前，或解码失败时，是一个小方块，失败时写明原因。
+func (a *App) openLightbox(src ui.ImageSource, title string) {
+	if src == nil {
+		return
+	}
+	if title == "" {
+		title = "图片预览"
+	}
+	a.lightbox = &imageLightbox{src: src, title: title}
+}
+
 func (a *App) userPicture(c *ui.Context, t *ui.Theme, p *picture) {
 	a.startDecode(p)
 	if p.bitmap == nil {
-		ui.Column(c).Size(userPictureWidth/2, userPictureHeight/2).Padding(8).Radius(boxRound).
-			Background(rowFill(t)).Children(func() {
-			if p.err != "" {
-				note(c, "无法预览："+p.err, smallSize, t.TextMuted)
-			}
-		})
+		ui.Column(c).Size(userPictureWidth/2, userPictureHeight/2).Padding(space2).
+			Radius(radiusMD).Background(fillSubtle(t)).Justify(ui.Center).AlignItems(ui.Center).
+			Children(func() {
+				if p.err != "" {
+					note(c, "无法预览："+p.err, captionSize, t.Danger)
+				} else {
+					loading.Ring(c, loading.Options{Size: iconMD, Color: t.TextMuted})
+				}
+			})
 		return
 	}
 	pixelsW, pixelsH := p.bitmap.Size()
 	scale := min(1, userPictureWidth/float32(pixelsW), userPictureHeight/float32(pixelsH))
-	ui.Image(c, p.bitmap).Size(float32(pixelsW)*scale, float32(pixelsH)*scale).Radius(boxRound)
+	w, h := float32(pixelsW)*scale, float32(pixelsH)*scale
+	btn := ui.ButtonBase(c).Radius(radiusMD).Label("查看大图").Tooltip("点击查看大图").
+		OnClick(func() { a.openLightbox(p.bitmap, "消息图片") })
+	btn.Children(func() {
+		ui.Image(c, p.bitmap).Size(w, h).Radius(radiusMD)
+	})
 }
 
-// picturePreview 画读取到的图片：第一次画时在后台解码，解码完成前显示工具给的说明；
-// 不能预览时说明原因。
-//
-// 图片按比例缩到不超过 pictureWidth×pictureHeight，也不超过所在的宽度，不放大。所在的宽度
-// 取外层上一帧的：外层的高度由缩放后的图片定，图片绝对定位在外层里，不撑宽外层，
-// 所以这个宽度不会被图片自己撑大，窄窗口里也不会把详情区撑宽。
 func (a *App) picturePreview(c *ui.Context, t *ui.Theme, it *item) {
 	p := it.pictures[0]
 	a.startDecode(p)
@@ -104,11 +114,51 @@ func (a *App) picturePreview(c *ui.Context, t *ui.Theme, it *item) {
 	box.Children(func() {
 		switch {
 		case p.bitmap != nil:
-			ui.Image(c, p.bitmap).Absolute().Top(0).Left(0).Size(w, h).Radius(boxRound)
+			btn := ui.ButtonBase(c).Absolute().Top(0).Left(0).Size(w, h).Radius(radiusMD).
+				Label("查看大图").Tooltip("点击查看大图").
+				OnClick(func() { a.openLightbox(p.bitmap, "图片预览") })
+			btn.Children(func() {
+				ui.Image(c, p.bitmap).Size(w, h).Radius(radiusMD)
+			})
 		case p.err != "":
-			note(c, "无法预览："+p.err, smallSize, t.TextMuted)
+			note(c, "无法预览："+p.err, captionSize, t.Danger)
 		default:
-			note(c, it.result, smallSize, t.TextMuted)
+			ui.Row(c).AlignItems(ui.Center).Gap(space2).Children(func() {
+				loading.Ring(c, loading.Options{Size: iconSM, Color: t.TextMuted})
+				note(c, it.result, captionSize, t.TextMuted)
+			})
 		}
 	})
+}
+
+func (a *App) showImageLightbox(c *ui.Context) {
+	lb := a.lightbox
+	if lb == nil || lb.src == nil {
+		return
+	}
+	t := c.Theme()
+	width, height := c.Size()
+	open := true
+	showModal(c, "image-lightbox", &open, func() {
+		ui.Row(c).AlignItems(ui.Center).Gap(space2).Children(func() {
+			ui.Text(c, lb.title).FontSize(headingSize).Bold().SingleLine().Grow(1).MinWidth(0)
+			iconButton(c.Key("close-lightbox"), t, closeIcon, "关闭", barButton, func() {
+				a.lightbox = nil
+			})
+		})
+		maxW := max(120, width-4*gutter)
+		maxH := max(120, height-4*gutter-controlHeightMD-space4)
+		ui.Column(c).Grow(1).MinHeight(0).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
+			img := ui.Image(c, lb.src).MaxWidth(maxW).MaxHeight(maxH).
+				Fit(ui.Contain).Radius(radiusMD)
+			if pw, ph := ui.ImageSize(lb.src); pw > 0 && ph > 0 {
+				scale := min(1, maxW/float32(pw), maxH/float32(ph))
+				img.Size(float32(pw)*scale, float32(ph)*scale)
+			}
+		})
+	}).MaxWidth(width-2*gutter).MaxHeight(height-2*gutter).Padding(space4).Gap(space3).
+		Label(lb.title).OnShortcut(0, ui.KeyEscape, func() { a.lightbox = nil })
+	if !open {
+		a.lightbox = nil
+	}
 }

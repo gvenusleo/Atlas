@@ -146,16 +146,16 @@ func TestWorktreeRemovalStopsOrRollsBackOnFailure(t *testing.T) {
 	record, entry := testWorktreeRemoval(t)
 	refs := []protocol.SessionInfo{{SessionID: "old", Cwd: record.Root}}
 	trash := func(string) error { t.Fatal("检出目录不应移入废纸篓"); return nil }
-	ignored := filepath.Join(record.Root, ".env")
-	if err := os.WriteFile(ignored, []byte("local"), 0o600); err != nil {
+	untracked := filepath.Join(record.Root, "untracked.txt")
+	if err := os.WriteFile(untracked, []byte("dirty"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
 	if _, err := persistAndTrashWorktree(t.Context(), record.Main, dir, record, entry, refs,
 		trash); err == nil {
-		t.Fatal("含忽略文件的工作树通过移除检查")
+		t.Fatal("含未跟踪文件的工作树通过移除检查")
 	}
-	if err := os.Remove(ignored); err != nil {
+	if err := os.Remove(untracked); err != nil {
 		t.Fatal(err)
 	}
 	testGit(t, record.Root, "update-index", "--assume-unchanged", ".gitignore")
@@ -184,6 +184,24 @@ func TestWorktreeRemovalStopsOrRollsBackOnFailure(t *testing.T) {
 	}
 	if loaded, err := loadWorktreeRecoveries(dir); err != nil || len(loaded) != 0 {
 		t.Fatalf("回退后仍有待恢复的会话：%+v，%v", loaded, err)
+	}
+
+	// 仅含被 Git 忽略文件的工作树允许移除，且忽略文件随检出目录一并移入废纸篓。
+	ignored := filepath.Join(record.Root, ".env")
+	if err := os.WriteFile(ignored, []byte("local"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kept := filepath.Join(t.TempDir(), "废纸篓")
+	if count, err := countIgnoredFiles(t.Context(), record.Root); err != nil || count != 1 {
+		t.Fatalf("移除确认框的忽略条目数 = %d，错误：%v", count, err)
+	}
+	if _, err := persistAndTrashWorktree(t.Context(), record.Main, dir, record, entry, refs,
+		func(staged string) error { return os.Rename(staged, kept) }); err != nil {
+		t.Fatalf("仅含被 Git 忽略文件的工作树未通过移除检查：%v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(kept, ".env"))
+	if err != nil || string(data) != "local" {
+		t.Fatalf("移除后未保留被忽略的文件：%v", err)
 	}
 }
 

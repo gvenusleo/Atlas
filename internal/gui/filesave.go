@@ -22,6 +22,15 @@ func (a *App) saveTab(ch *chat, tb *fileTab, then func(string)) {
 		return
 	}
 	path := tb.path
+	for pending := range a.fileWrites {
+		if insideWorktree(pending, path) {
+			tb.err = "已有文件操作正在处理此路径，请稍后保存"
+			if then != nil {
+				then(tb.err)
+			}
+			return
+		}
+	}
 	if a.wt.recoveries[ch.id].Root != "" || !a.beginFileWrite(path) {
 		tb.err = "工作树不可用，请稍后再试或先恢复工作树"
 		if then != nil {
@@ -67,16 +76,19 @@ func (a *App) endFileWrite(path string) {
 // 权限保留，换行风格由 snap 带着；p 是符号链接时写它指向的文件。磁盘上的文件与 stat 不一样
 // 就返回 errChanged、什么也不写；文件已经不在了就新建。返回写完之后文件的样子。
 func writeFile(p string, snap editor.Snapshot, stat fileStat) (fileStat, error) {
-	if real, err := filepath.EvalSymlinks(p); err == nil {
-		p = real
+	return writeFileSnapshot(p, snap, stat, false)
+}
+
+func writeFileSnapshot(
+	p string, snap editor.Snapshot, stat fileStat, strict bool,
+) (fileStat, error) {
+	if !strict {
+		if real, err := filepath.EvalSymlinks(p); err == nil {
+			p = real
+		}
 	}
-	mode := fs.FileMode(0o644)
-	switch info, err := os.Stat(p); {
-	case err == nil && !stat.same(info):
-		return fileStat{}, errChanged
-	case err == nil:
-		mode = info.Mode().Perm()
-	case !errors.Is(err, fs.ErrNotExist):
+	mode, err := fileModeForWrite(p, stat, strict)
+	if err != nil {
 		return fileStat{}, err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(p), ".atlas-save-*")
@@ -87,10 +99,15 @@ func writeFile(p string, snap editor.Snapshot, stat fileStat) (fileStat, error) 
 	if _, err = snap.WriteTo(tmp); err == nil {
 		err = tmp.Chmod(mode)
 	}
-	if err = errors.Join(err, tmp.Close()); err == nil {
-		err = os.Rename(tmp.Name(), p)
+	if err = errors.Join(err, tmp.Close()); err != nil {
+		return fileStat{}, err
 	}
-	if err != nil {
+	if strict {
+		if _, err := fileModeForWrite(p, stat, true); err != nil {
+			return fileStat{}, err
+		}
+	}
+	if err := os.Rename(tmp.Name(), p); err != nil {
 		return fileStat{}, err
 	}
 	info, err := os.Stat(p)
@@ -98,6 +115,22 @@ func writeFile(p string, snap editor.Snapshot, stat fileStat) (fileStat, error) 
 		return fileStat{}, err
 	}
 	return fileStat{info.ModTime(), info.Size()}, nil
+}
+
+func fileModeForWrite(p string, stat fileStat, strict bool) (fs.FileMode, error) {
+	info, err := os.Lstat(p)
+	switch {
+	case err == nil && (!info.Mode().IsRegular() || !stat.same(info)):
+		return 0, errChanged
+	case err == nil:
+		return info.Mode().Perm(), nil
+	case !errors.Is(err, fs.ErrNotExist):
+		return 0, err
+	case strict && stat != (fileStat{}):
+		return 0, errChanged
+	default:
+		return 0o644, nil
+	}
 }
 
 // finishSave 只有在写入的仍是当前缓冲区的当前版本时才标为已保存。

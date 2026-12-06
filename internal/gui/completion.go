@@ -1,6 +1,7 @@
 package gui
 
 import (
+	"cmp"
 	"strings"
 	"unicode/utf8"
 
@@ -15,13 +16,13 @@ const (
 	menuNameMax = 280
 )
 
-// option 是补全列表里的一项：命令、技能或文件。
 type option struct {
 	name, hint string
 	icon       *ui.SVG // 名称前的图标，没有时为空
 	tag        string  // 名称后的标记，如技能的 Skill
 	insert     string  // 选中后换进输入框的文本
 	run        bool    // 内置命令：选中就执行，不是补全
+	disabled   bool    // 仅展示信息（如“正在索引文件…”），不可选中
 }
 
 // completion 是输入框里正在补全的词与它的候选。
@@ -101,11 +102,15 @@ func (a *App) completionKey(ch *chat, k ui.TextKey) bool {
 	case ui.KeyDown:
 		m.index, m.moved = (i+1)%n, true
 	case ui.KeyTab:
-		k.SetText(m.apply(cur, cur.options[i]))
+		if !cur.options[i].disabled {
+			k.SetText(m.apply(cur, cur.options[i]))
+		}
 	case ui.KeyEscape:
 		m.closed, m.closedAt = text, cur.from
 	case ui.KeyEnter:
-		k.SetText(a.activate(ch, cur, cur.options[i]))
+		if !cur.options[i].disabled {
+			k.SetText(a.activate(ch, cur, cur.options[i]))
+		}
 	default:
 		return false
 	}
@@ -138,9 +143,9 @@ func (a *App) completionMenu(c *ui.Context, t *ui.Theme, ch *chat, card, input u
 		}
 	}
 	rows, visibleW := a.menuPanel(c, t, ch, card, nameW)
-	// 选中的行是 Enter 与 Tab 作用的项，所以高亮；键盘与指针选的是同一行，只有一行高亮。
-	if selected := m.row(len(cur.options)); selected < len(rows) {
-		rows[selected].Background(t.SurfaceHover)
+	selected := m.row(len(cur.options))
+	if selected < len(rows) && !cur.options[selected].disabled {
+		rows[selected].Background(fillHover(t))
 		if m.moved {
 			rows[selected].ScrollIntoView()
 		}
@@ -162,13 +167,16 @@ func (a *App) menuPanel(
 	ui.Overlay(c, func() {
 		panel := ui.Column(c).Width(card.Bounds().W).
 			AttachTo(card, ui.AnchorTopStart, ui.AnchorBottomStart).KeepFocus()
-		// 上下边距之差是它与输入框的间距：贴着输入框上沿时，下边距越大离得越远。
-		popupPanel(panel, t).Margin(0, 0, 6, 0)
+		popupPanel(panel, t).Margin(0, 0, space1+2, 0)
 		panel.Children(func() {
 			ui.Scroll(c).MaxHeight(menuHeight).Children(func() {
 				for i, opt := range m.cur.options {
-					pick := func() { ch.input = a.activate(ch, m.cur, opt) }
-					row := completionRow(c, t, opt, nameW, pick)
+					pick := func() {
+						if !opt.disabled {
+							ch.input = a.activate(ch, m.cur, opt)
+						}
+					}
+					row := completionRow(c.Key(cmp.Or(opt.insert, opt.name)), t, opt, nameW, pick)
 					rows = append(rows, row)
 					if x, y, over := row.PointerPosition(); over {
 						b := row.Bounds()
@@ -184,32 +192,33 @@ func (a *App) menuPanel(
 	return rows, visibleW
 }
 
-// completionRow 画补全列表里的一行：名称（占 nameW 宽，后面的内容因此对齐）、标记和
-// 说明；点一下就调用 pick 选中它。
 func completionRow(
 	c *ui.Context, t *ui.Theme, opt option, nameW float32, pick func(),
 ) ui.Element {
-	row := popupItem(ui.ButtonBase(c), t).Justify(ui.Start).AlignItems(ui.Center).Gap(10).
-		Label(opt.name)
-	row.OnClick(pick)
+	row := popupItem(ui.ButtonBase(c), t).Justify(ui.Start).AlignItems(ui.Center).
+		Gap(space2 + 2).Label(opt.name).Disabled(opt.disabled)
+	if !opt.disabled {
+		row.OnClick(pick)
+	}
 	row.Children(func() {
 		if opt.icon != nil {
-			ui.Image(c, opt.icon).Size(smallIconSize, smallIconSize).Shrink(0)
+			renderFileIcon(c, t, opt.icon)
 		}
-		ui.Text(c, opt.name).FontSize(textSize).SingleLine().Width(nameW).Shrink(0)
+		nameEl := ui.Text(c, opt.name).FontSize(uiSize).SingleLine().Width(nameW).Shrink(0)
+		if opt.disabled {
+			nameEl.TextColor(t.TextMuted)
+		}
 		if opt.tag != "" {
-			ui.Text(c, "["+opt.tag+"]").FontSize(smallSize).TextColor(accentFg(t)).
+			ui.Text(c, "["+opt.tag+"]").FontSize(captionSize).TextColor(accentFg(t)).
 				SingleLine().Shrink(0)
 		}
-		// 说明可能分了好几行，列表里只要一行。
 		hint := strings.Join(strings.Fields(opt.hint), " ")
-		ui.Text(c, hint).FontSize(smallSize).TextColor(t.TextMuted).SingleLine().MinWidth(0)
+		ui.Text(c, hint).FontSize(captionSize).TextColor(t.TextMuted).SingleLine().MinWidth(0)
 	})
 	return row
 }
 
-// measureName 是名称在列表里占的宽度，多留 1 DIP 免得被省略。
 func measureName(c *ui.Context, name string) float32 {
-	w, _ := c.MeasureText(1e6, ui.Span{Text: name, Size: textSize})
+	w, _ := c.MeasureText(1e6, ui.Span{Text: name, Size: uiSize})
 	return min(w+1, menuNameMax)
 }

@@ -6,30 +6,12 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// 设置页面板的尺寸与留白。settingsPad 是内容离左右与底部边缘的留白，也是标题到第一项的间距，
-// 与下面角落里标题和关闭叉离边缘的 18 一致；settingsGap 是各项之间的间距；comboWidth 是
-// 下拉的宽度，放得下最长的字体名。
 const (
-	settingsWidth  = 720
-	settingsHeight = 480
-	settingsNavW   = 180
-	settingsPad    = 18
-	settingsGap    = 14
-	comboWidth     = 220
+	settingsNavW = 180
+	settingsPad  = space5
+	settingsGap  = space4
 )
 
-// 角落里的“设置”“外观”标题与关闭的叉，看得见的部分离面板边缘都是 18 DIP。文字与图标在各自的
-// 盒子里有内边距，所以盒子比 18 更靠近边缘，这几个数是量出来的：标题行（高 barButton）离顶部
-// settingsTop，分类栏的左右留白 settingsNavSide 再加行内的 8；关闭按钮（barButton 见方）
-// 单独定位，离顶部 settingsCloseTop、离右侧 settingsCloseRight。
-const (
-	settingsTop        = 11
-	settingsNavSide    = 9
-	settingsCloseTop   = 9
-	settingsCloseRight = 9
-)
-
-// settingsCategory 是设置页左侧的一个分类。
 type settingsCategory struct {
 	name string
 	icon *ui.SVG
@@ -37,230 +19,333 @@ type settingsCategory struct {
 
 // 设置页左侧各分类的序号，与 settingsCategories 的次序一致。
 const (
-	categoryAppearance = iota
-	categorySystem
+	categoryGeneral = iota
+	categoryAppearance
 	categoryModels
 	categoryInstructions
 )
 
-// settingsCategories 是设置页左侧的分类。
 var settingsCategories = []settingsCategory{
-	{"外观", paletteIcon}, {"系统", computerIcon},
-	{"模型接入", packageIcon}, {"全局指令", scrollIcon},
+	{"通用", computerIcon},
+	{"外观", paletteIcon},
+	{"模型服务", packageIcon},
+	{"全局指令", scrollIcon},
 }
 
-// settingsDialog 在设置页打开时画它：左侧是分类，右侧是当前分类的各项。
-func (a *App) settingsDialog(c *ui.Context, t *ui.Theme) {
+// settingsView 渲染独立设置窗口及其确认对话框。
+func (a *App) settingsView(c *ui.Context) {
+	t := a.applyTheme(c)
+	for _, toast := range a.settingsToasts {
+		c.AddToast(toast)
+	}
+	a.settingsToasts = nil
+
+	ui.Row(c).Fill().AlignItems(ui.Stretch).Background(surfaceCanvas(t)).Children(func() {
+		a.settingsNav(c, t)
+		a.settingsContent(c, t)
+	})
+
+	a.confirmModelSettingsAction(c)
+
+	a.settingsCloseDialog(c)
+}
+
+func (a *App) settingsCloseDialog(c *ui.Context) {
 	s := &a.settings
-	width, height := c.Size()
-	showModal(c, "settings-dialog", &s.open, func() {
-		ui.Row(c).Grow(1).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
-			a.settingsNav(c, t)
-			a.settingsContent(c, t)
-		})
-	}).Width(min(settingsWidth, width-2*gutter)).Height(min(settingsHeight, height-2*gutter)).Clip()
+	if !s.closeConfirmOpen {
+		return
+	}
+	message, action := "关闭设置窗口将放弃尚未保存的修改", "放弃并关闭"
+	if s.confirmQuit {
+		message, action = "退出 Atlas 将放弃设置中尚未保存的修改", "放弃设置修改并退出"
+	}
+	confirmed := confirmDialog(c, "settings-close-confirm", &s.closeConfirmOpen,
+		"有未保存的更改", message, action, true)
+	if s.closeConfirmOpen {
+		return
+	}
+	quit := s.confirmQuit
+	s.confirmQuit = false
+	if confirmed {
+		s.forceClose = true
+		if quit {
+			mygo.App.Quit()
+		} else if a.settingsWin != nil {
+			a.settingsWin.Close()
+		}
+		return
+	}
+	if quit {
+		a.discardOK = false
+	}
+	if s.global.timer == nil {
+		a.flushInstructions(false)
+	}
 }
 
-// settingsNav 画左侧的分类：一列竖排的标签，点击或上下方向键切换。
 func (a *App) settingsNav(c *ui.Context, t *ui.Theme) {
 	s := &a.settings
-	ui.Column(c).Width(settingsNavW).Shrink(0).Padding(settingsTop, settingsNavSide).
-		Background(t.Surface).BorderWidth(0, 1, 0, 0).BorderColor(t.Border).Children(func() {
-		ui.Row(c).Height(barButton).AlignItems(ui.Center).Padding(0, 8).Margin(0, 0, 14).
-			Children(func() { ui.Text(c, "设置").FontSize(dialogSize).Bold() })
-		tabs := ui.TabsBase(c.Key("settings-nav"), &s.category, len(settingsCategories))
-		tabs.List.Column().FocusGroup(ui.Vertical).AlignItems(ui.Stretch).Gap(2).Label("设置分类").
-			Children(func() {
+	ui.Column(c).Width(settingsNavW).Shrink(0).Padding(0, space2, space3).
+		Background(surfaceSidebar(t)).BorderWidth(0, 1, 0, 0).BorderColor(borderSubtle(t)).
+		Children(func() {
+			ui.Row(c).Height(titleBarHeight(c)).DragWindow().AlignItems(ui.Center).
+				Padding(0, space2).Children(func() {
+				if c.TitleBar().Left == 0 {
+					ui.Text(c, "设置").FontSize(headingSize).Bold()
+				}
+			})
+			prev := s.category
+			tabs := ui.TabsBase(c.Key("settings-nav"), &s.navCategory, len(settingsCategories))
+			tabs.List.Column().FocusGroup(ui.Vertical).AlignItems(ui.Stretch).Gap(space1 / 2).
+				Label("设置分类").OnChange(a.chooseSettingsCategory).Children(func() {
 				for i, category := range settingsCategories {
-					tab := tabs.Tab(i).AlignItems(ui.Center).Gap(8).Padding(6, 8).
-						Radius(controlRound).Label(category.name)
+					tab := tabs.Tab(i).AlignItems(ui.Center).Gap(space2).
+						Padding(space1+2, space2).Radius(radiusSM).Label(category.name)
 					color := t.TextMuted
 					switch {
-					case i == s.category:
-						tab.Background(selectedFill(t))
+					case i == prev:
+						tab.Background(fillSelected(t))
 						color = t.Text
 					case tab.Pressed():
-						tab.Background(pressFill(t))
+						tab.Background(fillPressed(t))
 					case tab.Hovered():
-						tab.Background(rowFill(t))
+						tab.Background(fillHover(t))
 					}
 					tab.Children(func() {
-						ui.Icon(c, category.icon).FontSize(iconSize).TextColor(color)
-						ui.Text(c, category.name)
+						ui.Icon(c, category.icon).FontSize(iconMD).TextColor(color)
+						ui.Text(c, category.name).FontSize(uiSize)
 					})
 				}
 			})
-	})
+		})
 }
 
-// settingsContent 画右侧：分类的标题固定在顶部，关闭按钮在右上角，其下的各项在放不下时滚动；
-// “全局指令”是例外，它的文本框撑满面板，自己滚动。
 func (a *App) settingsContent(c *ui.Context, t *ui.Theme) {
 	s := &a.settings
-	ui.Column(c).Grow(1).MinWidth(0).Padding(settingsTop, 0, 0).Children(func() {
-		ui.Row(c).Height(barButton).AlignItems(ui.Center).Padding(0, 0, 0, settingsPad).
-			Children(func() {
-				ui.Text(c, settingsCategories[s.category].name).FontSize(dialogSize).Bold()
-			})
-		quietButton(c, t, "关闭设置", func() { s.open = false }).Tooltip("关闭设置").
-			Absolute().Top(settingsCloseTop).Right(settingsCloseRight).Size(barButton, barButton).
-			Children(func() {
-				ui.Icon(c, closeIcon).FontSize(barButton * 0.6).TextColor(t.TextMuted)
-			})
-		// “全局指令”的文本框自己滚动并撑满面板；其余各项在放不下时整体滚动。
+	ui.Column(c).Grow(1).MinWidth(0).Children(func() {
+		ui.Row(c).Height(titleBarHeight(c)).DragWindow().AlignItems(ui.Center).
+			Padding(0, settingsPad).Children(func() {
+			if s.category == categoryModels {
+				a.drawModelSettingsTitle(c)
+				return
+			}
+			ui.Text(c, settingsCategories[s.category].name).FontSize(headingSize).Bold()
+		})
+		if s.category == categoryModels {
+			a.drawModelSettings(c, t)
+			return
+		}
 		if s.category == categoryInstructions {
-			ui.Column(c).Grow(1).MinHeight(0).Gap(settingsGap).Padding(settingsPad).
+			ui.Column(c).Grow(1).MinHeight(0).Gap(space3).Padding(space2, settingsPad, settingsPad).
 				Children(func() { a.instructions(c, t) })
 			return
 		}
 		ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-			ui.Column(c).Gap(settingsGap).Padding(settingsPad).Children(func() {
-				switch s.category {
-				case categoryAppearance:
-					a.appearance(c, t)
-				case categorySystem:
-					a.system(c, t)
-				case categoryModels:
-					a.modelSettings(c, t)
+			ui.Column(c).Gap(settingsGap).Padding(space2, settingsPad, settingsPad).
+				Children(func() {
+					switch s.category {
+					case categoryGeneral:
+						a.generalSettings(c, t)
+					case categoryAppearance:
+						a.appearance(c, t)
+					}
+				})
+		})
+	})
+}
+
+func settingSection(c *ui.Context, t *ui.Theme, title string, body func()) {
+	ui.Column(c).Gap(space2).Children(func() {
+		ui.Text(c, title).FontSize(captionSize).TextColor(t.TextMuted).Padding(0, space1)
+		body()
+	})
+}
+
+func settingCard(c *ui.Context, t *ui.Theme, rows ...func()) {
+	ui.Column(c).Radius(radiusMD).Background(fillSubtle(t)).Border(1, borderSubtle(t)).
+		Children(func() {
+			for i, row := range rows {
+				wrap := ui.Column(c)
+				if i > 0 {
+					wrap.BorderWidth(1, 0, 0, 0).BorderColor(borderSubtle(t))
 				}
+				wrap.Children(row)
+			}
+		})
+}
+
+func settingItemWith(c *ui.Context, label, control func()) {
+	ui.Row(c).AlignItems(ui.Center).Gap(space4).Padding(space3, space4).Children(func() {
+		ui.Column(c).Grow(1).MinWidth(0).Gap(space1 / 2).Children(label)
+		control()
+	})
+}
+
+func settingItem(c *ui.Context, t *ui.Theme, title, desc string, control func()) {
+	settingItemWith(c, func() {
+		ui.Text(c, title).FontSize(uiSize)
+		if desc != "" {
+			ui.Text(c, desc).FontSize(captionSize).TextColor(t.TextMuted)
+		}
+	}, control)
+}
+
+func settingBlock(c *ui.Context, title string, body func()) {
+	ui.Column(c).Gap(space2).Padding(space3, space4).Children(func() {
+		ui.Text(c, title).FontSize(uiSize)
+		body()
+	})
+}
+
+func (a *App) generalSettings(c *ui.Context, t *ui.Theme) {
+	s := &a.settings
+	settingSection(c, t, "工作区", func() {
+		settingCard(c, t, func() { a.worktreeDirectorySetting(c, t) })
+	})
+	settingSection(c, t, "系统", func() {
+		settingCard(c, t,
+			func() {
+				settingItem(c, t, "登录时打开", "", func() {
+					ui.Switch(c.Key("settings-login"), &s.loginOn).Label("登录时打开").
+						OnChange(func() { a.setOpenAtLogin(s.loginOn) })
+				})
+			},
+			func() {
+				settingItem(c, t, "在菜单栏显示图标", "", func() {
+					ui.Switch(c.Key("settings-menubar"), &s.menuBar).Label("在菜单栏显示图标").
+						OnChange(func() {
+							p := a.prefs
+							p.HideTray = !s.menuBar
+							a.setPrefs(p)
+						})
+				})
+			},
+		)
+		if s.loginErr != "" {
+			ui.Text(c, s.loginErr).FontSize(captionSize).TextColor(t.Danger).Padding(0, space1)
+		}
+	})
+	settingSection(c, t, "关于", func() {
+		settingCard(c, t, func() {
+			settingItem(c, t, "版本", "Atlas "+mygo.App.Version(), func() {
+				uiButton(c, t, btnSecondary, nil, "检查更新…", false, updater.CheckForUpdates)
 			})
 		})
-	})
-}
-
-// appearance 画“外观”的偏好与字体预览。
-func (a *App) appearance(c *ui.Context, t *ui.Theme) {
-	s := &a.settings
-	settingRow(c, "主题", func() { a.themeSwitch(c, t) })
-	ui.Column(c).Gap(8).Children(func() {
-		ui.Text(c, "配色")
-		a.paletteCards(c, t)
-	})
-	settingRow(c, "界面字体", func() {
-		a.comboBox(c, t, "界面字体", &s.uiFont, s.uiFonts, a.chooseFonts)
-	})
-	settingRow(c, "代码字体", func() {
-		a.comboBox(c, t, "代码字体", &s.codeFont, s.codeFonts, a.chooseFonts)
-	})
-	fontPreview(c, t)
-	settingRow(c, "右侧面板布局", func() { a.sidePanelLayoutSwitch(c, t) })
-}
-
-// system 画“系统”：开机时启动，在菜单栏显示 Atlas，当前版本与检查更新。
-func (a *App) system(c *ui.Context, t *ui.Theme) {
-	s := &a.settings
-	settingRow(c, "开机时启动", func() {
-		ui.Switch(c.Key("settings-login"), &s.loginOn).Label("开机时启动").
-			OnChange(func() { a.setOpenAtLogin(s.loginOn) })
-	})
-	if s.loginErr != "" {
-		ui.Text(c, s.loginErr).FontSize(textSize).TextColor(t.Danger)
-	}
-	settingRow(c, "在菜单栏显示 Atlas", func() {
-		ui.Switch(c.Key("settings-menubar"), &s.menuBar).Label("在菜单栏显示 Atlas").OnChange(func() {
-			p := a.prefs
-			p.HideTray = !s.menuBar
-			a.setPrefs(p)
-		})
-	})
-	a.worktreeDirectorySetting(c, t)
-	settingRow(c, "Atlas "+mygo.App.Version(), func() {
-		fillButton(c, t, nil, "检查更新…", updater.CheckForUpdates)
 	})
 }
 
 func (a *App) worktreeDirectorySetting(c *ui.Context, t *ui.Theme) {
 	cwd, _ := a.prefs.worktreeDirectory()
-	settingControls(c.Key("worktree-directory"), func() {
-		ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
-			ui.Text(c, "工作树目录")
-			ui.Text(c, shortPath(cwd)).FontSize(smallSize).TextColor(t.TextMuted).
-				SingleLine().Tooltip(cwd)
-		})
+	settingItemWith(c.Key("worktree-directory"), func() {
+		ui.Text(c, "工作树目录").FontSize(uiSize)
+		ui.Text(c, shortPath(cwd)).FontSize(captionSize).TextColor(t.TextMuted).
+			SingleLine().Tooltip(cwd)
 	}, func() {
-		ui.Row(c).Gap(8).Children(func() {
+		ui.Row(c).Gap(space2).Shrink(0).Children(func() {
 			if a.prefs.WorktreeDir != "" {
-				fillButton(c, t, nil, "恢复默认", func() { a.setWorktreeDirectory("") })
+				uiButton(c, t, btnSecondary, nil, "恢复默认", false, func() {
+					a.setWorktreeDirectory("")
+				})
 			}
-			fillButton(c, t, nil, "选择…", a.pickWorktreeDirectory)
+			uiButton(c, t, btnSecondary, nil, "更改…", false, a.pickWorktreeDirectory)
 		})
 	})
 }
 
-// instructions 画“全局指令”：一个文本框，改动即保存到 ~/.atlas/AGENTS.md。
+func (a *App) appearance(c *ui.Context, t *ui.Theme) {
+	s := &a.settings
+	settingSection(c, t, "主题与配色", func() {
+		settingCard(c, t,
+			func() {
+				settingItem(c, t, "外观模式", "", func() {
+					fieldSelect(c, t, "settings-theme", "外观模式", &s.theme, themeOptionIndexes,
+						func(i int) string { return themeChoices[i].label },
+						false, func() { a.chooseTheme(s.theme) })
+				})
+			},
+			func() {
+				settingBlock(c, "配色方案", func() {
+					a.paletteCards(c, t)
+				})
+			},
+		)
+	})
+	settingSection(c, t, "字体", func() {
+		settingCard(c, t,
+			func() {
+				settingItem(c, t, "界面字体", "", func() {
+					fieldSelect(c, t, "settings-ui-font", "界面字体", &s.uiFont, s.uiFonts,
+						func(v string) string { return v }, false, a.chooseFonts)
+				})
+			},
+			func() {
+				settingItem(c, t, "代码字体", "", func() {
+					fieldSelect(c, t, "settings-code-font", "代码字体", &s.codeFont,
+						s.codeFonts, func(v string) string { return v }, false, a.chooseFonts)
+				})
+			},
+		)
+	})
+	settingSection(c, t, "效果预览", func() {
+		appearancePreview(c, t)
+	})
+}
+
 func (a *App) instructions(c *ui.Context, t *ui.Theme) {
 	g := &a.settings.global
-	ui.Text(c, "对所有会话生效，保存在 ~/.atlas/AGENTS.md").
-		FontSize(textSize).TextColor(t.TextMuted)
-	if g.ready {
-		fieldBox(ui.TextAreaBase(c.Key("settings-instructions"), &g.text).Grow(1).MinHeight(0).
-			Padding(8, 10).Placeholder("例如：用中文回复").OnChange(a.saveInstructions), t)
-	}
-	if g.err != "" {
-		ui.Text(c, g.err).FontSize(textSize).TextColor(t.Danger)
-	}
-}
-
-// comboBox 画一个带搜索的下拉；下拉里的行用本应用安静的样式，与模型、思考深度的下拉一致，
-// 不用 MyGo 默认的强调色高亮。选了就交给 onChange。
-func (a *App) comboBox(
-	c *ui.Context, t *ui.Theme, label string, value *string, options []string, onChange func(),
-) {
-	local := *t
-	local.Radius, local.FontSize = popupRound-2, textSize
-	local.Accent, local.AccentText = rowFill(t), t.Text
-	local.InactiveAccent, local.SurfaceHover = local.Accent, local.Accent
-	// 候选列表是单独的浮层，需要随组合框继承局部主题。
-	ui.Themed(c.Key("settings-"+label), &local).Background(ui.Transparent).Children(func() {
-		ui.Combobox(c.Key("font"), value, options).Label(label).
-			Width(comboWidth).Padding(3, 8).Radius(controlRound).OnChange(onChange)
+	ui.Row(c).AlignItems(ui.Center).Gap(space2).Children(func() {
+		ui.Text(c, "保存在 ~/.atlas/AGENTS.md，对所有会话生效").
+			FontSize(uiSize).TextColor(t.TextMuted).Grow(1).MinWidth(0)
+		switch {
+		case g.saving:
+			ui.Text(c, "保存中…").FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
+		case g.conflict:
+			ui.Text(c, "存在外部冲突").FontSize(captionSize).TextColor(t.Warning).SingleLine()
+		case g.dirty:
+			ui.Text(c, "待保存").FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
+		case g.savedNotice:
+			ui.Text(c, "已保存").FontSize(captionSize).TextColor(t.Success).SingleLine()
+		}
 	})
+	if g.conflict {
+		ui.Row(c).AlignItems(ui.Center).Gap(space2).Padding(space2, space3).Radius(radiusMD).
+			Background(bannerBg(t.Warning)).Border(1, t.Warning).Children(func() {
+			ui.Text(c, "磁盘上的 ~/.atlas/AGENTS.md 在编辑期间已被修改").FontSize(captionSize).
+				TextColor(t.Text).Grow(1).MinWidth(0)
+			uiButton(c, t, btnSecondary, nil, "重新载入", false, a.reloadInstructions)
+			uiButton(c, t, btnPrimary, nil, "覆盖保存", false, a.overwriteInstructions)
+		})
+	}
+	if !g.ready {
+		panelError(c, t, "无法读取全局指令", g.err, "重新读取", a.loadInstructions)
+		return
+	}
+	uiTextArea(c, t, "settings-instructions", &g.text,
+		"输入适用于所有会话的指令，例如：始终使用中文回复", g.err != "" && !g.conflict).
+		Grow(1).MinHeight(0).OnChange(a.scheduleSaveInstructions)
+	if g.err != "" && !g.conflict {
+		ui.Text(c, g.err).FontSize(captionSize).TextColor(t.Danger)
+	}
 }
 
-// themeSwitch 画主题的三个图标分段：太阳、月亮、显示器；悬停给出名称。
-func (a *App) themeSwitch(c *ui.Context, t *ui.Theme) {
-	s := &a.settings
-	segmented(c, t, "settings-theme", "主题", &s.theme, len(themeChoices), 32,
-		func() { a.chooseTheme(s.theme) },
-		func(i int, color ui.Color) {
-			ui.Icon(c, themeChoices[i].icon).FontSize(iconSize).TextColor(color)
-		},
-		func(i int) string { return themeChoices[i].label })
-}
-
-func (a *App) sidePanelLayoutSwitch(c *ui.Context, t *ui.Theme) {
-	labels := [...]string{"平铺", "切换"}
-	selected := &a.settings.layout
-	segmented(c, t, "settings-side-panel-layout", "右侧面板布局", selected, len(labels), 0,
-		func() {
-			p := a.prefs
-			p.SidePanelLayout = ""
-			if *selected == 1 {
-				p.SidePanelLayout = sideLayoutSwitch
+func appearancePreview(c *ui.Context, t *ui.Theme) {
+	tok := schemeTokens(activeScheme, t.Dark)
+	ui.Column(c).Gap(space2).Padding(space3, space4).Radius(radiusMD).
+		Background(surfaceCode(t)).Border(1, borderSubtle(t)).Children(func() {
+		ui.Text(c, "今天想做点什么？ The quick brown fox").FontSize(bodySize)
+		ui.Row(c).AlignItems(ui.Center).Children(func() {
+			codePart := func(text string, color ui.Color) {
+				ui.Text(c, text).Font(codeFont.Family).FontSize(codeSize).
+					TextColor(color).SingleLine()
 			}
-			a.setPrefs(p)
-		},
-		func(i int, color ui.Color) { ui.Text(c, labels[i]).FontSize(textSize).TextColor(color) },
-		func(i int) string { return labels[i] })
-}
-
-// settingRow 画一项设置：左边是名称，右边是 control 画的控件。
-func settingRow(c *ui.Context, name string, control func()) {
-	settingControls(c, func() { ui.Text(c, name).Grow(1).MinWidth(0) }, control)
-}
-
-func settingControls(c *ui.Context, label, control func()) {
-	ui.Row(c).AlignItems(ui.Center).Gap(16).Children(func() {
-		label()
-		control()
-	})
-}
-
-// fontPreview 画一段界面文字与一段代码，用的就是当前选的字体。
-func fontPreview(c *ui.Context, t *ui.Theme) {
-	ui.Column(c).Gap(6).Padding(12, 14).Radius(boxRound).Background(boxColor(t)).Children(func() {
-		ui.Text(c, "今天想做点什么？ The quick brown fox")
-		ui.Text(c, `fmt.Println("你好，Atlas", 0123456789)`).
-			Font(codeFont.Family).FontSize(codeSize)
+			codePart("return", tok[0])
+			codePart(" fmt.", t.Text)
+			codePart("Sprintf", tok[3])
+			codePart("(", t.Text)
+			codePart(`"你好，Atlas %d"`, tok[1])
+			codePart(",", t.Text)
+			codePart(" 2026", tok[2])
+			codePart(")", t.Text)
+		})
 	})
 }

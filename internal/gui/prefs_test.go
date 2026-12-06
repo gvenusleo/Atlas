@@ -40,18 +40,18 @@ func TestPrefsFile(t *testing.T) {
 	for _, content := range []string{
 		`{"code_font":"Menlo"}`,
 		`{"code_font":"Menlo","side_panel_layout":"tile"}`,
+		`{"code_font":"Menlo","side_panel_layout":"switch"}`,
 		`{"code_font":"Menlo","side_panel_layout":"unknown"}`,
 	} {
 		write(content)
 		if got := loadPrefs(dir); !reflect.DeepEqual(got, prefs{CodeFont: "Menlo"}) {
-			t.Errorf("读取 %s 得到 %+v，期望保留代码字体并使用平铺布局", content, got)
+			t.Errorf("读取 %s 得到 %+v，期望忽略旧布局字段并保留代码字体", content, got)
 		}
 	}
 
 	want := prefs{
 		Theme: mygo.ThemeDark, Palette: "claude", UIFont: "Inter",
 		CodeFont: "Menlo", HideTray: true, WorktreeDir: filepath.Join(dir, "worktrees"),
-		SidePanelLayout:   sideLayoutSwitch,
 		SessionGroupOrder: []string{filepath.Join(dir, "B"), filepath.Join(dir, "A")},
 	}
 	if err := savePrefs(dir, want); err != nil {

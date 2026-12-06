@@ -38,12 +38,14 @@ const (
 type App struct {
 	service        protocol.Service
 	win            *mygo.Window
+	settingsWin    *mygo.Window
 	nav            sidebarState
 	optionsRefresh int
 	chats          map[string]*chat // 已打开的会话，按会话 ID
 	chatUse        uint64
-	badges         map[string]sessionBadge  // 已回收会话的轻量状态点
-	sessionOps     map[string]chan struct{} // 同一会话的打开与关闭按发起顺序串行
+	badges         map[string]sessionBadge    // 已回收会话的轻量状态点
+	viewCache      map[string]sessionViewMemo // 已回收会话的轻量界面视图状态
+	sessionOps     map[string]chan struct{}   // 同一会话的打开与关闭按发起顺序串行
 	current        *chat
 	newCwd         string // 新建页选择的工作目录
 	newModel       string // 新建页选择的模型，未选择时由核心决定
@@ -62,13 +64,15 @@ type App struct {
 	fromTasks      bool // 当前会话是从定时任务视图打开的：标题栏的面包屑通向视图
 	crumb          int  // 面包屑上刚点的一项
 	launch         launcher
-	sideWidth      float32 // 右侧栏的宽度，各面板共用
-	stackHeight    float32 // 两个面板上下叠放时，上面那张卡片的高度；0 时各占一半
-	leftWidth      float32 // 三个面板时左列的宽度；0 时两列各占一半
-	shells         int     // 已创建的终端数，用作终端标签的标识
+	sideWidth      float32   // 右侧检查器宽度
+	mainBox        ui.Handle // 主区容器标识，用于读取精确可用宽度
+	shells         int       // 已创建的终端数，用作终端标签的标识
 	hasUpdate      bool
 	err            string
-	toast          string // 待显示的一次性提示，下一帧弹出后清空
+	toast          string     // 待显示的一次性提示，下一帧弹出后清空
+	pendingToasts  []ui.Toast // 主窗口待显示的操作提示（如带撤销）
+	settingsToasts []ui.Toast // 设置窗口待显示的操作提示
+	lightbox       *imageLightbox
 
 	dialog sessionDialogs
 
@@ -76,8 +80,13 @@ type App struct {
 
 	openingSessions map[string]int // 工作目录对应尚未完成的核心会话打开请求
 
-	fileCreate *fileCreateForm
-	fileWrites map[string]int // 文件或目录尚在写入，标签或表单关闭后仍需保留
+	fileCreate       *fileCreateForm
+	fileDelete       *fileDeleteAsk
+	fileRename       *fileRenameForm
+	fileWrites       map[string]int // 文件或目录尚在写入，标签或表单关闭后仍需保留
+	branchCreate     *branchCreateForm
+	revertConfirm    *revertRequest
+	closeTermConfirm *closeTermRequest
 
 	unsaved   unsavedAsk // 关闭有未保存修改的文件标签时的确认
 	quitDirty int        // 等待确认退出时，有未保存修改的文件标签数
@@ -93,9 +102,7 @@ func Run(
 ) error {
 	// 界面是中文的：控件自带的文字（搜索框、编辑菜单等）也用中文。
 	mygo.App.SetLanguages("zh-Hans")
-	// 更新窗口用原生界面画，Linux 与 Windows 不需要网页视图；开发版与包管理器装的不检查。
 	mygo.Use(native.Plugin)
-	// 从 Dock 启动时没有 shell 配置里的环境变量，后台向登录 shell 要一份给子进程用。
 	shellenv.Warm()
 	a := newApp()
 	mygo.Theme.SetSource(a.prefs.Theme) // 窗口创建之前定下主题，启动时不闪一下系统的
@@ -116,19 +123,16 @@ func Run(
 		}
 	})
 	mygo.App.WhenReady(func() {
-		// 窗口隐藏后会话与定时任务仍在运行，App Nap 会拖慢它们；持有到进程结束。
 		mygo.Power.KeepRunning("运行会话与定时任务")
 		a.syncTray()
 		a.win = mygo.NewWindow(mygo.WindowOptions{
-			Hidden:    mygo.App.WasOpenedAtLogin(), // 登录时启动不弹窗口
-			Title:     "Atlas",
-			Width:     1100,
-			Height:    760,
-			MinWidth:  800,
-			MinHeight: 420,
-			StateKey:  "main",
-			// 隐藏标题栏并固定红绿灯位置：不带工具栏，标题栏区域低而紧凑，
-			// c.TitleBar().Height 即红绿灯所在的带，开关按钮据此与它们居中对齐。
+			Hidden:               mygo.App.WasOpenedAtLogin(), // 登录时启动不弹窗口
+			Title:                "Atlas",
+			Width:                1160,
+			Height:               780,
+			MinWidth:             820,
+			MinHeight:            460,
+			StateKey:             "main",
 			TitleBarStyle:        mygo.TitleBarHidden,
 			TrafficLightPosition: &mygo.Point{X: 16, Y: 16},
 			Content:              ui.View(a.view),
@@ -154,6 +158,7 @@ func newApp() *App {
 	a := &App{
 		chats:     map[string]*chat{},
 		badges:    map[string]sessionBadge{},
+		viewCache: map[string]sessionViewMemo{},
 		nav:       sidebarState{width: sidebarDefault, shown: 1, more: map[string]bool{}},
 		sideWidth: sideDefault,
 	}
@@ -167,6 +172,20 @@ func newApp() *App {
 	a.newCwd = a.cwd
 	a.newChat()
 	return a
+}
+
+// toastUndo 在主窗口弹出带撤销操作的操作提示。
+func (a *App) toastUndo(title string, undo func()) {
+	a.pendingToasts = append(a.pendingToasts, ui.Toast{
+		ID: title, Title: title, Timeout: 8 * time.Second, Action: "撤销", OnAction: undo,
+	})
+}
+
+// toastSettingsUndo 在设置窗口弹出带撤销操作的操作提示。
+func (a *App) toastSettingsUndo(title string, undo func()) {
+	a.settingsToasts = append(a.settingsToasts, ui.Toast{
+		ID: title, Title: title, Timeout: 8 * time.Second, Action: "撤销", OnAction: undo,
+	})
 }
 
 // Receive 接收核心推来的更新，交给主线程应用到对应的会话。
@@ -199,6 +218,9 @@ func (a *App) applyNotification(ch *chat, n protocol.Notification) {
 		}
 	case protocol.UserMessageChunk:
 		ch.apply(u)
+		if ch.run.Running && ch.run.Kind == protocol.RunConversation && ch.runPromptSeq == 0 {
+			ch.runPromptSeq = u.Seq
+		}
 		if ch.job == nil && u.Seq > ch.listUserSeq {
 			ch.listUserSeq = u.Seq
 			a.refresh()
@@ -224,7 +246,6 @@ func (a *App) applyNotification(ch *chat, n protocol.Notification) {
 			if a.chats[ch.id] != ch {
 				return
 			}
-			// Agent 可能用 git 提交或暂存过，文件监视看不到 .git 里的变化。
 			if ch.changes != nil && ch.panelOpen(changesPanel) {
 				a.refreshChanges(ch)
 			}
@@ -247,7 +268,7 @@ func (a *App) newChatAt(cwd string) bool {
 	a.dialog.clearTransient()
 	a.showTasks, a.fromTasks = false, false
 	a.keys++
-	a.current = &chat{key: "chat-" + strconv.Itoa(a.keys), cwd: cwd}
+	a.current = &chat{key: "chat-" + strconv.Itoa(a.keys), cwd: cwd, inspectorTab: changesPanel}
 	a.touchChat(a.current)
 	a.evictIdleChats()
 	a.start(a.current)

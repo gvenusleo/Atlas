@@ -8,8 +8,6 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// pathItems 是所有文件树共用的菜单项：复制名称或路径、在文件管理器中显示。rel 是文件或目录
-// 相对工作目录 cwd 的路径；exists 为假（文件已被删除）时，在文件管理器中显示不可选。
 func pathItems(m *ui.Menu, cwd, rel string, exists bool) {
 	abs := filepath.Join(cwd, rel)
 	m.Submenu("复制", func(m *ui.Menu) {
@@ -28,7 +26,6 @@ func pathItems(m *ui.Menu, cwd, rel string, exists bool) {
 	}
 }
 
-// pathMenu 是文件面板的文件树与筛选结果里一项（文件或目录）的右键菜单。
 func (a *App) pathMenu(ch *chat, rel string) func(*ui.Menu) {
 	return func(m *ui.Menu) {
 		dir := rel
@@ -39,13 +36,15 @@ func (a *App) pathMenu(ch *chat, rel string) func(*ui.Menu) {
 		m.Separator()
 		pathItems(m, ch.cwd, rel, true)
 		m.Separator()
-		if m.Item("删除").Chosen() {
-			a.trash(ch, rel)
+		if m.Item("重命名…").Chosen() {
+			a.beginFileRename(ch, rel)
+		}
+		if m.Item("删除…").Chosen() {
+			a.beginFileDelete(ch, rel)
 		}
 	}
 }
 
-// createItems 在条目与空白处共用，空白处的父目录是工作目录。
 func (a *App) createItems(m *ui.Menu, ch *chat, dir string) {
 	if m.Item("新建目录…").Chosen() {
 		a.beginFileCreate(ch, dir, true)
@@ -55,7 +54,6 @@ func (a *App) createItems(m *ui.Menu, ch *chat, dir string) {
 	}
 }
 
-// trash 把 rel 移到废纸篓，失败时提示原因；成功后立即重读它所在的目录，不等文件监视。
 func (a *App) trash(ch *chat, rel string) {
 	abs := filepath.Join(ch.cwd, rel)
 	if a.wt.recoveries[ch.id].Root != "" || a.worktreeBlocked(abs) {
@@ -70,5 +68,9 @@ func (a *App) trash(ch *chat, rel string) {
 	if dir == "." {
 		dir = ""
 	}
-	a.readDir(ch, dir)
+	if ch.files != nil {
+		a.readDir(ch, dir)
+	}
+	a.loadPaths(ch)
+	a.toast = "已将“" + path.Base(rel) + "”移入废纸篓"
 }

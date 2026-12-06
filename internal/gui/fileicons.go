@@ -200,3 +200,15 @@ func fileIcon(p string) *ui.SVG {
 	name := cmp.Or(fileIconNames[base], fileIconNames[path.Ext(base)], "document")
 	return fileIcons[name]
 }
+
+// renderFileIcon 绘制文件或目录图标：Lucide 描边图标跟随主题色，Material 文件图标保留自身配色。
+func renderFileIcon(c *ui.Context, t *ui.Theme, glyph *ui.SVG) {
+	if glyph == nil {
+		return
+	}
+	if glyph == folderIcon {
+		ui.Icon(c, glyph).FontSize(iconSM).TextColor(t.TextMuted).Shrink(0)
+		return
+	}
+	ui.Image(c, glyph).Size(iconSM, iconSM).Shrink(0)
+}

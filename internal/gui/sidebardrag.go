@@ -32,11 +32,12 @@ func (a *App) sessionGroups(c *ui.Context, t *ui.Theme, selected string) bool {
 				rows = append(rows, row)
 			}
 		}
-	}).Grow(1).Padding(4, 8, 4).TrackScroll(&a.nav.scroll)
+	}).Grow(1).Padding(space1, space2, space1).TrackScroll(&a.nav.scroll)
 	a.nav.keyNav = list.FocusVisible()
 	if list.Changed() {
 		a.open(selected)
 	}
+	a.handleSessionListShortcuts(list, selected)
 	if !canDrag {
 		return false
 	}
@@ -108,4 +109,23 @@ func (a *App) moveGroup(from, gap int) bool {
 	}
 	a.prefs.SessionGroupOrder = order
 	return true
+}
+
+func (a *App) handleSessionListShortcuts(list ui.Element, selected string) {
+	if selected == "" || !a.nav.keyNav {
+		return
+	}
+	if list.Shortcut(ui.Cmd, ui.KeyBackspace) || list.Shortcut(ui.Cmd, ui.KeyDelete) {
+		a.dialog.deleteID, a.dialog.deleteOpen = selected, true
+		return
+	}
+	if list.Shortcut(0, ui.KeyF2) {
+		for _, info := range a.nav.infos {
+			if info.SessionID == selected {
+				a.dialog.renameID, a.dialog.renameText, a.dialog.renameOpen =
+					info.SessionID, info.Title, true
+				return
+			}
+		}
+	}
 }

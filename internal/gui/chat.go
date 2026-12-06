@@ -39,12 +39,15 @@ type item struct {
 
 	mermaid mermaidLayouts
 
-	at       time.Time // 用户与助手消息的时间，未知时为零
-	copiedAt time.Time // 最近一次点复制的时刻，用来短暂显示“已复制”
-	seq      int64     // 用户消息的记录序号
+	at        time.Time // 用户与助手消息的时间，未知时为零
+	startedAt time.Time // 思考开始时刻
+	endedAt   time.Time // 思考或回复结束时刻
+	copiedAt  time.Time // 最近一次点复制的时刻，用来短暂显示“已复制”
+	seq       int64     // 用户消息的记录序号
 
 	callID     string // 工具卡片：调用 ID、名称、参数与结果
 	shown      bool   // 一组步骤是否展开，记在组的第一项上
+	shownSet   bool   // 用户是否手动切换过步骤组展开状态
 	call       *callView
 	tool       string
 	args       string
@@ -68,21 +71,23 @@ type chat struct {
 	cwd string // 会话的工作目录，建会话时定下
 
 	// 会话的视图。
-	used        uint64 // 最近一次被查看的序号，用于后台空闲会话回收
-	ready       bool   // 核心已经打开了这个会话
-	saved       bool   // 已从历史打开，或收到首条用户消息入库后的会话信息
-	title       string
-	options     []protocol.ConfigOption
-	commands    []protocol.Command
-	diagnostics []string
-	usage       protocol.Usage
-	run         protocol.RunStateUpdate
-	queue       protocol.PromptQueue
-	items       []*item
-	streaming   *item // 正在流出的文字或思考
-	streamText  strings.Builder
-	retry       string // 正在重试时的提示，下一个增量或这一轮结束时清掉
-	next        int
+	used         uint64 // 最近一次被查看的序号，用于后台空闲会话回收
+	ready        bool   // 核心已经打开了这个会话
+	saved        bool   // 已从历史打开，或收到首条用户消息入库后的会话信息
+	title        string
+	options      []protocol.ConfigOption
+	commands     []protocol.Command
+	diagnostics  []string
+	usage        protocol.Usage
+	run          protocol.RunStateUpdate
+	runPromptSeq int64 // 本轮首条已保存的用户消息，用于重试
+	loadingRetry bool
+	queue        protocol.PromptQueue
+	items        []*item
+	streaming    *item // 正在流出的文字或思考
+	streamText   strings.Builder
+	retry        string // 正在重试时的提示，下一个增量或这一轮结束时清掉
+	next         int
 
 	// 界面自己的状态。
 	needsReopen     bool // 核心已使会话失效，错误只在恢复对话框中显示
@@ -133,22 +138,23 @@ type chat struct {
 	termBar tabBar
 	termErr string
 
-	order       []sidePanel        // 已打开的面板，按打开顺序排布
-	sideActive  sidePanel          // 切换布局中显示的面板；noPanel 表示收起右侧
-	expanded    sidePanel          // 扩展到整个主区的面板；没有时为 noPanel
-	unwatch     context.CancelFunc // 停止监视工作目录；没在监视时为空
-	unwatchHead context.CancelFunc // 停止监视 Git 目录；未监视时为空，见 App.watchHead
+	inspectorOpen     bool               // 右侧检查器是否打开
+	inspectorTab      sidePanel          // 右侧检查器当前页签
+	inspectorExpanded bool               // 检查器是否扩展到整个主区
+	unwatch           context.CancelFunc // 停止监视工作目录；没在监视时为空
+	unwatchHead       context.CancelFunc // 停止监视 Git 目录；未监视时为空，见 App.watchHead
 }
 
 // fresh 报告会话是不是还没发过消息的新会话：它还没写进库，换工作目录就是换一个新会话。
 func (ch *chat) fresh() bool {
-	return !ch.saved && !ch.loading && !ch.run.Running && len(ch.submissions) == 0 &&
-		ch.oldest == 0 && len(ch.items) == 0
+	return ch.job == nil && !ch.saved && !ch.loading && !ch.run.Running &&
+		len(ch.submissions) == 0 && ch.oldest == 0 && len(ch.items) == 0
 }
 
 // canSend 报告输入是否就绪。新会话先等配置项就绪，再发首条消息。
 func (ch *chat) canSend() bool {
 	return ch.id != "" && !ch.loading && ch.queueEditing == nil && ch.preparing == 0 &&
+		(ch.job == nil || ch.saved || ch.run.Running) &&
 		(!ch.choosing || !ch.fresh()) &&
 		(ch.run.Running || len(ch.submissions) == 0 && !ch.resuming)
 }
@@ -158,7 +164,12 @@ func (ch *chat) attach(options []protocol.ConfigOption, state protocol.SessionSt
 	ch.options, ch.commands, ch.diagnostics = options, state.Commands, state.Diagnostics
 	ch.epoch = state.Epoch
 	ch.usage = state.Usage
+	joinedMidRun := state.Run.Running && state.Run.RunID != ch.run.RunID
 	ch.apply(state.Run)
+	if joinedMidRun && ch.run.RunID == state.Run.RunID {
+		// 订阅之前可能已经发送了本轮首条消息，后续插入消息不能代替它。
+		ch.runPromptSeq = -1
+	}
 	ch.apply(protocol.PromptQueueUpdate{PromptQueue: state.Queue})
 	ch.cwd, ch.title = state.Cwd, state.Title
 	ch.cwdGone, ch.needsReopen, ch.ready = false, ch.run.Invalidated, !ch.run.Invalidated
@@ -181,7 +192,7 @@ func (ch *chat) tool(callID string) *item {
 	}
 	ch.endStream()
 	it := ch.add(itemTool, "")
-	it.callID, it.done = callID, false
+	it.callID, it.done, it.startedAt = callID, false, time.Now()
 	return it
 }
 
@@ -193,6 +204,9 @@ func (ch *chat) stream(kind itemKind, msg string) *item {
 	ch.endStream()
 	it := ch.add(kind, "")
 	it.msg, it.done = msg, false
+	if kind == itemThinking {
+		it.startedAt = time.Now()
+	}
 	ch.streaming = it
 	return it
 }
@@ -200,6 +214,9 @@ func (ch *chat) stream(kind itemKind, msg string) *item {
 // endStream 结束正在流出的内容块：下一块、工具调用或别的消息开始时，它就已经写完。
 func (ch *chat) endStream() {
 	if ch.streaming != nil {
+		if ch.streaming.kind == itemThinking && !ch.streaming.startedAt.IsZero() {
+			ch.streaming.endedAt = time.Now()
+		}
 		ch.streaming.done = true
 		ch.streaming = nil
 		ch.streamText.Reset()
@@ -223,12 +240,18 @@ func isStep(k itemKind) bool { return k == itemThinking || k == itemTool }
 // isSystem 报告显示项是否是系统事件：上下文压缩或通知。
 func isSystem(k itemKind) bool { return k == itemCompaction || k == itemNotice }
 
-// blocks 把显示项分组：用户消息自成一组，其后到下一条用户消息之前，是一次 run 的全部输出；
-// 一次 run 开头与末尾的系统事件不属于它的输出，也各自成组。
+// blocks 把显示项分组：用户消息及其调用的技能自成一组，其后到下一条用户消息之前，
+// 是一次 run 的全部输出；一次 run 开头与末尾的系统事件不属于它的输出，也各自成组。
 func (ch *chat) blocks() []block {
 	var runs [][]*item
 	for _, it := range ch.items {
-		if n := len(runs); n > 0 && it.kind != itemUser && runs[n-1][0].kind != itemUser {
+		n := len(runs)
+		if n > 0 && it.kind == itemSkill && runs[n-1][0].kind == itemUser &&
+			(it.msg == "" || runs[n-1][0].msg == it.msg) {
+			runs[n-1] = append(runs[n-1], it)
+			continue
+		}
+		if n > 0 && it.kind != itemUser && runs[n-1][0].kind != itemUser {
 			runs[n-1] = append(runs[n-1], it)
 			continue
 		}
@@ -275,8 +298,7 @@ func parts(items []*item) [][]*item {
 	return out
 }
 
-// replyText 是一次 run 里所有助手文字，段与段之间空一行，at 是最后一段的时间；
-// 思考、工具与通知不算。
+// replyText 是一次 run 里所有助手文字，段与段之间空一行，同时返回最后一条的时间。
 func replyText(items []*item) (text string, at time.Time) {
 	var texts []string
 	for _, it := range items {
@@ -364,6 +386,9 @@ func (ch *chat) apply(u protocol.Update) {
 		if !ch.acceptsRunState(u) {
 			return
 		}
+		if u.Running && u.RunID != ch.run.RunID {
+			ch.runPromptSeq = 0
+		}
 		ch.run = u
 		if !u.Running || u.PreviousRunID != 0 {
 			ch.retry = ""
@@ -413,7 +438,14 @@ func (ch *chat) finishAssistant(u protocol.AssistantMessageSaved) {
 		})
 		if i >= 0 {
 			old := streamed[i]
-			it.id, it.open, it.shown, it.anchor = old.id, old.open, old.shown, old.anchor
+			it.id, it.open, it.shown, it.shownSet, it.anchor =
+				old.id, old.open, old.shown, old.shownSet, old.anchor
+			if it.startedAt.IsZero() {
+				it.startedAt = old.startedAt
+			}
+			if it.endedAt.IsZero() {
+				it.endedAt = old.endedAt
+			}
 			streamed = slices.Delete(streamed, i, i+1)
 		}
 	}
@@ -503,6 +535,9 @@ func (it *item) finishCall(
 	}
 	it.result, it.details, it.failed = strings.Join(texts, "\n"), details, failed
 	it.done = true
+	if it.endedAt.IsZero() {
+		it.endedAt = time.Now()
+	}
 	it.call = nil
 }
 

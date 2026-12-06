@@ -23,6 +23,7 @@ type pathIndex struct {
 	paths   []string  // 工作目录下的文件与目录
 	at      time.Time // 开始列 paths 的时刻
 	version int       // paths 每变一次加一，按它排好的缓存据此作废
+	loading bool      // 正在后台索引目录路径
 }
 
 // rankKey 是按查询排好的路径的缓存键：同一个查询、同一版路径列表，排出来的结果就一样。
@@ -43,12 +44,13 @@ func (a *App) loadPaths(ch *chat) {
 		ix.paths = nil
 		ix.version++
 	}
-	ix.cwd, ix.at = cwd, time.Now()
+	ix.cwd, ix.at, ix.loading = cwd, time.Now(), true
 	go func() {
 		list := listPaths(cwd)
 		a.win.Update(func() {
 			if ix.cwd == cwd { // 列的时候换了工作目录的，结果作废
 				ix.paths = list
+				ix.loading = false
 				ix.version++
 			}
 		})

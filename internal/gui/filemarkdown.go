@@ -11,7 +11,7 @@ var markdownTaskMarker = regexp.MustCompile(`^(?:[-+*]|[0-9]{1,9}[.)])[\t ]+\[([
 
 func (a *App) canEditMarkdown(ch *chat, tb *fileTab) bool {
 	return a.current == ch && ch.files != nil && len(ch.files.tabs) > 0 &&
-		ch.files.tabs[ch.files.active] == tb && a.panelVisible(ch, filesPanel) &&
+		ch.files.tabs[ch.files.active] == tb && ch.panelOpen(filesPanel) &&
 		tb.ed != nil && tb.render && isMarkdown(tb.path) &&
 		!tb.loading && !tb.reloading && !tb.saving && !tb.changed && !tb.gone &&
 		a.unsaved.ch == nil && a.wt.recoveries[ch.id].Root == "" && !a.worktreeBlocked(tb.path)

@@ -22,6 +22,7 @@ type outline struct {
 	older   []prompt // 查到的、前面还没加载进对话的更早的提问，正序
 	fetched bool     // 已经去查过更早的提问
 	picked  int      // 下拉绑定的值，见 outlineButton
+	open    bool     // 大纲下拉是否展开，支持 ⌘⇧O 切换
 	gen     int      // 重建对话后递增，用来丢弃在途的旧查询
 }
 
@@ -122,7 +123,7 @@ func (a *App) fetchOlder(ch *chat) {
 
 // outlineButton 在标题栏画大纲：一个下拉，每条提问一行，选一条就滚到它。下拉的键盘操作、
 // 打开时滚到选中项、悬停高亮都由 mygo 的 Select 负责。
-func (a *App) outlineButton(c *ui.Context, t *ui.Theme, ch *chat, slot int) {
+func (a *App) outlineButton(c *ui.Context, t *ui.Theme, ch *chat) {
 	a.fetchOlder(ch)
 	o := &ch.outline
 	prompts := ch.outlinePrompts(ch.blocks())
@@ -133,10 +134,10 @@ func (a *App) outlineButton(c *ui.Context, t *ui.Theme, ch *chat, slot int) {
 	}
 	current := currentPrompt(prompts, top)
 
-	sel := ui.SelectBase(c.Key("outline"), &o.picked)
-	styleBarButton(c, t, sel.Trigger, slot, outlineIcon, "大纲", sel.Open())
+	sel := ui.SelectBaseOpen(c.Key("outline"), &o.picked, &o.open)
+	styleBarButton(c, t, sel.Trigger, outlineIcon, "大纲", "大纲 (⌘⇧O)", sel.Open(), false, false)
 	sel.Popup(func(panel ui.Element) {
-		popupPanel(panel, t).Width(outlineWidth).Margin(6, 0, 6, 0)
+		popupPanel(panel, t).Width(outlineWidth).Margin(space1+2, 0, space1+2, 0)
 		ui.Scroll(c).MaxHeight(outlineHeight).Children(func() {
 			for i, p := range prompts {
 				outlineRow(c, t, sel.Item(i), p, i == current)
@@ -156,13 +157,13 @@ func (a *App) outlineButton(c *ui.Context, t *ui.Theme, ch *chat, slot int) {
 
 // outlineRow 画大纲里的一行：提问的第一行文字，和它发出的时间；current 的一行文字用强调色。
 func outlineRow(c *ui.Context, t *ui.Theme, item ui.Element, p prompt, current bool) {
-	popupItem(item, t).AlignItems(ui.Center).Gap(10).Children(func() {
-		text := ui.Text(c, p.text).FontSize(textSize).SingleLine().Grow(1).MinWidth(0)
+	popupItem(item, t).AlignItems(ui.Center).Gap(space2 + 2).Children(func() {
+		text := ui.Text(c, p.text).FontSize(uiSize).SingleLine().Grow(1).MinWidth(0)
 		if current {
 			text.TextColor(accentFg(t))
 		}
 		if !p.at.IsZero() {
-			ui.Text(c, since(p.at)).FontSize(smallSize).TextColor(t.TextMuted).
+			ui.Text(c, since(p.at)).FontSize(captionSize).TextColor(t.TextMuted).
 				SingleLine().Shrink(0)
 		}
 	})

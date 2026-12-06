@@ -18,9 +18,10 @@ import (
 )
 
 type worktreeRemoval struct {
-	entry   worktreeEntry
-	refs    []protocol.SessionInfo
-	loading bool
+	entry        worktreeEntry
+	refs         []protocol.SessionInfo
+	ignoredCount int
+	loading      bool
 }
 
 func worktreeRemoveReason(list worktreeList, entry worktreeEntry) string {
@@ -144,12 +145,12 @@ func checkWorktreeRemoval(ctx context.Context, cwd, common string, target worktr
 		return errors.New("工作树的检出目录已被替换，请重新打开工作树菜单")
 	}
 	out, err := gitOut(ctx, target.cwd, "status", "--porcelain=v1", "-z", "--untracked-files=all",
-		"--ignored=matching", "--ignore-submodules=none")
+		"--ignore-submodules=none")
 	if err != nil {
 		return errors.New(gitError(err))
 	}
 	if len(out) > 0 {
-		return errors.New("工作树含有未提交、未跟踪或被 Git 忽略的文件，请先处理这些文件")
+		return errors.New("工作树含有未提交或未跟踪的文件，请先处理这些文件")
 	}
 	// Git 状态会省略标记为 assume-unchanged 或 skip-worktree 的本地改动。
 	out, err = gitOut(ctx, target.cwd, "ls-files", "-v", "-z")
@@ -162,6 +163,22 @@ func checkWorktreeRemoval(ctx context.Context, cwd, common string, target worktr
 		}
 	}
 	return nil
+}
+
+// countIgnoredFiles 统计确认时将随检出目录移走的忽略条目。
+func countIgnoredFiles(ctx context.Context, cwd string) (int, error) {
+	out, err := gitOut(ctx, cwd, "status", "--porcelain=v1", "-z",
+		"--ignored=matching", "--untracked-files=all", "--ignore-submodules=none")
+	if err != nil {
+		return 0, errors.New(gitError(err))
+	}
+	n := 0
+	for rec := range strings.SplitSeq(string(out), "\x00") {
+		if strings.HasPrefix(rec, "!! ") {
+			n++
+		}
+	}
+	return n, nil
 }
 
 func (a *App) worktreeSessionRefs(
@@ -206,14 +223,18 @@ func (a *App) inspectWorktreeRemoval(d *worktreePicker, entry worktreeEntry) {
 		defer cancel()
 		err := checkWorktreeRemoval(ctx, cwd, common, entry)
 		var refs []protocol.SessionInfo
+		var ignoredCount int
 		if err == nil {
 			refs, err = a.worktreeSessionRefs(ctx, entry.cwd, recovering)
+			if err == nil {
+				ignoredCount, err = countIgnoredFiles(ctx, entry.cwd)
+			}
 		}
 		a.win.Update(func() {
 			if !a.worktreePickerCurrent(d) || d.removal != p {
 				return
 			}
-			p.loading, p.refs = false, refs
+			p.loading, p.refs, p.ignoredCount = false, refs, ignoredCount
 			if err != nil {
 				d.removal = nil
 				a.toast = "无法移除工作树：" + err.Error()

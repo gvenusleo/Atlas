@@ -25,9 +25,9 @@ func (a *App) initMarkdown() {
 		},
 	}
 	a.mdNote.Theme = new(*a.md.Theme)
-	a.mdNote.Theme.FontSize = textSize
+	a.mdNote.Theme.FontSize = uiSize
 	// 代码字号用正文字号的比例表示，各处都折算为相同的字号。
-	a.mdNote.Theme.CodeSize = float32(codeSize) / textSize
+	a.mdNote.Theme.CodeSize = float32(codeSize) / uiSize
 	a.mdFile.Theme = a.md.Theme
 	// 按字显示，让没有词间空格的中文也能匀速出现。
 	reveal := &markdown.Reveal{Unit: markdown.ByCharacter}
@@ -65,7 +65,7 @@ func (a *App) useMarkdown(
 		if o.Theme != nil {
 			size = cmp.Or(o.Theme.FontSize, size)
 		}
-		images.showParagraph(c, in, size)
+		images.showParagraph(c, in, size, a.openLightbox)
 		return true
 	}
 	a.mermaid.useCodeBlocks(o, layouts, scroll)
@@ -91,7 +91,9 @@ func isImageParagraph(in []parser.Inline) bool {
 	return hasImage
 }
 
-func (m *markdownImages) showParagraph(c *ui.Context, in []parser.Inline, size float32) {
+func (m *markdownImages) showParagraph(
+	c *ui.Context, in []parser.Inline, size float32, preview func(ui.ImageSource, string),
+) {
 	t := c.Theme()
 	ui.Row(c).Wrap().Gap(size * 0.5).AlignSelf(ui.Stretch).Children(func() {
 		for i := 0; i < len(in); i = in[i].Next {
@@ -101,23 +103,48 @@ func (m *markdownImages) showParagraph(c *ui.Context, in []parser.Inline, size f
 			}
 			alt := cmp.Or(parser.PlainText(in[i+1:n.Next]), "图片")
 			var src ui.ImageSource
+			var loadingImg bool
+			var loadErr string
 			if !n.Pending && n.Dest != "" {
-				src = m.getImage(c, n.Dest)
+				src, loadingImg, loadErr = m.getImage(c, n.Dest)
+			} else {
+				loadingImg = true
 			}
 			if src == nil {
-				ui.Row(c.Key(i)).Padding(size*0.5, size*0.75).Radius(size * 0.3).
-					Background(t.Text.Alpha(0.07)).Role(ui.RoleImage).Label(alt).Children(func() {
-					ui.Text(c, alt).TextColor(t.TextMuted).FontSize(size * 0.875)
-				})
+				if loadErr != "" && !loadingImg {
+					dest := n.Dest
+					btn := ui.ButtonBase(c.Key(i)).Padding(space1, space2+2).Radius(radiusSM).
+						AlignItems(ui.Center).Gap(space1+2).Background(bannerBg(t.Danger)).
+						Border(1, t.Danger).Role(ui.RoleImage).Label(alt).
+						Tooltip(loadErr + "\n点击重试").
+						OnClick(func() { m.retry(dest) })
+					btn.Children(func() {
+						ui.Icon(c, rotateCCWIcon).FontSize(iconSM).TextColor(t.Danger)
+						ui.Text(c, "加载失败（点击重试）："+alt).TextColor(t.Danger).
+							FontSize(captionSize)
+					})
+				} else {
+					ui.Row(c.Key(i)).Padding(space1, space2+2).Radius(radiusSM).
+						AlignItems(ui.Center).Gap(space1 + 2).Background(fillSubtle(t)).
+						Role(ui.RoleImage).Label(alt).Children(func() {
+						ui.Text(c, "正在加载："+alt).TextColor(t.TextMuted).FontSize(captionSize)
+					})
+				}
 				continue
 			}
-			img := ui.Image(c.Key(i), src).Radius(size * 0.3).MaxWidthPercent(100).Label(alt)
-			if w, h := ui.ImageSize(src); w > 0 && h > 0 {
-				img.AspectRatio(w / h)
-			}
-			if n.Title != "" {
-				img.Tooltip(n.Title)
-			}
+			title := cmp.Or(n.Title, alt)
+			btn := ui.ButtonBase(c.Key(i)).Radius(radiusSM).Label(title).
+				Tooltip("点击查看大图").OnClick(func() {
+				if preview != nil {
+					preview(src, title)
+				}
+			})
+			btn.Children(func() {
+				img := ui.Image(c, src).Radius(radiusSM).MaxWidthPercent(100).Label(alt)
+				if w, h := ui.ImageSize(src); w > 0 && h > 0 {
+					img.AspectRatio(w / h)
+				}
+			})
 		}
 	})
 }

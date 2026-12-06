@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/egoist/mygo/plugins/updater"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/protocol"
@@ -15,7 +16,7 @@ import (
 // 启动器列出的条数：输入为空时列出最近的 launcherRecent 个会话，有输入时每组最多列
 // launcherGroup 项。
 const (
-	launcherRecent = 8
+	launcherRecent = 5
 	launcherGroup  = 5
 )
 
@@ -26,7 +27,6 @@ type launcher struct {
 	query      string
 	shownQuery string // 上一帧的 query，变了就让高亮回到第一行
 	gen        int    // 打开的次数，先前请求的会话列表据此作废
-	// infos 是启动器打开后读取的全部会话；结果返回之前用侧栏的。
 	infos      []protocol.SessionInfo
 	sessionErr string
 	fileRanks  memo[rankKey, []string]
@@ -35,10 +35,12 @@ type launcher struct {
 
 // result 是启动器里的一项结果。
 type result struct {
-	group      string // 所属分组的标题
+	// 用目标的标识保持结果身份，排序或标题变化时不会把输入投给同一位置的新行。
+	group, id  string
 	name, hint string
 	trail      string  // 行尾：会话的相对时间，或操作的快捷键
-	icon       *ui.SVG // 名称前的图标，没有时留空
+	icon       *ui.SVG // 名称前的图标
+	fileIcon   bool    // 文件结果保留 Material 自身配色
 	run        func()
 }
 
@@ -73,8 +75,7 @@ func matchAll(s string, terms []string) bool {
 	return true
 }
 
-// sessionResults 列出标题包含全部词的会话：以第一个词开头的在前，其余保持更新时间的倒序。
-// 没有输入时是最近的几个。
+// sessionResults 同时匹配会话标题与目录名：标题前缀匹配的在前，其余保持更新时间的倒序。
 func (a *App) sessionResults(terms []string) []result {
 	infos := a.launch.infos
 	if infos == nil {
@@ -87,15 +88,16 @@ func (a *App) sessionResults(terms []string) []result {
 	var first, rest []result
 	for _, info := range infos {
 		title := cmp.Or(info.Title, "新会话")
-		lower := strings.ToLower(title)
-		if !matchAll(lower, terms) {
+		dir := filepath.Base(info.Cwd)
+		haystack := strings.ToLower(title + " " + dir)
+		if !matchAll(haystack, terms) {
 			continue
 		}
 		r := result{
-			group: "会话", name: title, hint: filepath.Base(info.Cwd), trail: ago(info.UpdatedAt),
-			run: func() { a.openSession(info) },
+			group: "会话", id: info.SessionID, name: title, hint: dir, trail: ago(info.UpdatedAt),
+			icon: scrollIcon, run: func() { a.openSession(info) },
 		}
-		if len(terms) > 0 && strings.HasPrefix(lower, terms[0]) {
+		if len(terms) > 0 && strings.HasPrefix(strings.ToLower(title), terms[0]) {
 			first = append(first, r)
 		} else {
 			rest = append(rest, r)
@@ -108,21 +110,20 @@ func (a *App) sessionResults(terms []string) []result {
 // actionResults 列出名称包含全部词的操作；没有输入时是全部。
 func (a *App) actionResults(terms []string) []result {
 	actions := []result{
-		{name: "新对话", icon: plusIcon, trail: "⌘N", run: a.newChat},
+		{name: "新建会话", icon: plusIcon, trail: "⌘N", run: a.newChat},
+		{name: "定时任务", icon: clockIcon, run: a.openTasks},
 		{name: "切换侧栏", icon: sidebarIcon, trail: "⌘B", run: a.toggleSidebar},
-		{name: "切换文件面板", icon: folderIcon, run: a.toggleFiles},
+		{name: "切换更改", icon: diffIcon, trail: "⌘⇧G", run: a.toggleChanges},
+		{name: "切换文件", icon: folderIcon, trail: "⌘⇧E", run: a.toggleFiles},
+		{name: "切换终端", icon: terminalIcon, trail: "⌃`", run: a.toggleTerminal},
+		{name: "切换外观主题", icon: paletteIcon, run: a.cycleTheme},
+		{name: "检查更新…", icon: downloadIcon, run: updater.CheckForUpdates},
+		{name: "打开设置…", icon: settingsIcon, trail: "⌘,", run: a.openSettings},
 	}
-	if a.hasRepos(a.current) {
-		actions = append(actions,
-			result{name: "切换更改面板", icon: diffIcon, run: a.toggleChanges})
-	}
-	actions = append(actions,
-		result{name: "切换终端", icon: terminalIcon, trail: "⌃`", run: a.toggleTerminal},
-		result{name: "打开设置", icon: settingsIcon, trail: "⌘,", run: a.openSettings})
 	var results []result
 	for _, r := range actions {
 		if matchAll(strings.ToLower(r.name), terms) {
-			r.group = "操作"
+			r.group, r.id = "操作", r.name
 			results = append(results, r)
 		}
 	}
@@ -132,8 +133,7 @@ func (a *App) actionResults(terms []string) []result {
 	return results
 }
 
-// fileResults 列出当前会话的工作目录下路径包含输入的文件，排序与 @ 补全一样；没有输入时
-// 没有。路径列表第一次用到时才在后台取。
+// fileResults 列出当前会话的工作目录下路径包含输入的文件。
 func (a *App) fileResults() []result {
 	ch, query := a.current, strings.TrimSpace(a.launch.query)
 	if query == "" || ch.cwd == "" {
@@ -155,8 +155,8 @@ func (a *App) fileResults() []result {
 	for _, p := range files {
 		dir, name := path.Split(p)
 		results = append(results, result{
-			group: "文件", name: name, hint: strings.TrimSuffix(dir, "/"),
-			icon: fileIcon(p), run: func() { a.showFile(ch, p) },
+			group: "文件", id: p, name: name, hint: strings.TrimSuffix(dir, "/"),
+			icon: fileIcon(p), fileIcon: true, run: func() { a.showFile(ch, p) },
 		})
 	}
 	return results

@@ -35,7 +35,18 @@ func (m *mermaidRenderer) showCodeBlock(
 	if job != nil && job.scene != nil && m.showInlineDiagram(c, box, scroll, job) {
 		return
 	}
-	box.Children(func() { markdown.DefaultCodeBlock(c, b) })
+	box.Children(func() {
+		if job != nil && job.err != "" {
+			ui.Row(c.Key("mermaid-err")).AlignItems(ui.Center).Gap(space2).
+				Padding(space1+1, space2+2).Margin(0, 0, space1, 0).Radius(radiusSM).
+				Background(bannerBg(c.Theme().Warning)).Border(1, c.Theme().Warning).
+				Children(func() {
+					ui.Text(c, "图表渲染失败，已回退为源码："+job.err).
+						FontSize(captionSize).TextColor(c.Theme().Text).SingleLine()
+				})
+		}
+		markdown.DefaultCodeBlock(c, b)
+	})
 }
 
 // mermaidMaxHeight 限制内联图表在高窗口中的占用，单位为 DIP。
@@ -131,7 +142,7 @@ func showDiagramAction(
 	focused := button.FocusWithin()
 	if hovered || focused && button.FocusVisible() {
 		button.Tooltip(tip).Children(func() {
-			ui.Icon(c, glyph).FontSize(barButton * 0.6).TextColor(t.TextMuted)
+			ui.Icon(c, glyph).FontSize(iconSM).TextColor(t.TextMuted)
 		})
 	} else {
 		// 保留 Tab 顺序，隐藏时允许指针落在图表上。
@@ -172,9 +183,9 @@ func mermaidLook(t *ui.Theme) style.Look {
 		Fg:         color(t.Text),
 		Muted:      color(t.TextMuted),
 		Line:       color(t.TextMuted),
-		Surface:    color(t.Surface),
-		SurfaceAlt: color(t.SurfaceHover),
-		Border:     color(t.Border.Mix(t.TextMuted, 0.6)),
+		Surface:    color(surfaceSidebar(t)),
+		SurfaceAlt: color(fillHover(t)),
+		Border:     color(borderDefault(t)),
 		Accent:     color(accent),
 		Critical:   color(t.Danger),
 		Series: [8]style.Color{

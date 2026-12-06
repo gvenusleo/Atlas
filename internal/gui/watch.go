@@ -79,9 +79,11 @@ func (ch *chat) stopWatchHead() {
 	}
 }
 
-// syncWatch 让监视与面板一致：文件或更改面板开着就监视工作目录，都关了就停止。
+// syncWatch 让监视与面板一致：更改或文件面板开着（或已有打开的文件标签）就监视工作目录，
+// 否则停止。
 func (a *App) syncWatch(ch *chat) {
-	if !ch.filesOpen() && !ch.panelOpen(changesPanel) {
+	hasOpenTabs := ch.files != nil && len(ch.files.tabs) > 0
+	if !ch.panelOpen(changesPanel) && !ch.panelOpen(filesPanel) && !hasOpenTabs {
 		ch.stopWatch()
 		return
 	}
@@ -115,14 +117,16 @@ func (a *App) filesChanged(ch *chat, cwd string, events []mygo.FileEvent) {
 		a.refreshChanges(ch)
 	}
 	fp := ch.files
-	if fp == nil || !ch.filesOpen() || fp.cwd != cwd {
+	if fp == nil || fp.cwd != cwd || (!ch.panelOpen(filesPanel) && len(fp.tabs) == 0) {
 		return
 	}
-	for dir := range fp.kids {
-		for _, ev := range events {
-			if ev.Path == "." || dir == ev.Path || strings.HasPrefix(dir, ev.Path+"/") {
-				a.readDir(ch, dir)
-				break
+	if ch.panelOpen(filesPanel) {
+		for dir := range fp.kids {
+			for _, ev := range events {
+				if ev.Path == "." || dir == ev.Path || strings.HasPrefix(dir, ev.Path+"/") {
+					a.readDir(ch, dir)
+					break
+				}
 			}
 		}
 	}

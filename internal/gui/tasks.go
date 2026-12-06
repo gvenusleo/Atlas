@@ -1,14 +1,18 @@
 package gui
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"uuid"
+
+	"github.com/egoist/mygo"
 
 	"github.com/gvenusleo/atlas/internal/config"
 	"github.com/gvenusleo/atlas/internal/protocol"
@@ -38,6 +42,9 @@ type tasksPage struct {
 	form *taskForm // 正在新建或编辑的任务；没有时不弹对话框
 	tab  int       // 视图选中的标签：0 是任务，1 是历史
 
+	modelConfig    *config.Settings
+	modelConfigGen int
+
 	deleteID   string
 	deleteOpen bool
 
@@ -52,11 +59,12 @@ type tasksPage struct {
 	// history 是已读进来的任务会话，按更新时间倒序：historyOwner 不为空时只有这个任务的，
 	// 否则是全部任务的。historyNext 是接着读的游标，空表示读完了；historyShown 是列出的条数；
 	// historyGen 让过时的读取结果作废。
-	history      []protocol.SessionInfo
-	historyOwner string
-	historyNext  string
-	historyShown int
-	historyGen   int
+	history        []protocol.SessionInfo
+	historyOwner   string
+	historyNext    string
+	historyShown   int
+	historyGen     int
+	historyLoading bool
 }
 
 // loadTasks 读取配置目录下的定时任务；读不了或文件损坏时没有任务，原因弹出提示。
@@ -91,12 +99,107 @@ func (a *App) openTasks() {
 	a.showTasks, a.tasks.form, a.tasks.detail = true, nil, ""
 	a.evictIdleChats()
 	a.scopeHistory("")
+	a.loadTaskModelConfig()
 }
 
 // openTask 打开任务的面板，历史换成这个任务的；closeTask 回到任务列表，历史换回全部任务的。
 func (a *App) openTask(id string) {
 	a.tasks.detail = id
 	a.scopeHistory(id)
+	a.loadTaskModelConfig()
+}
+
+func (a *App) openTaskForm(form *taskForm) {
+	a.tasks.form = form
+	a.loadTaskModelConfig()
+}
+
+// loadTaskModelConfig 在打开入口时刷新配置，避免视图重建时发生磁盘读取。
+func (a *App) loadTaskModelConfig() {
+	win := a.win
+	if win == nil {
+		return
+	}
+	a.tasks.modelConfigGen++
+	gen := a.tasks.modelConfigGen
+	go func() {
+		cfg, _ := config.Load()
+		win.Update(func() {
+			if a.tasks.modelConfigGen == gen {
+				a.tasks.modelConfig = cfg
+			}
+		})
+	}()
+}
+
+func (a *App) taskModelChoices(modelRef, thinking string) []modelChoice {
+	choices := []modelChoice{{label: "默认"}}
+	if cfg := a.tasks.modelConfig; cfg != nil && len(cfg.Providers) > 0 {
+		for _, provider := range slices.Sorted(maps.Keys(cfg.Providers)) {
+			models := cfg.Providers[provider].Models
+			for _, id := range slices.Sorted(maps.Keys(models)) {
+				m := models[id]
+				choices = append(choices, modelChoice{
+					value: provider + "/" + id, label: cmp.Or(m.Name, id),
+					thinking: configModelThinking(m),
+				})
+			}
+		}
+	} else if opt, ok := a.current.option(protocol.ConfigModel); ok {
+		for _, v := range opt.Options {
+			choices = append(choices, modelChoice{
+				value: v.Value, label: v.Name, thinking: protocolModelThinking(v.Thinking),
+			})
+		}
+	}
+	if modelRef != "" && !slices.ContainsFunc(choices, func(m modelChoice) bool {
+		return m.value == modelRef
+	}) {
+		label := modelRef
+		if _, id, err := config.ParseModel(modelRef); err == nil {
+			label = id
+		}
+		choices = append(choices, modelChoice{value: modelRef, label: label})
+	}
+	for i := 1; i < len(choices); i++ {
+		choice := &choices[i]
+		var current string
+		if choice.value == modelRef {
+			current = thinking
+		}
+		choice.thinking = taskThinkingChoices(choice.thinking, current)
+	}
+	return choices
+}
+
+func taskThinkingChoices(choices []thinkingChoice, current string) []thinkingChoice {
+	if len(choices) == 0 && current == "" {
+		return nil
+	}
+	out := append([]thinkingChoice{{label: "默认"}}, choices...)
+	if !slices.ContainsFunc(out, func(choice thinkingChoice) bool {
+		return choice.value == current
+	}) {
+		out = append(out, thinkingChoice{value: current, label: thinkingDisplayName(current)})
+	}
+	return out
+}
+
+func (a *App) pickTaskDirectory(f *taskForm) {
+	win := a.win
+	options := mygo.OpenDialogOptions{
+		Parent: win, Title: "选择工作目录", DefaultPath: f.cwd, Directory: true,
+	}
+	go func() {
+		paths, err := mygo.Dialog.Open(options)
+		if err == nil && len(paths) > 0 {
+			win.Update(func() {
+				if a.tasks.form == f {
+					f.cwd = paths[0]
+				}
+			})
+		}
+	}()
 }
 
 func (a *App) closeTask() {
@@ -153,18 +256,21 @@ func (a *App) readHistory(cursor string, apply func(protocol.ListSessionsRespons
 	p := &a.tasks
 	p.historyGen++
 	gen := p.historyGen
+	p.historyLoading = true
 	req := protocol.ListSessionsRequest{
 		Type: protocol.SessionScheduled, OwnerID: p.historyOwner, Cursor: cursor}
 	go func() {
 		resp, err := a.service.ListSessions(context.Background(), req)
 		a.win.Update(func() {
-			switch {
-			case gen != p.historyGen:
-			case err != nil:
-				a.toast = "读取任务会话失败：" + err.Error()
-			default:
-				apply(resp)
+			if gen != p.historyGen {
+				return
 			}
+			p.historyLoading = false
+			if err != nil {
+				a.toast = "读取任务会话失败：" + err.Error()
+				return
+			}
+			apply(resp)
 		})
 	}()
 }
@@ -207,9 +313,15 @@ func (a *App) checkTasks() {
 	a.evictIdleChats()
 }
 
-// runTask 为任务的一次触发在后台建一个任务会话并发出用户消息，不切换当前会话。
-// 上一次触发的会话还在运行时跳过这一次。
+func (a *App) runTaskNow(task schedule.Task) {
+	a.startTaskRun(task, time.Now(), true)
+}
+
 func (a *App) runTask(task schedule.Task, at time.Time) {
+	a.startTaskRun(task, at, false)
+}
+
+func (a *App) startTaskRun(task schedule.Task, at time.Time, show bool) {
 	if a.branchSwitchPending(task.Cwd, "") {
 		a.toast = branchSwitchWait
 		return
@@ -217,17 +329,30 @@ func (a *App) runTask(task schedule.Task, at time.Time) {
 	p := &a.tasks
 	if a.worktreeBlocked(task.Cwd) {
 		p.errs[task.ID] = "工作树正在维护，已跳过这一次"
-		return
-	}
-	if prev := p.launched[task.ID]; prev != nil && prev.inFlight() {
+	} else if prev := p.launched[task.ID]; prev != nil && prev.inFlight() {
 		p.errs[task.ID] = "上一次还在运行，已跳过这一次"
+	} else {
+		delete(p.errs, task.ID)
+	}
+	if reason := p.errs[task.ID]; reason != "" {
+		if show {
+			a.toast = reason
+		}
 		return
 	}
-	delete(p.errs, task.ID)
+	if show && !a.leave() {
+		return
+	}
 	a.keys++
 	ch := &chat{key: "chat-" + strconv.Itoa(a.keys), cwd: task.Cwd,
 		job: &taskRun{task: task, at: at}}
 	p.launched[task.ID] = ch
+	if show {
+		a.showTasks, a.fromTasks = false, true
+		a.current = ch
+		a.touchChat(ch)
+		a.toast = "已启动任务“" + task.Name + "”"
+	}
 	a.start(ch)
 }
 
@@ -261,25 +386,27 @@ func (a *App) sendTask(ch *chat) {
 
 // configureTask 把会话的模型与思考深度换成任务指定的；任务没指定的保持默认。
 func (a *App) configureTask(ctx context.Context, id string, task schedule.Task) error {
-	for _, option := range []struct{ id, name, value string }{
-		{protocol.ConfigModel, "模型", task.Model},
-		{protocol.ConfigThinking, "思考深度", task.Thinking},
-	} {
-		if option.value == "" {
-			continue
-		}
-		_, err := a.service.SetConfigOption(ctx, protocol.SetConfigOptionRequest{
-			SessionID: id, ConfigID: option.id, Value: option.value})
-		if err != nil {
-			return fmt.Errorf("设置%s失败：%w", option.name, err)
-		}
+	if task.Model == "" && task.Thinking == "" {
+		return nil
+	}
+	req := protocol.SetConfigOptionRequest{
+		SessionID: id, ConfigID: protocol.ConfigModel, Value: task.Model, Thinking: task.Thinking,
+	}
+	kind := "模型"
+	if task.Model == "" {
+		req.ConfigID, req.Value, req.Thinking = protocol.ConfigThinking, task.Thinking, ""
+		kind = "思考深度"
+	}
+	if _, err := a.service.SetConfigOption(ctx, req); err != nil {
+		return fmt.Errorf("设置%s失败：%w", kind, err)
 	}
 	return nil
 }
 
 // failTask 记录触发失败的原因，并丢弃失败会话及其后台监视。
 func (a *App) failTask(ch *chat, err error) {
-	a.tasks.errs[ch.job.task.ID] = err.Error()
+	ch.err = err.Error()
+	a.tasks.errs[ch.job.task.ID] = ch.err
 	a.discard(ch)
 }
 
@@ -389,7 +516,6 @@ var ruleKinds = []struct {
 	{schedule.Weekly, "每周"}, {schedule.Once, "一次"},
 }
 
-// taskForm 是新建与编辑任务的表单。
 type taskForm struct {
 	id                string // 空表示新建
 	name, prompt, cwd string
@@ -400,14 +526,46 @@ type taskForm struct {
 	model, thinking   string       // 空表示默认
 	err               string
 	dateOpen          bool // 日历是不是展开着
+	discardOpen       bool // 放弃未保存表单确认框
+	initial           taskFormSnap
+}
+
+type taskFormSnap struct {
+	name, prompt, cwd string
+	kind              int
+	every             string
+	at                time.Time
+	weekday           time.Weekday
+	model, thinking   string
+}
+
+func (f *taskForm) snapshot() taskFormSnap {
+	return taskFormSnap{
+		name: f.name, prompt: f.prompt, cwd: f.cwd, kind: f.kind, every: f.every,
+		at: f.at, weekday: f.weekday, model: f.model, thinking: f.thinking,
+	}
+}
+
+func (f *taskForm) dirty() bool {
+	if f == nil {
+		return false
+	}
+	cur := f.snapshot()
+	return cur.name != f.initial.name || cur.prompt != f.initial.prompt ||
+		cur.cwd != f.initial.cwd || cur.kind != f.initial.kind ||
+		cur.every != f.initial.every || !cur.at.Equal(f.initial.at) ||
+		cur.weekday != f.initial.weekday || cur.model != f.initial.model ||
+		cur.thinking != f.initial.thinking
 }
 
 // newTaskForm 是新建任务的表单：每天早上 9 点，在默认的工作目录。
 func newTaskForm(cwd string, now time.Time) *taskForm {
-	return &taskForm{
+	f := &taskForm{
 		cwd: cwd, kind: 1, every: "60", weekday: time.Monday,
 		at: time.Date(now.Year(), now.Month(), now.Day(), 9, 0, 0, 0, now.Location()),
 	}
+	f.initial = f.snapshot()
+	return f
 }
 
 // formOf 是编辑 task 的表单。
@@ -433,6 +591,7 @@ func formOf(task schedule.Task, now time.Time) *taskForm {
 	case schedule.Once:
 		f.at = r.Time
 	}
+	f.initial = f.snapshot()
 	return f
 }
 
