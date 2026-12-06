@@ -182,7 +182,9 @@ func parts(content []agent.Content) ([]part, error) {
 	for _, c := range content {
 		switch v := c.(type) {
 		case agent.TextContent:
-			out = append(out, part{kind: partText, text: v.Text})
+			if v.Text != "" {
+				out = append(out, part{kind: partText, text: v.Text})
+			}
 		case agent.ImageContent:
 			if err := validateImage(v); err != nil {
 				return nil, err
@@ -199,28 +201,27 @@ func parts(content []agent.Content) ([]part, error) {
 	return out, nil
 }
 
-// messageContent 映射消息内容：纯文本走字符串快路径，含图片时用保序的内容数组。
+// 多个内容块分开发送，以保留用户原文与所附技能的边界。
 func messageContent(content []agent.Content) (responses.EasyInputMessageContentUnionParam, error) {
 	ps, err := parts(content)
 	if err != nil {
 		return responses.EasyInputMessageContentUnionParam{}, err
 	}
-	if !hasImage(ps) {
+	if len(ps) <= 1 && !hasImage(ps) {
 		return responses.EasyInputMessageContentUnionParam{
 			OfString: openai.String(joinText(ps)),
 		}, nil
 	}
 	list := make(responses.ResponseInputMessageContentListParam, 0, len(ps))
 	for _, p := range ps {
-		switch {
-		case p.kind == partImage:
+		if p.kind == partImage {
 			list = append(list, responses.ResponseInputContentUnionParam{
 				OfInputImage: &responses.ResponseInputImageParam{
 					Detail:   responses.ResponseInputImageDetailAuto,
 					ImageURL: openai.String(dataURL(p.image)),
 				},
 			})
-		case p.text != "":
+		} else {
 			list = append(list, responses.ResponseInputContentUnionParam{
 				OfInputText: &responses.ResponseInputTextParam{Text: p.text},
 			})
@@ -243,15 +244,14 @@ func toolOutput(
 	}
 	list := make(responses.ResponseFunctionCallOutputItemListParam, 0, len(ps))
 	for _, p := range ps {
-		switch {
-		case p.kind == partImage:
+		if p.kind == partImage {
 			list = append(list, responses.ResponseFunctionCallOutputItemUnionParam{
 				OfInputImage: &responses.ResponseInputImageContentParam{
 					Detail:   responses.ResponseInputImageContentDetailAuto,
 					ImageURL: openai.String(dataURL(p.image)),
 				},
 			})
-		case p.text != "":
+		} else {
 			list = append(list, responses.ResponseFunctionCallOutputItemUnionParam{
 				OfInputText: &responses.ResponseInputTextContentParam{Text: p.text},
 			})
