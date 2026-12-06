@@ -3,7 +3,9 @@ package gui
 import (
 	"cmp"
 	"math"
+	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/firede/limu/limumygo/mermaid"
@@ -12,15 +14,16 @@ import (
 const (
 	mermaidZoomStep      = 1.25
 	mermaidMaxZoom       = 4
-	mermaidToolbarHeight = barButton + 6
+	mermaidToolbarHeight = barButton + space1 + 2
 )
 
 type mermaidPreview struct {
-	layout *mermaidLayout
-	mode   int
-	source *editor.State
-	zoom   float64 // 适应窗口时为零
-	scroll ui.ScrollState
+	layout   *mermaidLayout
+	mode     int
+	source   *editor.State
+	zoom     float64
+	scroll   ui.ScrollState
+	copiedAt time.Time
 }
 
 func (m *mermaidRenderer) showPreview(c *ui.Context) {
@@ -33,14 +36,13 @@ func (m *mermaidRenderer) showPreview(c *ui.Context) {
 	width, height := c.Size()
 	margin := min(64, max(40, min(width, height)*0.08))
 	width, height = width-2*margin, height-2*margin
-	padding, gap := t.Space(4), t.Space(3)
+	padding, gap := float32(space4), float32(space3)
 	view := ui.Rect{
 		W: max(1, width-2*padding), H: max(1, height-2*padding-mermaidToolbarHeight-gap),
 	}
 	open := true
-	// 让面板先处理 Esc，避免工具栏按钮的提示框截获它。
 	showModal(c, "mermaid-preview", &open, func() {
-		p.showToolbar(c, t, view)
+		p.showToolbar(c, t, view, func() { m.preview = nil })
 		if p.mode == 0 {
 			p.showCanvas(c, t, view)
 		} else {
@@ -53,35 +55,49 @@ func (m *mermaidRenderer) showPreview(c *ui.Context) {
 	}
 }
 
-func (p *mermaidPreview) showToolbar(c *ui.Context, t *ui.Theme, view ui.Rect) {
+func (p *mermaidPreview) showToolbar(
+	c *ui.Context, t *ui.Theme, view ui.Rect, onClose func(),
+) {
 	labels := [...]string{"预览", "源码"}
 	ui.Row(c.Key("diagram-toolbar")).Height(mermaidToolbarHeight).AlignItems(ui.Center).
-		Gap(8).Shrink(0).Children(func() {
+		Gap(space2).Shrink(0).Children(func() {
 		segmented(c, t, "diagram-mode", "图表显示方式", &p.mode, len(labels), 0, nil,
 			func(i int, color ui.Color) {
-				ui.Text(c, labels[i]).FontSize(textSize).TextColor(color)
+				ui.Text(c, labels[i]).FontSize(uiSize).TextColor(color)
 			},
 			func(i int) string { return labels[i] })
+		ui.Spacer(c)
 		if p.mode == 0 {
-			ui.Spacer(c)
 			p.showZoomButtons(c, t, view)
 		}
+		glyph, tip := copyIcon, "复制源码"
+		if left := copiedFor - time.Since(p.copiedAt); left > 0 {
+			glyph, tip = checkIcon, "已复制"
+			c.After(left)
+		}
+		iconButton(c.Key("copy-source"), t, glyph, tip, barButton, func() {
+			mygo.Clipboard.WriteText(p.layout.source)
+			p.copiedAt = time.Now()
+		})
+		iconButton(c.Key("close-preview"), t, closeIcon, "关闭", barButton, onClose)
 	})
 }
 
 func (p *mermaidPreview) showZoomButtons(c *ui.Context, t *ui.Theme, view ui.Rect) {
 	scale := p.scale(view)
 	centerX, centerY := view.W/2, view.H/2
-	ui.Row(c.Key("zoom-controls")).Gap(2).Padding(2).Border(1, t.Border).Radius(boxRound).
-		Shrink(0).Children(func() {
-		iconButton(c.Key("zoom-in"), t, plusIcon, "放大", barButton, func() {
-			p.zoomBy(view, centerX, centerY, mermaidZoomStep)
-		}).Disabled(scale >= mermaidMaxZoom)
-		iconButton(c.Key("zoom-out"), t, minusIcon, "缩小", barButton, func() {
-			p.zoomBy(view, centerX, centerY, 1/mermaidZoomStep)
-		}).Disabled(scale <= p.minScale(view))
-		iconButton(c.Key("reset-zoom"), t, rotateCCWIcon, "还原", barButton, p.fitWindow).
-			Disabled(p.zoom == 0)
+	ui.Row(c.Key("zoom-controls")).Gap(space1/2).Padding(space1/2).
+		Border(1, borderDefault(t)).Radius(radiusSM).Shrink(0).Children(func() {
+		uiIconButton(c.Key("zoom-in"), t, plusIcon, "放大", barButton,
+			false, scale >= mermaidMaxZoom, func() {
+				p.zoomBy(view, centerX, centerY, mermaidZoomStep)
+			})
+		uiIconButton(c.Key("zoom-out"), t, minusIcon, "缩小", barButton,
+			false, scale <= p.minScale(view), func() {
+				p.zoomBy(view, centerX, centerY, 1/mermaidZoomStep)
+			})
+		uiIconButton(c.Key("reset-zoom"), t, rotateCCWIcon, "还原", barButton,
+			false, p.zoom == 0, p.fitWindow)
 	})
 }
 
@@ -91,8 +107,8 @@ func (p *mermaidPreview) showSource(c *ui.Context, t *ui.Theme) {
 		p.source.FitContent = false
 	}
 	p.source.Theme, p.source.Font = codeTheme(t), codeFont
-	ui.Column(c.Key("diagram-source-panel")).Grow(1).MinHeight(0).Padding(t.Space(3)).
-		Background(p.source.Theme.Background).Radius(boxRound).Children(func() {
+	ui.Column(c.Key("diagram-source-panel")).Grow(1).MinHeight(0).Padding(space3).
+		Background(surfaceCode(t)).Radius(radiusMD).Children(func() {
 		editor.View(c.Key("diagram-source"), p.source).Grow(1).MinHeight(0)
 	})
 }
@@ -105,7 +121,15 @@ func (p *mermaidPreview) showCanvas(c *ui.Context, t *ui.Theme, view ui.Rect) {
 		Direction(ui.LeftToRight).TrackScroll(&p.scroll)
 	scroll.HandleInput(func(ev ui.InputEvent) bool { return p.handleZoom(view, ev) })
 	scroll.Children(func() {
-		box := ui.Box(c).Size(max(w, view.W), max(h, view.H)).Shrink(0)
+		canvasW, canvasH := max(w, view.W), max(h, view.H)
+		box := ui.Box(c).Size(canvasW, canvasH).Shrink(0).Cursor(ui.CursorGrab)
+		if box.Dragging() {
+			box.Cursor(ui.CursorGrabbing)
+		}
+		if dx, dy, ok := box.Dragged(); ok {
+			p.scroll.X = min(max(0, p.scroll.X-dx), max(0, canvasW-view.W))
+			p.scroll.Y = min(max(0, p.scroll.Y-dy), max(0, canvasH-view.H))
+		}
 		drawMermaid(box, t, p.layout, func(r ui.Rect) (float32, float32, float64) {
 			return r.X + max(0, r.W-w)/2, r.Y + max(0, r.H-h)/2, scale
 		})
@@ -162,7 +186,6 @@ func mermaidZoomOffset(anchor, offset, extent float32, size, before, after float
 	viewport := float64(extent)
 	oldCenter := max(0, viewport-size*before) / 2
 	newCenter := max(0, viewport-size*after) / 2
-	// 先求锚点对应的图表坐标，再把它放回视口中的同一位置。
 	point := (float64(anchor) + float64(offset) - oldCenter) / before
 	position := point*after + newCenter - float64(anchor)
 	return float32(min(max(0, position), max(0, size*after-viewport)))

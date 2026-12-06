@@ -24,6 +24,7 @@ type mermaidLayout struct {
 	fonts  *limumygo.Fonts
 	size   float64
 	scene  *scene.Scene
+	err    string
 	shown  bool // 文件预览已用图表替换源码
 }
 
@@ -58,7 +59,15 @@ func (m *mermaidRenderer) layoutDiagram(
 		update(func() {
 			m.busy = false
 			// 同一位置的源码变化后，旧任务的结果不再适用。
-			if (*layouts)[index] == job && err == nil && sc.Width > 0 && sc.Height > 0 {
+			if (*layouts)[index] != job {
+				return
+			}
+			switch {
+			case err != nil:
+				job.err = err.Error()
+			case sc == nil || sc.Width <= 0 || sc.Height <= 0:
+				job.err = "图表为空或无法排版"
+			default:
 				job.scene = sc
 			}
 		})

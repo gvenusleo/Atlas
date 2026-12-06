@@ -3,47 +3,75 @@ package gui
 import (
 	"cmp"
 	"errors"
+	"fmt"
 	"maps"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/egoist/mygo/ui"
+
 	"github.com/gvenusleo/atlas/internal/config"
 )
 
-// 这个文件是设置页“模型接入”一类的状态与逻辑：读写 ~/.atlas/settings.json 与 auth.json
-// （见 config），界面在 modelsview.go。
+// 连接与模型各有独立草稿，写盘成功后才更新已显示的配置。
 
 // thinkingLevels 是档位方式可选的档位，由浅到深；开关型不用这些值。gui 不依赖 agent，
 // 所以这里再列一遍。
 var thinkingLevels = []string{"minimal", "low", "medium", "high", "xhigh", "max"}
 
-// thinkingKind 是模型的思考配置方式，对应“思考”下拉的各项。
-type thinkingKind int
+// thinkingKind 是模型的思考深度配置方式（底层用 int，方便直接绑定到分段控件）。
+type thinkingKind = int
 
 const (
 	thinkingNone   thinkingKind = iota // 不支持思考，或始终思考而不可配置
-	thinkingToggle                     // 只能开或关
-	thinkingEffort                     // 可调档位
+	thinkingToggle                     // 仅开关
+	thinkingEffort                     // 按档位控制
 )
 
-// modelsPage 是“模型接入”一类的状态。
-type modelsPage struct {
-	cfg        *config.Settings // 打开设置页时读到的，之后每次保存成功才换成新的；读不了时为空
-	snapshot   []byte           // 与 cfg 同时读取的原始内容，用于保存时检查冲突
-	keys       map[string]bool  // 各服务有没有可用的 API key（auth.json 或内联 api_key）
-	pick       string           // 默认模型下拉里选中的引用，空表示自动
-	loadErr    string           // cfg 为空时，读不了的原因
-	saveErr    string           // 最近一次保存失败的原因
-	refreshErr string
-	form       *serviceForm // 打开着的服务对话框
+var thinkingKinds = []thinkingKind{thinkingNone, thinkingToggle, thinkingEffort}
+
+func thinkingKindName(kind thinkingKind) string {
+	switch kind {
+	case thinkingToggle:
+		return "开关"
+	case thinkingEffort:
+		return "档位"
+	}
+	return "不可配置"
 }
 
-// loadModels 读入 settings.json 与各服务的 key 状态。文件不存在算零配置；读不了或校验不过时页面
-// 只显示原因，不让改，免得盖掉一个读不懂的文件。文件很小，在主线程同步读。
+// modelsPage 是“模型服务”一类的状态。
+type modelsPage struct {
+	cfg           *config.Settings // 打开设置页时读到的，保存成功后更新；读不了时为空
+	snapshot      []byte           // 与 cfg 同时读取的原始内容，用于保存时检查外部修改冲突
+	keys          map[string]bool  // 各服务是否有可用的 API Key（auth.json 或内联 api_key）
+	pickModel     string           // 默认模型下拉中选中的模型引用，空表示自动
+	pickThinking  string           // 默认模型下拉中选中的思考深度，空表示模型默认
+	loadErr       string
+	saveErr       string
+	refreshErr    string
+	provider      string // 当前服务，空表示总览
+	crumb         int    // MyGo 返回的祖先层级索引
+	providerForm  *providerSettingsForm
+	modelForm     *modelSettingsForm
+	leaveOpen     bool
+	nextCategory  int
+	nextProvider  string
+	deleteOpen    bool
+	serviceScroll ui.ScrollState
+	modelScroll   ui.ScrollState
+	focusService  string
+	focusModel    string
+	focusAddModel bool
+}
+
+// loadModels 读入 settings.json 与各服务的凭据状态。文件缺失视为零配置；读取或校验失败时
+// 仅提示原因，避免覆盖不识别的配置。
 func (a *App) loadModels() {
 	p := &a.settings.models
+	p.loadErr = ""
 	dir, err := config.Dir()
 	if err != nil {
 		p.loadErr = err.Error()
@@ -54,11 +82,12 @@ func (a *App) loadModels() {
 		p.loadErr = err.Error()
 		return
 	}
-	p.cfg, p.snapshot, p.pick = cfg, snapshot, cfg.Model
+	p.cfg, p.snapshot = cfg, snapshot
+	p.pickModel, p.pickThinking = cfg.DefaultModel, cfg.DefaultThinking
 	p.refreshKeys(dir)
 }
 
-// refreshKeys 重新查各服务有没有可用的 API key（auth.json 或服务条目里的内联 api_key）。
+// refreshKeys 更新各服务是否具备可用的 API Key（优先 auth.json，其次内联 api_key）。
 func (p *modelsPage) refreshKeys(dir string) {
 	p.keys = map[string]bool{}
 	keys, _ := config.ReadAPIKeys(dir)
@@ -67,36 +96,133 @@ func (p *modelsPage) refreshKeys(dir string) {
 	}
 }
 
-// providerNames 是全部服务的名称，按字母排。
 func (p *modelsPage) providerNames() []string {
 	return slices.Sorted(maps.Keys(p.cfg.Providers))
 }
 
-// modelRefs 是默认模型下拉的各项：第一项空串是“自动”，其后是声明过的全部模型的引用。
-func (p *modelsPage) modelRefs() []string {
-	refs := []string{""}
-	for _, name := range p.providerNames() {
-		for _, id := range slices.Sorted(maps.Keys(p.cfg.Providers[name].Models)) {
-			refs = append(refs, name+"/"+id)
-		}
-	}
-	return refs
+func (p *modelsPage) hasDraft() bool {
+	return p.providerForm.dirty() || p.modelForm.dirty()
 }
 
-// modelLabel 是模型引用在下拉里的显示：服务名加模型的展示名。
-func (p *modelsPage) modelLabel(ref string) string {
+func (p *modelsPage) openProvider(name string) {
+	p.provider = name
+	p.saveErr = ""
+	p.modelScroll = ui.ScrollState{}
+	p.focusModel, p.focusAddModel = "", false
+}
+
+func (a *App) goBackModelSettings() {
+	p := &a.settings.models
+	provider := ""
+	if p.providerForm != nil || p.modelForm != nil {
+		provider = p.provider
+	}
+	a.leaveModelSettings(categoryModels, provider)
+}
+
+func (a *App) leaveModelSettings(category int, provider string) {
+	p := &a.settings.models
+	if p.hasDraft() {
+		p.leaveOpen, p.nextCategory, p.nextProvider = true, category, provider
+		return
+	}
+	a.finishLeavingModelSettings(category, provider)
+}
+
+func (a *App) finishLeavingModelSettings(category int, provider string) {
+	s := &a.settings
+	p := &s.models
+	s.category, s.navCategory = category, category
+	if provider == "" {
+		p.focusService = p.provider
+	} else if p.modelForm != nil {
+		p.focusModel = p.modelForm.origID
+		p.focusAddModel = p.focusModel == ""
+	}
+	p.provider = provider
+	p.providerForm, p.modelForm = nil, nil
+	p.leaveOpen, p.deleteOpen = false, false
+	p.saveErr = ""
+}
+
+func (a *App) chooseSettingsCategory() {
+	s := &a.settings
+	next := s.navCategory
+	if next == s.category {
+		return
+	}
+	if s.category == categoryModels {
+		s.navCategory = s.category
+		a.leaveModelSettings(next, s.models.provider)
+		return
+	}
+	s.category = next
+}
+
+// defaultModelChoices 构建“默认模型”两级选择器的候选项：首项为“自动”，其后按服务列出模型。
+func (p *modelsPage) defaultModelChoices() []modelChoice {
+	choices := []modelChoice{{value: "", label: "自动"}}
+	for _, name := range p.providerNames() {
+		models := p.cfg.Providers[name].Models
+		for _, id := range slices.Sorted(maps.Keys(models)) {
+			ref := name + "/" + id
+			label := cmp.Or(models[id].Name, id)
+			thinking := configModelThinking(models[id])
+			if p.pickModel == ref && p.pickThinking != "" &&
+				!slices.ContainsFunc(thinking, func(c thinkingChoice) bool {
+					return c.value == p.pickThinking
+				}) && len(thinking) > 0 {
+				thinking = append(thinking, thinkingChoice{
+					value: p.pickThinking, label: thinkingDisplayName(p.pickThinking),
+				})
+			}
+			choices = append(choices, modelChoice{value: ref, label: label, thinking: thinking})
+		}
+	}
+	if p.pickModel != "" && !slices.ContainsFunc(choices, func(c modelChoice) bool {
+		return c.value == p.pickModel
+	}) {
+		label := p.pickModel
+		if _, id, err := config.ParseModel(p.pickModel); err == nil {
+			label = id
+		}
+		var thinking []thinkingChoice
+		if p.pickThinking != "" {
+			thinking = []thinkingChoice{{
+				value: p.pickThinking, label: thinkingDisplayName(p.pickThinking),
+			}}
+		}
+		choices = append(choices, modelChoice{
+			value: p.pickModel, label: label, thinking: thinking,
+		})
+	}
+	return choices
+}
+
+// effectiveDefaultThinking 返回当前选中的默认模型实际生效的思考深度，与核心默认行为对齐。
+func (p *modelsPage) effectiveDefaultThinking(ref, thinking string) string {
 	if ref == "" {
-		return "自动"
+		return ""
 	}
 	provider, id, err := config.ParseModel(ref)
 	if err != nil {
-		return ref
+		return thinking
 	}
-	return provider + " / " + cmp.Or(p.cfg.Providers[provider].Models[id].Name, id)
+	m, ok := p.cfg.Providers[provider].Models[id]
+	if !ok {
+		return thinking
+	}
+	choices := configModelThinking(m)
+	if len(choices) == 0 {
+		return ""
+	}
+	if slices.ContainsFunc(choices, func(c thinkingChoice) bool { return c.value == thinking }) {
+		return thinking
+	}
+	return choices[0].value
 }
 
-// commitModels 在设置的副本上做 edit 再保存；保存成功才换上副本。磁盘上的文件在读入之后被别处
-// 改过时不覆盖。
+// commitModels 在配置副本上执行修改并写盘；若期间磁盘配置被外部修改则拒绝覆盖。
 func (a *App) commitModels(edit func(next *config.Settings), changes ...config.KeyChange) error {
 	p := &a.settings.models
 	dir, err := config.Dir()
@@ -114,177 +240,556 @@ func (a *App) commitModels(edit func(next *config.Settings), changes ...config.K
 		p.refreshKeys(dir)
 		return err
 	}
-	p.cfg, p.snapshot, p.pick = &next, snapshot, next.Model
+	p.cfg, p.snapshot = &next, snapshot
+	a.tasks.modelConfigGen++
+	a.tasks.modelConfig = &next
+	p.pickModel, p.pickThinking = next.DefaultModel, next.DefaultThinking
 	p.refreshKeys(dir)
 	if err != nil {
-		a.toast = err.Error()
+		a.toastSettingsError(err.Error())
 	}
 	a.refreshOptions()
 	return nil
 }
 
-// chooseDefaultModel 在默认模型下拉的选择变了之后保存。
-func (a *App) chooseDefaultModel() {
+// chooseDefaultModel 在默认模型或思考深度变化后立即保存。
+func (a *App) chooseDefaultModel(model, thinking string) {
 	p := &a.settings.models
-	pick := p.pick
+	if model == p.pickModel && thinking == p.pickThinking {
+		return
+	}
+	p.pickModel, p.pickThinking = model, thinking
 	p.saveErr = ""
-	if err := a.commitModels(func(next *config.Settings) { next.Model = pick }); err != nil {
+	if err := a.commitModels(func(next *config.Settings) {
+		next.DefaultModel, next.DefaultThinking = model, thinking
+	}); err != nil {
 		p.saveErr = "保存失败：" + err.Error()
-		p.pick = p.cfg.Model
+		p.pickModel, p.pickThinking = p.cfg.DefaultModel, p.cfg.DefaultThinking
 	}
 }
 
-// serviceForm 是新建或编辑模型服务的表单。
-type serviceForm struct {
-	orig          string // 编辑的服务原来的名称，新建为空
-	name          string
-	api           config.WireAPI
-	apis          []config.WireAPI // 接口类型的各个选项
-	baseURL       string
-	key           string            // API key 框里的内容，编辑时一开始是现有的 key
-	inlineKey     string            // 编辑的服务在 settings.json 里的原内联 api_key
-	keys          map[string]string // 打开表单时读取，用于检查改名后的目标条目
-	keysErr       error
-	showKey       bool // API key 框显示明文；平时遮蔽
-	models        []*modelForm
-	next          int  // 给新加的模型行取不重复的键
-	confirmDelete bool // 点过一次“删除服务”，再点一次才删
-	err           string
+// providerSettingsForm 保留连接参数和打开编辑页时的凭据快照。
+type providerSettingsForm struct {
+	orig                         string
+	name, baseURL, key           string
+	inlineKey                    string
+	api                          config.WireAPI
+	apis                         []config.WireAPI
+	keys                         map[string]string
+	keysErr                      error
+	showKey                      bool
+	nameErr, urlErr, keyErr, err string
+	initial                      providerFormSnap
 }
 
-// modelForm 是服务表单里的一行模型。
-type modelForm struct {
-	key     int
-	open    bool   // 展开着：显示全部字段；收起时只有一行摘要
-	origID  string // 已有模型原来的 id，新加的行为空；id 改了才知道它改自哪个
-	id      string
-	name    string
-	context string // 上下文窗口，token 数
-	output  string // 单次回复的输出上限，token 数
-	images  bool
-	kind    thinkingKind // 思考的配置方式：无、开关、档位
-	levels  []bool       // 与 thinkingLevels 一一对应：档位方式下勾选了哪些
-	orig    config.Model // 原来的样子，界面里没有的字段原样带回去
-	images0 bool
-	kind0   thinkingKind
-	levels0 []bool
+type providerFormSnap struct {
+	name, baseURL, key string
+	api                config.WireAPI
 }
 
-// newServiceForm 返回新建服务的空表单。
-func newServiceForm() *serviceForm {
-	return &serviceForm{
+func (f *providerSettingsForm) snapshot() providerFormSnap {
+	return providerFormSnap{name: f.name, baseURL: f.baseURL, key: f.key, api: f.api}
+}
+
+func (f *providerSettingsForm) dirty() bool {
+	if f == nil {
+		return false
+	}
+	return f.snapshot() != f.initial
+}
+
+func (a *App) editProvider(name string) {
+	p := &a.settings.models
+	if p.cfg == nil {
+		return
+	}
+	f := &providerSettingsForm{
 		api:  config.WireAPIOpenAIResponses,
 		apis: []config.WireAPI{config.WireAPIOpenAIResponses},
 	}
-}
-
-// formOfService 返回编辑服务 name 的表单。接口类型的选项除了已经实现的协议，还有这个服务原来
-// 用的，免得保存时把它换掉。
-func formOfService(name string, prov config.Provider) *serviceForm {
-	f := newServiceForm()
-	f.orig, f.name, f.baseURL, f.inlineKey = name, name, prov.BaseURL, prov.APIKey
-	if prov.WireAPI != "" {
-		f.api = prov.WireAPI
-		if !slices.Contains(f.apis, prov.WireAPI) {
-			f.apis = append(f.apis, prov.WireAPI)
+	if name != "" {
+		prov := p.cfg.Providers[name]
+		f.orig, f.name, f.baseURL, f.inlineKey = name, name, prov.BaseURL, prov.APIKey
+		if prov.WireAPI != "" {
+			f.api = prov.WireAPI
+			if !slices.Contains(f.apis, prov.WireAPI) {
+				f.apis = append(f.apis, prov.WireAPI)
+			}
 		}
 	}
-	for _, id := range slices.Sorted(maps.Keys(prov.Models)) {
-		f.models = append(f.models, f.modelOf(id, prov.Models[id]))
+	dir, err := config.Dir()
+	if err == nil {
+		f.keys, err = config.ReadAPIKeys(dir)
 	}
-	return f
+	f.key, f.keysErr = cmp.Or(f.keys[name], f.inlineKey), err
+	if err != nil {
+		f.keyErr = "无法读取 API Key：" + err.Error()
+	}
+	f.initial = f.snapshot()
+	p.saveErr = ""
+	p.providerForm = f
 }
 
-// modelOf 返回已有模型 id 的一行。
-func (f *serviceForm) modelOf(id string, m config.Model) *modelForm {
-	row := f.blankModel()
-	row.open, row.origID, row.id, row.name, row.orig = false, id, id, m.Name, m
+func (f *providerSettingsForm) validate(cfg *config.Settings) (string, config.Provider, bool) {
+	f.nameErr, f.urlErr, f.keyErr, f.err = "", "", "", ""
+	name := strings.TrimSpace(f.name)
+	switch {
+	case name == "":
+		f.nameErr = "请输入服务名称"
+	case strings.Contains(name, "/"):
+		f.nameErr = "服务名称不能包含 /"
+	default:
+		if _, exists := cfg.Providers[name]; exists && name != f.orig {
+			f.nameErr = "已存在名为 " + name + " 的服务"
+		}
+	}
+	base := strings.TrimSpace(f.baseURL)
+	u, err := url.Parse(base)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		f.urlErr = "请输入以 http:// 或 https:// 开头的有效地址"
+	}
+	if f.nameErr != "" || f.urlErr != "" {
+		return "", config.Provider{}, false
+	}
+	models := map[string]config.Model{}
+	if f.orig != "" && len(cfg.Providers[f.orig].Models) > 0 {
+		models = maps.Clone(cfg.Providers[f.orig].Models)
+	}
+	prov := config.Provider{WireAPI: f.api, BaseURL: base, Models: models}
+	if f.keepInline() {
+		prov.APIKey = f.inlineKey
+	}
+	return name, prov, true
+}
+
+func (f *providerSettingsForm) originalKey(name string) *string {
+	if value, ok := f.keys[name]; ok {
+		return new(value)
+	}
+	return nil
+}
+
+// keepInline 报告此次保存是否保留原内联 api_key：凭据未修改时原样保留，改动后迁移至 auth.json。
+func (f *providerSettingsForm) keepInline() bool {
+	return f.inlineKey != "" && strings.TrimSpace(f.key) == cmp.Or(f.keys[f.orig], f.inlineKey)
+}
+
+func (f *providerSettingsForm) keyChanges(name string, renamed bool) ([]config.KeyChange, error) {
+	key := strings.TrimSpace(f.key)
+	inlineOnly := f.keepInline() && f.keys[f.orig] == ""
+	if f.keysErr != nil && (!inlineOnly && key != "" || renamed) {
+		return nil, f.keysErr
+	}
+	if inlineOnly {
+		if renamed && f.keys[name] != "" {
+			return []config.KeyChange{{Name: name, Before: f.originalKey(name)}}, nil
+		}
+		return nil, nil
+	}
+	var changes []config.KeyChange
+	if key != "" && (renamed || key != f.keys[f.orig]) {
+		changes = append(changes, config.KeyChange{
+			Name: name, Before: f.originalKey(name), After: new(key),
+		})
+	}
+	if f.orig != "" && (renamed || key == "" && f.keys[f.orig] != "") {
+		changes = append(changes, config.KeyChange{
+			Name: f.orig, Before: f.originalKey(f.orig),
+		})
+	}
+	return changes, nil
+}
+
+func (a *App) saveProvider() {
+	p := &a.settings.models
+	f := p.providerForm
+	if f == nil || p.cfg == nil {
+		return
+	}
+	name, prov, ok := f.validate(p.cfg)
+	if !ok {
+		return
+	}
+	renamed := f.orig != "" && f.orig != name
+	changes, err := f.keyChanges(name, renamed)
+	if err != nil {
+		f.keyErr = err.Error()
+		return
+	}
+	err = a.commitModels(func(next *config.Settings) {
+		if renamed {
+			delete(next.Providers, f.orig)
+			if rest, ok := strings.CutPrefix(next.DefaultModel, f.orig+"/"); ok {
+				next.DefaultModel = name + "/" + rest
+			}
+		}
+		next.Providers[name] = prov
+	}, changes...)
+	if err != nil {
+		f.err = "保存失败：" + err.Error()
+		return
+	}
+	if p.provider != name {
+		p.openProvider(name)
+	}
+	p.focusAddModel = len(prov.Models) == 0
+	p.providerForm = nil
+}
+
+func (a *App) requestProviderDeletion() {
+	p := &a.settings.models
+	f := p.providerForm
+	if f == nil || f.orig == "" || f.dirty() {
+		return
+	}
+	if f.keysErr != nil {
+		p.saveErr = "无法删除服务：" + f.keysErr.Error()
+		return
+	}
+	p.deleteOpen = true
+}
+
+// deleteProvider 删除服务及其保存在 auth.json 中的 API Key。
+func (a *App) deleteProvider(f *providerSettingsForm) {
+	p := &a.settings.models
+	name := f.orig
+	p.saveErr = ""
+	change := config.KeyChange{Name: name, Before: f.originalKey(name)}
+	err := a.commitModels(func(next *config.Settings) {
+		delete(next.Providers, name)
+		if strings.HasPrefix(next.DefaultModel, name+"/") {
+			next.DefaultModel, next.DefaultThinking = "", ""
+		}
+	}, change)
+	if err != nil {
+		p.saveErr = "删除服务失败：" + err.Error()
+		return
+	}
+	p.providerForm = nil
+	p.openProvider("")
+}
+
+// modelSettingsForm 保留原模型元数据，以便保存时保留表单没有提供的字段。
+type modelSettingsForm struct {
+	provider, origID                        string
+	id, name, context, output               string
+	images                                  bool
+	kind                                    thinkingKind
+	levels                                  []bool
+	orig                                    config.Model
+	images0                                 bool
+	kind0                                   thinkingKind
+	levels0                                 []bool
+	idErr, contextErr, outputErr, levelsErr string
+	err                                     string
+	capabilitiesOpen                        bool
+	initial                                 modelFormSnap
+}
+
+type modelFormSnap struct {
+	id, name, context, output string
+	images                    bool
+	kind                      thinkingKind
+	levels                    []bool
+}
+
+func (f *modelSettingsForm) snapshot() modelFormSnap {
+	return modelFormSnap{
+		id: f.id, name: f.name, context: f.context, output: f.output,
+		images: f.images, kind: f.kind, levels: slices.Clone(f.levels),
+	}
+}
+
+func (f *modelSettingsForm) dirty() bool {
+	if f == nil {
+		return false
+	}
+	base := f.initial
+	return f.id != base.id || f.name != base.name || f.context != base.context ||
+		f.output != base.output || f.images != base.images || f.kind != base.kind ||
+		!slices.Equal(f.levels, base.levels)
+}
+
+func (a *App) editModel(id string) {
+	p := &a.settings.models
+	provider := p.provider
+	if p.cfg == nil {
+		return
+	}
+	prov, ok := p.cfg.Providers[provider]
+	if !ok {
+		return
+	}
+	f := &modelSettingsForm{
+		provider: provider,
+		levels:   make([]bool, len(thinkingLevels)),
+		levels0:  make([]bool, len(thinkingLevels)),
+	}
+	if id != "" {
+		m, exists := prov.Models[id]
+		if !exists {
+			return
+		}
+		f.populate(id, m)
+		f.capabilitiesOpen = f.images || f.kind != thinkingNone ||
+			f.context != "" || f.output != "" || len(m.ReasoningOptions) > 0
+	}
+	f.initial = f.snapshot()
+	p.saveErr = ""
+	p.modelForm = f
+}
+
+func (f *modelSettingsForm) populate(id string, m config.Model) {
+	f.origID, f.id, f.name, f.orig = id, id, m.Name, m
 	if m.ContextWindow > 0 {
-		row.context = strconv.FormatInt(m.ContextWindow, 10)
+		f.context = strconv.FormatInt(m.ContextWindow, 10)
 	}
 	if m.MaxOutput > 0 {
-		row.output = strconv.FormatInt(m.MaxOutput, 10)
+		f.output = strconv.FormatInt(m.MaxOutput, 10)
 	}
-	row.images = m.Modalities.AcceptsImages()
+	f.images = m.Modalities.AcceptsImages()
 	for _, option := range m.ReasoningOptions {
 		if option.Type != config.ReasoningTypeEffort {
 			continue
 		}
 		for _, v := range option.Values {
 			if i := slices.Index(thinkingLevels, v); i >= 0 {
-				row.levels[i] = true
+				f.levels[i] = true
 			}
 		}
 	}
-	row.images0, row.kind0, row.levels0 = row.images, thinkingKindOf(m), slices.Clone(row.levels)
-	row.kind = row.kind0
-	return row
+	f.images0, f.kind0, f.levels0 = f.images, thinkingKindOf(m), slices.Clone(f.levels)
+	f.kind = f.kind0
 }
 
-// blankModel 返回一行新的、什么也没填的模型。
-func (f *serviceForm) blankModel() *modelForm {
-	f.next++
-	return &modelForm{
-		key: f.next, open: true, levels: make([]bool, len(thinkingLevels)),
-		levels0: make([]bool, len(thinkingLevels)),
-	}
-}
-
-// renamedModels 是 id 改过的已有模型：原来的 id 对应现在的 id。
-func (f *serviceForm) renamedModels() map[string]string {
-	renames := map[string]string{}
-	for _, row := range f.models {
-		if id := strings.TrimSpace(row.id); row.origID != "" && id != row.origID {
-			renames[row.origID] = id
+func (f *modelSettingsForm) validate(prov config.Provider) (string, config.Model, bool) {
+	f.idErr, f.contextErr, f.outputErr, f.levelsErr, f.err = "", "", "", "", ""
+	id := strings.TrimSpace(f.id)
+	switch {
+	case id == "":
+		f.idErr = "请输入模型 ID"
+	default:
+		if _, dup := prov.Models[id]; dup && id != f.origID {
+			f.idErr = "该服务下已存在模型 ID " + id
 		}
 	}
-	return renames
+	ctxVal, ctxErr := parseTokens(f.context)
+	if ctxErr != nil {
+		f.contextErr = ctxErr.Error()
+	}
+	outVal, outErr := parseTokens(f.output)
+	if outErr != nil {
+		f.outputErr = outErr.Error()
+	}
+	reasoningChanged := f.kind != f.kind0 || !slices.Equal(f.levels, f.levels0)
+	if reasoningChanged && f.kind == thinkingEffort && !slices.Contains(f.levels, true) {
+		f.levelsErr = "请至少选择一个思考档位"
+	}
+	if f.idErr != "" || f.contextErr != "" || f.outputErr != "" || f.levelsErr != "" {
+		f.capabilitiesOpen = f.capabilitiesOpen || f.contextErr != "" ||
+			f.outputErr != "" || f.levelsErr != ""
+		return "", config.Model{}, false
+	}
+	out := f.orig
+	out.Name = strings.TrimSpace(f.name)
+	out.ContextWindow, out.MaxOutput = ctxVal, outVal
+	if f.images != f.images0 {
+		out.Modalities.Input = withImage(out.Modalities.Input, f.images)
+	}
+	if reasoningChanged {
+		withThinking(&out, f.kind, f.levels)
+	}
+	return id, out, true
 }
 
-// removeModel 从表单里去掉一行模型。
-func (f *serviceForm) removeModel(m *modelForm) {
-	f.models = slices.DeleteFunc(f.models, func(row *modelForm) bool { return row == m })
-}
-
-// model 返回这一行填成的模型：界面里有的字段取表单的值，其余照原样；没改过的项（图片、思考）
-// 不动原来的写法。
-func (m *modelForm) model() (config.Model, error) {
-	out := m.orig
-	out.Name = strings.TrimSpace(m.name)
-	var err error
-	if out.ContextWindow, err = parseTokens(m.context, "上下文窗口", m.id); err != nil {
-		return config.Model{}, err
+func (a *App) saveModel() {
+	p := &a.settings.models
+	f := p.modelForm
+	if f == nil || p.cfg == nil {
+		return
 	}
-	if out.MaxOutput, err = parseTokens(m.output, "最大输出", m.id); err != nil {
-		return config.Model{}, err
+	prov, ok := p.cfg.Providers[f.provider]
+	if !ok {
+		f.err = "对应的模型服务已不存在"
+		return
 	}
-	if m.images != m.images0 {
-		out.Modalities.Input = withImage(out.Modalities.Input, m.images)
+	id, model, valid := f.validate(prov)
+	if !valid {
+		return
 	}
-	if m.kind != m.kind0 || !slices.Equal(m.levels, m.levels0) {
-		if m.kind == thinkingEffort && !slices.Contains(m.levels, true) {
-			return config.Model{}, errors.New("模型 " + m.id + " 选了档位方式，至少要选一个档位")
+	err := a.commitModels(func(next *config.Settings) {
+		cur := next.Providers[f.provider]
+		cur.Models = cloneModels(cur.Models)
+		if f.origID != "" && f.origID != id {
+			delete(cur.Models, f.origID)
 		}
-		withThinking(&out, m.kind, m.levels)
+		cur.Models[id] = model
+		next.Providers[f.provider] = cur
+		updateDefaultForModel(next, f.provider, f.origID, id, model)
+	})
+	if err != nil {
+		f.err = "保存失败：" + err.Error()
+		return
 	}
-	return out, nil
+	p.modelForm = nil
+	p.focusModel = id
 }
 
-// parseTokens 把输入框里的 token 数读成整数：空表示 0，即不设；其余要是非负整数。what 与模型 id
-// 用于报错。
-func parseTokens(text, what, id string) (int64, error) {
+func cloneModels(src map[string]config.Model) map[string]config.Model {
+	if len(src) == 0 {
+		return map[string]config.Model{}
+	}
+	return maps.Clone(src)
+}
+
+func updateDefaultForModel(
+	next *config.Settings, providerName, origID, newID string, model config.Model,
+) {
+	provider, curID, err := config.ParseModel(next.DefaultModel)
+	if err != nil || provider != providerName {
+		return
+	}
+	if curID != origID && curID != newID {
+		return
+	}
+	next.DefaultModel = providerName + "/" + newID
+	if next.DefaultThinking != "" && !slices.ContainsFunc(configModelThinking(model),
+		func(c thinkingChoice) bool { return c.value == next.DefaultThinking }) {
+		next.DefaultThinking = ""
+	}
+}
+
+func (a *App) requestModelDeletion() {
+	p := &a.settings.models
+	f := p.modelForm
+	if f == nil || f.origID == "" || f.dirty() {
+		return
+	}
+	needsConfirm := a.modelDeletionImpact(f.provider, f.origID) != ""
+	if needsConfirm {
+		p.deleteOpen = true
+		return
+	}
+	a.deleteModel(f.provider, f.origID)
+}
+
+func (a *App) countModelTasks(provider, id string) int {
+	count := 0
+	for _, task := range a.tasks.list {
+		if matchesModelRef(task.Model, provider, id) {
+			count++
+		}
+	}
+	return count
+}
+
+func matchesModelRef(model, provider, id string) bool {
+	ref, ok := strings.CutPrefix(model, provider+"/")
+	return ok && (id == "" || ref == id)
+}
+
+func (a *App) modelDeletionImpact(provider, id string) string {
+	p := &a.settings.models
+	var details []string
+	if matchesModelRef(p.cfg.DefaultModel, provider, id) {
+		details = append(details, "默认模型将改为自动")
+	}
+	if n := a.countModelTasks(provider, id); n > 0 {
+		details = append(details, fmt.Sprintf("%d 个定时任务引用此配置，需重新选择模型", n))
+	}
+	return strings.Join(details, "。")
+}
+
+// deleteModel 立即从配置中删除指定模型并写盘，同时在设置窗口弹出撤销提示。
+func (a *App) deleteModel(provider, id string) {
+	p := &a.settings.models
+	if p.cfg == nil {
+		return
+	}
+	prov, ok := p.cfg.Providers[provider]
+	if !ok {
+		return
+	}
+	removed, exists := prov.Models[id]
+	if !exists {
+		return
+	}
+	wasDefault := p.cfg.DefaultModel == provider+"/"+id
+	prevThinking := p.cfg.DefaultThinking
+	p.saveErr = ""
+	err := a.commitModels(func(next *config.Settings) {
+		cur := next.Providers[provider]
+		cur.Models = cloneModels(cur.Models)
+		delete(cur.Models, id)
+		next.Providers[provider] = cur
+		if wasDefault {
+			next.DefaultModel, next.DefaultThinking = "", ""
+		}
+	})
+	if err != nil {
+		p.saveErr = "删除模型失败：" + err.Error()
+		return
+	}
+	p.modelForm = nil
+	p.focusAddModel = true
+	a.toastSettingsUndo("已删除模型 "+cmp.Or(removed.Name, id), func() {
+		a.undoDeleteModel(provider, id, removed, wasDefault, prevThinking)
+	})
+}
+
+func (a *App) undoDeleteModel(
+	provider, id string, removed config.Model, wasDefault bool, prevThinking string,
+) {
+	p := &a.settings.models
+	if p.cfg == nil {
+		return
+	}
+	prov, ok := p.cfg.Providers[provider]
+	if !ok {
+		p.saveErr = "无法撤销删除：模型服务已不存在"
+		return
+	}
+	if _, occupied := prov.Models[id]; occupied {
+		p.saveErr = "无法撤销删除：模型 ID " + id + " 已被占用"
+		return
+	}
+	p.saveErr = ""
+	if err := a.commitModels(func(next *config.Settings) {
+		cur := next.Providers[provider]
+		cur.Models = cloneModels(cur.Models)
+		cur.Models[id] = removed
+		next.Providers[provider] = cur
+		if wasDefault && next.DefaultModel == "" {
+			next.DefaultModel, next.DefaultThinking = provider+"/"+id, prevThinking
+		}
+	}); err != nil {
+		p.saveErr = "撤销删除失败：" + err.Error()
+		return
+	}
+	if p.provider == provider && p.modelForm == nil && p.providerForm == nil {
+		p.focusModel, p.focusAddModel = id, false
+	}
+}
+
+func parseTokens(text string) (int64, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return 0, nil
 	}
 	n, err := strconv.ParseInt(text, 10, 64)
 	if err != nil || n < 0 {
-		return 0, errors.New("模型 " + id + " 的" + what + "要填非负整数")
+		return 0, errors.New("请输入非负整数")
 	}
 	return n, nil
 }
 
-// withImage 返回在输入模态 in 里加上或去掉图片之后的新切片。
+func wireAPIName(api config.WireAPI) string {
+	if api == config.WireAPIOpenAIResponses {
+		return "OpenAI Responses"
+	}
+	return string(api) + "（当前版本不支持）"
+}
+
 func withImage(in []config.Modality, on bool) []config.Modality {
 	in = slices.DeleteFunc(slices.Clone(in), func(m config.Modality) bool {
 		return m == config.ModalityImage
@@ -298,7 +803,6 @@ func withImage(in []config.Modality, on bool) []config.Modality {
 	return append(in, config.ModalityImage)
 }
 
-// thinkingKindOf 是模型现在的思考配置方式：有 effort 档位就是档位，否则看有没有开关。
 func thinkingKindOf(m config.Model) thinkingKind {
 	if slices.ContainsFunc(m.ReasoningOptions, func(o config.ReasoningOption) bool {
 		return o.Type == config.ReasoningTypeEffort && len(o.Values) > 0
@@ -313,8 +817,6 @@ func thinkingKindOf(m config.Model) thinkingKind {
 	return thinkingNone
 }
 
-// withThinking 把模型的思考配置换成 kind 选中的方式；档位方式取 levels 勾选的值，
-// 其他种类的思考选项原样保留。
 func withThinking(m *config.Model, kind thinkingKind, levels []bool) {
 	isThinkingOption := func(o config.ReasoningOption) bool {
 		return o.Type == config.ReasoningTypeEffort || o.Type == config.ReasoningTypeToggle
@@ -337,160 +839,4 @@ func withThinking(m *config.Model, kind thinkingKind, levels []bool) {
 		options = append([]config.ReasoningOption{{Type: config.ReasoningTypeToggle}}, options...)
 	}
 	m.ReasoningOptions = options
-}
-
-// provider 校验表单并返回服务的名称与内容；cfg 是现有的设置，用来查重名。
-func (f *serviceForm) provider(cfg *config.Settings) (string, config.Provider, error) {
-	bad := func(msg string) (string, config.Provider, error) {
-		return "", config.Provider{}, errors.New(msg)
-	}
-	name := strings.TrimSpace(f.name)
-	switch {
-	case name == "":
-		return bad("名称不能为空")
-	case strings.Contains(name, "/"):
-		return bad("名称不能含有 /")
-	}
-	if _, exists := cfg.Providers[name]; exists && name != f.orig {
-		return bad("已经有名为 " + name + " 的服务")
-	}
-	base := strings.TrimSpace(f.baseURL)
-	u, err := url.Parse(base)
-	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return bad("接口地址要以 http:// 或 https:// 开头")
-	}
-	prov := config.Provider{WireAPI: f.api, BaseURL: base, Models: map[string]config.Model{}}
-	if f.keepInline() {
-		prov.APIKey = f.inlineKey
-	}
-	for _, row := range f.models {
-		id := strings.TrimSpace(row.id)
-		if id == "" {
-			return bad("有一个模型没有填 ID")
-		}
-		if _, dup := prov.Models[id]; dup {
-			return bad("模型 ID " + id + " 重复了")
-		}
-		model, err := row.model()
-		if err != nil {
-			return bad(err.Error())
-		}
-		prov.Models[id] = model
-	}
-	return name, prov, nil
-}
-
-// saveService 保存设置与本次表单修改的凭据。
-func (a *App) saveService() {
-	p := &a.settings.models
-	f := p.form
-	name, prov, err := f.provider(p.cfg)
-	if err != nil {
-		f.err = err.Error()
-		return
-	}
-	renamed := f.orig != "" && f.orig != name
-	changes, err := f.keyChanges(name, renamed)
-	if err != nil {
-		f.err = err.Error()
-		return
-	}
-	renames := f.renamedModels()
-	err = a.commitModels(func(next *config.Settings) {
-		if renamed {
-			delete(next.Providers, f.orig)
-			if rest, ok := strings.CutPrefix(next.Model, f.orig+"/"); ok {
-				next.Model = name + "/" + rest
-			}
-		}
-		next.Providers[name] = prov
-		// 默认模型指向这个服务里改了 id 的模型时跟着改；指向已经删掉的模型时，改回自动。
-		if provider, id, err := config.ParseModel(next.Model); err == nil && provider == name {
-			if to, ok := renames[id]; ok {
-				next.Model, id = name+"/"+to, to
-			}
-			if _, ok := prov.Models[id]; !ok {
-				next.Model = ""
-			}
-		}
-	}, changes...)
-	if err != nil {
-		f.err = "保存失败：" + err.Error()
-		return
-	}
-	p.form = nil
-}
-
-func (f *serviceForm) originalKey(name string) *string {
-	if value, ok := f.keys[name]; ok {
-		return new(value)
-	}
-	return nil
-}
-
-// keepInline 报告此次保存是否保留原内联 api_key：未改过表单里的凭据框就原样保留。
-func (f *serviceForm) keepInline() bool {
-	return f.inlineKey != "" && strings.TrimSpace(f.key) == cmp.Or(f.keys[f.orig], f.inlineKey)
-}
-
-func (f *serviceForm) keyChanges(name string, renamed bool) ([]config.KeyChange, error) {
-	key := strings.TrimSpace(f.key)
-	inlineOnly := f.keepInline() && f.keys[f.orig] == ""
-	if f.keysErr != nil && (!inlineOnly && key != "" || renamed) {
-		return nil, f.keysErr
-	}
-	if inlineOnly {
-		if renamed && f.keys[name] != "" {
-			return []config.KeyChange{{Name: name, Before: f.originalKey(name)}}, nil
-		}
-		return nil, nil
-	}
-	var changes []config.KeyChange
-	if key != "" && (renamed || key != f.keys[f.orig]) {
-		changes = append(changes, config.KeyChange{Name: name, Before: f.originalKey(name), After: new(key)})
-	}
-	if f.orig != "" && (renamed || key == "" && f.keys[f.orig] != "") {
-		changes = append(changes, config.KeyChange{Name: f.orig, Before: f.originalKey(f.orig)})
-	}
-	return changes, nil
-}
-
-// editService 打开服务表单，并保留用于检测凭据冲突的快照。
-func (a *App) editService(name string) {
-	p := &a.settings.models
-	f := newServiceForm()
-	if name != "" {
-		f = formOfService(name, p.cfg.Providers[name])
-	}
-	dir, err := config.Dir()
-	if err == nil {
-		f.keys, err = config.ReadAPIKeys(dir)
-	}
-	f.key, f.keysErr = cmp.Or(f.keys[name], f.inlineKey), err
-	p.form = f
-}
-
-// deleteService 删掉正在编辑的服务和它的 key。点第一次只是要求确认。
-func (a *App) deleteService() {
-	p := &a.settings.models
-	f := p.form
-	if !f.confirmDelete {
-		f.confirmDelete = true
-		return
-	}
-	if f.keysErr != nil {
-		f.err = "删除失败：" + f.keysErr.Error()
-		return
-	}
-	err := a.commitModels(func(next *config.Settings) {
-		delete(next.Providers, f.orig)
-		if strings.HasPrefix(next.Model, f.orig+"/") {
-			next.Model = ""
-		}
-	}, config.KeyChange{Name: f.orig, Before: f.originalKey(f.orig)})
-	if err != nil {
-		f.err = "删除失败：" + err.Error()
-		return
-	}
-	p.form = nil
 }

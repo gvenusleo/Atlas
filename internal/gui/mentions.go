@@ -33,6 +33,9 @@ func (a *App) mentionCompletion(ch *chat, input ui.Element) completion {
 	options := ch.menu.mention.get(rankKey{query, ch.index.version}, func() []option {
 		return pathOptions(ch.index.paths, query)
 	})
+	if len(options) == 0 && ch.index.loading {
+		options = []option{{name: "正在索引文件…", disabled: true}}
+	}
 	return completion{text: ch.input, from: from, to: to, options: options}
 }
 

@@ -1,25 +1,32 @@
 package gui
 
-import "time"
+import (
+	"cmp"
+	"context"
+	"strings"
+	"time"
+)
 
-// 本文件管理会话工作目录所在工作树的分支状态；同一工作树的会话共享分支保护与刷新范围。
-
-// branchAge 是分支状态的缓存时长。
 const branchAge = 3 * time.Second
 
 const branchSwitchWait = "分支正在切换，请稍后再试"
 
-// branchState 是会话工作目录所在仓库的当前分支，以及可切换的分支。
 type branchState struct {
-	dir     string // 解析符号链接后的 Git 目录，独立 worktree 各不相同
+	dir     string
 	list    branchList
-	at      time.Time // 上次读到分支的时刻
-	loading bool      // 正在读
-	again   bool      // 读取期间收到刷新请求，完成后再次读取
+	at      time.Time
+	loading bool
+	again   bool
 }
 
-// refreshBranch 在后台重新读取分支；force 为假时使用未过期的缓存。
-// 工作目录变更或会话被丢弃后，通过 chat.starts 丢弃在途结果。
+type branchCreateForm struct {
+	ch     *chat
+	starts int
+	name   string
+	err    string
+	busy   bool
+}
+
 func (a *App) refreshBranch(ch *chat, force bool) {
 	if !a.chatActive(ch) {
 		return
@@ -45,11 +52,11 @@ func (a *App) refreshBranch(ch *chat, force bool) {
 			list, err = readBranches(cwd)
 		}
 		a.win.Update(func() {
-			if ch.starts != starts || !a.chatActive(ch) { // 会话已重建、丢弃或回收
+			if ch.starts != starts || !a.chatActive(ch) {
 				return
 			}
 			again := b.again
-			if err != nil { // 不是仓库、没有 git：不显示，不报错
+			if err != nil {
 				*b = branchState{at: time.Now()}
 				return
 			}
@@ -62,7 +69,6 @@ func (a *App) refreshBranch(ch *chat, force bool) {
 	}()
 }
 
-// sameBranchWorktree 在 Git 目录尚未读出时，用最近的 .git 判断两个目录是否在同一工作树。
 func sameBranchWorktree(cwd, otherCwd string) bool {
 	if cwd == "" || otherCwd == "" {
 		return false
@@ -72,7 +78,6 @@ func sameBranchWorktree(cwd, otherCwd string) bool {
 	return insideWorktree(root, otherRoot) && insideWorktree(otherRoot, root)
 }
 
-// branchSwitchPending 在启动新一轮前检查切换，定时任务此时可能还没有会话。
 func (a *App) branchSwitchPending(cwd, dir string) bool {
 	if dir != "" {
 		return a.wt.switching[dir] != ""
@@ -85,8 +90,25 @@ func (a *App) branchSwitchPending(cwd, dir string) bool {
 	return false
 }
 
-// branchBusy 也检查尚未收到核心运行状态的请求，避免启动新一轮与切换分支交叠。
+func (a *App) branchHasWrites(cwd string) bool {
+	root := findGitRoot(resolveWorktreePath(cwd))
+	if root == "" {
+		return false
+	}
+	for file := range a.fileWrites {
+		if insideWorktree(root, file) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) branchBusy(ch *chat) bool {
+	_, ok := a.branchBusySession(ch)
+	return ok
+}
+
+func (a *App) branchBusySession(ch *chat) (string, bool) {
 	busy := func(other *chat) bool {
 		if !other.run.Running && len(other.submissions) == 0 && !other.resuming &&
 			(other.job == nil || !other.inFlight()) {
@@ -101,29 +123,32 @@ func (a *App) branchBusy(ch *chat) bool {
 		return sameBranchWorktree(ch.cwd, other.cwd)
 	}
 	if busy(ch) {
-		return true
+		return cmp.Or(ch.title, "当前会话"), true
 	}
 	for _, other := range a.chats {
 		if busy(other) {
-			return true
+			return cmp.Or(other.title, "新会话"), true
 		}
 	}
 	for _, other := range a.tasks.launched {
 		if other.id == "" && busy(other) {
-			return true
+			name := "定时任务"
+			if other.job != nil && other.job.task.Name != "" {
+				name = other.job.task.Name
+			}
+			return name, true
 		}
 	}
-	return false
+	return "", false
 }
 
-// chooseBranch 在后台切换分支，成功后刷新同一工作树的会话与更改面板。
 func (a *App) chooseBranch(ch *chat, name string, remote bool) {
-	if a.branchBusy(ch) {
-		a.toast = "会话进行中，不可切换分支"
+	if title, busy := a.branchBusySession(ch); busy {
+		a.toast = "会话“" + title + "”进行中，不可切换分支"
 		return
 	}
 	cwd, starts, dir := ch.cwd, ch.starts, ch.branch.dir
-	if dir == "" || a.wt.switching[dir] != "" || a.worktreeBlocked(cwd) {
+	if dir == "" || a.wt.switching[dir] != "" || a.worktreeBlocked(cwd) || a.branchHasWrites(cwd) {
 		a.toast = "工作树暂不可切换分支"
 		return
 	}
@@ -151,7 +176,6 @@ func (a *App) chooseBranch(ch *chat, name string, remote bool) {
 	}()
 }
 
-// branchChanged 重新读取同一工作树中其他会话的分支与更改。
 func (a *App) branchChanged(ch *chat) {
 	for _, other := range a.chats {
 		if other == ch || ch.branch.dir == "" || other.branch.dir != ch.branch.dir {
@@ -162,4 +186,56 @@ func (a *App) branchChanged(ch *chat) {
 			a.refreshChanges(other)
 		}
 	}
+}
+
+func (a *App) createBranch(f *branchCreateForm) {
+	if a.branchCreate != f || f.busy {
+		return
+	}
+	name := strings.TrimSpace(f.name)
+	if name == "" || strings.ContainsAny(name, " \t\n\\") {
+		f.err = "请输入合法的分支名称"
+		return
+	}
+	ch := f.ch
+	if title, busy := a.branchBusySession(ch); busy {
+		f.err = "会话“" + title + "”进行中，不可切换分支"
+		return
+	}
+	cwd, starts, dir := ch.cwd, ch.starts, ch.branch.dir
+	if dir == "" || a.wt.switching[dir] != "" || a.worktreeBlocked(cwd) || a.branchHasWrites(cwd) {
+		f.err = "工作树暂不可切换分支"
+		return
+	}
+	if a.wt.switching == nil {
+		a.wt.switching = make(map[string]string)
+	}
+	a.wt.switching[dir] = cwd
+	f.busy, f.err = true, ""
+	win := a.win
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
+		defer cancel()
+		_, err := gitOut(ctx, cwd, "switch", "-c", name)
+		win.Update(func() {
+			delete(a.wt.switching, dir)
+			f.busy = false
+			if err != nil {
+				f.err = "创建分支失败：" + gitError(err)
+				return
+			}
+			if a.branchCreate == f {
+				a.branchCreate = nil
+			}
+			if ch.starts != starts {
+				return
+			}
+			a.refreshBranch(ch, true)
+			if ch.changes != nil && ch.panelOpen(changesPanel) {
+				a.refreshChanges(ch)
+			}
+			a.branchChanged(ch)
+			a.toast = "已切换到新分支 " + name
+		})
+	}()
 }

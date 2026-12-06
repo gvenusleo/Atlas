@@ -41,6 +41,27 @@ func (a *App) openRun(info protocol.SessionInfo) {
 	}
 }
 
+// leave 释放无历史的会话。已保存的会话仍可在后台继续运行。
+func (a *App) leave() bool {
+	ch := a.current
+	if ch == nil || !ch.fresh() {
+		return true
+	}
+	if ch.choosing {
+		a.toast = "请等待模型配置完成"
+		return false
+	}
+	if n := ch.dirtyTabs(); n > 0 {
+		a.toast = fmt.Sprintf("文件面板里有 %d 个未保存的修改，先保存或关闭它们", n)
+		return false
+	}
+	ch.closePanels()
+	if ch.id != "" {
+		a.discard(ch)
+	}
+	return true
+}
+
 // openSession 切换到 info 描述的已有会话，返回是否切换了：有未保存的修改而用户取消时没有。
 func (a *App) openSession(info protocol.SessionInfo) bool {
 	if !a.leave() {
@@ -64,7 +85,7 @@ func (a *App) openSession(info protocol.SessionInfo) bool {
 	}
 	a.keys++
 	ch := &chat{key: "chat-" + strconv.Itoa(a.keys), id: id, cwd: info.Cwd,
-		title: info.Title, saved: true, err: badge.err}
+		title: info.Title, saved: true, err: badge.err, inspectorTab: changesPanel}
 	a.chats[id], a.current = ch, ch
 	a.touchChat(ch)
 	a.evictIdleChats()
@@ -151,6 +172,9 @@ func (a *App) finishOpen(
 			a.dialog.reopenOpen = false
 		}
 		ch.attach(resp.ConfigOptions, resp.State)
+		ch.stopWatch()
+		a.restoreViewMemo(ch)
+		a.syncWatch(ch)
 		if a.current == ch {
 			a.cwd = ch.cwd
 		}
@@ -443,9 +467,42 @@ func (a *App) loadAllSessions(gen int) {
 	}()
 }
 
+func (a *App) renameSession(id, title string) {
+	win, service := a.win, a.service
+	req := protocol.RenameSessionRequest{SessionID: id, Title: strings.TrimSpace(title)}
+	go func() {
+		err := service.RenameSession(context.Background(), req)
+		win.Update(func() {
+			if err != nil {
+				a.toast = "重命名失败：" + err.Error()
+				return
+			}
+			a.refresh()
+		})
+	}()
+}
+
+func (a *App) deleteSession(id string) {
+	win, service := a.win, a.service
+	req := protocol.DeleteSessionRequest{SessionID: id}
+	go func() {
+		err := service.DeleteSession(context.Background(), req)
+		win.Update(func() {
+			if err != nil {
+				a.toast = "删除会话失败：" + err.Error()
+				return
+			}
+			a.dropChat(id)
+			a.refresh()
+			a.refreshHistory() // 侧栏以外的任务会话也沿用此入口。
+		})
+	}()
+}
+
 // dropChat 在会话被删除后关闭本地面板。若删的是当前会话，清空它再新建，避免已确认
 // 丢弃的未保存修改再次拦截切换。定时任务视图仍保持打开。
 func (a *App) dropChat(id string) {
+	delete(a.viewCache, id)
 	a.clearBadge(id)
 	ch := a.chats[id]
 	if ch == nil {
@@ -520,15 +577,17 @@ func (a *App) deleteGroupSessions() {
 	}()
 }
 
-// choose 让核心保存选择，由配置项更新重绘选择器。等待响应期间串行处理两种选择。
-func (a *App) choose(ch *chat, id, value string) {
+// choose 让核心保存选择，由配置项更新重绘选择器。等待响应期间串行处理切换请求。
+func (a *App) choose(ch *chat, id, value, thinking string) {
 	if !ch.ready || ch.choosing || ch.refreshingOptions != 0 {
 		return
 	}
 	ch.choosing = true
 	starts, optionsGen := ch.starts, a.optionsRefresh
 	newChat := ch.job == nil && ch.fresh()
-	req := protocol.SetConfigOptionRequest{SessionID: ch.id, ConfigID: id, Value: value}
+	req := protocol.SetConfigOptionRequest{
+		SessionID: ch.id, ConfigID: id, Value: value, Thinking: thinking,
+	}
 	go func() {
 		resp, err := a.service.SetConfigOption(context.Background(), req)
 		a.win.Update(func() {
@@ -567,8 +626,8 @@ func (a *App) setCwd(ch *chat, cwd string) {
 		return
 	}
 	ch.closePanels()
-	ch.files, ch.changes, ch.order = nil, nil, nil
-	ch.expanded, ch.sideActive = noPanel, noPanel
+	ch.files, ch.changes = nil, nil
+	ch.inspectorOpen, ch.inspectorExpanded = false, false
 	if a.fileCreate != nil && a.fileCreate.ch == ch {
 		a.fileCreate = nil
 	}
@@ -677,6 +736,9 @@ func (a *App) refreshDraftOptions(ch *chat) {
 func (a *App) modelRefreshFailed(err error) {
 	if a.settings.models.refreshErr == "" {
 		a.settings.models.refreshErr = "部分会话的模型列表未刷新：" + err.Error()
+		if a.settingsWin != nil {
+			a.settingsWin.Invalidate()
+		}
 	}
 }
 
@@ -706,8 +768,29 @@ func (a *App) closeSession(id string) {
 	}()
 }
 
+func (a *App) cancelTurn(ch *chat) {
+	if !ch.run.Running || ch.id == "" {
+		return
+	}
+	service := a.service
+	req := protocol.CancelTurnRequest{SessionID: ch.id, RunID: ch.run.RunID}
+	go func() { _ = service.CancelTurn(context.Background(), req) }()
+}
+
 // send 记下按键时看到的轮次。运行中仍可继续输入，由 sendNext 按提交顺序交给核心。
 func (a *App) send(ch *chat, text string, nextTurn bool) bool {
+	draft := promptDraft{input: text, attachments: ch.attachments}
+	prompt := draftPrompt(strings.TrimSpace(text), draft.attachments)
+	if !a.submitPrompt(ch, draft, prompt, nextTurn) {
+		return false
+	}
+	ch.attachments = nil
+	return true
+}
+
+func (a *App) submitPrompt(
+	ch *chat, draft promptDraft, prompt []protocol.ContentBlock, nextTurn bool,
+) bool {
 	if a.branchSwitchPending(ch.cwd, ch.branch.dir) {
 		a.toast = branchSwitchWait
 		return false
@@ -719,24 +802,36 @@ func (a *App) send(ch *chat, text string, nextTurn bool) bool {
 	if ch.cwdGone && a.askCwdGone(ch) {
 		return false
 	}
-	trimmed := strings.TrimSpace(text)
-	if trimmed == "" && len(ch.attachments) == 0 || !ch.canSend() {
+	if len(prompt) == 0 {
+		return false
+	}
+	if !ch.canSend() {
+		switch {
+		case ch.preparing > 0:
+			a.toast = "正在处理图片，请稍候"
+		case ch.queueEditing != nil:
+			a.toast = "请先结束编辑待发消息"
+		case ch.loading || ch.id == "" || (ch.choosing && ch.fresh()):
+			a.toast = "会话正在准备中，请稍候"
+		default:
+			a.toast = "上一条消息正在发送中，请稍候"
+		}
 		return false
 	}
 	if ch.needsReopen {
 		a.askReopen(ch)
 		return false
 	}
-	if len(ch.attachments) > 0 && !ch.acceptsImages() {
+	if slices.ContainsFunc(prompt, func(b protocol.ContentBlock) bool {
+		return b.Type == protocol.ContentImage
+	}) && !ch.acceptsImages() {
 		a.toast = noImagesHint
 		return false
 	}
-	req := protocol.SendPromptRequest{
-		SessionID: ch.id,
-		Prompt:    draftPrompt(trimmed, ch.attachments),
-	}
+	req := protocol.SendPromptRequest{SessionID: ch.id, Prompt: prompt}
 	if ch.run.Running {
-		if trimmed == "/compact" && len(ch.attachments) == 0 {
+		if len(prompt) == 1 && prompt[0].Type == protocol.ContentText &&
+			prompt[0].Text == "/compact" {
 			a.toast = "请在会话空闲时发送 /compact"
 			return false
 		}
@@ -745,17 +840,53 @@ func (a *App) send(ch *chat, text string, nextTurn bool) bool {
 		if nextTurn {
 			req.Delivery = protocol.PromptNextTurn
 		} else if ch.run.Kind == protocol.RunCompaction {
-			a.toast = "手动压缩期间请按 ⌘Enter 排到下一轮"
+			a.toast = "手动压缩期间仅支持排到下一轮"
 			return false
 		}
 	}
-	ch.submissions = append(ch.submissions, promptSubmission{request: req,
-		draft: promptDraft{input: text, attachments: ch.attachments}})
-	ch.attachments, ch.err = nil, ""
+	ch.submissions = append(ch.submissions, promptSubmission{request: req, draft: draft})
+	ch.err = ""
 	if len(ch.submissions) == 1 {
 		a.sendNext(ch)
 	}
 	return true
+}
+
+func (ch *chat) canRetryRun() bool {
+	return !ch.run.Running && ch.runPromptSeq > 0 && ch.err != "" && ch.err == ch.run.Error
+}
+
+func (a *App) retryFailedRun(ch *chat) {
+	if !ch.canRetryRun() || !ch.canSend() || ch.loadingRetry {
+		return
+	}
+	ch.loadingRetry = true
+	win, service := a.win, a.service
+	id, seq, starts, version := ch.id, ch.runPromptSeq, ch.starts, ch.run.Version
+	go func() {
+		history, err := service.ListHistory(context.Background(), protocol.ListHistoryRequest{
+			SessionID: id, Before: seq + 1, Limit: 1,
+		})
+		var prompt []protocol.ContentBlock
+		for _, update := range history.Updates {
+			if u, ok := update.(protocol.UserMessageChunk); ok && u.Seq == seq && u.Skill == "" {
+				prompt = append(prompt, u.Content)
+			}
+		}
+		win.Update(func() {
+			ch.loadingRetry = false
+			if a.current != ch || ch.starts != starts || ch.run.Version != version ||
+				!ch.canRetryRun() {
+				return
+			}
+			if err != nil || len(prompt) == 0 {
+				a.toast = "无法读取用于重试的用户消息"
+				return
+			}
+			draft := ch.promptDraftFrom(prompt)
+			a.submitPrompt(ch, draft, prompt, false)
+		})
+	}()
 }
 
 func (a *App) sendNext(ch *chat) {
@@ -803,6 +934,7 @@ func (a *App) finishSubmission(ch *chat, finished promptSubmission, gen int, err
 		if ch.queueEditing == nil && !ch.hasDraft() && ch.preparing == 0 &&
 			len(ch.submissions) == 0 && len(ch.failedDrafts) == 0 {
 			ch.promptDraft = finished.draft
+			a.loadDraftThumbnails(finished.draft.attachments)
 		} else {
 			ch.keepFailedDraft(finished.draft, err.Error())
 		}

@@ -247,15 +247,17 @@ type ConfigOption struct {
 }
 
 type ConfigValue struct {
-	Value  string `json:"value"`
-	Name   string `json:"name"`
-	Images bool   `json:"images,omitzero"` // 模型接受图片输入
+	Value    string        `json:"value"`
+	Name     string        `json:"name"`
+	Images   bool          `json:"images,omitzero"`    // 模型接受图片输入
+	Thinking []ConfigValue `json:"thinking,omitempty"` // 模型支持的思考深度选项
 }
 
 type SetConfigOptionRequest struct {
 	SessionID string `json:"sessionId"`
 	ConfigID  string `json:"configId"`
 	Value     string `json:"value"`
+	Thinking  string `json:"thinking,omitempty"` // ConfigID 为 model 时可选附带的思考深度
 }
 
 type SetConfigOptionResponse struct {

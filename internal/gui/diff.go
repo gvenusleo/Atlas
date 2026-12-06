@@ -82,7 +82,7 @@ func diffBody(c *ui.Context, t *ui.Theme, it *item, v *callView) {
 	}
 	diffBox(c, t, v.diffs)
 	if note := truncatedNote(v.args.Content); !edit && note != "" {
-		ui.Text(c, note).FontSize(smallSize).TextColor(t.TextMuted)
+		ui.Text(c, note).FontSize(captionSize).TextColor(t.TextMuted)
 	}
 }
 
@@ -104,45 +104,36 @@ func codeBox(c *ui.Context, t *ui.Theme, st *editor.State) {
 	})
 }
 
-// boxed 画浅底的圆角框，里面是 body，超过 panelHeight 时在框内滚动。
 func boxed(c *ui.Context, t *ui.Theme, body func()) {
 	ui.Column(c).Children(func() {
-		ui.Column(c).Background(boxColor(t)).Radius(boxRound).Clip().Children(func() {
+		ui.Column(c).Background(surfaceCode(t)).Radius(radiusMD).Clip().Children(func() {
 			scrolled(c, body)
 		})
 		roundCorners(c, t)
 	})
 }
 
-// roundCorners 在圆角框的四角盖上窗口的背景色，让圆角在 GPU 上也是圆的。圆角框里套着矩形
-// 裁剪（滚动容器的、DiffView 自己的）时，GPU 只让最里层的裁剪成形，外层裁剪的圆角丢了，
-// CPU 渲染则不会，所以只靠 Radius 与 Clip，真窗口里框是方角的。这个圆角相框画在框之上、
-// 向外多出 boxRound，内缘正好是框的圆角；指针穿过它。
+// roundCorners 在圆角框的四角盖上窗口的背景色，让圆角在 GPU 上也是圆的。
 func roundCorners(c *ui.Context, t *ui.Theme) {
-	ui.Box(c).Absolute().Top(-boxRound).Right(-boxRound).Bottom(-boxRound).Left(-boxRound).
-		Radius(2*boxRound).Border(boxRound, t.Background).PassThrough()
+	ui.Box(c).Absolute().Top(-radiusMD).Right(-radiusMD).Bottom(-radiusMD).Left(-radiusMD).
+		Radius(2*radiusMD).Border(radiusMD, surfaceCanvas(t)).PassThrough()
 }
 
-// fileContent 画读取到的文件内容：只读、带高亮、没有行号；读的是哪几行写在上方的路径后面。
 func fileContent(c *ui.Context, t *ui.Theme, it *item, v *callView) {
 	w := v.window
 	if w.Start < 1 || w.End < w.Start {
-		// 空文件没有行可画，只有一句说明。
 		if it.result != "" {
-			note(c, it.result, smallSize, t.TextMuted)
+			note(c, it.result, captionSize, t.TextMuted)
 		}
 		return
 	}
 	if v.code == nil {
-		// 结果文字末尾可能还有给模型的续读说明，按窗口的行数只取读到的内容。
 		text := strings.TrimSuffix(headLines(it.result, w.End-w.Start+1), "\n")
 		v.code = readOnlyCode(text, editor.LanguageFor(v.args.Path), "文件内容")
 	}
 	codeBox(c, t, v.code)
 }
 
-// overwritten 画覆盖已有文件时写入的内容：有旧内容时是前后的对比（视图数据里已经建好），
-// 没有（文件太大或不是文本）就没有对比可看，只显示新内容。
 func overwritten(c *ui.Context, t *ui.Theme, v *callView) {
 	if v.old != nil {
 		diffBox(c, t, v.diffs)
@@ -154,7 +145,7 @@ func overwritten(c *ui.Context, t *ui.Theme, v *callView) {
 	}
 	codeBox(c, t, v.code)
 	if note := truncatedNote(v.args.Content); note != "" {
-		ui.Text(c, note).FontSize(smallSize).TextColor(t.TextMuted)
+		ui.Text(c, note).FontSize(captionSize).TextColor(t.TextMuted)
 	}
 }
 
@@ -233,12 +224,12 @@ func deletedRows(c *ui.Context, t *ui.Theme, a toolArgs, starts []int) {
 		return ui.Text(c, s).Font(codeFont.Family).FontSize(codeFont.Size)
 	}
 	ui.Column(c).Children(func() {
-		ui.Column(c).Radius(boxRound).Clip().Children(func() {
+		ui.Column(c).Radius(radiusMD).Clip().Children(func() {
 			scrolled(c, func() {
 				for _, i := range inFileOrder(starts) {
 					for j, line := range textLines(a.Edits[i].OldText) {
-						ui.Row(c).MinHeight(18).Gap(8).Padding(0, 10).
-							Background(t.Danger.Alpha(0.12)).Children(func() {
+						ui.Row(c).MinHeight(18).Gap(space2).Padding(0, space2+2).
+							Background(bannerBg(t.Danger)).Children(func() {
 							mono(strconv.Itoa(starts[i] + j)).TextColor(t.Danger).Width(32).
 								TextAlign(ui.End)
 							mono("-").TextColor(t.Danger)

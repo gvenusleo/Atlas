@@ -243,7 +243,7 @@ func (c *conn) SetConfigOption(
 	if err != nil {
 		return protocol.SetConfigOptionResponse{}, err
 	}
-	options, err := s.setConfig(ctx, c.sub, req.ConfigID, req.Value)
+	options, err := s.setConfig(ctx, c.sub, req.ConfigID, req.Value, req.Thinking)
 	c.core.unloadIfIdle(s) // 期间若所有订阅者都关闭了会话，现在可以卸载
 	return protocol.SetConfigOptionResponse{ConfigOptions: options}, err
 }

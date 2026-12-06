@@ -43,7 +43,13 @@ func (ch *chat) findCommandCompletion(text string, caret, end int) completion {
 		if (run && !canRun) || !strings.HasPrefix(name, prefix) {
 			continue
 		}
-		opt := option{name: name, hint: cmd.Description, insert: name + separator, run: run}
+		hint := cmd.Description
+		if run && cmd.Name == "compact" {
+			hint = cmp.Or(hint, "压缩当前会话上下文") + " · 立即执行"
+		} else if run {
+			hint = cmp.Or(hint, "立即执行")
+		}
+		opt := option{name: name, hint: hint, insert: name + separator, run: run}
 		if !run {
 			opt.tag, opt.insert = "Skill", name+cmp.Or(separator, " ")
 		}

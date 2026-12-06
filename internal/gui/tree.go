@@ -1,14 +1,13 @@
 package gui
 
-import "github.com/egoist/mygo/ui"
+import (
+	"time"
 
-// 文件面板的文件树与更改面板的更改树共用的部分。树是 MyGo 的 Outline，条目是相对工作目录的
-// 路径（用 / 分隔），目录与文件各有自己的路径；选中的条目放在 ui.Selection 里，按路径记，
-// 不依赖行号，行因展开收起而移动时选中跟着条目走。
+	"github.com/egoist/mygo/ui"
+)
 
 // outlineTree 画一棵用本应用样式的树：children 返回目录的子项、文件为 nil，item 画一行箭头
-// 之后的内容，chosen 是选中的条目。返回树的元素，调用方用 OnChange 接用户的选择：只有用户
-// 点击或按方向键时才会触发，程序改 chosen 不会。
+// 之后的内容，chosen 是选中的条目。
 func outlineTree(
 	c *ui.Context, t *ui.Theme, tree *ui.OutlineState[string], chosen *ui.Selection[string],
 	roots []string, children func(string) []string, item func(string),
@@ -17,42 +16,63 @@ func outlineTree(
 	tree.Indent = treeIndent
 	var el ui.Element
 	quietRows(c, t, func() {
-		el = ui.Outline(c, tree, roots, children, item).Grow(1).Padding(4, 8, 8)
+		el = ui.Outline(c, tree, roots, children, item).Grow(1).Padding(space1, space2, space2)
 	})
 	return el
 }
 
-// treeToggle 是标签栏左端的文件树开关；文件树显示时用强调色标出。状态存的是“隐藏”，开关
-// 绑定的是它的反面在本帧的副本，点击时再改回 hidden。
+// treeToggle 是标签栏左端的文件树开关；文件树显示时用强调色标出。
 func treeToggle(c *ui.Context, t *ui.Theme, hidden *bool) {
 	shown := !*hidden
-	btn := ui.ToggleBase(c, &shown).Size(barButton, barButton).Radius(controlRound).
+	btn := ui.ToggleBase(c, &shown).Size(barButton, barButton).Radius(radiusSM).
 		Label("文件树").Tooltip("文件树")
 	color := t.TextMuted
 	switch {
-	case shown:
-		btn.Background(activeFill(t))
+	case shown && btn.Hovered():
+		btn.Background(fillActiveHover(t))
 		color = accentFg(t)
+	case shown:
+		btn.Background(fillActive(t))
+		color = accentFg(t)
+	case btn.Pressed():
+		btn.Background(fillPressed(t))
 	case btn.Hovered():
-		btn.Background(buttonFill(t))
+		btn.Background(fillHover(t))
 	}
 	btn.OnClick(func() { *hidden = !*hidden })
-	btn.Children(func() { ui.Icon(c, listIcon).FontSize(iconSize).TextColor(color) })
+	btn.Children(func() { ui.Icon(c, listIcon).FontSize(iconMD).TextColor(color) })
 }
 
-// treeItem 是树里一行箭头之后的内容的容器。Outline 给每一行（文件也一样）留一个箭头的位置，
-// 文件缩进过多；leaf 为真时把内容左移这个宽度，让文件的图标落在目录箭头的位置。点击不夺走
-// 树的键盘焦点。
+// treeItem 是树里一行箭头之后的内容的容器，leaf 为真时左移以对齐父级目录箭头位置。
 func treeItem(c *ui.Context, t *ui.Theme, leaf bool) ui.Element {
-	row := ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(t.Space(1)).KeepFocus()
+	row := ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(space1).KeepFocus()
 	if leaf {
-		row.Margin(0, 0, 0, -(t.Space(4) + t.Space(1)))
+		row.Margin(0, 0, 0, -(space4 + space1))
 	}
 	return row
 }
 
-// chooseDir 选中目录 dir 并展开或收起它：点目录行的内容与点它的箭头一样。目录行的内容容器
-// 接走了点击，列表不会再选中这一行，所以自己选。要等树构建完再调用，不在构建中改集合。
+// filePrefix 将缩进与折叠箭头放在同一个容器里，支持目录与文件树共用。
+func filePrefix(c *ui.Context, t *ui.Theme, r ui.OutlineRow) ui.Element {
+	prefix := ui.Row(c.Key("prefix")).AlignItems(ui.Center).
+		Padding(space1, space1, space1, space2+float32(r.Depth)*treeIndent)
+	prefix.Children(func() {
+		arrow := r.Arrow().Size(space4, space4).Center()
+		if r.Branch {
+			turn := float32(0)
+			if r.Open {
+				turn = 90
+			}
+			turn = arrow.AnimateTo("open", turn, ui.Animation{Duration: 150 * time.Millisecond})
+			arrow.Children(func() {
+				ui.Icon(c, chevronIcon).FontSize(iconSM).TextColor(t.TextMuted).Rotate(turn)
+			})
+		}
+	})
+	return prefix
+}
+
+// chooseDir 选中目录 dir 并展开或收起它。
 func chooseDir(chosen, open *ui.Selection[string], dir string) {
 	chosen.Clear()
 	chosen.Add(dir)

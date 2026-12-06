@@ -136,11 +136,24 @@ func TestBranchChangedCoalescesWorktreeRefresh(t *testing.T) {
 	ch := &chat{cwd: cwd, branch: testBranch(t, cwd)}
 	other := &chat{cwd: sub, branch: testBranch(t, sub), changes: &changePanel{loading: true}}
 	other.branch.loading = true
-	other.openPanel(changesPanel)
+	other.inspectorOpen, other.inspectorTab = true, changesPanel
 	a := &App{chats: map[string]*chat{"other": other}}
 	a.branchChanged(ch)
 	if !other.branch.again || !other.changes.again {
 		t.Fatal("同一工作树的分支或面板刷新请求丢失")
+	}
+}
+
+func TestLeavingStartingTaskKeepsSessionOpenRequest(t *testing.T) {
+	task := schedule.Task{ID: "task", Cwd: t.TempDir()}
+	ch := &chat{starts: 1, cwd: task.Cwd, job: &taskRun{task: task}}
+	a := &App{current: ch}
+	a.tasks.launched = map[string]*chat{task.ID: ch}
+	if !a.leave() {
+		t.Fatal("无法离开正在启动的任务会话")
+	}
+	if ch.starts != 1 || a.tasks.launched[task.ID] != ch {
+		t.Fatal("离开任务会话使在途的打开请求失效")
 	}
 }
 

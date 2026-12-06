@@ -22,12 +22,18 @@ type markdownImages struct {
 
 type markdownImage struct {
 	src     ui.ImageSource
-	result  <-chan ui.ImageSource
+	result  <-chan imageLoadResult
+	err     string
 	retryAt time.Time
 }
 
+type imageLoadResult struct {
+	src ui.ImageSource
+	err string
+}
+
 // getImage 只为同一地址启动一次加载。失败后留出间隔，避免每次重建视图都重新请求。
-func (m *markdownImages) getImage(c *ui.Context, dest string) ui.ImageSource {
+func (m *markdownImages) getImage(c *ui.Context, dest string) (ui.ImageSource, bool, string) {
 	if m.entries == nil {
 		m.entries = make(map[string]*markdownImage)
 	}
@@ -39,25 +45,46 @@ func (m *markdownImages) getImage(c *ui.Context, dest string) ui.ImageSource {
 	now := c.Now()
 	if entry.result != nil {
 		select {
-		case entry.src = <-entry.result:
+		case res := <-entry.result:
 			entry.result = nil
+			entry.src = res.src
+			entry.err = res.err
 			if entry.src == nil {
+				if entry.err == "" {
+					entry.err = "无法加载图片"
+				}
 				entry.retryAt = now.Add(10 * time.Second)
 			}
 		default:
 		}
 	}
 	if entry.src == nil && entry.result == nil && !now.Before(entry.retryAt) {
-		result := make(chan ui.ImageSource, 1)
+		result := make(chan imageLoadResult, 1)
 		entry.result = result
+		entry.err = ""
 		base, services := m.base, c.Services()
 		go func() {
-			src, _ := loadMarkdownImage(base, dest)
-			result <- src
+			src, err := loadMarkdownImage(base, dest)
+			msg := ""
+			if err != nil {
+				msg = err.Error()
+			}
+			result <- imageLoadResult{src: src, err: msg}
 			services.Invalidate()
 		}()
 	}
-	return entry.src
+	return entry.src, entry.result != nil, entry.err
+}
+
+func (m *markdownImages) retry(dest string) {
+	if m.entries == nil {
+		return
+	}
+	if entry := m.entries[dest]; entry != nil && entry.result == nil {
+		entry.src = nil
+		entry.err = ""
+		entry.retryAt = time.Time{}
+	}
 }
 
 // forgetLocalImages 随文档重读丢弃旧的本地位图和在途结果，保留已下载的网络图片。

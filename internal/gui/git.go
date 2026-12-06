@@ -44,11 +44,14 @@ func (k changeKind) letter() string {
 // fileChange 是工作区里一个文件相对 HEAD 的更改。
 type fileChange struct {
 	path           string // 相对工作目录，用 / 分隔
+	repoPath       string // 相对仓库根目录的当前路径
 	repo           string // 所在仓库相对工作目录的路径；工作目录自己所在的仓库是 "."
 	orig           string // 它在 HEAD 里相对仓库根的路径；新增的没有
+	status         string // 暂存区与工作区的状态码
+	untracked      bool
 	kind           changeKind
-	added, removed int  // 增删的行数，还没跟踪或不是文本的文件为 0
-	hasHead        bool // 所在仓库有提交；没有时所有文件都算新增
+	added, removed int    // 增删的行数，还没跟踪或不是文本的文件为 0
+	head           string // 比较时的 HEAD，首次提交前为空
 }
 
 // changeSet 是一次读到的全部更改。
@@ -159,7 +162,12 @@ func findRepos(cwd string) []string {
 // gitOut 在 dir 运行 git 并返回标准输出。GIT_OPTIONAL_LOCKS=0 让 status 不去抢索引的锁，
 // 免得与用户或 Agent 正在运行的 git 命令互相等待。
 func gitOut(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	return gitOutWithInput(ctx, dir, "", args...)
+}
+
+func gitOutWithInput(ctx context.Context, dir, input string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	cmd.Stdin = strings.NewReader(input)
 	cmd.Env = append(shellenv.Environ(), "GIT_OPTIONAL_LOCKS=0")
 	return cmd.Output()
 }
@@ -213,29 +221,73 @@ func loadChanges(cwd string) changeSet {
 
 // loadRepoChanges 读出 dir 下相对它所在仓库 HEAD 的更改，路径相对 dir。
 func loadRepoChanges(ctx context.Context, dir string) ([]fileChange, error) {
-	prefix, err := gitOut(ctx, dir, "rev-parse", "--show-prefix")
+	files, err := readRepoStatus(ctx, dir)
 	if err != nil {
-		return nil, errors.New(gitError(err))
+		return nil, err
 	}
-	status, err := gitOut(ctx, dir, "status", "--porcelain=v1", "-z", "--untracked-files=all",
-		"--", ".")
+	headID, err := readRepoHead(ctx, dir)
 	if err != nil {
-		return nil, errors.New(gitError(err))
+		return nil, err
 	}
-	files := parseStatus(string(status), strings.TrimSpace(string(prefix)))
-	if _, err := gitOut(ctx, dir, "rev-parse", "--verify", "-q", "HEAD"); err != nil {
+	if headID == "" {
 		return files, nil
 	}
 	for i := range files {
-		files[i].hasHead = true
+		files[i].head = headID
 	}
 	// 重命名在这里拆成删除与新增，路径才与状态里的一一对应；统计只是参考，读不到就没有。
-	numstat, err := gitOut(ctx, dir, "diff", "HEAD", "--numstat", "-z", "--no-renames",
+	numstat, err := gitOut(ctx, dir, "diff", headID, "--numstat", "-z", "--no-renames",
 		"--relative", "--", ".")
 	if err == nil {
 		fillCounts(files, string(numstat))
 	}
+	for i := range files {
+		if files[i].kind == changeAdded && files[i].added == 0 && files[i].removed == 0 {
+			files[i].added = untrackedLineCount(filepath.Join(dir, files[i].path))
+		}
+	}
 	return files, nil
+}
+
+func readRepoHead(ctx context.Context, dir string) (string, error) {
+	out, err := gitOut(ctx, dir, "rev-parse", "--verify", "-q", "HEAD")
+	if err != nil {
+		if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 1 {
+			return "", nil
+		}
+		return "", errors.New(gitError(err))
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func readRepoStatus(ctx context.Context, cwd string) ([]fileChange, error) {
+	prefix, err := gitOut(ctx, cwd, "rev-parse", "--show-prefix")
+	if err != nil {
+		return nil, errors.New(gitError(err))
+	}
+	status, err := gitOut(ctx, cwd, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+		"--", ".")
+	if err != nil {
+		return nil, errors.New(gitError(err))
+	}
+	return parseStatus(string(status), strings.TrimSuffix(string(prefix), "\n")), nil
+}
+
+// untrackedLineCount 统计未跟踪 UTF-8 文本文件的行数，便于文件树与对比统计一致。
+func untrackedLineCount(p string) int {
+	info, err := os.Stat(p)
+	if err != nil || info.IsDir() || info.Size() > diffMaxBytes {
+		return 0
+	}
+	data, err := os.ReadFile(p)
+	if err != nil || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+		return 0
+	}
+	n := 0
+	for range strings.Lines(string(data)) {
+		n++
+	}
+	return n
 }
 
 // parseStatus 解析 git status --porcelain=v1 -z 的输出：每项是“XY 路径”，重命名后面还跟着
@@ -249,15 +301,17 @@ func parseStatus(out, prefix string) []fileChange {
 			continue
 		}
 		xy, name := f[:2], f[3:]
-		c := fileChange{path: strings.TrimPrefix(name, prefix), orig: name}
+		c := fileChange{
+			path: strings.TrimPrefix(name, prefix), repoPath: name, orig: name, status: xy,
+		}
 		switch {
 		case xy == "??":
-			c.kind = changeAdded
+			c.kind, c.untracked = changeAdded, true
 		case strings.Contains(xy, "U") || xy == "AA" || xy == "DD":
 			c.kind = changeConflict
 		case xy[0] == 'R' || xy[1] == 'R':
 			c.kind = changeRenamed
-		case xy[0] == 'A' || xy[0] == 'C':
+		case xy[0] == 'A' || xy[1] == 'A' || xy[0] == 'C':
 			c.kind = changeAdded
 		case xy[0] == 'D' || xy[1] == 'D':
 			c.kind = changeDeleted
@@ -302,32 +356,32 @@ func fillCounts(files []fileChange, numstat string) {
 
 // readChange 读出一个更改前后的文本：前是 HEAD 里的，后是磁盘上的；新增的前为空，删除的后为空。
 // 不能显示（图片、太大、不是 UTF-8 文本）时 note 是原因。
-func readChange(cwd string, c fileChange) (before, after, note string) {
+func readChange(cwd string, c fileChange) (before, after, note string, stat fileStat) {
 	if isRaster(c.path) {
-		return "", "", "图片，不显示更改"
+		return "", "", "图片，不显示更改", stat
 	}
-	if c.kind != changeAdded && c.hasHead {
+	if c.kind != changeAdded && c.head != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
 		defer cancel()
-		out, err := gitOut(ctx, filepath.Join(cwd, c.repo), "show", "HEAD:"+c.orig)
+		out, err := gitOut(ctx, filepath.Join(cwd, c.repo), "show", c.head+":"+c.orig)
 		switch {
 		case err != nil:
-			return "", "", "无法读取 HEAD 里的文件：" + gitError(err)
+			return "", "", "无法读取 HEAD 里的文件：" + gitError(err), stat
 		case len(out) > diffMaxBytes:
-			return "", "", "文件太大，不显示更改"
+			return "", "", "文件太大，不显示更改", stat
 		case !utf8.Valid(out) || bytes.IndexByte(out, 0) >= 0:
-			return "", "", "不是 UTF-8 文本，不显示更改"
+			return "", "", "不是 UTF-8 文本，不显示更改", stat
 		}
 		before = string(out)
 	}
 	if c.kind != changeDeleted {
 		content := readTab(filepath.Join(cwd, c.path))
 		if content.note != "" {
-			return "", "", content.note
+			return "", "", content.note, stat
 		}
-		after = content.text
+		after, stat = content.text, content.stat
 	}
-	return before, after, ""
+	return before, after, "", stat
 }
 
 type branchKind uint8

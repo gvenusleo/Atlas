@@ -202,6 +202,31 @@ func (a *App) restoreFailedDraft(ch *chat, failed failedPrompt) {
 	ch.removeFailedDraft(failed.id)
 }
 
+func (a *App) appendFailedDraft(ch *chat, failed failedPrompt) {
+	if ch.queueEditing != nil || ch.preparing != 0 {
+		return
+	}
+	if failed.draft.input != "" {
+		if ch.input != "" && !strings.HasSuffix(ch.input, "\n") {
+			ch.input += "\n"
+		}
+		ch.input += failed.draft.input
+	}
+	ch.attachments = append(ch.attachments, failed.draft.attachments...)
+	a.loadDraftThumbnails(failed.draft.attachments)
+	ch.removeFailedDraft(failed.id)
+	ch.focusInput = true
+}
+
+func (a *App) removeFailedDraftWithUndo(ch *chat, failed failedPrompt) {
+	idx := slices.IndexFunc(ch.failedDrafts, func(f failedPrompt) bool { return f.id == failed.id })
+	ch.removeFailedDraft(failed.id)
+	a.toastUndo("已移除未发送草稿", func() {
+		i := min(max(idx, 0), len(ch.failedDrafts))
+		ch.failedDrafts = slices.Insert(ch.failedDrafts, i, failed)
+	})
+}
+
 func (ch *chat) removeFailedDraft(id int) {
 	ch.failedDrafts = slices.DeleteFunc(ch.failedDrafts, func(f failedPrompt) bool {
 		return f.id == id

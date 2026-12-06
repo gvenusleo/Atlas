@@ -1,32 +1,30 @@
 package gui
 
 import (
-	"context"
 	"fmt"
-	"strings"
 
 	"github.com/egoist/mygo/ui"
-
-	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
-// overlayPanel 以单层阴影区分面板和底下的内容。阴影和圆角与 MyGo 的字体下拉一致。
+// overlayPanel 以单层阴影区分面板和底下的内容，暗色模式下辅以边框增强界限。
 func overlayPanel(panel ui.Element, t *ui.Theme) ui.Element {
-	return panel.Background(t.Background).Radius(popupRound).Shadow(0, 6, 20, 0,
-		ui.RGBA(0, 0, 0, 0.18))
+	return applyPopoverShadow(panel.Background(surfaceElevated(t)).Radius(radiusMD).
+		Border(1, borderDefault(t)), t)
 }
 
-// popupPanel 是下拉、日历和补全列表的面板，触发元素与面板的间距由各处自己决定。
+// popupPanel 是下拉、日历和补全列表的面板。
 func popupPanel(panel ui.Element, t *ui.Theme) ui.Element {
-	return overlayPanel(panel, t).Padding(4).Border(1, t.Border)
+	return overlayPanel(panel, t).Padding(space1)
 }
 
 // modalPanel 给模态对话框应用同一遮罩，并防止面板贴到窗口边缘。
 func modalPanel(c *ui.Context, backdrop, panel ui.Element) ui.Element {
 	t := c.Theme()
 	width, height := c.Size()
-	backdrop.Background(ui.RGBA(0, 0, 0, 0.25))
-	return overlayPanel(panel, t).MaxWidth(width - t.Space(10)).MaxHeight(height - t.Space(10))
+	backdrop.Background(overlayBackdropColor(t))
+	return applyPopoverShadow(panel.Background(surfaceCanvas(t)).Radius(radiusLG).
+		Border(1, borderDefault(t)), t).
+		MaxWidth(width - t.Space(10)).MaxHeight(height - t.Space(10))
 }
 
 // showModal 供内容自行排版的对话框使用。
@@ -40,85 +38,9 @@ func showModal(c *ui.Context, key string, open *bool, fn func()) ui.Element {
 	})
 }
 
-// compactModal 沿用 MyGo 小型对话框的内容间距。
+// compactModal 沿用小型对话框的内容间距。
 func compactModal(c *ui.Context, key string, open *bool, fn func()) {
-	t := c.Theme()
-	showModal(c, key, open, fn).Padding(t.Space(5)).Gap(t.Space(3))
-}
-
-// showAlert 返回用户是否确认操作。没有操作按钮时只显示进度，由调用方关闭。
-func showAlert(c *ui.Context, key string, open *bool, title, message, action string) bool {
-	if !*open {
-		return false
-	}
-	t := c.Theme()
-	width, _ := c.Size()
-	confirmed := false
-	ui.Overlay(c, func() {
-		backdrop := ui.Box(c.Key(key)).Absolute().Left(0).Top(0).Right(0).Bottom(0).
-			Center().Modal().KeepFocus()
-		if backdrop.OverlayShortcut(0, ui.KeyEscape) && action != "" {
-			*open = false
-		}
-		backdrop.Children(func() {
-			panel := ui.Column(c).Role(ui.RoleAlertDialog).Label(title).Description(message)
-			modalPanel(c, backdrop, panel).Width(min(t.Space(100), width-t.Space(10))).
-				Padding(t.Space(5)).Gap(t.Space(3)).Children(func() {
-				ui.Text(c, title).FontSize(dialogSize).Bold().Shrink(0)
-				if message != "" {
-					ui.Scroll(c).MinHeight(0).Shrink(1).Children(func() {
-						ui.Text(c, message).TextColor(t.TextMuted).Shrink(0)
-					})
-				}
-				if action == "" {
-					return
-				}
-				ui.Row(c).Wrap().Gap(t.Space(2)).Justify(ui.End).Shrink(0).Children(func() {
-					// 上层对话框关闭时 MyGo 可能聚焦首个按钮，取消必须排在首位。
-					if ui.PrimaryButton(c, "取消").AutoFocus().Clicked() {
-						*open = false
-					}
-					if ui.Button(c, action).TextColor(t.Danger).Clicked() {
-						confirmed = true
-						*open = false
-					}
-				})
-			})
-		})
-	})
-	return confirmed
-}
-
-// rename 把会话改名；名称为空时清除名称。
-func (a *App) rename(id, name string) {
-	go func() {
-		err := a.service.RenameSession(context.Background(),
-			protocol.RenameSessionRequest{SessionID: id, Title: strings.TrimSpace(name)})
-		a.win.Update(func() {
-			if err != nil {
-				a.err = err.Error()
-				return
-			}
-			a.refresh()
-		})
-	}()
-}
-
-// remove 删除会话；运行中的会话会被核心拒绝，错误显示在侧栏底部。
-func (a *App) remove(id string) {
-	go func() {
-		err := a.service.DeleteSession(context.Background(),
-			protocol.DeleteSessionRequest{SessionID: id})
-		a.win.Update(func() {
-			if err != nil {
-				a.err = err.Error()
-				return
-			}
-			a.dropChat(id)
-			a.refresh()
-			a.refreshHistory() // 删的可能是任务会话
-		})
-	}()
+	showModal(c, key, open, fn).Padding(space5).Gap(space3)
 }
 
 // sessionDialogs 集中管理会话相关的模态对话框状态。
@@ -143,21 +65,23 @@ func (d *sessionDialogs) clearTransient() {
 	d.cwdGoneOpen, d.cwdGoneErr, d.reopenOpen = false, "", false
 }
 
-// dialogs 构建重命名对话框和删除确认。
+// dialogs 构建重命名对话框、删除确认与各类会话恢复弹窗。
 func (a *App) dialogs(c *ui.Context) {
+	t := c.Theme()
 	d := &a.dialog
 	compactModal(c, "rename-session", &d.renameOpen, func() {
-		ui.Text(c, "重命名会话").FontSize(dialogSize).Bold()
-		submit := ui.TextInput(c, &d.renameText).AutoFocus().Width(320).Submitted()
-		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-			cancel := ui.Button(c, "取消").Clicked()
-			save := ui.PrimaryButton(c, "保存").Clicked()
-			if save || submit {
-				a.rename(d.renameID, d.renameText)
-			}
-			if cancel || save || submit {
+		ui.Text(c, "重命名会话").FontSize(headingSize).Bold()
+		save := func() {
+			a.renameSession(d.renameID, d.renameText)
+			d.renameOpen = false
+		}
+		uiTextField(c, t, "rename-input", &d.renameText, "输入会话名称", false).
+			AutoFocus().Width(320).OnSubmit(save)
+		ui.Row(c).Gap(space2).Justify(ui.End).Children(func() {
+			uiButton(c, t, btnSecondary, nil, "取消", false, func() {
 				d.renameOpen = false
-			}
+			})
+			uiButton(c, t, btnPrimary, nil, "保存", false, save)
 		})
 	})
 	message := "删除后无法恢复"
@@ -166,24 +90,30 @@ func (a *App) dialogs(c *ui.Context) {
 			message = fmt.Sprintf("删除后无法恢复，文件面板里 %d 个未保存的修改也会丢掉", n)
 		}
 	}
-	if showAlert(c, "delete-session", &d.deleteOpen,
-		"删除这个会话？", message, "删除会话") {
-		a.remove(d.deleteID)
+	if confirmDialog(c, "delete-session", &d.deleteOpen,
+		"删除这个会话？", message, "删除会话", true) {
+		a.deleteSession(d.deleteID)
 	}
 	a.cwdGoneDialog(c)
 	a.worktreeDialogs(c)
 	a.reopenDialog(c)
 	a.unsavedDialog(c)
 	a.fileCreateDialog(c)
+	a.fileDeleteDialog(c)
+	a.fileRenameDialog(c)
+	a.drawBranchCreateDialog(c)
+	a.revertConfirmDialog(c)
+	a.drawCloseTerminalDialog(c)
 	a.groupDeleteDialog(c)
 	a.mermaid.showPreview(c)
+	a.showImageLightbox(c)
 }
 
 // groupDeleteDialog 让用户核对删除范围，并提示文件标签里的未保存修改。
 func (a *App) groupDeleteDialog(c *ui.Context) {
 	p := &a.dialog.groupDelete
 	if p.deleting {
-		showAlert(c, "group-delete-progress", &p.deleting, "正在删除会话…", "", "")
+		confirmDialog(c, "group-delete-progress", &p.deleting, "正在删除会话…", "", "", false)
 		return
 	}
 	if !p.open {
@@ -197,11 +127,11 @@ func (a *App) groupDeleteDialog(c *ui.Context) {
 	}
 	title := fmt.Sprintf("永久删除 %d 个会话？", len(p.ids))
 	message := fmt.Sprintf("「%s」组涉及 %d 个工作目录。\n", p.title, p.cwdCount) +
-		"会话记录删除后无法恢复。文件和运行中的会话将保留"
+		"会话记录删除后无法恢复，文件和运行中的会话将保留"
 	if dirty > 0 {
 		message += fmt.Sprintf("。\n有 %d 个文件标签尚未保存，删除对应会话会丢失这些修改", dirty)
 	}
-	if showAlert(c, "group-delete", &p.open, title, message, "删除会话") {
+	if confirmDialog(c, "group-delete", &p.open, title, message, "删除会话", true) {
 		a.deleteGroupSessions()
 	} else if !p.open {
 		*p = groupDeletion{}
@@ -211,19 +141,19 @@ func (a *App) groupDeleteDialog(c *ui.Context) {
 // reopenDialog 让用户在会话失效后显式恢复，失败时保留对话框供再次尝试。
 func (a *App) reopenDialog(c *ui.Context) {
 	d := &a.dialog
+	t := c.Theme()
 	ch := d.reopenChat
 	if ch == nil || a.current != ch || a.showTasks || a.chats[ch.id] != ch {
 		d.reopenOpen = false
 		return
 	}
 	compactModal(c, "reopen-dialog", &d.reopenOpen, func() {
-		ui.Text(c, "需要重新打开会话").FontSize(dialogSize).Bold()
-		ui.Text(c, ch.err).TextColor(c.Theme().TextMuted).Width(360)
-		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-			ui.Button(c, "取消").OnClick(func() { d.reopenOpen = false })
-			ui.PrimaryButton(c, "重新打开").
-				Disabled(ch.run.Running || ch.loading || ch.paging).
-				OnClick(func() { a.reopen(ch) })
+		ui.Text(c, "需要重新打开会话").FontSize(headingSize).Bold()
+		ui.Text(c, ch.err).FontSize(uiSize).TextColor(t.TextMuted).Width(360)
+		ui.Row(c).Gap(space2).Justify(ui.End).Children(func() {
+			uiButton(c, t, btnSecondary, nil, "取消", false, func() { d.reopenOpen = false })
+			uiButton(c, t, btnPrimary, nil, "重新打开",
+				ch.run.Running || ch.loading || ch.paging, func() { a.reopen(ch) })
 		})
 	})
 }
@@ -240,36 +170,35 @@ func (a *App) cwdGoneDialog(c *ui.Context) {
 	t := c.Theme()
 	record := a.wt.recoveries[ch.id]
 	compactModal(c, "missing-cwd", &d.cwdGoneOpen, func() {
-		ui.Text(c, "工作目录不可用").FontSize(dialogSize).Bold()
-		message := "工作目录 " + shortPath(ch.cwd) + " 已不存在。可以在原路径新建一个空目录"
+		ui.Text(c, "工作目录不可用").FontSize(headingSize).Bold()
+		message := "工作目录 " + shortPath(ch.cwd) + " 已不存在，可以在原路径新建一个空目录"
 		action := "新建目录"
 		if record.Root != "" {
 			message = "可以从原分支「" + record.Branch + "」将工作树恢复到 " + shortPath(record.Root)
 			action = "恢复工作树"
 		}
-		ui.Text(c, message).TextColor(t.TextMuted).Width(360)
+		ui.Text(c, message).FontSize(uiSize).TextColor(t.TextMuted).Width(360)
 		if d.cwdGoneErr != "" {
-			ui.Text(c, d.cwdGoneErr).TextColor(t.Danger).Width(360)
+			ui.Text(c, d.cwdGoneErr).FontSize(uiSize).TextColor(t.Danger).Width(360)
 		}
-		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-			cancel := ui.Button(c, "取消").Clicked()
-			del := false
+		ui.Row(c).Gap(space2).Justify(ui.End).Children(func() {
+			uiButton(c, t, btnSecondary, nil, "取消", false, func() {
+				d.cwdGoneOpen, d.cwdGoneErr = false, ""
+			})
 			if ch.id != "" {
-				del = ui.Button(c, "删除会话").Disabled(a.worktreeBlocked(ch.cwd)).Clicked()
+				uiButton(c, t, btnDanger, nil, "删除会话", a.worktreeBlocked(ch.cwd), func() {
+					d.cwdGoneOpen, d.cwdGoneErr = false, ""
+					d.deleteID, d.deleteOpen = ch.id, true
+				})
 			}
-			rebuild := ui.PrimaryButton(c, action).
-				Disabled(a.worktreeBlocked(ch.cwd) || record.Root != "" && a.worktreeBusy()).Clicked()
-			switch {
-			case rebuild && record.Root != "":
-				a.restoreCwdWorktree(ch, record)
-			case rebuild:
-				a.createCwd(ch)
-			case del:
-				d.cwdGoneOpen, d.cwdGoneErr = false, ""
-				d.deleteID, d.deleteOpen = ch.id, true
-			case cancel:
-				d.cwdGoneOpen, d.cwdGoneErr = false, ""
-			}
+			uiButton(c, t, btnPrimary, nil, action,
+				a.worktreeBlocked(ch.cwd) || record.Root != "" && a.worktreeBusy(), func() {
+					if record.Root != "" {
+						a.restoreCwdWorktree(ch, record)
+					} else {
+						a.createCwd(ch)
+					}
+				})
 		})
 	})
 }

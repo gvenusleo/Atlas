@@ -8,7 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// maxIdleChats 是内存里最多保留的后台空闲普通会话数；超出后按最近使用顺序回收，
+// maxIdleChats 是内存里最多保留的后台空闲会话数；超出后按最近使用顺序回收，
 // 避免后台常驻时历史会话、图片位图与目录监视器无界增长。
 const maxIdleChats = 12
 
@@ -18,6 +18,14 @@ type sessionBadge struct {
 	err       string
 	unread    bool
 	scheduled bool
+}
+
+// sessionViewMemo 在会话被回收后保留轻量的界面状态，再次打开时恢复。
+type sessionViewMemo struct {
+	openFiles     []string
+	activeFile    string
+	inspectorOpen bool
+	inspectorTab  sidePanel
 }
 
 func badgeOf(ch *chat) (sessionBadge, bool) {
@@ -66,16 +74,11 @@ func (a *App) sessionDot(t *ui.Theme, id string, ch *chat) (ui.Color, bool) {
 	return a.badges[id].dotColor(t)
 }
 
-// evictIdleChats 回收不再需要常驻内存的后台空闲会话：已结束的定时任务会话立即回收，
-// 普通会话只保留最近使用过的 maxIdleChats 个。
+// evictIdleChats 按最近使用顺序回收超过 maxIdleChats 的后台空闲会话（普通与已结束任务会话共用配额）。
 func (a *App) evictIdleChats() {
 	var idle []*chat
 	for _, ch := range a.chats {
 		if !a.canEvictChat(ch) {
-			continue
-		}
-		if ch.job != nil {
-			a.evictChat(ch)
 			continue
 		}
 		idle = append(idle, ch)
@@ -95,7 +98,7 @@ func (a *App) canEvictChat(ch *chat) bool {
 	if ch == nil || ch == a.current || ch.id == "" || !ch.saved {
 		return false
 	}
-	if ch.run.Running || ch.loading || ch.paging || ch.choosing ||
+	if ch.run.Running || ch.loading || ch.paging || ch.choosing || ch.loadingRetry ||
 		ch.refreshingOptions != 0 || ch.resuming || ch.preparing != 0 {
 		return false
 	}
@@ -113,7 +116,8 @@ func (a *App) canEvictChat(ch *chat) bool {
 }
 
 func (a *App) chatReferenced(ch *chat) bool {
-	if a.unsaved.ch == ch || a.fileCreate != nil && a.fileCreate.ch == ch {
+	if a.unsaved.ch == ch || a.fileCreate != nil && a.fileCreate.ch == ch ||
+		a.fileRename != nil && a.fileRename.ch == ch {
 		return true
 	}
 	if a.wt.picker != nil && a.wt.picker.ch == ch {
@@ -181,10 +185,61 @@ func (a *App) evictChat(ch *chat) {
 		}
 		a.badges[ch.id] = b
 	}
+	a.saveViewMemo(ch)
 	if ch.job != nil && a.tasks.launched[ch.job.task.ID] == ch {
 		delete(a.tasks.launched, ch.job.task.ID)
 	}
 	ch.closePanels()
 	delete(a.chats, ch.id)
 	a.closeSession(ch.id)
+}
+
+func (a *App) saveViewMemo(ch *chat) {
+	if ch == nil || ch.id == "" {
+		return
+	}
+	var memo sessionViewMemo
+	if ch.inspectorOpen && ch.inspectorTab != termPanel {
+		memo.inspectorOpen, memo.inspectorTab = true, ch.inspectorTab
+	}
+	if ch.files != nil {
+		for _, tb := range ch.files.tabs {
+			memo.openFiles = append(memo.openFiles, tb.path)
+		}
+		memo.activeFile = ch.files.activePath()
+	}
+	if !memo.inspectorOpen && len(memo.openFiles) == 0 {
+		delete(a.viewCache, ch.id)
+		return
+	}
+	if a.viewCache == nil {
+		a.viewCache = map[string]sessionViewMemo{}
+	}
+	a.viewCache[ch.id] = memo
+}
+
+func (a *App) restoreViewMemo(ch *chat) {
+	memo, ok := a.viewCache[ch.id]
+	if !ok {
+		return
+	}
+	delete(a.viewCache, ch.id)
+	if len(memo.openFiles) > 0 {
+		if ch.files == nil {
+			ch.files = &filePanel{treeWidth: treeDefault}
+		}
+		for _, p := range memo.openFiles {
+			a.openFile(ch, p)
+		}
+		if memo.activeFile != "" {
+			if i := slices.IndexFunc(ch.files.tabs, func(tb *fileTab) bool {
+				return tb.path == memo.activeFile
+			}); i >= 0 {
+				ch.files.active = i
+			}
+		}
+	}
+	if memo.inspectorOpen {
+		a.switchInspectorTab(ch, memo.inspectorTab)
+	}
 }

@@ -18,12 +18,11 @@ import (
 // prefsFile 是界面偏好的文件名，在配置目录下。
 const prefsFile = "gui.json"
 
-const sideLayoutSwitch = "switch"
 const groupOrderKey = "session_group_order"
 const groupCollapsedKey = "session_group_collapsed"
 
-// prefs 是界面偏好，只有 gui 读写；空串表示默认：主题跟随系统，配色用 GitHub，
-// 界面字体用系统的，代码字体用 monoFamily，右侧面板平铺，菜单栏显示托盘图标。
+// prefs 是界面偏好，只有 gui 读写；空串表示默认：主题跟随系统，配色用 Atlas，
+// 界面字体用系统的，代码字体用 monoFamily，菜单栏显示托盘图标。
 type prefs struct {
 	Theme                 mygo.ThemeSource `json:"theme,omitempty"`
 	Palette               string           `json:"palette,omitempty"`
@@ -31,7 +30,6 @@ type prefs struct {
 	CodeFont              string           `json:"code_font,omitempty"`
 	HideTray              bool             `json:"hide_tray,omitzero"`
 	WorktreeDir           string           `json:"worktree_dir,omitempty"`
-	SidePanelLayout       string           `json:"side_panel_layout,omitempty"`
 	SessionGroupOrder     []string         `json:"session_group_order,omitempty"`
 	SessionGroupCollapsed []string         `json:"session_group_collapsed,omitempty"`
 }
@@ -63,9 +61,6 @@ func loadPrefs(dir string) prefs {
 	}
 	if p.Theme != mygo.ThemeLight && p.Theme != mygo.ThemeDark {
 		p.Theme = ""
-	}
-	if p.SidePanelLayout != sideLayoutSwitch {
-		p.SidePanelLayout = ""
 	}
 	p.SessionGroupOrder = validGroupPaths(p.SessionGroupOrder)
 	p.SessionGroupCollapsed = validGroupPaths(p.SessionGroupCollapsed)

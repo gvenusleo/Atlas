@@ -24,6 +24,8 @@ const (
 	moreSize = 20
 	// runningSize 是行尾运行中指示器的边长。
 	runningSize = 16
+	// 侧栏入口和底部按钮使用相同的内边距，以便左缘对齐。
+	sidebarInset = space2
 )
 
 // sidebarState 集中管理侧栏会话列表、分组拖动、展开动画与布局状态。
@@ -45,86 +47,102 @@ type sidebarState struct {
 	keyNav         bool // 侧栏正在用键盘操作：切换会话时输入框不抢走焦点
 }
 
-// sidebar 构建左栏：顶部是搜索框与入口，其下分组列出会话；
-// 选择与键盘操作由 ui.Sidebar 负责。
+// sidebar 构建左栏，底部工具栏在会话列表滚动时保持可见。
 func (a *App) sidebar(c *ui.Context, t *ui.Theme) {
-	ui.Column(c).Fill().Background(t.Surface).Children(func() {
+	ui.Column(c).Fill().Background(surfaceSidebar(t)).Children(func() {
 		// 顶部留给窗口控件，同时可以拖动窗口。
 		ui.Row(c).Height(titleBarHeight(c)).DragWindow()
 		a.entries(c, t)
-		// 尚未创建的新对话不在列表里，此时列表中没有选中项。
+		// 尚未创建的新会话不在列表里，此时列表中没有选中项。
 		selected := a.current.id
 		if a.showTasks {
 			selected = "" // 主区显示的是定时任务视图，没有哪个会话被选中
 		}
-		if a.nav.listed && len(a.nav.infos) == 0 {
-			emptySessions(c, t)
-		} else if a.sessionGroups(c, t, selected) {
-			a.win.Update(a.saveSessionGroups)
-		}
-		if a.err != "" {
-			ui.Text(c, a.err).FontSize(smallSize).TextColor(t.Danger).Selectable().Padding(8)
-		}
-		ui.Row(c).Padding(8).Gap(4).Children(func() {
-			iconButton(c.Key("settings"), t, settingsIcon, "设置", barButton, a.openSettings)
-			if a.hasUpdate {
-				iconButton(c.Key("update"), t, downloadIcon, "查看更新", barButton,
-					updater.CheckForUpdates)
-			}
-		})
+		a.sidebarBody(c, t, selected)
+		a.sidebarFooter(c, t)
 	})
 }
 
-// emptySessions 在还没有任何会话时占住列表的位置，说明会话从哪里来、会列在哪里。
-func emptySessions(c *ui.Context, t *ui.Theme) {
-	ui.Column(c).Grow(1).Justify(ui.Center).AlignItems(ui.Center).Gap(4).Padding(24, 16).
-		Children(func() {
-			ui.Text(c, "没有会话").FontSize(textSize)
-			ui.Text(c, "发送消息后，会话会列在这里").FontSize(smallSize).
-				TextColor(t.TextMuted).TextAlign(ui.Center)
-		})
+func (a *App) sidebarBody(c *ui.Context, t *ui.Theme, selected string) {
+	switch {
+	case !a.nav.listed && a.err != "":
+		panelError(c, t, "读取会话失败", a.err, "重试", a.refresh)
+	case !a.nav.listed:
+		panelLoading(c, t, "正在读取会话…")
+	case len(a.nav.infos) == 0 && a.err != "":
+		panelError(c, t, "读取会话失败", a.err, "重试", a.refresh)
+	case len(a.nav.infos) == 0:
+		panelEmpty(c, t, nil, "没有会话", "发送消息后，会话会列在这里", "", nil)
+	default:
+		if a.sessionGroups(c, t, selected) {
+			a.win.Update(a.saveSessionGroups)
+		}
+		if a.err != "" {
+			ui.Row(c).AlignItems(ui.Center).Gap(space2).Padding(space1, sidebarInset).
+				Children(func() {
+					ui.Text(c, a.err).FontSize(captionSize).TextColor(t.Danger).
+						Grow(1).MinWidth(0).Selectable()
+					textButton(c, t, "重试", "重新读取会话列表", a.refresh)
+				})
+		}
+	}
 }
 
-// entries 画列表上方不随之滚动的部分：新建、搜索（打开启动器）与定时任务（把主区换成定时任务视图）
-// 三个入口。
+func (a *App) sidebarFooter(c *ui.Context, t *ui.Theme) {
+	ui.Row(c).Padding(sidebarInset).Gap(space1).AlignItems(ui.Center).Children(func() {
+		iconButton(c.Key("settings"), t, settingsIcon, "设置", barButton, a.openSettings)
+		if a.hasUpdate {
+			uiIconButton(c.Key("update"), t, downloadIcon, "查看更新", barButton,
+				true, false, updater.CheckForUpdates)
+		}
+	})
+}
+
+// entries 画列表上方不随之滚动的固定入口：新建会话、搜索（启动器）与定时任务。
 func (a *App) entries(c *ui.Context, t *ui.Theme) {
-	ui.Column(c).Padding(0, 8, 4).Gap(2).Children(func() {
-		entry(c, t, entrySpec{icon: plusIcon, label: "新建", primary: true, click: a.newChat})
+	ui.Column(c).Padding(0, sidebarInset, space1).Gap(space1 / 2).Children(func() {
+		entry(c, t, entrySpec{icon: plusIcon, label: "新建会话", primary: true, click: a.newChat})
 		entry(c, t, entrySpec{icon: searchIcon, label: "搜索", click: a.openLauncher})
-		entry(c, t, entrySpec{icon: clockIcon, label: "定时任务", active: a.showTasks,
-			dot: a.tasksNeedLook(), click: a.openTasks})
+		entry(c, t, entrySpec{
+			icon: clockIcon, label: "定时任务", active: a.showTasks,
+			dot: a.tasksNeedLook(), click: a.openTasks,
+		})
 	})
 }
 
 // entrySpec 是侧栏一个入口的样子：primary 的图标放在圆形底色里，突出它是主要操作；
-// active 表示主区正显示它；dot 在行尾画状态点，提示里面有要看的东西。
+// active 表示主区正显示它；dot 在行尾画状态点。
 type entrySpec struct {
-	icon                 *ui.SVG
-	label                string
-	primary, active, dot bool
-	click                func()
+	icon            *ui.SVG
+	label           string
+	primary, active bool
+	dot             bool
+	click           func()
 }
 
 // entry 画一个入口：图标加文字，外观与会话行一致，选中时与选中的会话行一样。
 func entry(c *ui.Context, t *ui.Theme, e entrySpec) {
-	btn := ui.ButtonBase(c).Justify(ui.Start).AlignItems(ui.Center).Gap(8).Padding(4, 8).
-		Radius(controlRound).Label(e.label)
+	btn := ui.ButtonBase(c).Justify(ui.Start).AlignItems(ui.Center).Gap(space2).
+		Padding(space1, space2).Radius(radiusSM).Label(e.label)
 	switch {
 	case e.active:
-		btn.Background(selectedFill(t))
+		btn.Background(fillSelected(t))
+	case btn.Pressed():
+		btn.Background(fillPressed(t))
 	case btn.Hovered():
-		btn.Background(t.SurfaceHover)
+		btn.Background(fillHover(t))
 	}
 	btn.OnClick(e.click)
 	btn.Children(func() {
-		slot := ui.Row(c).Size(20, 20).Shrink(0).Radius(10).Justify(ui.Center).AlignItems(ui.Center)
-		size, color := float32(iconSize), t.TextMuted
+		slot := ui.Row(c).Size(space5, space5).Shrink(0).Radius(radiusMD).
+			Justify(ui.Center).AlignItems(ui.Center)
+		size, color := float32(iconMD), t.TextMuted
 		if e.primary {
-			slot.Background(buttonFill(t))
-			size, color = smallIconSize, t.Text
+			slot.Background(fillHover(t))
+			size, color = iconSM, t.Text
 		}
 		slot.Children(func() { ui.Icon(c, e.icon).FontSize(size).TextColor(color) })
-		ui.Text(c, e.label).SingleLine().Grow(1)
+		ui.Text(c, e.label).FontSize(uiSize).SingleLine().Grow(1)
 		if e.dot {
 			statusDot(c, accentFg(t))
 		}
@@ -134,7 +152,7 @@ func entry(c *ui.Context, t *ui.Theme, e entrySpec) {
 // statusDot 画一个小圆点，放在与运行中指示器同大的方框里居中，两者的中心对齐。
 func statusDot(c *ui.Context, color ui.Color) {
 	ui.Row(c).Size(runningSize, runningSize).Shrink(0).Justify(ui.Center).AlignItems(ui.Center).
-		Children(func() { ui.Row(c).Size(4, 4).Radius(2).Background(color) })
+		Children(func() { ui.Row(c).Size(space1, space1).Radius(radiusXS).Background(color) })
 }
 
 // group 构建一个目录分组：标题可折叠，折叠后标题尾部显示会话数；
@@ -204,14 +222,16 @@ func (a *App) groupSessions(
 	}
 	panel := ui.Column(c.Key("sessions")).Shrink(0)
 	panel.Children(func() {
-		rows := ui.Column(c).Shrink(0).Gap(t.Space(0.5)).AccessHidden(!open)
+		rows := ui.Column(c).Shrink(0).Gap(space1 / 2).AccessHidden(!open)
 		rows.Children(func() {
 			shown := a.visible(g, selected)
 			for _, info := range shown {
 				a.session(c, t, info, g.cwd, selected)
 			}
 			if hidden := len(g.infos) - len(shown); hidden > 0 {
-				showMore(c, t, hidden, t.SurfaceHover, func() { a.nav.more[g.key] = true })
+				showMore(c, t, hidden, false, func() { a.nav.more[g.key] = true })
+			} else if len(g.infos) > groupLimit && a.nav.more[g.key] {
+				showMore(c, t, 0, true, func() { delete(a.nav.more, g.key) })
 			}
 		})
 		if progress < 1 {
@@ -250,7 +270,7 @@ func (a *App) groupHeader(
 		c.Services().Invalidate()
 	}
 	if dragging && !folding {
-		header.Background(pressFill(t)).Opacity(0)
+		header.Background(fillPressed(t)).Opacity(0)
 	}
 	showArrow := header.Hovered() || header.Focused()
 	header.Children(func() {
@@ -272,12 +292,13 @@ func (a *App) groupHeader(
 }
 
 func groupTitle(c *ui.Context, t *ui.Theme, title string, progress float32, showArrow bool) {
-	ui.Text(c, title).FontSize(t.FontSize - 1).Bold().TextColor(t.TextMuted).Grow(1).SingleLine()
+	ui.Text(c, title).FontSize(captionSize).Bold().TextColor(t.TextMuted).Grow(1).SingleLine()
 	glyph, turn := chevronIcon, float32(90)
 	if c.Direction() == ui.RightToLeft {
 		glyph, turn = chevronLeftIcon, -turn
 	}
-	arrow := ui.Icon(c, glyph).Size(12, 12).Shrink(0).TextColor(t.TextMuted).Rotate(turn * progress)
+	arrow := ui.Icon(c, glyph).FontSize(iconSM).Shrink(0).
+		TextColor(t.TextMuted).Rotate(turn * progress)
 	if !showArrow {
 		arrow.Opacity(0)
 	}
@@ -299,35 +320,35 @@ func (a *App) visible(g group, selected string) []protocol.SessionInfo {
 	return g.infos[:groupLimit]
 }
 
-// showMore 画列表末尾的“显示更多”，hidden 是还没列出的个数，不知道有多少时为 0，点一下调用
-// click；hover 是悬停的底色，随所在的底色而定。
-func showMore(c *ui.Context, t *ui.Theme, hidden int, hover ui.Color, click func()) {
-	btn := ui.ButtonBase(c).Justify(ui.Start).Padding(4, 8).Radius(controlRound).
-		Label("显示更多")
+// showMore 画列表末尾的“显示更多”或“收起”。
+func showMore(c *ui.Context, t *ui.Theme, hidden int, expanded bool, click func()) {
+	text := "显示更多"
+	if expanded {
+		text = "收起"
+	} else if hidden > 0 {
+		text = fmt.Sprintf("显示更多（%d）", hidden)
+	}
+	btn := ui.ButtonBase(c).Justify(ui.Start).Padding(space1, space2).Radius(radiusSM).Label(text)
 	if btn.Hovered() {
-		btn.Background(hover)
+		btn.Background(fillHover(t))
 	}
 	btn.OnClick(click)
 	btn.Children(func() {
-		text := "显示更多"
-		if hidden > 0 {
-			text = fmt.Sprintf("显示更多（%d）", hidden)
-		}
-		ui.Text(c, text).FontSize(textSize).TextColor(t.TextMuted)
+		ui.Text(c, text).FontSize(captionSize).TextColor(t.TextMuted)
 	})
 }
 
 // sidebarItem 构建一个侧栏项，外观换成 Atlas 的：行更紧凑，选中时是浅色底而不是强调色。
 func sidebarItem(c *ui.Context, t *ui.Theme, id, label, selected string) ui.Element {
-	row := ui.SidebarItem(c, id, nil, label).Level(2).Padding(4, 8)
+	row := ui.SidebarItem(c, id, nil, label).Level(2).Padding(space1, space2)
 	if id == selected {
-		row.Background(selectedFill(t)).TextColor(t.Text)
+		row.Background(fillSelected(t)).TextColor(t.Text)
 	}
 	return row
 }
 
 // session 构建一个会话项：标题之后是行尾；行尾平时是相对时间，运行中是脉动的指示器，
-// 出错或运行结束还没看过时是一个状态点，悬停时换成 ⋯ 菜单。右键菜单与 ⋯ 相同；
+// 出错或运行结束还没看过时是一个状态点，悬停或键盘聚焦时换成 ⋯ 菜单。右键菜单与 ⋯ 相同；
 // 悬停提示给出完整标题、目录与更新时间。
 func (a *App) session(
 	c *ui.Context, t *ui.Theme, info protocol.SessionInfo, groupCwd, selected string,
@@ -339,26 +360,26 @@ func (a *App) session(
 	menu := a.sessionMenu(info, groupCwd)
 	tip := label + "\n" + info.Cwd + "\n" + info.UpdatedAt.Local().Format("2006-01-02 15:04")
 	row := sidebarItem(c, t, info.SessionID, label, selected).ContextMenu(menu).Tooltip(tip)
-	hovered := row.Hovered()
+	showMenu := row.Hovered() || row.Focused()
 	ch := a.chats[info.SessionID]
-	row.Children(func() { a.trail(c, t, info.SessionID, info.UpdatedAt, ch, hovered, menu) })
+	row.Children(func() { a.trail(c, t, info.SessionID, info.UpdatedAt, ch, showMenu, menu) })
 }
 
 // trail 画行尾：定宽的槽里平时是相对时间，运行中换成脉动的指示器，出错或未看过换成状态点，
-// 悬停时换成 ⋯ 按钮。状态点放在与指示器同大的方框里居中，两者的中心对齐。
-// 按钮始终存在，不悬停时只是零尺寸且禁用：菜单的选择要在它所在的下一帧回报，
+// 悬停或聚焦时换成 ⋯ 按钮。状态点放在与指示器同大的方框里居中，两者的中心对齐。
+// 按钮始终存在，不显示时只是零尺寸且禁用：菜单的选择要在它所在的下一帧回报，
 // 那时指针已在菜单上，悬停的状态可能已经没了。它用固定的键标识，因为它前面的时间、
 // 指示器或状态点时有时无，按位置算的标识会变，选择就找不到它了。
 func (a *App) trail(
 	c *ui.Context, t *ui.Theme, id string, updated time.Time, ch *chat,
-	hovered bool, menu func(*ui.Menu),
+	showMenu bool, menu func(*ui.Menu),
 ) {
 	ui.Row(c).Width(timeWidth).Height(moreSize).Shrink(0).Justify(ui.End).AlignItems(ui.Center).
 		Children(func() {
 			size := float32(0)
 			dot, hasDot := a.sessionDot(t, id, ch)
 			switch {
-			case hovered:
+			case showMenu:
 				size = moreSize
 			case ch != nil && ch.run.Running:
 				pulse := loading.Options{Size: runningSize, Color: t.TextMuted}
@@ -366,23 +387,23 @@ func (a *App) trail(
 			case hasDot:
 				statusDot(c, dot)
 			default:
-				ui.Text(c, ago(updated)).FontSize(smallSize).TextColor(t.TextMuted).SingleLine()
+				ui.Text(c, ago(updated)).FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
 			}
-			more := ui.ButtonBase(c.Key("more")).Size(size, size).Shrink(0).Radius(controlRound).
-				Label("更多").Disabled(!hovered)
-			if hovered && more.Hovered() {
-				more.Background(buttonFill(t))
+			more := ui.ButtonBase(c.Key("more")).Size(size, size).Shrink(0).Radius(radiusSM).
+				Label("更多").Disabled(!showMenu)
+			if showMenu && more.Hovered() {
+				more.Background(fillHover(t))
 			}
 			more.Menu(menu)
-			if hovered {
+			if showMenu {
 				more.Children(func() {
-					ui.Icon(c, moreIcon).FontSize(iconSize).TextColor(t.TextMuted)
+					ui.Icon(c, moreIcon).FontSize(iconMD).TextColor(t.TextMuted)
 				})
 			}
 		})
 }
 
-// ago 把过去的时刻说成简短的相对时间，用在会话行的行尾。
+// ago 把过去的时刻说成简短的相对时间，用在窄槽宽的会话行尾。
 func ago(at time.Time) string {
 	d := time.Since(at)
 	switch {

@@ -1,8 +1,6 @@
 package gui
 
-import "slices"
-
-// sidePanel 是主区右侧的一个面板：终端、更改或文件。
+// sidePanel 是右侧检查器的三个页签：更改、文件、终端。
 type sidePanel int
 
 const (
@@ -12,86 +10,75 @@ const (
 	filesPanel
 )
 
-// panelOpen 报告面板 p 是否开着。
-func (ch *chat) panelOpen(p sidePanel) bool { return slices.Contains(ch.order, p) }
-
-// openPanel 打开面板 p，排在已开着的面板之后；本来就开着时不动。
-func (ch *chat) openPanel(p sidePanel) {
-	if !ch.panelOpen(p) {
-		ch.order = append(ch.order, p)
-	}
+// panelOpen 用于渲染和监视，隐藏的页签保留状态。
+func (ch *chat) panelOpen(p sidePanel) bool {
+	return ch.inspectorOpen && ch.inspectorTab == p
 }
 
-// closePanel 关闭面板 p，其余面板保持原来的先后。
-func (ch *chat) closePanel(p sidePanel) {
-	ch.order = slices.DeleteFunc(ch.order, func(q sidePanel) bool { return q == p })
-	if ch.sideActive == p {
-		ch.sideActive = noPanel
-	}
-	if ch.expanded == p {
-		ch.expanded = noPanel
-	}
-}
-
-// preparePanelSwitching 选中切换布局的初始面板，并作废平铺打开面板时记下的宽度。
-func (ch *chat) preparePanelSwitching() {
-	ch.sideActive = ch.expanded
-	if ch.sideActive == noPanel && len(ch.order) > 0 {
-		ch.sideActive = ch.order[len(ch.order)-1]
-	}
-	if ch.files != nil {
-		ch.files.prevWidth = 0
-	}
-	if ch.changes != nil {
-		ch.changes.prevWidth = 0
-	}
-}
-
-// panelVisible 报告 p 是否显示。切换布局中，仍打开的面板也可以留在后台。
-func (a *App) panelVisible(ch *chat, p sidePanel) bool {
-	if ch.expanded != noPanel {
-		return ch.expanded == p
-	}
-	if a.prefs.SidePanelLayout == sideLayoutSwitch {
-		return ch.sideActive == p
-	}
-	return ch.panelOpen(p)
-}
-
-// togglePanel 收起当前显示的面板，或显示目标面板。open 和 close 只在打开状态变化时调用。
-func (a *App) togglePanel(p sidePanel, open, close func()) {
+func (a *App) togglePanel(p sidePanel) {
 	ch := a.current
-	if a.panelVisible(ch, p) {
-		ch.closePanel(p)
-		if close != nil {
-			close()
-		}
-		a.syncWatch(ch)
+	if ch.panelOpen(p) {
+		a.closeInspector(ch)
 		return
 	}
-	ch.expanded = noPanel
-	if a.prefs.SidePanelLayout == sideLayoutSwitch {
-		ch.sideActive = p
-		if p == termPanel {
-			ch.focusTerm()
-		}
+	a.switchInspectorTab(ch, p)
+}
+
+// switchInspectorTab 在检查器顶栏页签间切换，确保目标页签已初始化并同步监视。
+func (a *App) switchInspectorTab(ch *chat, p sidePanel) {
+	if ch.panelOpen(p) || p == changesPanel && !a.hasRepos(ch) {
+		return
 	}
-	if !ch.panelOpen(p) {
-		ch.openPanel(p)
-		if open != nil {
-			open()
+	ch.inspectorOpen, ch.inspectorTab = true, p
+	switch p {
+	case changesPanel:
+		a.openChangesPanel(ch)
+	case filesPanel:
+		a.openFilesPanel(ch)
+	case termPanel:
+		if len(ch.terms) == 0 {
+			a.newTerminal(ch)
 		}
-		a.syncWatch(ch)
+		ch.focusTerm()
+	}
+	a.syncWatch(ch)
+}
+
+// closeInspector 收起右侧检查器，并取消扩展态。
+func (a *App) closeInspector(ch *chat) {
+	ch.inspectorOpen = false
+	ch.inspectorExpanded = false
+	a.syncWatch(ch)
+}
+
+// closePanel 关闭指定页签；若是当前页签则收起检查器。
+func (ch *chat) closePanel(p sidePanel) {
+	if ch.inspectorTab == p {
+		ch.inspectorOpen = false
+		ch.inspectorExpanded = false
 	}
 }
 
-// toggleExpand 把面板 p 扩展到整个主区，已经扩展了就还原。终端换了位置，键盘交还给它。
-func (ch *chat) toggleExpand(p sidePanel) {
-	if ch.expanded == p {
-		ch.expanded = noPanel
-	} else {
-		ch.expanded = p
+// closePanels 释放会话的本地资源，并使在途的会话和文件监视结果失效。
+func (ch *chat) closePanels() {
+	ch.starts++
+	ch.closeTerms()
+	ch.stopWatch()
+	ch.stopWatchHead()
+}
+
+func (a *App) closeAllPanels() {
+	for _, ch := range a.allOpenChats() {
+		ch.closePanels()
 	}
+}
+
+// toggleExpand 在主区扩展或还原检查器。
+func (ch *chat) toggleExpand(p sidePanel) {
+	if !ch.inspectorOpen {
+		return
+	}
+	ch.inspectorExpanded = !ch.inspectorExpanded
 	if p == termPanel {
 		ch.focusTerm()
 	}

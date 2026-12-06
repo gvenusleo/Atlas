@@ -106,8 +106,8 @@ func (s *evictService) CloseSession(_ context.Context, req protocol.CloseSession
 	return nil
 }
 
-// 后台空闲普通会话超过上限时按最近使用顺序回收，有活跃状态或本地资源的会话不回收；
-// 已结束的定时任务会话立即回收并保留状态点。
+// 后台空闲会话超过上限时按最近使用顺序回收（普通与已结束定时任务会话共用配额），
+// 有活跃状态或本地资源的会话不回收；回收后保留状态点。
 func TestEvictIdleChats(t *testing.T) {
 	svc := &evictService{closed: make(chan string, 16)}
 	a := &App{
@@ -121,21 +121,28 @@ func TestEvictIdleChats(t *testing.T) {
 		return ch
 	}
 	a.current = add("current", 100)
-	add("idle-0", 1).unwatchHead = func() { watchStopped = true }
-	for i := 1; i <= maxIdleChats; i++ {
-		add("idle-"+strconv.Itoa(i), uint64(i+1))
-	}
 	add("draft", 0).input = "未发送"
 	add("term", 0).terms = []*shell{{id: 1}}
 	add("running", 0).run.Running = true
-	taskChat := add("task-run", 0)
+	taskChat := add("task-run", 1)
 	taskChat.unread = true
 	taskChat.err = "模型调用失败"
 	taskChat.job = &taskRun{task: schedule.Task{ID: "job-1"}, titled: true}
 	a.tasks.launched["job-1"] = taskChat
-	seenErr := add("task-seen-err", 0)
+	seenErr := add("task-seen-err", 2)
 	seenErr.err = "上次出错"
 	seenErr.job = &taskRun{task: schedule.Task{ID: "job-2"}, titled: true}
+
+	// 未超上限时，已结束的任务会话暂不回收。
+	a.evictIdleChats()
+	if a.chats["task-run"] == nil || a.chats["task-seen-err"] == nil {
+		t.Fatal("未超上限时不应回收空闲任务会话")
+	}
+
+	add("idle-0", 3).unwatchHead = func() { watchStopped = true }
+	for i := 1; i <= maxIdleChats; i++ {
+		add("idle-"+strconv.Itoa(i), uint64(i+3))
+	}
 
 	a.evictIdleChats()
 
@@ -144,7 +151,7 @@ func TestEvictIdleChats(t *testing.T) {
 	}
 	if a.chats["task-run"] != nil || a.chats["task-seen-err"] != nil ||
 		a.tasks.launched["job-1"] != nil {
-		t.Fatal("已结束的定时任务会话未被及时回收")
+		t.Fatal("超出配额后最久未使用的任务会话未被回收")
 	}
 	if !a.tasksNeedLook() || a.badges["task-run"].err != "模型调用失败" ||
 		!a.badges["task-run"].unread || a.badges["task-seen-err"].unread {
@@ -287,7 +294,7 @@ func TestEvictedChatGuardsRefreshAndWatch(t *testing.T) {
 		t.Fatal("已保存会话正在刷新配置，不应允许回收")
 	}
 	evicted := &chat{id: "gone", cwd: cwd, saved: true, changes: &changePanel{cwd: cwd}}
-	evicted.openPanel(changesPanel)
+	evicted.inspectorOpen, evicted.inspectorTab = true, changesPanel
 	a.filesChanged(evicted, cwd, []mygo.FileEvent{{Path: "."}})
 	if evicted.changes.loading || evicted.branch.loading {
 		t.Fatal("已回收会话收到迟到文件事件后重启了更改或分支刷新")
