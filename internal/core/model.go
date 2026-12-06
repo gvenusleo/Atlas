@@ -48,23 +48,30 @@ func listModels(settings *config.Settings) []modelInfo {
 }
 
 // pickModel 为会话选模型：preferred（上次用的）可用就用它，否则用配置的默认模型，再否则用清单里
-// 第一个可用的。thinking 在新模型里受支持就保留，否则用它默认的。一个可用的模型都没有时
-// 返回错误。
+// 第一个可用的。未传入 thinking 且选中默认模型时优先采用 default_thinking；选中的思考深度在
+// 目标模型里受支持就保留，否则用它默认的。一个可用的模型都没有时返回错误。
 func pickModel(
 	settings *config.Settings, preferred string, thinking agent.ThinkingLevel,
 ) (string, agent.ThinkingLevel, error) {
 	models := listModels(settings)
-	for _, ref := range []string{preferred, settings.Model} {
+	selected := func(m modelInfo) (string, agent.ThinkingLevel, error) {
+		want := thinking
+		if want == "" && (settings.DefaultModel == "" || m.Ref == settings.DefaultModel) {
+			want = agent.ThinkingLevel(settings.DefaultThinking)
+		}
+		return m.Ref, fitLevel(m, want), nil
+	}
+	for _, ref := range []string{preferred, settings.DefaultModel} {
 		i := slices.IndexFunc(models, func(m modelInfo) bool { return m.Supported && m.Ref == ref })
 		if i >= 0 {
-			return ref, fitLevel(models[i], thinking), nil
+			return selected(models[i])
 		}
 	}
 	if i := slices.IndexFunc(models, func(m modelInfo) bool { return m.Supported }); i >= 0 {
-		return models[i].Ref, fitLevel(models[i], thinking), nil
+		return selected(models[i])
 	}
 	return "", "", errors.New(
-		"没有可用的模型：请在 ~/.atlas/settings.json 的 providers 里声明模型，并用 model 指定默认模型")
+		"没有可用的模型：请在 ~/.atlas/settings.json 的 providers 里声明模型，并用 default_model 指定默认模型")
 }
 
 // chooseModel 选出会话该用的模型并配好（见 pickModel）。一个可用的模型都没有时 ref 为空，配不起来
@@ -121,6 +128,25 @@ func thinkingOptions(metadata config.Model) []agent.ThinkingLevel {
 	return levels
 }
 
+func thinkingLabel(level agent.ThinkingLevel) string {
+	s := string(level)
+	if s == "" {
+		return ""
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+func thinkingValues(levels []agent.ThinkingLevel) []protocol.ConfigValue {
+	if len(levels) == 0 {
+		return nil
+	}
+	out := make([]protocol.ConfigValue, len(levels))
+	for i, l := range levels {
+		out[i] = protocol.ConfigValue{Value: string(l), Name: thinkingLabel(l)}
+	}
+	return out
+}
+
 // configOptions 是会话的配置项：模型，以及当前模型支持思考时的思考选项。
 func configOptions(
 	settings *config.Settings, ref string, thinking agent.ThinkingLevel,
@@ -133,6 +159,7 @@ func configOptions(
 		}
 		model.Options = append(model.Options, protocol.ConfigValue{
 			Value: m.Ref, Name: m.Name, Images: m.Images,
+			Thinking: thinkingValues(m.ThinkingLevels),
 		})
 		if m.Ref == ref {
 			levels = m.ThinkingLevels
@@ -140,14 +167,10 @@ func configOptions(
 	}
 	options := []protocol.ConfigOption{model}
 	if len(levels) > 0 {
-		level := protocol.ConfigOption{ID: protocol.ConfigThinking, Name: "思考深度",
-			CurrentValue: string(thinking)}
-		for _, l := range levels {
-			name := strings.ToUpper(string(l[:1])) + string(l[1:])
-			level.Options = append(level.Options,
-				protocol.ConfigValue{Value: string(l), Name: name})
-		}
-		options = append(options, level)
+		options = append(options, protocol.ConfigOption{
+			ID: protocol.ConfigThinking, Name: "思考深度",
+			CurrentValue: string(thinking), Options: thinkingValues(levels),
+		})
 	}
 	return options
 }
@@ -157,7 +180,7 @@ func (c *Core) modelConfig(
 	settings *config.Settings, modelRef string, thinkingLevel agent.ThinkingLevel,
 ) (agent.Model, error) {
 	if modelRef == "" {
-		return agent.Model{}, fmt.Errorf("请在 ~/.atlas/settings.json 中配置 model")
+		return agent.Model{}, fmt.Errorf("请在 ~/.atlas/settings.json 中配置 default_model")
 	}
 	provider, modelID, metadata, err := settings.ModelRef(modelRef)
 	if err != nil {
@@ -204,7 +227,7 @@ func checkCwd(cwd string) error {
 
 // setConfig 换模型或思考深度：配好新模型，保存，再采用；返回完整的配置项，并推送给所有订阅者。
 func (s *session) setConfig(
-	ctx context.Context, sub protocol.Subscriber, id, value string,
+	ctx context.Context, sub protocol.Subscriber, id, value, extraThinking string,
 ) ([]protocol.ConfigOption, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -228,9 +251,16 @@ func (s *session) setConfig(
 	switch id {
 	case protocol.ConfigModel:
 		ref = value
-		models := listModels(settings)
-		if i := slices.IndexFunc(models, func(m modelInfo) bool { return m.Ref == ref }); i >= 0 {
-			thinking = fitLevel(models[i], thinking)
+		if extraThinking != "" {
+			thinking = agent.ThinkingLevel(extraThinking)
+		} else {
+			models := listModels(settings)
+			i := slices.IndexFunc(models, func(m modelInfo) bool {
+				return m.Ref == ref
+			})
+			if i >= 0 {
+				thinking = fitLevel(models[i], thinking)
+			}
 		}
 	case protocol.ConfigThinking:
 		thinking = agent.ThinkingLevel(value)

@@ -14,8 +14,10 @@ const (
 
 // Settings 是 settings.json 的结构。
 type Settings struct {
-	Model     string              `json:"model,omitempty"` // 当前选用："provider/model-id"
-	Providers map[string]Provider `json:"providers,omitempty"`
+	// DefaultModel 为新会话默认选用的模型引用，格式为 "provider/model-id"。
+	DefaultModel    string              `json:"default_model,omitempty"`
+	DefaultThinking string              `json:"default_thinking,omitempty"` // 默认思考深度
+	Providers       map[string]Provider `json:"providers,omitempty"`
 }
 
 // Provider 是一家厂商的接入参数与其模型清单。

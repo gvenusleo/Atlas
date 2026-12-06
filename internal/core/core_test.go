@@ -68,7 +68,7 @@ func TestBrokenResourcesDoNotBlockSessions(t *testing.T) {
 	}
 }
 
-const settingsJSON = `{"model": "p/a", "providers": {"p": {"api": "openai-responses",
+const settingsJSON = `{"default_model": "p/a", "providers": {"p": {"api": "openai-responses",
 	"base_url": "http://x", "models": {"a": {
 	"reasoning_options": [{"type": "effort", "values": ["low", "high"]}]}, "b": {}}}}}`
 
@@ -298,7 +298,7 @@ func configChangeProvider(t *testing.T) (string, <-chan []byte) {
 		fmt.Fprint(w, "data: "+done+"\n\n")
 	}))
 	t.Cleanup(server.Close)
-	settings := `{"model":"p/a","providers":{"p":{"api":"openai-responses",
+	settings := `{"default_model":"p/a","providers":{"p":{"api":"openai-responses",
 		"base_url":"http://x","models":{"a":{"reasoning_options":[{"type":"effort",
 		"values":["low"]}]}}},"q":{"api":"openai-responses","base_url":` +
 		strconv.Quote(server.URL) + `,"models":{"a":{"reasoning_options":[{"type":"effort",
@@ -566,7 +566,7 @@ func TestCloseSessionDoesNotStopTurn(t *testing.T) {
 // 图片外置到 blob 里，读出时还原；压缩之后上下文的起点前移，重新打开只带摘要和保留的消息，
 // 之前的消息不再进入上下文。
 func TestImagesAndCompactionAcrossReopen(t *testing.T) {
-	const imageSettings = `{"model": "p/a", "providers": {"p": {"api": "openai-responses",
+	const imageSettings = `{"default_model": "p/a", "providers": {"p": {"api": "openai-responses",
 		"base_url": "http://x", "models": {"a": {
 		"modalities": {"input": ["text", "image"]},
 		"reasoning_options": [{"type": "effort", "values": ["low", "high"]}]}}}}}`
@@ -926,4 +926,128 @@ func TestScheduledSessionsAreListedSeparately(t *testing.T) {
 	stub(t, c2, first, reply("再来", nil))
 	sayAndWait(t, a2, client2, first, "又一条")
 	check(a2)
+}
+
+const modelOptionsSettings = `{
+	"default_model":"p/a",
+	"default_thinking":"high",
+	"providers":{"p":{"api":"openai-responses","base_url":"http://x","models":{
+		"a":{"name":"Model A","reasoning_options":[{"type":"effort","values":["low","high"]}]},
+		"b":{"name":"Model B","reasoning_options":[{"type":"effort","values":["medium","xhigh"]}]},
+		"c":{"name":"Model C","reasoning_options":[{"type":"toggle"}]}
+	}}}
+}`
+
+func TestModelOptionsAndAtomicConfigSwitch(t *testing.T) {
+	c := open(t, home(t, modelOptionsSettings))
+	r := newRecorder()
+	client := c.Connect(r)
+
+	resp, err := client.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertInitialModelOptions(t, resp.ConfigOptions)
+
+	// 先读取新配置，再验证被拒绝的请求没有改变实际发送使用的配置。
+	switched, err := client.SetConfigOption(t.Context(), protocol.SetConfigOptionRequest{
+		SessionID: resp.SessionID, ConfigID: protocol.ConfigModel, Value: "p/b", Thinking: "xhigh",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := findOption(t, switched.ConfigOptions, protocol.ConfigModel)
+	if model.CurrentValue != "p/b" {
+		t.Fatalf("切换后模型 = %q，期望 p/b", model.CurrentValue)
+	}
+	thinking := findOption(t, switched.ConfigOptions, protocol.ConfigThinking)
+	if thinking.CurrentValue != "xhigh" {
+		t.Fatalf("切换后思考深度 = %q，期望 xhigh", thinking.CurrentValue)
+	}
+	if _, err := client.SetConfigOption(t.Context(), protocol.SetConfigOptionRequest{
+		SessionID: resp.SessionID, ConfigID: protocol.ConfigModel, Value: "p/a", Thinking: "xhigh",
+	}); err == nil {
+		t.Fatal("接受了目标模型不支持的思考深度")
+	}
+	attempts := make(chan agent.StreamRequest, 1)
+	stub(t, c, resp.SessionID, func(
+		_ context.Context, req agent.StreamRequest, _ func(agent.Delta),
+	) agent.AssistantMessage {
+		attempts <- req
+		return agent.AssistantMessage{
+			StopReason: agent.StopReasonStop,
+			Content:    []agent.Content{agent.TextContent{Text: "好"}},
+		}
+	})
+	sayAndWait(t, client, r, resp.SessionID, "确认当前配置")
+	assertModelAttempt(t, attempts, "p/b", agent.ThinkingXHigh)
+}
+
+func assertInitialModelOptions(t *testing.T, options []protocol.ConfigOption) {
+	t.Helper()
+	model := findOption(t, options, protocol.ConfigModel)
+	thinking := findOption(t, options, protocol.ConfigThinking)
+	if model.CurrentValue != "p/a" || thinking.CurrentValue != "high" {
+		t.Fatalf("默认选择 = %q / %q，期望 p/a / high", model.CurrentValue, thinking.CurrentValue)
+	}
+	for _, want := range []struct {
+		ref   string
+		names []string
+	}{
+		{"p/b", []string{"Medium", "Xhigh"}},
+		{"p/c", []string{"On", "Off"}},
+	} {
+		i := slices.IndexFunc(model.Options, func(v protocol.ConfigValue) bool {
+			return v.Value == want.ref
+		})
+		if i < 0 {
+			t.Fatalf("缺少模型 %s", want.ref)
+		}
+		var names []string
+		for _, choice := range model.Options[i].Thinking {
+			names = append(names, choice.Name)
+		}
+		if !slices.Equal(names, want.names) {
+			t.Fatalf("模型 %s 的选项 = %v，期望 %v", want.ref, names, want.names)
+		}
+	}
+}
+
+func TestDefaultThinkingFitsSelectedModel(t *testing.T) {
+	c := open(t, home(t, modelOptionsSettings))
+	client := c.Connect(newRecorder())
+	other, err := client.NewSession(t.Context(), protocol.NewSessionRequest{
+		Cwd: t.TempDir(), Model: "p/b",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	thinking := findOption(t, other.ConfigOptions, protocol.ConfigThinking)
+	if thinking.CurrentValue != "medium" {
+		t.Fatalf("显式指定模型 p/b 时的思考深度 = %q，期望 medium", thinking.CurrentValue)
+	}
+
+	const fallbackCfg = `{"default_model":"p/b","default_thinking":"low","providers":{"p":{` +
+		`"api":"openai-responses","base_url":"http://x","models":{` +
+		`"b":{"reasoning_options":[{"type":"effort","values":["medium","xhigh"]}]}}}}}`
+	c2 := open(t, home(t, fallbackCfg))
+	fallback, err := c2.Connect(newRecorder()).NewSession(t.Context(), protocol.NewSessionRequest{
+		Cwd: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	level := findOption(t, fallback.ConfigOptions, protocol.ConfigThinking)
+	if level.CurrentValue != "medium" {
+		t.Fatalf("默认思考深度不受支持时得到 %q，期望 medium", level.CurrentValue)
+	}
+}
+
+func findOption(t *testing.T, options []protocol.ConfigOption, id string) protocol.ConfigOption {
+	t.Helper()
+	i := slices.IndexFunc(options, func(o protocol.ConfigOption) bool { return o.ID == id })
+	if i < 0 {
+		t.Fatalf("缺少配置项 %q：%+v", id, options)
+	}
+	return options[i]
 }

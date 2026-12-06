@@ -86,3 +86,25 @@ func TestSaveSettingsRejectsConflictsBeforeChangingKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestSaveAndLoadDefaultModelAndThinking(t *testing.T) {
+	dir := t.TempDir()
+	want := &Settings{
+		DefaultModel:    "p/m",
+		DefaultThinking: "high",
+		Providers: map[string]Provider{
+			"p": {WireAPI: WireAPIOpenAIResponses, BaseURL: "https://api.example.com/v1"},
+		},
+	}
+	if _, err := SaveSettings(dir, want, nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadFrom(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DefaultModel != want.DefaultModel || got.DefaultThinking != want.DefaultThinking {
+		t.Fatalf("往返结果 = (%q, %q)，期望 (%q, %q)",
+			got.DefaultModel, got.DefaultThinking, want.DefaultModel, want.DefaultThinking)
+	}
+}
