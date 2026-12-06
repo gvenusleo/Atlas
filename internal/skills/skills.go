@@ -344,7 +344,8 @@ func FormatPrompt(skills []Skill) (string, error) {
 	}
 
 	return "以下技能提供特定任务的操作说明。" +
-		"用户点名技能或任务符合其描述时，先用 read 读取对应的 SKILL.md。" +
+		"用户点名技能或任务符合其描述时，若用户消息已附上该技能的 <skill> 块，直接使用其中的全文；" +
+		"否则先用 read 读取对应的 SKILL.md。" +
 		"读取结果被截断时，继续读取剩余部分。" +
 		"技能中引用的相对路径，以 SKILL.md 所在目录为基准。\n\n" +
 		string(data), nil
