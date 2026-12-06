@@ -138,8 +138,11 @@ func updatesOf(m agent.Message, seq int64, id string) []protocol.Update {
 			chunk := protocol.UserMessageChunk{
 				MessageID: id, Content: contentBlock(block), Seq: seq, At: m.Timestamp,
 			}
-			if name, body, ok := skills.ParseInvocationBlock(chunk.Content.Text); ok {
-				chunk.Skill, chunk.Content = name, protocol.Text(body)
+			if text, ok := block.(agent.TextContent); ok && text.Skill != "" {
+				chunk.Skill = text.Skill
+				if _, body, ok := skills.ParseInvocationBlock(text.Text); ok {
+					chunk.Content = protocol.Text(body)
+				}
 			}
 			out = append(out, chunk)
 		}
@@ -226,7 +229,7 @@ func userMessageSummary(seq int64, m agent.UserMessage) protocol.UserMessageSumm
 	for _, block := range m.Content {
 		switch b := block.(type) {
 		case agent.TextContent:
-			if _, _, ok := skills.ParseInvocationBlock(b.Text); !ok {
+			if b.Skill == "" {
 				texts = append(texts, b.Text)
 			}
 		case agent.ImageContent:

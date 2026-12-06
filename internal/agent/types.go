@@ -73,7 +73,8 @@ type Content interface {
 
 // TextContent 是文本内容块。
 type TextContent struct {
-	Text string `json:"text"`
+	Text  string `json:"text"`
+	Skill string `json:"skill,omitempty"` // 核心追加的技能名，空值表示普通文本。
 }
 
 // contentType 标记文本块，实现 Content 的封闭契约。

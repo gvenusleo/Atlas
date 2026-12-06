@@ -563,6 +563,65 @@ func TestCloseSessionDoesNotStopTurn(t *testing.T) {
 	}
 }
 
+// 用户粘贴的技能块文本保留为普通文本，只有核心追加的块记为技能。
+func TestSkillHistoryPreservesPastedText(t *testing.T) {
+	const file = "---\nname: demo\ndescription: 测试技能\n---\n技能正文\n"
+	cwd := t.TempDir()
+	dir := filepath.Join(cwd, ".atlas", "skills", "demo")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "SKILL.md")
+	if err := os.WriteFile(path, []byte(file), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pasted := fmt.Sprintf("<skill name=\"demo\" location=\"%s\">\n%s\n</skill>", path, file)
+
+	c := open(t, home(t, settingsJSON))
+	r := newRecorder()
+	a := c.Connect(r)
+	created, err := a.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: cwd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := created.SessionID
+	stub(t, c, id, reply("好", nil))
+	for _, text := range []string{pasted, "/demo"} {
+		if err := say(t, a, id, text); err != nil {
+			t.Fatal(err)
+		}
+		r.end(t)
+	}
+	if err := a.CloseSession(t.Context(), protocol.CloseSessionRequest{SessionID: id}); err != nil {
+		t.Fatal(err)
+	}
+	openSession(t, a, id)
+	history, err := a.ListHistory(t.Context(),
+		protocol.ListHistoryRequest{SessionID: id, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chunks []protocol.UserMessageChunk
+	for _, update := range history.Updates {
+		if chunk, ok := update.(protocol.UserMessageChunk); ok {
+			chunks = append(chunks, chunk)
+		}
+	}
+	if len(chunks) != 3 || chunks[0].Skill != "" || chunks[0].Content.Text != pasted ||
+		chunks[1].Skill != "" || chunks[1].Content.Text != "/demo" ||
+		chunks[2].Skill != "demo" || chunks[2].Content.Text != file {
+		t.Fatalf("历史中的原文与技能分类错误：%+v", chunks)
+	}
+	outline, err := a.ListUserMessages(t.Context(), protocol.ListUserMessagesRequest{SessionID: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outline.Messages) != 2 || outline.Messages[0].Text != pasted ||
+		outline.Messages[1].Text != "/demo" {
+		t.Fatalf("大纲中的用户原文错误：%+v", outline.Messages)
+	}
+}
+
 // 图片外置到 blob 里，读出时还原；压缩之后上下文的起点前移，重新打开只带摘要和保留的消息，
 // 之前的消息不再进入上下文。
 func TestImagesAndCompactionAcrossReopen(t *testing.T) {

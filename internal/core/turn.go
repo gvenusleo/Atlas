@@ -422,7 +422,7 @@ func withSkills(m agent.UserMessage, list []skills.Skill) (agent.UserMessage, er
 		if err != nil {
 			return m, err
 		}
-		content = append(content, agent.TextContent{Text: block})
+		content = append(content, agent.TextContent{Text: block, Skill: skill.Name})
 	}
 	m.Content = content
 	return m, nil
