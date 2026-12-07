@@ -140,17 +140,22 @@ func canCut(messages []Message, cut int) bool {
 }
 
 // Fold 把一条新记录并进上下文并返回新的上下文：压缩记录换成“摘要 + 它之前保留的 Kept 条”，
-// 系统提示词快照（系统提示词单独发送）与通知（只给人看）不进上下文，其余追加。
-// 上下文由历史依次 Fold 得到；运行中推进与重放历史用的是这同一条规则。
+// 系统提示词快照（系统提示词单独发送）、通知（只给人看）以及失败或取消的助手消息不进上下文，
+// 其余追加。上下文由历史依次 Fold 得到；运行中推进与重放历史用的是这同一条规则。
 // 追加时可能复用 messages 的底层数组。
 func Fold(messages []Message, m Message) []Message {
-	if s, ok := m.(SystemMessage); ok {
-		switch s.Type {
+	switch v := m.(type) {
+	case SystemMessage:
+		switch v.Type {
 		case SystemMessageTypeSystemPrompt, SystemMessageTypeNotice:
 			return messages
 		case SystemMessageTypeCompaction:
-			kept := messages[len(messages)-min(s.Kept, len(messages)):]
-			return append([]Message{s}, kept...)
+			kept := messages[len(messages)-min(v.Kept, len(messages)):]
+			return append([]Message{v}, kept...)
+		}
+	case AssistantMessage:
+		if isHardStop(v.StopReason) {
+			return messages
 		}
 	}
 	return append(messages, m)
@@ -250,6 +255,9 @@ func transcript(messages []Message, limit int) []string {
 				parts = append(parts, label+text)
 			}
 		case AssistantMessage:
+			if isHardStop(m.StopReason) {
+				continue
+			}
 			if text := TextOf(m.Content); text != "" {
 				parts = append(parts, "[助手]: "+text)
 			}

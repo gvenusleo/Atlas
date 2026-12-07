@@ -54,10 +54,11 @@ func findMention(text string, caret int) (from, to int, query string) {
 	query, quoted := strings.CutPrefix(string(before[from+1:]), `"`)
 	to = caret
 	if quoted {
-		rest := runes[caret:]
-		i := slices.IndexFunc(rest, func(r rune) bool { return r == '"' || r == '\n' })
-		if i >= 0 && rest[i] == '"' {
-			to = caret + i + 1
+		for i := caret; i < len(runes) && runes[i] != '\n'; i++ {
+			if runes[i] == '"' && !isEscaped(runes, i) {
+				to = i + 1
+				break
+			}
 		}
 	}
 	return from, to, query
@@ -71,7 +72,7 @@ func mentionStart(before []rune) int {
 		if r == '\n' {
 			break
 		}
-		if r == '"' {
+		if r == '"' && !isEscaped(before, i) {
 			if i > 0 && before[i-1] == '@' && atWordStart(before, i-1) {
 				return i - 1
 			}
@@ -90,6 +91,16 @@ func mentionStart(before []rune) int {
 		}
 	}
 	return -1
+}
+
+// isEscaped 报告 runes[i] 是否被前面连续的奇数个反斜杠转义。
+func isEscaped(runes []rune, i int) bool {
+	n := 0
+	for i > 0 && runes[i-1] == '\\' {
+		n++
+		i--
+	}
+	return n%2 == 1
 }
 
 // atWordStart 报告 runes[i] 前面是不是词的边界：开头，或不是 ASCII 字母与数字。

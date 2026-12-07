@@ -15,6 +15,9 @@ func (ch *chat) findCommandCompletion(text string, caret, end int) completion {
 	if caret > len(runes) {
 		return completion{}
 	}
+	if mentionStart(runes[:caret]) >= 0 {
+		return completion{}
+	}
 	from := caret
 	for from > 0 && !unicode.IsSpace(runes[from-1]) {
 		from--
