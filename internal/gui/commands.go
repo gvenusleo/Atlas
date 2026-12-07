@@ -42,7 +42,8 @@ func (ch *chat) findCommandCompletion(text string, caret, end int) completion {
 	for _, cmd := range ch.commands {
 		name := "/" + cmd.Name
 		run := cmd.Input == nil
-		canRun := standalone && !ch.run.Running && ch.queueEditing == nil
+		canRun := standalone && len(ch.attachments) == 0 && ch.preparing == 0 &&
+			!ch.run.Running && ch.queueEditing == nil
 		if (run && !canRun) || !strings.HasPrefix(name, prefix) {
 			continue
 		}
