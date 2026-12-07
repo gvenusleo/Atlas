@@ -1110,3 +1110,68 @@ func findOption(t *testing.T, options []protocol.ConfigOption, id string) protoc
 	}
 	return options[i]
 }
+
+// 大纲摘要应返回每轮最后一条非空助手回复，并按 Before 正确截断。
+func TestListUserMessagesIncludesLastReply(t *testing.T) {
+	c := open(t, home(t, settingsJSON))
+	r := newRecorder()
+	a := c.Connect(r)
+	resp, err := a.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := resp.SessionID
+	step := 0
+	stub(t, c, id, func(_ context.Context, _ agent.StreamRequest, _ func(agent.Delta),
+	) agent.AssistantMessage {
+		step++
+		switch step {
+		case 1:
+			return agent.AssistantMessage{StopReason: agent.StopReasonToolUse,
+				Content: []agent.Content{
+					agent.TextContent{Text: "先查一下"},
+					agent.ToolCall{ID: "c1", Name: "missing", Arguments: []byte(`{}`)},
+				}}
+		case 2:
+			return agent.AssistantMessage{StopReason: agent.StopReasonStop,
+				Content: []agent.Content{agent.TextContent{Text: "第一轮最终结论"}}}
+		case 3:
+			return agent.AssistantMessage{StopReason: agent.StopReasonToolUse,
+				Content: []agent.Content{
+					agent.TextContent{Text: "第二轮中间步骤"},
+					agent.ToolCall{ID: "c2", Name: "missing", Arguments: []byte(`{}`)},
+				}}
+		default:
+			// 空文本结束消息不应覆盖上一条非空回复。
+			return agent.AssistantMessage{StopReason: agent.StopReasonStop}
+		}
+	})
+	for _, prompt := range []string{"第一问", "第二问"} {
+		if err := say(t, a, id, prompt); err != nil {
+			t.Fatal(err)
+		}
+		if end := r.end(t); end.Error != "" {
+			t.Fatalf("轮次错误：%+v", end)
+		}
+	}
+	all, err := a.ListUserMessages(t.Context(), protocol.ListUserMessagesRequest{SessionID: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all.Messages) != 2 ||
+		all.Messages[0].Text != "第一问" || all.Messages[0].Reply != "第一轮最终结论" ||
+		all.Messages[1].Text != "第二问" || all.Messages[1].Reply != "第二轮中间步骤" {
+		t.Fatalf("大纲摘要 = %+v", all.Messages)
+	}
+	beforeSecond, err := a.ListUserMessages(t.Context(), protocol.ListUserMessagesRequest{
+		SessionID: id, Before: all.Messages[1].Seq,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(beforeSecond.Messages) != 1 ||
+		beforeSecond.Messages[0].Text != "第一问" ||
+		beforeSecond.Messages[0].Reply != "第一轮最终结论" {
+		t.Fatalf("Before 截断后的大纲摘要 = %+v", beforeSecond.Messages)
+	}
+}

@@ -301,6 +301,7 @@ type ListUserMessagesResponse struct {
 type UserMessageSummary struct {
 	Seq    int64     `json:"seq"`
 	Text   string    `json:"text"`            // 输入的文字，不含图片与技能全文
+	Reply  string    `json:"reply,omitempty"` // 该轮最后一条非空助手回复的文字
 	Images bool      `json:"images,omitzero"` // 带了图片
 	At     time.Time `json:"at"`
 }

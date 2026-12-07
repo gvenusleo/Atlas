@@ -118,7 +118,7 @@ cmd/atlas ── 组装：打开库，建核心，交给入口
 | `CancelTurn{sessionId, runId?}` | 取消指定的一轮，省略 `runId` 时取消当前运行，目标已经结束时不报错 |
 | `SetConfigOption{sessionId, configId, value, thinking?}` | 更换模型或思考深度，换模型时可同时附带 `thinking` 一次生效，返回完整的配置项 |
 | `ListHistory{sessionId, before, limit}` | 返回一页历史（以更新的形式），供界面向前翻页 |
-| `ListUserMessages{sessionId, before}` | 返回全部用户消息的摘要，供会话大纲使用 |
+| `ListUserMessages{sessionId, before}` | 返回全部用户消息及对应助手回复的摘要，供会话大纲使用 |
 
 方法名是“动词加宾语”，请求与响应类型是方法名加 `Request`、`Response`。对会话本身的操作，宾语是 `Session`；对会话内事物的操作，宾语是那个事物，会话由请求里的 `sessionId` 指明。所有方法都是请求加响应，没有单向通知。
 
@@ -262,7 +262,7 @@ func Fold(messages []Message, m Message) []Message
 
 SQLite 的表、索引和约束以 `schemaSQL` 为准。见 [internal/store/schema.go](../internal/store/schema.go)。
 
-- `messages` 只追加；`kind` 由调用方给出，`store` 不解析 `body`。`kind` 服务两类查询：会话大纲（`user`）与最近一份系统提示词快照（`system_prompt`）。
+- `messages` 只追加；`kind` 由调用方给出，`store` 不解析 `body`。`kind` 服务两类查询：会话大纲（`user`、`assistant`）与最近一份系统提示词快照（`system_prompt`）。
 - 追加记录时带上期望的最后序号，与库里的 `last_seq` 不符就返回 `ErrConflict`；记录与它引用的 blob 在同一个事务中写入；追加压缩记录时同一事务里更新 `context_from`。
 - 图片等二进制不进消息 JSON，存入 `blobs`，按内容哈希寻址，同一会话内相同内容只存一份，消息里只留引用。核心在入库前外置、读出时按需还原。blob 属于会话，删除会话时随外键级联删除。
 - 多个进程可以同时打开同一个数据库（WAL）。停止原因、用量、每条消息的模型与档位保存在消息的 JSON 中，不单独建列。

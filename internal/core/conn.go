@@ -275,19 +275,59 @@ func (c *conn) ListUserMessages(
 		return protocol.ListUserMessagesResponse{}, err
 	}
 	defer end()
-	records, err := c.core.db.ListKind(ctx, req.SessionID, kindUser, req.Before)
+	users, err := c.core.db.ListKind(ctx, req.SessionID, kindUser, req.Before)
+	if err != nil {
+		return protocol.ListUserMessagesResponse{}, mapStoreError(err)
+	}
+	if len(users) == 0 {
+		return protocol.ListUserMessagesResponse{}, nil
+	}
+	assistants, err := c.core.db.ListKind(ctx, req.SessionID, kindAssistant, req.Before)
 	if err != nil {
 		return protocol.ListUserMessagesResponse{}, mapStoreError(err)
 	}
 	var resp protocol.ListUserMessagesResponse
-	for _, r := range records {
+	ai := 0
+	for i, r := range users {
+		for ai < len(assistants) && assistants[ai].Seq <= r.Seq {
+			ai++
+		}
+		start := ai
+		for ai < len(assistants) && (i+1 == len(users) || assistants[ai].Seq < users[i+1].Seq) {
+			ai++
+		}
 		m, err := decode(req.SessionID, r)
 		if err != nil {
 			return protocol.ListUserMessagesResponse{}, err
 		}
-		if user, ok := m.(agent.UserMessage); ok {
-			resp.Messages = append(resp.Messages, userMessageSummary(r.Seq, user))
+		user, ok := m.(agent.UserMessage)
+		if !ok {
+			continue
 		}
+		summary := userMessageSummary(r.Seq, user)
+		summary.Reply, err = lastAssistantReply(req.SessionID, assistants[start:ai])
+		if err != nil {
+			return protocol.ListUserMessagesResponse{}, err
+		}
+		resp.Messages = append(resp.Messages, summary)
 	}
 	return resp, nil
+}
+
+// lastAssistantReply 从一轮的助手记录末尾倒序找出最后一条非空回复文本。
+func lastAssistantReply(sessionID string, records []store.Record) (string, error) {
+	for i := len(records) - 1; i >= 0; i-- {
+		m, err := decode(sessionID, records[i])
+		if err != nil {
+			return "", err
+		}
+		a, ok := m.(agent.AssistantMessage)
+		if !ok {
+			continue
+		}
+		if text := agent.TextOf(a.Content); strings.TrimSpace(text) != "" {
+			return text, nil
+		}
+	}
+	return "", nil
 }

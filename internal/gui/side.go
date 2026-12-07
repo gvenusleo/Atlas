@@ -6,14 +6,10 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// panelButtons 画标题栏右端的固定开关：从左到右依次为大纲（有内容时）、终端、更改、文件。
+// panelButtons 画标题栏右端的固定检查器开关：从左到右依次为终端、更改、文件。
 func (a *App) panelButtons(c *ui.Context, t *ui.Theme) {
-	ch := a.current
 	ui.Row(c).AlignItems(ui.Center).Gap(barGap).Children(func() {
-		if ch.hasOutline() {
-			a.outlineButton(c, t, ch)
-		}
-		a.inspectorButtons(c, t, ch, false)
+		a.inspectorButtons(c, t, a.current, false)
 	})
 }
 

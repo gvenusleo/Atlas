@@ -27,11 +27,7 @@ func (a *App) view(c *ui.Context) {
 		}
 	})
 	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyE, a.toggleFiles)
-	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyO, func() {
-		if ch.hasOutline() {
-			ch.outline.open = !ch.outline.open
-		}
-	})
+	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyO, ch.toggleOutline)
 	c.OnShortcut(0, ui.KeyEscape, func() {
 		if !a.showTasks && !a.hasBlockingOverlay(ch) && ch.run.Running {
 			a.cancelTurn(ch)
@@ -310,6 +306,7 @@ func (a *App) messages(c *ui.Context, t *ui.Theme, ch *chat) {
 		if len(blocks) > 0 && !ch.list.AtEnd() {
 			a.jumpToLatest(c, t, ch)
 		}
+		a.outlineRail(c, t, ch, blocks)
 	})
 }
 
