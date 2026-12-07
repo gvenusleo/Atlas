@@ -62,6 +62,7 @@ type fileTab struct {
 	heading   string         // 异步读完后需要定位到的预览标题
 
 	onSave       func()   // 保存这个标签的文件，在编辑器里按 Cmd+S 时调用
+	onQuote      func()   // 引用当前或选中行到对话，在编辑器里按 Cmd+L 时调用
 	stat         fileStat // 打开或保存时磁盘上的文件，用来发现外部修改
 	saving       bool     // 正在保存
 	saveDiverged bool     // 写入期间内容已变化，缓冲区的已保存基准不再可信
@@ -271,6 +272,7 @@ func (a *App) openFileMode(ch *chat, p string, preview bool) {
 			fp.next++
 			tb = &fileTab{id: fp.next, path: abs, loading: true, preview: true}
 			tb.onSave = func() { a.saveTab(ch, tb, nil) }
+			tb.onQuote = func() { a.quoteFileToComposer(ch, tb) }
 			fp.tabs[i] = tb
 			fp.active, fp.bar.reveal = i, tb.id
 		}
@@ -279,6 +281,7 @@ func (a *App) openFileMode(ch *chat, p string, preview bool) {
 		fp.next++
 		tb = &fileTab{id: fp.next, path: abs, loading: true, preview: preview}
 		tb.onSave = func() { a.saveTab(ch, tb, nil) }
+		tb.onQuote = func() { a.quoteFileToComposer(ch, tb) }
 		fp.tabs = append(fp.tabs, tb)
 		fp.active, fp.bar.reveal = len(fp.tabs)-1, tb.id
 	}
@@ -360,9 +363,17 @@ func (tb *fileTab) load(content tabContent) {
 		SoftWrap: (tb.render && isMarkdown(tb.path)) || extOf(tb.path) == ".txt",
 		Font:     codeFont, Label: filepath.Base(tb.path),
 		OnInput: func(ev ui.InputEvent) bool {
-			if ev.Kind == ui.InputKeyDown && ev.Mods == ui.Cmd && ev.Key == ui.KeyS {
-				tb.onSave()
-				return true
+			if ev.Kind == ui.InputKeyDown && ev.Mods == ui.Cmd {
+				switch ev.Key {
+				case ui.KeyS:
+					tb.onSave()
+					return true
+				case ui.KeyL:
+					if tb.onQuote != nil {
+						tb.onQuote()
+						return true
+					}
+				}
 			}
 			return false
 		},
@@ -441,4 +452,34 @@ func (fp *filePanel) activePath() string {
 		return fp.tabs[fp.active].path
 	}
 	return ""
+}
+
+// selectedLines 返回源码编辑器当前选中或光标所在的行号范围（从 1 开始）。
+func (tb *fileTab) selectedLines() (start, end int, hasSel bool) {
+	if tb.ed == nil || tb.ed.Buffer == nil {
+		return 0, 0, false
+	}
+	sel := tb.ed.Selection()
+	if sel.Empty() {
+		line := tb.ed.CursorPos().Line + 1
+		return line, line, false
+	}
+	from := tb.ed.Buffer.Pos(sel.Start())
+	to := tb.ed.Buffer.Pos(sel.End())
+	endLine := to.Line
+	// 选区跨行且刚好落在下一行行首时，不包含该空占行。
+	if to.Line > from.Line && to.Col == 0 {
+		endLine--
+	}
+	return from.Line + 1, endLine + 1, true
+}
+
+func (a *App) quoteFileToComposer(ch *chat, tb *fileTab) {
+	if tb == nil || tb.ed == nil || tb.render || tb.gone {
+		return
+	}
+	start, end, _ := tb.selectedLines()
+	if start > 0 {
+		a.quoteLinesToComposer(ch, tb.path, start, end)
+	}
 }

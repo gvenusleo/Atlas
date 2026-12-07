@@ -2,30 +2,16 @@ package gui
 
 import (
 	"cmp"
-	"context"
-	"fmt"
 	"maps"
-	"os"
 	"path"
-	"path/filepath"
 	"slices"
 	"strings"
 
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 )
 
-type revertRequest struct {
-	ch      *chat
-	cp      *changePanel
-	file    fileChange
-	hunk    int // 小于零时还原整个文件
-	version int
-	open    bool
-}
-
-// changePanel 是会话的更改面板：工作目录下相对 HEAD 的更改文件树，以及选中文件的对比与提交栏。
+// changePanel 是会话的更改面板：工作目录下相对 HEAD 的更改文件树，以及选中文件的对比。
 type changePanel struct {
 	cwd     string
 	gen     int
@@ -49,18 +35,12 @@ type changePanel struct {
 	focus      ui.Handle
 	treeHidden bool
 	treeWidth  float32
-	split      bool
-
-	commitMsg  string
-	committing bool
 }
 
 type changeView struct {
 	path             string
 	seq              int
-	version          int
 	note             string
-	stat             fileStat
 	diff             *editor.DiffState
 	firstHunkPending bool
 }
@@ -88,7 +68,6 @@ func (cp *changePanel) reset(cwd string) {
 	cp.selected, cp.view, cp.paths = "", nil, nil
 	cp.views = map[string]*changeView{}
 	cp.reveal = false
-	cp.commitMsg, cp.committing = "", false
 }
 
 func (a *App) refreshChanges(ch *chat) {
@@ -151,21 +130,25 @@ func (a *App) stepFile(ch *chat, delta int) {
 	a.loadDiff(ch)
 }
 
-func (a *App) openChangeFile(ch *chat) {
-	v := ch.changes.view
-	chg, ok := ch.changes.files[ch.changes.selected]
-	if !ok || chg.kind == changeDeleted || v == nil {
+func (a *App) openChangeFile(ch *chat, rel string) {
+	cp := ch.changes
+	chg, ok := cp.files[rel]
+	if !ok || chg.kind == changeDeleted {
 		return
 	}
-	a.showFile(ch, v.path)
-	if v.diff != nil && !v.firstHunkPending && !v.diff.Comparing() {
+	a.showFile(ch, rel)
+	v := cp.view
+	if v != nil && v.path == rel && v.diff != nil && !v.firstHunkPending && !v.diff.Comparing() {
 		tb := ch.files.tabs[ch.files.active]
 		tb.showPosition(v.findSourcePosition())
 	}
 }
 
 func (a *App) quoteDiffToComposer(ch *chat, v *changeView) {
-	if v == nil || v.diff == nil {
+	if v == nil || v.diff == nil || ch.changes == nil {
+		return
+	}
+	if chg, ok := ch.changes.files[v.path]; !ok || chg.kind == changeDeleted {
 		return
 	}
 	r, ok := v.diff.SelectedLines()
@@ -177,148 +160,9 @@ func (a *App) quoteDiffToComposer(ch *chat, v *changeView) {
 		a.toast = "请选择工作区一侧的行号，再引用到对话"
 		return
 	}
-	start, end := r.Start+1, r.End+1
-	ref := pathMention(fmt.Sprintf("%s#L%d", v.path, start))
-	if end > start {
-		ref = pathMention(fmt.Sprintf("%s#L%d-L%d", v.path, start, end))
+	if a.quoteLinesToComposer(ch, v.path, r.Start+1, r.End+1) {
+		v.diff.SetSelectedLines(editor.DiffLineRange{}, false)
 	}
-	if ch.input != "" && !strings.HasSuffix(ch.input, " ") && !strings.HasSuffix(ch.input, "\n") {
-		ch.input += " "
-	}
-	ch.input += ref + " "
-	ch.focusInput = true
-	ch.inspectorExpanded = false
-}
-
-func (a *App) confirmRevert(req *revertRequest) {
-	ch, cp, file := req.ch, req.cp, req.file
-	v := cp.views[file.path]
-	current := cp.files[file.path]
-	if ch != a.current || ch.changes != cp || cp.cwd != ch.cwd ||
-		file.repo != current.repo || !file.sameTarget(current) ||
-		req.hunk >= 0 && (v == nil || v.version != req.version) {
-		a.toast = "更改已刷新，请重新选择要还原的内容"
-		return
-	}
-	abs := filepath.Join(cp.cwd, file.path)
-	if a.wt.recoveries[ch.id].Root != "" || a.branchSwitchPending(ch.cwd, ch.branch.dir) ||
-		a.branchHasWrites(filepath.Dir(abs)) || !a.beginFileWrite(abs) {
-		a.toast = "工作树不可用，请稍后再试或先恢复工作树"
-		return
-	}
-	cwd := cp.cwd
-	var apply func() error
-	if req.hunk < 0 {
-		apply = func() error { return restoreChange(cwd, file, mygo.Shell.TrashItem) }
-	} else {
-		apply = v.hunkRevert(cwd, file, req.hunk)
-	}
-	go func() {
-		err := apply()
-		a.win.Update(func() {
-			a.endFileWrite(abs)
-			if err != nil {
-				a.toast = "还原失败：" + err.Error()
-			} else {
-				a.toast = "已还原 " + path.Base(file.path)
-			}
-			if a.chatActive(ch) && ch.changes == cp {
-				a.refreshChanges(ch)
-			}
-		})
-	}()
-}
-
-func (v *changeView) hunkRevert(cwd string, file fileChange, index int) func() error {
-	if v.diff == nil || v.diff.Comparing() || index < 0 || index >= len(v.diff.Hunks()) {
-		return func() error { return errChanged }
-	}
-	before, after, stat := v.diff.Old.Snapshot(), v.diff.New.Snapshot(), v.stat
-	hunk := v.diff.Hunks()[index]
-	return func() error {
-		abs := filepath.Join(cwd, file.path)
-		info, err := os.Lstat(abs)
-		if err != nil || !info.Mode().IsRegular() || !stat.same(info) {
-			return errChanged
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
-		defer cancel()
-		head, err := readRepoHead(ctx, filepath.Join(cwd, file.repo))
-		if err != nil {
-			return err
-		}
-		if head == "" || head != file.head {
-			return errChanged
-		}
-		oldText, newText, note, _ := readChange(cwd, file)
-		if note != "" || !snapshotMatches(before, oldText) || !snapshotMatches(after, newText) {
-			return errChanged
-		}
-		// 在副本上应用改动块，写入失败时保留原对比。
-		diff := &editor.DiffState{Old: editor.NewBuffer(oldText), New: editor.NewBuffer(newText)}
-		hunks := diff.Hunks()
-		if index >= len(hunks) || hunks[index] != hunk {
-			return errChanged
-		}
-		diff.Revert(index)
-		_, err = writeFileSnapshot(abs, diff.New.Snapshot(), stat, true)
-		return err
-	}
-}
-
-func snapshotMatches(snap editor.Snapshot, text string) bool {
-	var b strings.Builder
-	_, _ = snap.WriteTo(&b)
-	return b.String() == text
-}
-
-func (a *App) commitAll(ch *chat) {
-	cp := ch.changes
-	if cp == nil || cp.committing || cp.loading {
-		return
-	}
-	msg := strings.TrimSpace(cp.commitMsg)
-	if msg == "" || len(cp.set.files) == 0 {
-		return
-	}
-	cwd, gen := ch.cwd, cp.gen
-	repos := changesByRepository(cp.set.files)
-	var dirs []string
-	for repo := range repos {
-		dir := filepath.Join(cwd, repo)
-		if a.worktreeBlocked(dir) || a.branchSwitchPending(dir, "") || a.branchHasWrites(dir) {
-			a.toast = "工作树不可用，请稍后再试"
-			return
-		}
-		dirs = append(dirs, dir)
-	}
-	if a.wt.recoveries[ch.id].Root != "" {
-		a.toast = "请先恢复工作树"
-		return
-	}
-	for _, dir := range dirs {
-		a.beginFileWrite(dir)
-	}
-	cp.committing = true
-	go func() {
-		message, complete := commitChanges(cwd, msg, repos)
-		a.win.Update(func() {
-			for _, dir := range dirs {
-				a.endFileWrite(dir)
-			}
-			if cp.gen == gen {
-				cp.committing = false
-				if complete {
-					cp.commitMsg = ""
-				}
-			}
-			a.toast = message
-			if a.chatActive(ch) && ch.changes == cp {
-				a.refreshChanges(ch)
-				a.refreshBranch(ch, true)
-			}
-		})
-	}()
 }
 
 func (a *App) loadDiff(ch *chat) {
@@ -340,20 +184,18 @@ func (a *App) loadDiff(ch *chat) {
 	view.seq++
 	seq := view.seq
 	go func() {
-		before, after, note, stat := readChange(cwd, chg)
+		before, after, note := readChange(cwd, chg)
 		a.win.Update(func() {
 			if cp.gen != gen || cp.view != view || view.seq != seq || !a.chatActive(ch) ||
 				ch.changes != cp {
 				return
 			}
-			view.stat = stat
 			view.show(before, after, note)
 		})
 	}()
 }
 
 func (v *changeView) show(before, after, note string) {
-	v.version++
 	v.note = note
 	if note != "" {
 		v.diff = nil
@@ -375,6 +217,8 @@ func (v *changeView) show(before, after, note string) {
 	v.diff = &editor.DiffState{
 		Old: old, New: text, Wrap: true, Font: codeFont, ScrollPastEnd: true,
 		LineSelection: true,
+		// 释放 ⌘L，让光标在 diff 内时也能由外层快捷键引用选中行到对话。
+		Bindings: []editor.Binding{{Mods: ui.Cmd, Key: ui.KeyL, Command: editor.NoCommand}},
 	}
 	v.firstHunkPending = true
 }
