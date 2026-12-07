@@ -47,7 +47,6 @@ var (
 	trashIcon       = icon("lucide/trash-2")
 	checkIcon       = icon("lucide/check")
 	listIcon        = icon("lucide/list")
-	outlineIcon     = icon("lucide/table-of-contents")
 	codeIcon        = icon("lucide/code")
 	eyeIcon         = icon("lucide/eye")
 	eyeOffIcon      = icon("lucide/eye-off")

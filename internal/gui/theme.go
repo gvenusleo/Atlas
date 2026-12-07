@@ -49,13 +49,18 @@ const (
 	treeDefault = 200 // 树列的默认宽度
 	treeIndent  = 14  // 树每深一层缩进的宽度
 	barGap      = space1
-	barSlots    = 4 // 标题栏右端为开关留的位置：大纲、更改、文件、终端
 
 	sidebarMin     = 200 // 侧栏可拖动到的最小宽度
 	sidebarMax     = 360 // 侧栏可拖动到的最大宽度
 	sidebarDefault = 240 // 侧栏默认宽度，双击分隔条恢复
 
 	disabledAlpha = 0.45 // 禁用态统一不透明度
+
+	outlineRailWidth = space5  // 会话大纲圆点轨道宽度
+	outlineRailInset = edgePad // 会话大纲轨道上下边距，与消息列表上下内边距一致
+	outlineDotSize   = 6       // 大纲圆点直径
+	outlineDotSlot   = 14      // 单个圆点触发槽高度，零间隙避免扫读死区
+	outlineCardWidth = 300     // 大纲预览卡片宽度
 )
 
 // 界面的字号，单位为 DIP。
@@ -202,6 +207,12 @@ func fillDangerPressed(t *ui.Theme) ui.Color {
 func borderSubtle(t *ui.Theme) ui.Color  { return t.Border.Alpha(0.75) }
 func borderDefault(t *ui.Theme) ui.Color { return t.Border }
 func borderFocus(t *ui.Theme) ui.Color   { return t.Focus }
+func outlineDotColor(t *ui.Theme) ui.Color {
+	if t.Dark {
+		return t.TextMuted.Alpha(0.45)
+	}
+	return t.TextMuted.Alpha(0.35)
+}
 
 func onMediaOverlayBg() ui.Color { return ui.RGBA(0, 0, 0, 0.65) }
 func onMediaOverlayFg() ui.Color { return ui.RGB(255, 255, 255) }
