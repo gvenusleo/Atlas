@@ -60,4 +60,5 @@ var (
 	computerIcon    = icon("lucide/computer")
 	scrollIcon      = icon("lucide/scroll-text")
 	packageIcon     = icon("lucide/package")
+	openFileIcon    = icon("lucide/square-arrow-up-right")
 )

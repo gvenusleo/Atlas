@@ -60,7 +60,7 @@ func (a *App) view(c *ui.Context) {
 func (a *App) hasBlockingOverlay(ch *chat) bool {
 	if a.launch.open || a.unsaved.open || a.quitDirty > 0 ||
 		a.fileCreate != nil || a.fileDelete != nil || a.fileRename != nil ||
-		a.branchCreate != nil || a.revertConfirm != nil || a.closeTermConfirm != nil ||
+		a.branchCreate != nil || a.closeTermConfirm != nil ||
 		a.mermaid.preview != nil || a.lightbox != nil ||
 		a.tasks.form != nil || a.tasks.deleteOpen ||
 		a.dialog.renameOpen || a.dialog.deleteOpen || a.dialog.groupDelete.open ||

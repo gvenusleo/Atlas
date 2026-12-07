@@ -2,6 +2,7 @@ package gui
 
 import (
 	"cmp"
+	"fmt"
 	"path"
 	"path/filepath"
 	"slices"
@@ -198,4 +199,32 @@ func insertFileMentions(ch *chat, input ui.Element, paths []string) {
 		end++
 	}
 	input.ReplaceText(start, end, text).Focus()
+}
+
+func quoteLinesLabel(start, end int) string {
+	if end > start {
+		return fmt.Sprintf("引用 L%d-L%d", start, end)
+	}
+	return fmt.Sprintf("引用 L%d", start)
+}
+
+func (a *App) quoteLinesToComposer(ch *chat, targetPath string, start, end int) bool {
+	if ch.loading || (ch.queueEditing != nil && ch.queueEditing.saving) {
+		a.toast = "当前无法插入引用，请稍后再试"
+		return false
+	}
+	if filepath.IsAbs(targetPath) {
+		targetPath = relOrAbs(ch.cwd, targetPath)
+	}
+	ref := fmt.Sprintf("%s#L%d", pathMention(filepath.ToSlash(targetPath)), start)
+	if end > start {
+		ref = fmt.Sprintf("%s#L%d-L%d", pathMention(filepath.ToSlash(targetPath)), start, end)
+	}
+	if ch.input != "" && !strings.HasSuffix(ch.input, " ") && !strings.HasSuffix(ch.input, "\n") {
+		ch.input += " "
+	}
+	ch.input += ref + " "
+	ch.focusInput = true
+	ch.inspectorExpanded = false
+	return true
 }

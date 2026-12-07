@@ -44,11 +44,8 @@ func (k changeKind) letter() string {
 // fileChange 是工作区里一个文件相对 HEAD 的更改。
 type fileChange struct {
 	path           string // 相对工作目录，用 / 分隔
-	repoPath       string // 相对仓库根目录的当前路径
 	repo           string // 所在仓库相对工作目录的路径；工作目录自己所在的仓库是 "."
 	orig           string // 它在 HEAD 里相对仓库根的路径；新增的没有
-	status         string // 暂存区与工作区的状态码
-	untracked      bool
 	kind           changeKind
 	added, removed int    // 增删的行数，还没跟踪或不是文本的文件为 0
 	head           string // 比较时的 HEAD，首次提交前为空
@@ -162,12 +159,7 @@ func findRepos(cwd string) []string {
 // gitOut 在 dir 运行 git 并返回标准输出。GIT_OPTIONAL_LOCKS=0 让 status 不去抢索引的锁，
 // 免得与用户或 Agent 正在运行的 git 命令互相等待。
 func gitOut(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	return gitOutWithInput(ctx, dir, "", args...)
-}
-
-func gitOutWithInput(ctx context.Context, dir, input string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
-	cmd.Stdin = strings.NewReader(input)
 	cmd.Env = append(shellenv.Environ(), "GIT_OPTIONAL_LOCKS=0")
 	return cmd.Output()
 }
@@ -229,17 +221,16 @@ func loadRepoChanges(ctx context.Context, dir string) ([]fileChange, error) {
 	if err != nil {
 		return nil, err
 	}
-	if headID == "" {
-		return files, nil
-	}
-	for i := range files {
-		files[i].head = headID
-	}
-	// 重命名在这里拆成删除与新增，路径才与状态里的一一对应；统计只是参考，读不到就没有。
-	numstat, err := gitOut(ctx, dir, "diff", headID, "--numstat", "-z", "--no-renames",
-		"--relative", "--", ".")
-	if err == nil {
-		fillCounts(files, string(numstat))
+	if headID != "" {
+		for i := range files {
+			files[i].head = headID
+		}
+		// 重命名在这里拆成删除与新增，路径才与状态里的一一对应；统计只是参考，读不到就没有。
+		numstat, err := gitOut(ctx, dir, "diff", headID, "--numstat", "-z", "--no-renames",
+			"--relative", "--", ".")
+		if err == nil {
+			fillCounts(files, string(numstat))
+		}
 	}
 	for i := range files {
 		if files[i].kind == changeAdded && files[i].added == 0 && files[i].removed == 0 {
@@ -273,7 +264,7 @@ func readRepoStatus(ctx context.Context, cwd string) ([]fileChange, error) {
 	return parseStatus(string(status), strings.TrimSuffix(string(prefix), "\n")), nil
 }
 
-// untrackedLineCount 统计未跟踪 UTF-8 文本文件的行数，便于文件树与对比统计一致。
+// untrackedLineCount 统计新增 UTF-8 文本文件的行数，便于文件树与对比统计一致。
 func untrackedLineCount(p string) int {
 	info, err := os.Stat(p)
 	if err != nil || info.IsDir() || info.Size() > diffMaxBytes {
@@ -301,12 +292,10 @@ func parseStatus(out, prefix string) []fileChange {
 			continue
 		}
 		xy, name := f[:2], f[3:]
-		c := fileChange{
-			path: strings.TrimPrefix(name, prefix), repoPath: name, orig: name, status: xy,
-		}
+		c := fileChange{path: strings.TrimPrefix(name, prefix), orig: name}
 		switch {
 		case xy == "??":
-			c.kind, c.untracked = changeAdded, true
+			c.kind = changeAdded
 		case strings.Contains(xy, "U") || xy == "AA" || xy == "DD":
 			c.kind = changeConflict
 		case xy[0] == 'R' || xy[1] == 'R':
@@ -356,9 +345,9 @@ func fillCounts(files []fileChange, numstat string) {
 
 // readChange 读出一个更改前后的文本：前是 HEAD 里的，后是磁盘上的；新增的前为空，删除的后为空。
 // 不能显示（图片、太大、不是 UTF-8 文本）时 note 是原因。
-func readChange(cwd string, c fileChange) (before, after, note string, stat fileStat) {
+func readChange(cwd string, c fileChange) (before, after, note string) {
 	if isRaster(c.path) {
-		return "", "", "图片，不显示更改", stat
+		return "", "", "图片，不显示更改"
 	}
 	if c.kind != changeAdded && c.head != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
@@ -366,22 +355,22 @@ func readChange(cwd string, c fileChange) (before, after, note string, stat file
 		out, err := gitOut(ctx, filepath.Join(cwd, c.repo), "show", c.head+":"+c.orig)
 		switch {
 		case err != nil:
-			return "", "", "无法读取 HEAD 里的文件：" + gitError(err), stat
+			return "", "", "无法读取 HEAD 里的文件：" + gitError(err)
 		case len(out) > diffMaxBytes:
-			return "", "", "文件太大，不显示更改", stat
+			return "", "", "文件太大，不显示更改"
 		case !utf8.Valid(out) || bytes.IndexByte(out, 0) >= 0:
-			return "", "", "不是 UTF-8 文本，不显示更改", stat
+			return "", "", "不是 UTF-8 文本，不显示更改"
 		}
 		before = string(out)
 	}
 	if c.kind != changeDeleted {
 		content := readTab(filepath.Join(cwd, c.path))
 		if content.note != "" {
-			return "", "", content.note, stat
+			return "", "", content.note
 		}
-		after, stat = content.text, content.stat
+		after = content.text
 	}
-	return before, after, "", stat
+	return before, after, ""
 }
 
 type branchKind uint8

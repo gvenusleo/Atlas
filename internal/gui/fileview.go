@@ -110,6 +110,12 @@ func (a *App) fileHeader(c *ui.Context, t *ui.Theme, ch *chat, rel string, tb *f
 		Padding(0, space2, 0, space3).
 		BorderWidth(0, 0, 1, 0).BorderColor(borderSubtle(t)).Children(func() {
 		pathLabel(c, t, filepath.ToSlash(rel))
+		if tb.ed != nil && !tb.render && !tb.gone {
+			if start, end, hasSel := tb.selectedLines(); hasSel {
+				textButton(c.Key("quote-file"), t, quoteLinesLabel(start, end),
+					"引用选中行到对话 (⌘L)", func() { a.quoteFileToComposer(ch, tb) })
+			}
+		}
 		if tb.ed != nil && a.worktreeBlocked(tb.path) {
 			ui.Text(c, "只读").FontSize(captionSize).TextColor(t.TextMuted).
 				Padding(1, space1+2).Radius(radiusXS).Background(fillSubtle(t)).SingleLine()
@@ -209,6 +215,19 @@ func (a *App) fileBody(c *ui.Context, t *ui.Theme, ch *chat, tb *fileTab) {
 		tb.ed.Theme = theme
 		tb.ed.Font = codeFont
 		tb.ed.ReadOnly = a.worktreeBlocked(tb.path)
+		if tb.gone {
+			tb.ed.ContextMenu = nil
+		} else {
+			tb.ed.ContextMenu = func(m *ui.Menu) {
+				label := "引用当前行到对话"
+				if _, _, hasSel := tb.selectedLines(); hasSel {
+					label = "引用选中行到对话"
+				}
+				if m.Item(label).Shortcut(ui.Cmd, ui.KeyL).Chosen() {
+					a.quoteFileToComposer(ch, tb)
+				}
+			}
+		}
 		editor.View(c, tb.ed).Grow(1).MinHeight(0)
 	}
 }
