@@ -242,6 +242,9 @@ func validateName(name string) error {
 		strings.Contains(name, "--") {
 		return errors.New("name 不能以连字符开头或结尾，也不能包含连续连字符")
 	}
+	if name == "compact" {
+		return errors.New("name 不能与内置命令 compact 重名")
+	}
 	return nil
 }
 
