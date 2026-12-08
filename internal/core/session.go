@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"sync"
@@ -40,6 +41,7 @@ type session struct {
 	runMu        sync.Mutex // 使运行状态按发布顺序送达，避免前一轮的收尾晚于新一轮开始
 	model        agent.Model
 	thinking     agent.ThinkingLevel
+	cacheTTL     time.Duration
 	systemPrompt string
 	tools        []agent.Tool
 	skills       []skills.Skill
@@ -74,11 +76,13 @@ func (c *Core) create(req protocol.NewSessionRequest) (*session, error) {
 	if err != nil {
 		return nil, err
 	}
+	id := uuid.NewV7().String()
 	thinking, model := c.chooseModel(settings, req.Model, agent.ThinkingLevel(req.Thinking))
-	return &session{id: uuid.NewV7().String(), core: c, cwd: cwd, sessionType: sessionType,
+	return &session{id: id, core: c, cwd: cwd, sessionType: sessionType,
 		ownerID: req.OwnerID, model: model, thinking: thinking,
-		systemPrompt: resources.SystemPrompt, tools: toolset(cwd), skills: resources.Skills,
-		diagnostics: resources.Diagnostics}, nil
+		cacheTTL:     settings.EffectiveCacheTTL(),
+		systemPrompt: resources.SystemPrompt, tools: toolset(cwd, id, c.db.Path()),
+		skills: resources.Skills, diagnostics: resources.Diagnostics}, nil
 }
 
 // checkSessionType 检查建会话请求里的类型与属主：类型缺省是普通会话；定时任务的会话必须有
@@ -144,8 +148,9 @@ func (c *Core) load(ctx context.Context, id string) (*session, error) {
 			return nil, mapStoreError(err)
 		}
 	}
-	s.model, s.thinking = model, thinking
-	s.systemPrompt, s.tools, s.skills = resources.SystemPrompt, toolset(info.Cwd), resources.Skills
+	s.model, s.thinking, s.cacheTTL = model, thinking, settings.EffectiveCacheTTL()
+	s.systemPrompt, s.skills = resources.SystemPrompt, resources.Skills
+	s.tools = toolset(info.Cwd, id, c.db.Path())
 	s.diagnostics = resources.Diagnostics
 	return s, nil
 }
@@ -168,11 +173,15 @@ func (c *Core) lastSystemPrompt(ctx context.Context, id string) (string, error) 
 
 // fold 把一条已保存的记录并进上下文，seq 是它的序号。调用方保证独占 s。
 func (s *session) fold(m agent.Message, seq int64) {
-	if sm, ok := m.(agent.SystemMessage); ok && sm.Type == agent.SystemMessageTypeCompaction {
-		kept := min(sm.Kept, len(s.seqs))
-		s.seqs = append([]int64{seq}, s.seqs[len(s.seqs)-kept:]...)
-		s.messages = agent.Fold(s.messages, m)
-		return
+	if sm, ok := m.(agent.SystemMessage); ok {
+		switch sm.Type {
+		case agent.SystemMessageTypeCompaction:
+			s.foldCompaction(sm, seq)
+			return
+		case agent.SystemMessageTypeMask:
+			s.messages = agent.Fold(s.messages, m)
+			return
+		}
 	}
 	before := len(s.messages)
 	s.messages = agent.Fold(s.messages, m)
@@ -181,14 +190,51 @@ func (s *session) fold(m agent.Message, seq int64) {
 	}
 }
 
+func (s *session) foldCompaction(sm agent.SystemMessage, seq int64) {
+	if len(sm.Prior) == 0 {
+		kept := min(sm.Kept, len(s.seqs))
+		s.seqs = append([]int64{seq}, s.seqs[len(s.seqs)-kept:]...)
+		s.messages = agent.Fold(s.messages, sm)
+		return
+	}
+	prefix := agent.SummaryPrefixLen(s.messages)
+	kept := min(sm.Kept, max(0, len(s.seqs)-prefix))
+	nextSeqs := make([]int64, 0, len(sm.Prior)+1+kept)
+	for i := range len(sm.Prior) {
+		if i < prefix {
+			nextSeqs = append(nextSeqs, s.seqs[i])
+		} else {
+			nextSeqs = append(nextSeqs, 0)
+		}
+	}
+	nextSeqs = append(nextSeqs, seq)
+	nextSeqs = append(nextSeqs, s.seqs[len(s.seqs)-kept:]...)
+	s.seqs = nextSeqs
+	s.messages = agent.Fold(s.messages, sm)
+}
+
 // contextFrom 给出压缩记录 m 追加之后的上下文起点：保留段里第一条消息的序号；
 // 没有保留的消息时，是这条压缩记录自己的序号。调用方持有 mu。
 func (s *session) contextFrom(m agent.SystemMessage) int64 {
 	kept := min(m.Kept, len(s.seqs))
+	if len(m.Prior) > 0 {
+		prefix := agent.SummaryPrefixLen(s.messages)
+		kept = min(m.Kept, max(0, len(s.seqs)-prefix))
+	}
 	if kept == 0 {
 		return s.seq + 1
 	}
 	return s.seqs[len(s.seqs)-kept]
+}
+
+// compactionRange 返回上下文切片 [start:end) 对应的历史起止序号。
+func (s *session) compactionRange(start, end int) (int64, int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if start < 0 || end <= start || end > len(s.seqs) {
+		return 0, 0
+	}
+	return s.seqs[start], s.seqs[end-1]
 }
 
 // systemPromptSnapshot 是一份系统提示词快照。
@@ -198,9 +244,22 @@ func systemPromptSnapshot(content string) agent.SystemMessage {
 	}
 }
 
-// toolset 是会话的工具，都以工作目录 cwd 为根。
-func toolset(cwd string) []agent.Tool {
-	return []agent.Tool{tools.Read(cwd), tools.Write(cwd), tools.Edit(cwd), tools.Shell(cwd)}
+// toolset 是会话的工具，都以工作目录 cwd 为根，并向 shell 注入当前会话标识与数据库路径。
+func toolset(cwd, sessionID, dbPath string) []agent.Tool {
+	env := []string{"ATLAS_SESSION_ID=" + sessionID}
+	if dbPath != "" {
+		env = append(env, "ATLAS_DB="+dbPath)
+	}
+	var pathDir string
+	if cli := tools.LocateCLI(); cli != "" {
+		pathDir = filepath.Dir(cli)
+	}
+	return []agent.Tool{
+		tools.Read(cwd),
+		tools.Write(cwd),
+		tools.Edit(cwd),
+		tools.ShellWithOptions(cwd, tools.ShellOptions{Env: env, PathDir: pathDir}),
+	}
 }
 
 // subscribe 让 sub 收到这个会话的更新，并在同一边界取得历史位置。

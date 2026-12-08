@@ -71,11 +71,19 @@ func readOptional(path string) ([]byte, error) {
 	return data, nil
 }
 
-// Validate 校验格式类问题：default_model 两段式、api 取值合法。
+// Validate 校验格式类问题：default_model 两段式、cache_ttl_seconds 非负、api 取值合法。
 func (s *Settings) Validate() error {
 	if s.DefaultModel != "" {
 		if _, _, err := ParseModel(s.DefaultModel); err != nil {
 			return err
+		}
+	}
+	if s.CacheTTLSeconds != nil {
+		if *s.CacheTTLSeconds < 0 {
+			return errors.New("cache_ttl_seconds 不能为负数")
+		}
+		if *s.CacheTTLSeconds > maxCacheTTLSeconds {
+			return fmt.Errorf("cache_ttl_seconds 不能超过 %d", maxCacheTTLSeconds)
 		}
 	}
 	for name, p := range s.Providers {

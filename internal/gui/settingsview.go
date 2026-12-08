@@ -1,9 +1,13 @@
 package gui
 
 import (
+	"path/filepath"
+
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/updater"
 	"github.com/egoist/mygo/ui"
+
+	"github.com/gvenusleo/atlas/internal/tools"
 )
 
 const (
@@ -215,6 +219,7 @@ func (a *App) generalSettings(c *ui.Context, t *ui.Theme) {
 	})
 	settingSection(c, t, "系统", func() {
 		settingCard(c, t,
+			func() { a.cliSetting(c, t) },
 			func() {
 				settingItem(c, t, "登录时打开", "", func() {
 					ui.Switch(c.Key("settings-login"), &s.loginOn).Label("登录时打开").
@@ -232,6 +237,9 @@ func (a *App) generalSettings(c *ui.Context, t *ui.Theme) {
 				})
 			},
 		)
+		if s.cli.err != "" {
+			ui.Text(c, s.cli.err).FontSize(captionSize).TextColor(t.Danger).Padding(0, space1)
+		}
 		if s.loginErr != "" {
 			ui.Text(c, s.loginErr).FontSize(captionSize).TextColor(t.Danger).Padding(0, space1)
 		}
@@ -242,6 +250,41 @@ func (a *App) generalSettings(c *ui.Context, t *ui.Theme) {
 				uiButton(c, t, btnSecondary, nil, "检查更新…", false, updater.CheckForUpdates)
 			})
 		})
+	})
+}
+
+func (a *App) cliSetting(c *ui.Context, t *ui.Theme) {
+	cli := a.settings.cli
+	targetDir := "~/.local/bin"
+	if cli.target != "" {
+		targetDir = shortPath(filepath.Dir(cli.target))
+	}
+	desc := "安装 " + tools.CLIBinaryName() + " 到 " + targetDir + "，供系统终端使用"
+	switch {
+	case !cli.loaded:
+		desc = "正在检查命令行工具状态"
+	case cli.installed && !cli.inPath:
+		desc = "已安装到 " + shortPath(cli.target) + "，请将 " + targetDir + " 加入 PATH 后在终端使用"
+	case cli.installed:
+		desc = "已安装到 " + shortPath(cli.target)
+	case cli.conflict:
+		desc = "目标路径已有其他程序：" + shortPath(cli.target)
+	case cli.source == "":
+		desc = "未找到随应用附带的命令行程序"
+	}
+	settingItemWith(c.Key("settings-cli"), func() {
+		ui.Text(c, "命令行工具").FontSize(uiSize)
+		el := ui.Text(c, desc).FontSize(captionSize).TextColor(t.TextMuted)
+		if cli.target != "" {
+			el.Tooltip(cli.target)
+		}
+	}, func() {
+		if cli.installed {
+			uiButton(c, t, btnSecondary, nil, "卸载", cli.busy, a.uninstallCLI)
+			return
+		}
+		disabled := !cli.loaded || cli.busy || cli.source == "" || cli.conflict
+		uiButton(c, t, btnSecondary, nil, "安装", disabled, a.installCLI)
 	})
 }
 

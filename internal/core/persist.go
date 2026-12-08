@@ -22,6 +22,7 @@ const (
 	kindSystemPrompt = "system_prompt"
 	kindNotice       = "notice"
 	kindCompaction   = "compaction"
+	kindMask         = "mask"
 )
 
 // kindOf 给出消息的记录种类。
@@ -41,6 +42,8 @@ func kindOf(m agent.Message) string {
 			return kindNotice
 		case agent.SystemMessageTypeCompaction:
 			return kindCompaction
+		case agent.SystemMessageTypeMask:
+			return kindMask
 		}
 	}
 	return ""

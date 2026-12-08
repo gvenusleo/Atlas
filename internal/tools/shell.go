@@ -9,6 +9,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,8 +35,19 @@ type shellArgs struct {
 	Timeout jsontext.Value `json:"timeout"`
 }
 
+// ShellOptions 配置 shell 工具子进程的附加环境变量与优先补充的命令目录。
+type ShellOptions struct {
+	Env     []string
+	PathDir string
+}
+
 // Shell 构造 shell 工具；cwd 应为工作目录绝对路径，每次调用启动独立 shell。
 func Shell(cwd string) agent.Tool {
+	return ShellWithOptions(cwd, ShellOptions{})
+}
+
+// ShellWithOptions 构造带附加环境的 shell 工具；cwd 应为工作目录绝对路径。
+func ShellWithOptions(cwd string, opts ShellOptions) agent.Tool {
 	return agent.Tool{
 		Name: "shell",
 		Description: shellDescription +
@@ -61,7 +75,7 @@ func Shell(cwd string) agent.Tool {
 		Execute: func(
 			ctx context.Context, _ string, params jsontext.Value,
 		) (agent.ToolResult, error) {
-			return runShell(ctx, cwd, params)
+			return runShell(ctx, cwd, opts, params)
 		},
 	}
 }
@@ -91,7 +105,9 @@ func parseShellArgs(params jsontext.Value) (string, int64, error) {
 }
 
 // runShell 将输出直接写入临时文件；执行失败仍保留已产生的输出。
-func runShell(ctx context.Context, cwd string, params jsontext.Value) (agent.ToolResult, error) {
+func runShell(
+	ctx context.Context, cwd string, opts ShellOptions, params jsontext.Value,
+) (agent.ToolResult, error) {
 	command, timeout, err := parseShellArgs(params)
 	if err != nil {
 		return agent.ToolResult{}, err
@@ -107,7 +123,7 @@ func runShell(ctx context.Context, cwd string, params jsontext.Value) (agent.Too
 	if err != nil {
 		return agent.ToolResult{}, err
 	}
-	cmd.Dir, cmd.Env = cwd, shellenv.Environ()
+	cmd.Dir, cmd.Env = cwd, buildShellEnv(shellenv.Environ(), opts.Env, opts.PathDir)
 
 	output, err := createShellLog(time.Now())
 	if err != nil {
@@ -236,4 +252,81 @@ func tailWindow(data []byte) (start int, truncated, partial bool) {
 		}
 	}
 	return start, truncated, partial
+}
+
+func buildShellEnv(base, extra []string, pathDir string) []string {
+	env := slices.Clone(base)
+	for _, kv := range extra {
+		key, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		env = setEnvKey(env, key, kv)
+	}
+	if pathDir != "" {
+		env = prependPathDir(env, pathDir)
+	}
+	return env
+}
+
+func sameEnvKey(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+func samePath(a, b string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// setEnvKey 更新或追加环境变量，并去除同名重复项。
+func setEnvKey(env []string, key, kv string) []string {
+	idx := -1
+	out := env[:0]
+	for _, entry := range env {
+		k, _, _ := strings.Cut(entry, "=")
+		if sameEnvKey(k, key) {
+			if idx < 0 {
+				idx = len(out)
+				out = append(out, kv)
+			} else {
+				out[idx] = kv
+			}
+			continue
+		}
+		out = append(out, entry)
+	}
+	if idx < 0 {
+		out = append(out, kv)
+	}
+	return out
+}
+
+// prependPathDir 将目录放到 PATH 最前，避免系统中的同名命令遮蔽随应用附带的工具。
+func prependPathDir(env []string, dir string) []string {
+	cleanDir := filepath.Clean(dir)
+	lastIdx := -1
+	for i, entry := range env {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok && sameEnvKey(k, "PATH") {
+			lastIdx = i
+		}
+	}
+	if lastIdx < 0 {
+		return append(env, "PATH="+cleanDir)
+	}
+	k, val, _ := strings.Cut(env[lastIdx], "=")
+	parts := []string{cleanDir}
+	for _, p := range filepath.SplitList(val) {
+		if p != "" && !samePath(p, cleanDir) {
+			parts = append(parts, p)
+		}
+	}
+	joined := strings.Join(parts, string(os.PathListSeparator))
+	return setEnvKey(env, "PATH", k+"="+joined)
 }

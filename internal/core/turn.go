@@ -98,9 +98,12 @@ func (s *session) prepareTurn(
 		return agent.Input{}, agent.UserMessage{}, err
 	}
 	s.mu.Lock()
-	in := agent.Input{Model: s.model, Thinking: s.thinking,
-		SystemPrompt: s.systemPrompt, Tools: s.tools, Messages: s.messages,
-		MaxRequests: maxRequests, ReadModel: s.readModel}
+	in := agent.Input{
+		Model: s.model, Thinking: s.thinking, SystemPrompt: s.systemPrompt,
+		Tools: s.tools, Messages: s.messages, MaxRequests: maxRequests,
+		CacheTTL: s.cacheTTL, ReadModel: s.readModel,
+		CompactionRange: s.compactionRange,
+	}
 	s.mu.Unlock()
 	if t.kind == protocol.RunCompaction {
 		if !agent.Compactable(in.Messages, in.Model.ContextWindow) {
@@ -369,13 +372,13 @@ func (s *session) save(ctx context.Context, m agent.Message) (int64, error) {
 	return seq, nil
 }
 
-// changesUsage 报告消息会不会改变上下文占用的读数：助手回复带来新的用量，压缩换掉了上下文。
+// changesUsage 报告消息会不会改变上下文占用的读数：助手回复带来新的用量，压缩和折叠换掉了上下文。
 func changesUsage(m agent.Message) bool {
 	switch m := m.(type) {
 	case agent.AssistantMessage:
 		return true
 	case agent.SystemMessage:
-		return m.Type == agent.SystemMessageTypeCompaction
+		return m.Type == agent.SystemMessageTypeCompaction || m.Type == agent.SystemMessageTypeMask
 	}
 	return false
 }

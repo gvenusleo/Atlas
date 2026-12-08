@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 	"unicode/utf8"
 )
 
@@ -16,6 +15,8 @@ const (
 	keepRecentTokens = 20000 // 压缩时原样保留的最近消息的大小
 	clipChars        = 2000  // 摘要源里每个工具结果、每组工具参数最多保留的字符数
 	imageTokens      = 1200  // 估算时一张图片的大小
+	maxSummaryBlocks = 6     // 前缀摘要块达到上限时归并为单块
+	summaryBudgetMax = 24000 // 前缀摘要块总量上限（小窗口按五分之一收缩）
 )
 
 const summarySystemPrompt = `你是上下文摘要助手。读取用户与 AI 助手之间的对话，
@@ -51,7 +52,29 @@ const summaryInstructions = `以上是需要摘要的对话。写一份结构化
 1. [接下来依次要做什么]
 
 ## 关键上下文
-- [继续工作所需的数据、示例或引用]
+- [继续工作所需的数据、示例、引用、文件路径、函数名、错误信息、已读取或修改的文件清单，以及失败过的尝试]
+- [没有则写“（无）”]
+
+每一节保持简洁，保留准确的文件路径、函数名与错误信息。`
+
+const incrementalSummaryInstructions = `以上是此前已有的摘要（仅作背景参考，勿重复抄写）以及本段新增的对话。
+仅针对 <conversation> 中的新增对话写一份结构化的上下文检查点摘要，供另一个模型据此继续工作。
+若本段推翻或修正了先前摘要中的决定或约束，请在对应小节写明变更。用与对话相同的语言书写。
+
+严格使用以下格式：
+
+## 本段目标与进展
+- [x] [本段已完成的工作与改动]
+- [ ] [仍在进行中的事]
+
+## 新增约束与决定
+- **[决定或变更]**：[简短理由；无则写“（无）”]
+
+## 下一步
+1. [接下来依次要做什么]
+
+## 关键上下文
+- [继续工作所需的数据、文件路径、函数名、错误信息、已读取或修改的文件清单，以及失败过的尝试]
 - [没有则写“（无）”]
 
 每一节保持简洁，保留准确的文件路径、函数名与错误信息。`
@@ -65,15 +88,32 @@ func limits(window int64) (reserve, keep int64) {
 	return reserve, keep
 }
 
+func summaryBudget(window int64) int64 {
+	if window > 0 {
+		return min(summaryBudgetMax, max(int64(clipChars), window/5))
+	}
+	return summaryBudgetMax
+}
+
+// SummaryPrefixLen 返回上下文前端连续压缩摘要块的个数。
+func SummaryPrefixLen(messages []Message) int {
+	n := 0
+	for n < len(messages) && isCompaction(messages[n]) {
+		n++
+	}
+	return n
+}
+
 // compactor 限制预压缩。提供方拒绝请求后的恢复由请求循环单独限制。
 type compactor struct {
 	r      *run
 	failed bool // 预压缩失败后，本轮不再主动压缩
 }
 
-// prepareRequest 按新增用户消息后的上下文决定是否预压缩。
+// prepareRequest 按需要执行批处理工具结果折叠，再按上下文大小决定是否预压缩。
 func (c *compactor) prepareRequest(ctx context.Context, keepMessages int) {
 	window := c.r.Model.ContextWindow
+	maybeMask(c.r, keepMessages, !c.failed && window > 0)
 	if c.failed || window <= 0 {
 		return
 	}
@@ -91,18 +131,23 @@ func Compact(ctx context.Context, in Input, emit func(Event)) []Message {
 	return r.added
 }
 
-// Compactable 报告按当前模型的窗口保留近期消息后，是否还有可压缩的内容。
+// Compactable 报告按当前模型的窗口保留近期消息后，是否还有可压缩或需归并的内容。
 func Compactable(messages []Message, window int64) bool {
-	return canCut(messages, manualCutPoint(messages, window))
+	if canCut(messages, manualCutPoint(messages, window)) {
+		return true
+	}
+	prefix := SummaryPrefixLen(messages)
+	return prefix > 1 && shouldConsolidate(messages, prefix, window)
 }
 
 // manualCutPoint 在预算内优先保留完整轮次。短会话也可以单独压缩已经谈完的轮次。
 func manualCutPoint(messages []Message, window int64) int {
 	_, keep := limits(window)
+	prefix := SummaryPrefixLen(messages)
 	var kept int64
 	lastBoundary, fittingBoundary := -1, -1
 	lastUser, fittingUser := -1, -1
-	for i := len(messages) - 1; i >= 0; i-- {
+	for i := len(messages) - 1; i >= prefix; i-- {
 		message := messages[i]
 		kept += estimateMessage(message)
 		if isBoundary(message) {
@@ -136,22 +181,22 @@ func manualCutPoint(messages []Message, window int64) int {
 }
 
 func canCut(messages []Message, cut int) bool {
-	return cut > 0 && (cut != 1 || !isCompaction(messages[0]))
+	return cut > SummaryPrefixLen(messages)
 }
 
-// Fold 把一条新记录并进上下文并返回新的上下文：压缩记录换成“摘要 + 它之前保留的 Kept 条”，
-// 系统提示词快照（系统提示词单独发送）、通知（只给人看）以及失败或取消的助手消息不进上下文，
-// 其余追加。上下文由历史依次 Fold 得到；运行中推进与重放历史用的是这同一条规则。
-// 追加时可能复用 messages 的底层数组。
+// Fold 把一条新记录并进上下文并返回新的上下文：压缩记录换成“摘要块 + 它之前保留的 Kept 条”，
+// 工具结果折叠记录原地替换对应输出并标记旧用量过时，系统提示词快照、通知以及失败或取消的
+// 助手消息不进上下文，其余追加。追加时可能复用 messages 的底层数组。
 func Fold(messages []Message, m Message) []Message {
 	switch v := m.(type) {
 	case SystemMessage:
 		switch v.Type {
 		case SystemMessageTypeSystemPrompt, SystemMessageTypeNotice:
 			return messages
+		case SystemMessageTypeMask:
+			return applyMask(messages, v.Masked)
 		case SystemMessageTypeCompaction:
-			kept := messages[len(messages)-min(v.Kept, len(messages)):]
-			return append([]Message{v}, kept...)
+			return foldCompaction(messages, v)
 		}
 	case AssistantMessage:
 		if isHardStop(v.StopReason) {
@@ -161,9 +206,33 @@ func Fold(messages []Message, m Message) []Message {
 	return append(messages, m)
 }
 
+func foldCompaction(messages []Message, v SystemMessage) []Message {
+	if len(v.Prior) == 0 {
+		kept := messages[len(messages)-min(v.Kept, len(messages)):]
+		return append([]Message{v}, kept...)
+	}
+	prefix := SummaryPrefixLen(messages)
+	nonSummary := messages[prefix:]
+	kept := nonSummary[len(nonSummary)-min(v.Kept, len(nonSummary)):]
+	out := make([]Message, 0, len(v.Prior)+1+len(kept))
+	for _, block := range v.Prior {
+		out = append(out, SystemMessage{
+			Type:      SystemMessageTypeCompaction,
+			Content:   block.Content,
+			FromSeq:   block.FromSeq,
+			ToSeq:     block.ToSeq,
+			Timestamp: v.Timestamp,
+		})
+	}
+	head := v
+	head.Prior = nil
+	out = append(out, head)
+	return append(out, kept...)
+}
+
 // compact 摘要完成后立即安装，用于手动压缩和预压缩。
 func compact(ctx context.Context, r *run, cut int) (failed bool) {
-	message, failed := prepareCompaction(ctx, r, cut)
+	message, failed := prepareCompaction(ctx, r, cut, false)
 	if message.Content != "" {
 		r.add(message)
 	}
@@ -171,12 +240,36 @@ func compact(ctx context.Context, r *run, cut int) (failed bool) {
 }
 
 // prepareCompaction 生成摘要，调用方决定何时安装。失败时记录通知，保留原上下文。
-func prepareCompaction(ctx context.Context, r *run, cut int) (SystemMessage, bool) {
-	if !canCut(r.Messages, cut) {
+func prepareCompaction(
+	ctx context.Context, r *run, cut int, forceConsolidate bool,
+) (SystemMessage, bool) {
+	prefix := SummaryPrefixLen(r.Messages)
+	consolidate := forceConsolidate || shouldConsolidate(r.Messages, prefix, r.Model.ContextWindow)
+	if cut <= prefix && (!consolidate || prefix <= 1) {
 		return SystemMessage{}, false
 	}
 	r.emit(Event{Type: EventCompactionStart})
-	summary, err := summarize(ctx, r, r.Messages[:cut])
+	var (
+		summary          string
+		err              error
+		kept             int
+		fromSeq, toSeq   int64
+		prior            []SummaryBlock
+		sourceStart, end int
+	)
+	if prefix > 0 && !consolidate {
+		sourceStart, end, kept = prefix, cut, len(r.Messages)-cut
+		prior = priorSummaryBlocks(r.Messages[:prefix])
+		summary, err = summarize(ctx, r, r.Messages[:prefix], r.Messages[prefix:cut])
+		if r.CompactionRange != nil {
+			fromSeq, toSeq = r.CompactionRange(sourceStart, end)
+		}
+	} else {
+		end = max(cut, prefix)
+		kept = len(r.Messages) - end
+		summary, err = summarize(ctx, r, nil, r.Messages[:end])
+		fromSeq, toSeq = consolidatedRange(r, prefix, end)
+	}
 	if ctx.Err() != nil {
 		return SystemMessage{}, true // 界面在本轮结束时清除进行中的压缩提示。
 	}
@@ -184,25 +277,73 @@ func prepareCompaction(ctx context.Context, r *run, cut int) (SystemMessage, boo
 		r.add(SystemMessage{
 			Type:      SystemMessageTypeNotice,
 			Content:   "上下文压缩失败，已继续使用原上下文：" + err.Error(),
-			Timestamp: time.Now(),
+			Timestamp: currentTime(r.Now),
 		})
 		return SystemMessage{}, true
 	}
 	return SystemMessage{
-		Type: SystemMessageTypeCompaction, Content: summary,
-		Kept: len(r.Messages) - cut, Timestamp: time.Now(),
+		Type:      SystemMessageTypeCompaction,
+		Content:   summary,
+		Kept:      kept,
+		FromSeq:   fromSeq,
+		ToSeq:     toSeq,
+		Prior:     prior,
+		Timestamp: currentTime(r.Now),
 	}, false
 }
 
-// summarize 用同一个模型为 messages 写摘要：独立的一次请求，没有工具，增量不外发。
-func summarize(ctx context.Context, r *run, messages []Message) (string, error) {
-	const prefix = "<conversation>\n"
-	const suffix = "\n</conversation>\n\n" + summaryInstructions
-	conversation := strings.Join(transcript(messages, clipChars), "\n\n")
+func shouldConsolidate(messages []Message, prefix int, window int64) bool {
+	if prefix == 0 {
+		return false
+	}
+	return prefix >= maxSummaryBlocks ||
+		estimateMessages(messages[:prefix]) >= summaryBudget(window)
+}
+
+func priorSummaryBlocks(prefixMessages []Message) []SummaryBlock {
+	blocks := make([]SummaryBlock, len(prefixMessages))
+	for i, m := range prefixMessages {
+		sm := m.(SystemMessage)
+		blocks[i] = SummaryBlock{Content: sm.Content, FromSeq: sm.FromSeq, ToSeq: sm.ToSeq}
+	}
+	return blocks
+}
+
+func consolidatedRange(r *run, prefix, end int) (int64, int64) {
+	if r.CompactionRange == nil {
+		return 0, 0
+	}
+	if prefix == 0 {
+		return r.CompactionRange(0, end)
+	}
+	first := r.Messages[0].(SystemMessage)
+	last := r.Messages[prefix-1].(SystemMessage)
+	fromSeq, toSeq := first.FromSeq, last.ToSeq
+	if end > prefix {
+		_, toSeq = r.CompactionRange(prefix, end)
+	}
+	if fromSeq <= 0 || toSeq < fromSeq {
+		return 0, 0
+	}
+	return fromSeq, toSeq
+}
+
+// summarize 用同一个模型写摘要：独立的一次请求，没有工具，增量不外发。
+func summarize(ctx context.Context, r *run, priorMsgs, newMsgs []Message) (string, error) {
+	priorText := ""
+	if len(priorMsgs) > 0 {
+		priorText = strings.Join(transcript(priorMsgs, clipChars), "\n\n")
+	}
+	conversation := strings.Join(transcript(newMsgs, clipChars), "\n\n")
+	instructions := summaryInstructions
+	if len(priorMsgs) > 0 {
+		instructions = incrementalSummaryInstructions
+	}
 	request := func() StreamRequest {
+		text := buildSummaryPrompt(priorText, conversation, instructions)
 		prompt := UserMessage{
-			Content:   []Content{TextContent{Text: prefix + conversation + suffix}},
-			Timestamp: time.Now(),
+			Content:   []Content{TextContent{Text: text}},
+			Timestamp: currentTime(r.Now),
 		}
 		return StreamRequest{
 			Model: r.Model.Ref, SystemPrompt: summarySystemPrompt, Messages: []Message{prompt},
@@ -210,16 +351,71 @@ func summarize(ctx context.Context, r *run, messages []Message) (string, error) 
 		}
 	}
 	shrink := func() bool {
-		overhead := estimateText(summarySystemPrompt + prefix + suffix)
-		budget := (estimateText(conversation) - overhead) / 2
+		return shrinkSummaryInput(priorMsgs, newMsgs, instructions, &priorText, &conversation)
+	}
+	final := streamWithRetry(ctx, r, request, func(Delta) {}, shrink)
+	return parseSummaryResponse(final)
+}
+
+func buildSummaryPrompt(priorText, conversation, instructions string) string {
+	if priorText != "" {
+		return "<prior_summaries>\n" + priorText + "\n</prior_summaries>\n\n" +
+			"<conversation>\n" + conversation + "\n</conversation>\n\n" + instructions
+	}
+	return "<conversation>\n" + conversation + "\n</conversation>\n\n" + instructions
+}
+
+func shrinkSummaryInput(
+	priorMsgs, newMsgs []Message, instructions string, priorText, conversation *string,
+) bool {
+	overhead := estimateText(summarySystemPrompt+instructions) + 32
+	total := estimateText(*priorText) + estimateText(*conversation)
+	budget := (total - overhead) / 2
+	if budget <= 0 {
+		return false
+	}
+	if len(priorMsgs) > 0 {
+		priorBudget := min(estimateText(*priorText), max(int64(1), budget/3))
+		if estimateText(*priorText) > priorBudget {
+			*priorText = shrinkPriorSummaries(transcript(priorMsgs, clipChars/2), priorBudget)
+		}
+		budget -= estimateText(*priorText)
 		if budget <= 0 {
 			return false
 		}
-		conversation = shrinkTranscript(transcript(messages, clipChars/2), budget,
-			isCompaction(messages[0]))
-		return conversation != ""
 	}
-	final := streamWithRetry(ctx, r, request, func(Delta) {}, shrink)
+	*conversation = shrinkTranscript(transcript(newMsgs, clipChars/2), budget,
+		len(priorMsgs) == 0 && len(newMsgs) > 0 && isCompaction(newMsgs[0]))
+	return *conversation != ""
+}
+
+// shrinkPriorSummaries 在预算内从最新摘要块往前保留先前摘要，避免单块时被误清空。
+func shrinkPriorSummaries(parts []string, budget int64) string {
+	if len(parts) == 0 || budget <= 0 {
+		return ""
+	}
+	selected := make([]string, len(parts))
+	for i := len(parts) - 1; i >= 0 && budget > 0; i-- {
+		part := fitTranscriptPart(parts[i], budget)
+		if part == "" {
+			break
+		}
+		selected[i] = part
+		budget -= estimateText(part) + 2
+		if part != parts[i] {
+			break
+		}
+	}
+	var out []string
+	for _, part := range selected {
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return strings.Join(out, "\n\n")
+}
+
+func parseSummaryResponse(final AssistantMessage) (string, error) {
 	summary := strings.TrimSpace(TextOf(final.Content))
 	switch {
 	case final.StopReason == StopReasonCanceled:
@@ -376,23 +572,24 @@ func clip(s string, limit int) string {
 // 从尾部往回累计到至少 keep 个 token，再就近找一条用户或助手消息作为起点：
 // 起点不会是工具结果，所以工具调用与它的结果不会被拆开。
 func cutPoint(messages []Message, keep int64) int {
+	prefix := SummaryPrefixLen(messages)
 	var kept int64
 	from := -1
-	for i := len(messages) - 1; i >= 0; i-- {
+	for i := len(messages) - 1; i >= prefix; i-- {
 		if kept += estimateMessage(messages[i]); kept >= keep {
 			from = i
 			break
 		}
 	}
-	if from <= 0 {
-		return -1 // 全部消息加起来也不到 keep，没有可压缩的
+	if from <= prefix {
+		return -1 // 全部非摘要消息加起来也不到 keep，没有可压缩的
 	}
 	cut := from
 	for cut < len(messages) && !isBoundary(messages[cut]) {
 		cut++
 	}
 	if cut == len(messages) {
-		for cut = from; cut > 0 && !isBoundary(messages[cut]); cut-- {
+		for cut = from; cut > prefix && !isBoundary(messages[cut]); cut-- {
 		}
 	}
 	// 切点前只剩此前的摘要时，没有新的内容可摘要。
@@ -417,16 +614,16 @@ func isCompaction(m Message) bool {
 	return ok && s.Type == SystemMessageTypeCompaction
 }
 
-// Tokens 估算上下文的大小：压缩点之后最新一条带用量的助手响应的用量，加上它之后各消息的估算；
-// 没有这样的响应时整体估算（系统提示词与工具定义不计，预留量已经覆盖）。
-// 保留段里的响应是压缩之前的，它们的用量含有已被摘要掉的内容，不能用。
+// Tokens 估算上下文的大小：最后一个摘要块之后最新一条带有效用量的助手响应的用量，
+// 加上它之后各消息的估算；没有这样的响应时整体估算（系统提示词与工具定义不计，预留量已经覆盖）。
+// 保留段里的响应是压缩之前的，它们的用量含有已被摘要掉的内容；折叠工具输出后的旧响应也会标为过时。
 func Tokens(messages []Message) int64 {
 	trusted := 0
-	if len(messages) > 0 && isCompaction(messages[0]) {
-		trusted = 1 + messages[0].(SystemMessage).Kept
+	if prefix := SummaryPrefixLen(messages); prefix > 0 {
+		trusted = prefix + messages[prefix-1].(SystemMessage).Kept
 	}
 	for i := len(messages) - 1; i >= trusted; i-- {
-		if m, ok := messages[i].(AssistantMessage); ok && m.Usage.TotalTokens > 0 {
+		if m, ok := messages[i].(AssistantMessage); ok && !m.usageStale && m.Usage.TotalTokens > 0 {
 			return m.Usage.TotalTokens + estimateMessages(messages[i+1:])
 		}
 	}

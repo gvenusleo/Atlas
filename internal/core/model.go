@@ -277,7 +277,7 @@ func (s *session) setConfig(
 		}
 	}
 	s.mu.Lock()
-	s.model, s.thinking = model, thinking
+	s.model, s.thinking, s.cacheTTL = model, thinking, settings.EffectiveCacheTTL()
 	usage := s.usage()
 	s.mu.Unlock()
 	options := configOptions(settings, ref, thinking)
@@ -294,6 +294,7 @@ func (s *session) options() ([]protocol.ConfigOption, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.cacheTTL = settings.EffectiveCacheTTL()
 	return configOptions(settings, s.model.Ref, s.thinking), nil
 }
 
@@ -331,7 +332,7 @@ func (s *session) ensureModel(ctx context.Context) error {
 		}
 	}
 	s.mu.Lock()
-	s.model, s.thinking = model, thinking
+	s.model, s.thinking, s.cacheTTL = model, thinking, settings.EffectiveCacheTTL()
 	s.mu.Unlock()
 	s.broadcast(protocol.ConfigOptionUpdate{ConfigOptions: configOptions(settings, ref, thinking)})
 	return nil

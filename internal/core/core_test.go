@@ -1175,3 +1175,211 @@ func TestListUserMessagesIncludesLastReply(t *testing.T) {
 		t.Fatalf("Before 截断后的大纲摘要 = %+v", beforeSecond.Messages)
 	}
 }
+
+// 工具结果折叠、连续增量压缩与关闭重开后上下文一致；原工具输出仍在历史中完整保留，
+// shell 工具注入 ATLAS_SESSION_ID 与 ATLAS_DB，修改 cache_ttl_seconds 后经 OpenSession 生效。
+func TestMaskIncrementalCompactionAndShellEnvAcrossReopen(t *testing.T) {
+	const cfgJSON = `{"default_model": "p/a", "cache_ttl_seconds": 600, "providers": {"p": {
+		"api": "openai-responses", "base_url": "http://x",
+		"models": {"a": {"context_window": 20000}}}}}`
+	homeDir := home(t, cfgJSON)
+	c := open(t, homeDir)
+	r := newRecorder()
+	a := c.Connect(r)
+	cwd := t.TempDir()
+	resp, err := a.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: cwd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := resp.SessionID
+	if err := os.WriteFile(filepath.Join(cwd, "big.txt"),
+		[]byte(strings.Repeat("x", 18000)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	step := 0
+	var lastReq []agent.Message
+	stub(t, c, id, func(
+		_ context.Context, req agent.StreamRequest, _ func(agent.Delta),
+	) agent.AssistantMessage {
+		if len(req.Tools) == 0 {
+			return agent.AssistantMessage{StopReason: agent.StopReasonStop,
+				Content: []agent.Content{agent.TextContent{Text: "摘要块"}}}
+		}
+		lastReq = slices.Clone(req.Messages)
+		step++
+		switch step {
+		case 1:
+			return agent.AssistantMessage{
+				StopReason: agent.StopReasonToolUse,
+				Usage:      agent.Usage{InputTokens: 6000, TotalTokens: 6000},
+				Content: []agent.Content{
+					agent.ToolCall{
+						ID: "call-big-read", Name: "read", Arguments: []byte(`{"path":"big.txt"}`),
+					},
+				},
+			}
+		case 2:
+			return agent.AssistantMessage{
+				StopReason: agent.StopReasonToolUse,
+				Usage:      agent.Usage{InputTokens: 7000, TotalTokens: 7000},
+				Content: []agent.Content{
+					agent.ToolCall{
+						ID: "call-env", Name: "shell",
+						Arguments: []byte(
+							`{"command":"printf '%s|%s' \"$ATLAS_SESSION_ID\" \"$ATLAS_DB\""}`,
+						),
+					},
+				},
+			}
+		case 3:
+			// 返回高 Usage 触发热缓存软水位批量折叠旧 read 输出。
+			return agent.AssistantMessage{
+				StopReason: agent.StopReasonStop,
+				Usage:      agent.Usage{InputTokens: 15000, TotalTokens: 15000},
+				Content:    []agent.Content{agent.TextContent{Text: strings.Repeat("近", 5500)}},
+			}
+		default:
+			return agent.AssistantMessage{
+				StopReason: agent.StopReasonStop,
+				Content:    []agent.Content{agent.TextContent{Text: "收到"}},
+			}
+		}
+	})
+
+	if end := sayAndWait(t, a, r, id, "读取文件并检查环境"); end.Error != "" {
+		t.Fatalf("第一轮失败：%+v", end)
+	}
+	// 第二轮触发批处理遮蔽（只读入占位符，不再重发 18KB 原文）。
+	if end := sayAndWait(t, a, r, id, "继续第二轮"); end.Error != "" {
+		t.Fatalf("第二轮失败：%+v", end)
+	}
+	maskedSeen := false
+	envSeen := false
+	for _, m := range lastReq {
+		if tr, ok := m.(agent.ToolResultMessage); ok {
+			txt := agent.TextOf(tr.Content)
+			if tr.ToolCallID == "call-big-read" &&
+				strings.Contains(txt, "atlas history tool call-big-read") {
+				maskedSeen = true
+			}
+			if tr.ToolCallID == "call-env" && strings.Contains(txt, id+"|"+c.db.Path()) {
+				envSeen = true
+			}
+		}
+	}
+	if !maskedSeen || !envSeen {
+		t.Fatalf("遮蔽或环境变量注入未生效：maskedSeen=%v envSeen=%v", maskedSeen, envSeen)
+	}
+
+	// 关闭并重开会话，验证 mask 记录在数据库回放后仍保持遮蔽状态。
+	if err := a.CloseSession(t.Context(), protocol.CloseSessionRequest{SessionID: id}); err != nil {
+		t.Fatal(err)
+	}
+	openSession(t, a, id)
+	replayedSess, err := c.lookup(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayedSess.mu.Lock()
+	replayedMasked := false
+	for _, m := range replayedSess.messages {
+		if tr, ok := m.(agent.ToolResultMessage); ok && tr.ToolCallID == "call-big-read" {
+			replayedMasked = strings.Contains(
+				agent.TextOf(tr.Content), "atlas history tool call-big-read",
+			)
+		}
+	}
+	replayedSess.mu.Unlock()
+	if !replayedMasked {
+		t.Fatal("重开会话后 mask 记录未正确回放到上下文")
+	}
+
+	// 连续两次手动压缩形成两段增量摘要块。
+	stub(t, c, id, func(
+		_ context.Context, req agent.StreamRequest, _ func(agent.Delta),
+	) agent.AssistantMessage {
+		if len(req.Tools) == 0 {
+			return agent.AssistantMessage{StopReason: agent.StopReasonStop,
+				Content: []agent.Content{agent.TextContent{Text: "摘要块"}}}
+		}
+		return agent.AssistantMessage{
+			StopReason: agent.StopReasonStop,
+			Content:    []agent.Content{agent.TextContent{Text: "收到"}},
+		}
+	})
+	if end := sayAndWait(t, a, r, id, "/compact"); end.Error != "" {
+		t.Fatalf("首次压缩失败：%+v", end)
+	}
+	if end := sayAndWait(t, a, r, id, "中间轮次一"); end.Error != "" {
+		t.Fatalf("中间轮次失败：%+v", end)
+	}
+	if end := sayAndWait(t, a, r, id, strings.Repeat("新", 1500)); end.Error != "" {
+		t.Fatalf("高字数轮次失败：%+v", end)
+	}
+	if end := sayAndWait(t, a, r, id, "/compact"); end.Error != "" {
+		t.Fatalf("第二次增量压缩失败：%+v", end)
+	}
+
+	// 更新设置并经 OpenSession 刷新会话缓存失效时间。
+	updatedCfg := strings.Replace(
+		cfgJSON, `"cache_ttl_seconds": 600`, `"cache_ttl_seconds": 900`, 1,
+	)
+	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), ".atlas", "settings.json"),
+		[]byte(updatedCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	openSession(t, a, id)
+	sess, err := c.lookup(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.mu.Lock()
+	gotTTL := sess.cacheTTL
+	sess.mu.Unlock()
+	if gotTTL != 900*time.Second {
+		t.Fatalf("OpenSession 未同步更新 cacheTTL = %v，期望 15m", gotTTL)
+	}
+
+	if err := a.CloseSession(t.Context(), protocol.CloseSessionRequest{SessionID: id}); err != nil {
+		t.Fatal(err)
+	}
+	openSession(t, a, id)
+	var reopenedReq []agent.Message
+	stub(t, c, id, func(
+		_ context.Context, req agent.StreamRequest, _ func(agent.Delta),
+	) agent.AssistantMessage {
+		reopenedReq = slices.Clone(req.Messages)
+		return agent.AssistantMessage{StopReason: agent.StopReasonStop,
+			Content: []agent.Content{agent.TextContent{Text: "重开完成"}}}
+	})
+	if end := sayAndWait(t, a, r, id, "重开后询问"); end.Error != "" {
+		t.Fatalf("重开轮次失败：%+v", end)
+	}
+	if agent.SummaryPrefixLen(reopenedReq) != 2 {
+		t.Fatalf("重开后前缀摘要块数 = %d，期望 2", agent.SummaryPrefixLen(reopenedReq))
+	}
+	firstBlock := reopenedReq[0].(agent.SystemMessage)
+	secondBlock := reopenedReq[1].(agent.SystemMessage)
+	if firstBlock.FromSeq == 0 || secondBlock.FromSeq <= firstBlock.ToSeq {
+		t.Fatalf("增量块序号区间异常：first=%+v second=%+v", firstBlock, secondBlock)
+	}
+
+	// ListHistory 仍完整保留未遮蔽的原始工具输出，不泄露内部 mask 记录。
+	hist, err := a.ListHistory(t.Context(), protocol.ListHistoryRequest{SessionID: id, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origReadFound := false
+	for _, u := range hist.Updates {
+		tc, ok := u.(protocol.ToolCallUpdate)
+		if ok && tc.ToolCallID == "call-big-read" && len(tc.Content) > 0 {
+			if strings.Contains(tc.Content[0].Content.Text, strings.Repeat("x", 1000)) {
+				origReadFound = true
+			}
+		}
+	}
+	if !origReadFound {
+		t.Fatal("ListHistory 未保留被遮蔽工具调用的完整原始输出")
+	}
+}

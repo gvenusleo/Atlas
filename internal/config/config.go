@@ -2,7 +2,16 @@
 // settings.json 管接入配置，auth.json 管 API key；服务条目也可带可选的内联 api_key 作回退。
 package config
 
-import "slices"
+import (
+	"slices"
+	"time"
+)
+
+// DefaultCacheTTL 是未配置 cache_ttl_seconds 时的默认前缀缓存失效时间。
+const DefaultCacheTTL = 5 * time.Minute
+
+// maxCacheTTLSeconds 限制 cache_ttl_seconds 上限（365 天），避免换算为 time.Duration 时溢出。
+const maxCacheTTLSeconds = 365 * 24 * 3600
 
 // WireAPI 是请求/响应的 wire 协议方言，声明协议不代表已提供对应适配器。
 type WireAPI string
@@ -15,9 +24,22 @@ const (
 // Settings 是 settings.json 的结构。
 type Settings struct {
 	// DefaultModel 为新会话默认选用的模型引用，格式为 "provider/model-id"。
-	DefaultModel    string              `json:"default_model,omitempty"`
-	DefaultThinking string              `json:"default_thinking,omitempty"` // 默认思考深度
+	DefaultModel    string `json:"default_model,omitempty"`
+	DefaultThinking string `json:"default_thinking,omitempty"` // 默认思考深度
+	// CacheTTLSeconds 是全局默认前缀缓存失效时间（秒）；未配置采用默认，0 表示停用。
+	CacheTTLSeconds *int                `json:"cache_ttl_seconds,omitzero"`
 	Providers       map[string]Provider `json:"providers,omitempty"`
+}
+
+// EffectiveCacheTTL 返回实际生效的全局前缀缓存失效时间；0 表示不按空闲超时触发遮蔽。
+func (s *Settings) EffectiveCacheTTL() time.Duration {
+	if s == nil || s.CacheTTLSeconds == nil {
+		return DefaultCacheTTL
+	}
+	if *s.CacheTTLSeconds <= 0 {
+		return 0
+	}
+	return time.Duration(*s.CacheTTLSeconds) * time.Second
 }
 
 // Provider 是一家厂商的接入参数与其模型清单。

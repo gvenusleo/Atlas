@@ -145,7 +145,10 @@ func streamResponse(ctx context.Context, r *run, keepMessages int) AssistantMess
 		}
 	}
 	onOverflow := func() bool {
-		recovery, _ = prepareCompaction(ctx, r, len(r.Messages)-keepMessages)
+		cut := len(r.Messages) - keepMessages
+		prefix := SummaryPrefixLen(r.Messages)
+		// 超限恢复时若已有先前摘要块，整体归并为单块，避免追加新块反而扩大上下文。
+		recovery, _ = prepareCompaction(ctx, r, cut, prefix > 0)
 		if recovery.Content == "" {
 			return false
 		}

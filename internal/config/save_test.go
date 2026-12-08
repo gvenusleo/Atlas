@@ -107,4 +107,34 @@ func TestSaveAndLoadDefaultModelAndThinking(t *testing.T) {
 		t.Fatalf("往返结果 = (%q, %q)，期望 (%q, %q)",
 			got.DefaultModel, got.DefaultThinking, want.DefaultModel, want.DefaultThinking)
 	}
+	if got.CacheTTLSeconds != nil || got.EffectiveCacheTTL() != DefaultCacheTTL {
+		t.Fatalf("未配置 cache_ttl_seconds 时 = (%v, %v)，期望 (nil, %v)",
+			got.CacheTTLSeconds, got.EffectiveCacheTTL(), DefaultCacheTTL)
+	}
+
+	// 显式置 0（停用）必须区别于未配置并无损往返；负数必须拒绝。
+	want.CacheTTLSeconds = new(0)
+	if _, err := SaveSettings(dir, want, nil); err == nil {
+		t.Fatal("带冲突的保存应失败")
+	}
+	_, snap, err := LoadSnapshot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SaveSettings(dir, want, snap); err != nil {
+		t.Fatal(err)
+	}
+	got, err = LoadFrom(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CacheTTLSeconds == nil || *got.CacheTTLSeconds != 0 || got.EffectiveCacheTTL() != 0 {
+		t.Fatalf("cache_ttl_seconds = 0 往返错误：%+v", got.CacheTTLSeconds)
+	}
+	for _, badSec := range []int{-1, maxCacheTTLSeconds + 1} {
+		bad := &Settings{CacheTTLSeconds: new(badSec)}
+		if err := bad.Validate(); err == nil {
+			t.Fatalf("非法 cache_ttl_seconds=%d 应当校验失败", badSec)
+		}
+	}
 }

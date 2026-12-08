@@ -219,6 +219,7 @@ type settingsPage struct {
 	loginOn            bool
 	loginErr           string
 	menuBar            bool
+	cli                cliInstallState
 	global             globalInstructions
 	models             modelsPage
 	uiFont, codeFont   string
@@ -260,6 +261,7 @@ func (a *App) openSettings() {
 		codeFonts: []string{defaultFont},
 	}
 	a.loadFonts(s.gen)
+	a.refreshCLIStatus(s.gen)
 	a.loadInstructions()
 	a.loadModels()
 	if s.models.cfg != nil && len(s.models.cfg.Providers) == 0 {
