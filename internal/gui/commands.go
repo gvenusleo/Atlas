@@ -4,9 +4,11 @@ import (
 	"cmp"
 	"strings"
 	"unicode"
+
+	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
-// findCommandCompletion 查找光标处的斜杠命令候选。内置命令必须单独发送，因为选中后会立即执行。
+// findCommandCompletion 查找光标处的斜杠命令候选；选中后一律补全进输入框，不直接发送。
 func (ch *chat) findCommandCompletion(text string, caret, end int) completion {
 	if caret != end {
 		return completion{}
@@ -38,29 +40,26 @@ func (ch *chat) findCommandCompletion(text string, caret, end int) completion {
 		separator = string(runes[to])
 		to++
 	}
+	editingInTurn := ch.queueEditing != nil &&
+		ch.queueEditing.item.Delivery == protocol.PromptInTurn
 	cur := completion{text: text, from: from, to: to}
 	for _, cmd := range ch.commands {
 		name := "/" + cmd.Name
-		run := cmd.Input == nil
-		canRun := standalone && len(ch.attachments) == 0 && ch.preparing == 0 &&
-			!ch.run.Running && ch.queueEditing == nil
-		if (run && !canRun) || !strings.HasPrefix(strings.ToLower(name), prefix) {
+		if !strings.HasPrefix(strings.ToLower(name), prefix) {
 			continue
 		}
-		hint := cmd.Description
-		if run && cmd.Name == "compact" {
-			hint = cmp.Or(hint, "压缩当前会话上下文") + " · 立即执行"
-		} else if run {
-			hint = cmp.Or(hint, "立即执行")
+		builtinNoInput := ch.agentID == "" && cmd.Input == nil
+		if builtinNoInput && (!standalone || len(ch.attachments) != 0 || editingInTurn) {
+			continue
 		}
-		opt := option{name: name, hint: hint, insert: name + separator, run: run}
-		if !run {
+		opt := option{name: name, hint: cmd.Description, insert: name + separator}
+		if !builtinNoInput {
 			opt.insert = name + cmp.Or(separator, " ")
-			if ch.agentID == "" {
-				opt.tag = "Skill"
-			} else if cmd.Input != nil && cmd.Input.Hint != "" {
-				opt.tag = cmd.Input.Hint
-			}
+		}
+		if ch.agentID == "" && cmd.Input != nil {
+			opt.tag = "Skill"
+		} else if cmd.Input != nil && cmd.Input.Hint != "" {
+			opt.tag = cmd.Input.Hint
 		}
 		cur.options = append(cur.options, opt)
 	}

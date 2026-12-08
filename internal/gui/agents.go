@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode"
 
@@ -606,27 +605,7 @@ func (a *App) isLiveChat(ch *chat) bool {
 }
 
 func (a *App) newChatWithAgent(cwd, agentID string) bool {
-	if a.worktreeBlocked(cwd) || !a.leave() {
-		return false
-	}
-	a.newCwd = cwd
-	a.newAgent = agentID
-	a.newAgentPicked = true
-	a.wt.picker = nil
-	a.dialog.clearTransient()
-	a.showTasks, a.fromTasks = false, false
-	a.keys++
-	a.current = &chat{
-		key:          "chat-" + strconv.Itoa(a.keys),
-		cwd:          cwd,
-		agentID:      agentID,
-		agentName:    a.agentDisplayName(agentID),
-		inspectorTab: changesPanel,
-	}
-	a.touchChat(a.current)
-	a.evictIdleChats()
-	a.start(a.current)
-	return true
+	return a.openNewChat(cwd, agentID, true, false)
 }
 
 func (a *App) setAgent(ch *chat, agentID string) {
@@ -646,7 +625,7 @@ func (a *App) applyAgent(ch *chat, agentID string, userPicked bool) {
 	ch.agentStatus, ch.agentError, ch.agentStderr = "", "", ""
 	ch.auth, ch.authErr = nil, ""
 	ch.plans = nil
-	a.restart(ch)
+	a.restartWith(ch, !userPicked)
 }
 
 func (a *App) reconnectAgent(ch *chat) {

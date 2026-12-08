@@ -3,24 +3,24 @@ package core
 import (
 	"errors"
 	"slices"
-	"strings"
 
 	"github.com/gvenusleo/atlas/internal/agent"
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
-func checkQueuedPrompt(blocks []protocol.ContentBlock) error {
-	switch strings.TrimSpace(agent.TextOf(userMessage(blocks).Content)) {
-	case "":
-		return errors.New("请输入消息或添加图片")
-	case "/compact":
-		return errors.New("请在会话空闲时发送 /compact")
+func checkQueuedPrompt(blocks []protocol.ContentBlock, delivery protocol.PromptDelivery) error {
+	kind, err := promptKind(blocks)
+	if err != nil {
+		return err
+	}
+	if kind == protocol.RunCompaction && delivery == protocol.PromptInTurn {
+		return errors.New("/compact 仅支持排到下一轮")
 	}
 	return nil
 }
 
 func (s *session) enqueuePrompt(req protocol.SendPromptRequest) error {
-	if err := checkQueuedPrompt(req.Prompt); err != nil {
+	if err := checkQueuedPrompt(req.Prompt, req.Delivery); err != nil {
 		return err
 	}
 	s.mu.Lock()
@@ -52,11 +52,6 @@ func (s *session) enqueuePrompt(req protocol.SendPromptRequest) error {
 }
 
 func (s *session) changeQueuedPrompt(id, version uint64, prompt *[]protocol.ContentBlock) error {
-	if prompt != nil {
-		if err := checkQueuedPrompt(*prompt); err != nil {
-			return err
-		}
-	}
 	s.mu.Lock()
 	if s.runState.Invalidated {
 		s.mu.Unlock()
@@ -66,6 +61,12 @@ func (s *session) changeQueuedPrompt(id, version uint64, prompt *[]protocol.Cont
 	if i < 0 || s.queue.Items[i].Sending || s.queue.Items[i].Version != version {
 		s.mu.Unlock()
 		return protocol.ErrQueuedPromptChanged
+	}
+	if prompt != nil {
+		if err := checkQueuedPrompt(*prompt, s.queue.Items[i].Delivery); err != nil {
+			s.mu.Unlock()
+			return err
+		}
 	}
 	if prompt == nil {
 		s.queue.Items = slices.Delete(s.queue.Items, i, i+1)
@@ -152,7 +153,8 @@ func (s *session) pausePromptQueue(reason string) protocol.PromptQueueUpdate {
 func (s *session) reserveQueuedTurn() *turn {
 	item := &s.queue.Items[0]
 	item.Sending = true
-	t := s.reserveTurn(protocol.RunConversation)
+	kind, _ := promptKind(item.Prompt)
+	t := s.reserveTurn(kind)
 	t.queued = *item
 	return t
 }

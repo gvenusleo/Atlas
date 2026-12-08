@@ -179,7 +179,7 @@ func newApp() *App {
 	a.loadWorktreeRecovery()
 	a.cwd, _ = os.UserHomeDir()
 	a.newCwd = a.cwd
-	a.newChat()
+	a.newChatAtLazy(a.cwd)
 	return a
 }
 
@@ -303,19 +303,33 @@ func (a *App) applyNotification(ch *chat, n protocol.Notification) {
 func (a *App) newChat() { a.newChatAt(a.newCwd) }
 
 func (a *App) newChatAt(cwd string) bool {
+	return a.openNewChat(cwd, a.nextNewAgent(), false, false)
+}
+
+func (a *App) newChatAtLazy(cwd string) bool {
+	return a.openNewChat(cwd, a.nextNewAgent(), false, true)
+}
+
+func (a *App) nextNewAgent() string {
+	if a.newAgentPicked {
+		return a.newAgent
+	}
+	return a.defaultAgentID()
+}
+
+func (a *App) openNewChat(cwd, agentID string, userPicked, lazy bool) bool {
 	if a.worktreeBlocked(cwd) || !a.leave() {
 		return false
 	}
 	a.newCwd = cwd
+	a.newAgent = agentID
+	if userPicked {
+		a.newAgentPicked = true
+	}
 	a.wt.picker = nil
 	a.dialog.clearTransient()
 	a.showTasks, a.fromTasks = false, false
 	a.keys++
-	agentID := a.newAgent
-	if !a.newAgentPicked {
-		agentID = a.defaultAgentID()
-		a.newAgent = agentID
-	}
 	a.current = &chat{
 		key:          "chat-" + strconv.Itoa(a.keys),
 		cwd:          cwd,
@@ -325,7 +339,7 @@ func (a *App) newChatAt(cwd string) bool {
 	}
 	a.touchChat(a.current)
 	a.evictIdleChats()
-	a.start(a.current)
+	a.startSession(a.current, lazy)
 	return true
 }
 

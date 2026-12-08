@@ -513,3 +513,119 @@ func TestPromptQueuePausesOnCancel(t *testing.T) {
 		t.Fatalf("发送后没有清空队列：%+v", q)
 	}
 }
+
+// /compact 禁止插入本轮，但可排入下一轮并在压缩落库后自动交接后续排队消息；
+// 轮到执行时若已无可压缩内容，移除该 /compact 项并暂停保留后续队列。
+func TestPromptQueueCompactionNextTurn(t *testing.T) {
+	c := open(t, home(t, settingsJSON))
+	r := newRecorder()
+	client := c.Connect(r)
+	resp, err := client.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := resp.SessionID
+	stub(t, c, id, reply("第一轮回复", nil))
+	if end := sayAndWait(t, client, r, id, "第一轮"); end.Error != "" {
+		t.Fatalf("第一轮失败：%+v", end)
+	}
+	assertQueuedCompactionHandoff(t, c, client, r, id)
+	assertQueuedNothingToCompact(t, c, client, r)
+}
+
+func assertQueuedCompactionHandoff(
+	t *testing.T, c *Core, client protocol.Service, r *recorder, id string,
+) {
+	t.Helper()
+	started, release := make(chan struct{}), make(chan struct{})
+	var sawCompacted bool
+	step := 0
+	stub(t, c, id, func(ctx context.Context, req agent.StreamRequest,
+		emit func(agent.Delta),
+	) agent.AssistantMessage {
+		step++
+		switch step {
+		case 1:
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return reply("第二轮回复", nil)(ctx, req, emit)
+		case 2:
+			return reply("## 目标\n已完成两轮", nil)(ctx, req, emit)
+		default:
+			if len(req.Messages) > 0 {
+				if sm, ok := req.Messages[0].(agent.SystemMessage); ok &&
+					sm.Type == agent.SystemMessageTypeCompaction {
+					sawCompacted = true
+				}
+			}
+			return reply("压缩后回复", nil)(ctx, req, emit)
+		}
+	})
+	if err := say(t, client, id, "第二轮"); err != nil {
+		t.Fatal(err)
+	}
+	awaitPromptEvent(t, started)
+	runID := openPromptState(t, client, id).Run.RunID
+	if err := enqueue(t, client, id, runID, protocol.PromptInTurn, "/compact"); err == nil {
+		t.Fatal("/compact 不应允许插入本轮")
+	}
+	if err := enqueue(t, client, id, runID, protocol.PromptNextTurn, "/compact"); err != nil {
+		t.Fatalf("/compact 排入下一轮失败：%v", err)
+	}
+	if err := enqueue(t, client, id, runID, protocol.PromptNextTurn, "压缩后继续"); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if end := r.end(t); end.Error != "" || end.StopReason != protocol.StopEndTurn {
+		t.Fatalf("排队压缩与后续轮次未正常结束：%+v", end)
+	}
+	if !sawCompacted {
+		t.Fatal("压缩后的后续轮次未看到摘要上下文")
+	}
+	if q := openPromptState(t, client, id).Queue; q.Paused || len(q.Items) != 0 {
+		t.Fatalf("排队压缩完成后队列应清空：%+v", q)
+	}
+}
+
+func assertQueuedNothingToCompact(t *testing.T, c *Core, client protocol.Service, r *recorder) {
+	t.Helper()
+	resp, err := client.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := resp.SessionID
+	started, release := make(chan struct{}), make(chan struct{})
+	stub(t, c, id, func(ctx context.Context, req agent.StreamRequest,
+		emit func(agent.Delta),
+	) agent.AssistantMessage {
+		close(started)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return reply("唯一回复", nil)(ctx, req, emit)
+	})
+	if err := say(t, client, id, "唯一一轮"); err != nil {
+		t.Fatal(err)
+	}
+	awaitPromptEvent(t, started)
+	runID := openPromptState(t, client, id).Run.RunID
+	if err := enqueue(t, client, id, runID, protocol.PromptNextTurn, "/compact"); err != nil {
+		t.Fatal(err)
+	}
+	if err := enqueue(t, client, id, runID, protocol.PromptNextTurn, "留待继续"); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	if end := r.end(t); !strings.Contains(end.Error, protocol.ErrNothingToCompact.Error()) {
+		t.Fatalf("无可压缩内容时未报告错误：%+v", end)
+	}
+	q := openPromptState(t, client, id).Queue
+	if !q.Paused || len(q.Items) != 1 || q.Items[0].Prompt[0].Text != "留待继续" ||
+		q.Items[0].Sending {
+		t.Fatalf("无可压缩内容后应移除 /compact 并暂停保留后续项：%+v", q)
+	}
+}

@@ -181,6 +181,12 @@ func (ch *chat) isLazyExternal() bool {
 	return ch.id == "" && ch.agentID != "" && ch.job == nil && !ch.starting && ch.fresh()
 }
 
+// canConnect 报告外部 Agent 懒启动新会话当前是否适合在底栏提供手动连接入口。
+func (ch *chat) canConnect() bool {
+	return ch.isLazyExternal() && !ch.reconnecting && ch.auth == nil &&
+		ch.agentStatus != protocol.AgentDisconnected && ch.agentStatus != protocol.AgentError
+}
+
 // canSend 报告输入是否就绪。内置新会话先等配置项就绪，懒启动外部会话可直接发首条消息。
 func (ch *chat) canSend() bool {
 	return (ch.id != "" || ch.isLazyExternal()) && !ch.loading && !ch.starting &&

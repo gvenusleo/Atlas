@@ -437,7 +437,8 @@ func (a *App) toolDetail(c *ui.Context, t *ui.Theme, it *item) {
 	v := it.view()
 	ui.Column(c).Gap(space2).Children(func() {
 		builtin := it.isBuiltinTool()
-		a.toolLocationHeader(c, t, it, v, builtin)
+		showDiffs := !builtin && !it.failed && len(it.pictures) == 0 && len(v.diffs) > 0
+		diffLines := a.toolLocationHeader(c, t, it, v, builtin, showDiffs)
 		switch {
 		case it.failed && (!builtin || it.tool != "shell"):
 		case builtin && it.tool == "shell":
@@ -450,8 +451,8 @@ func (a *App) toolDetail(c *ui.Context, t *ui.Theme, it *item) {
 			overwritten(c, t, v)
 		case builtin && (it.tool == "write" || it.tool == "edit"):
 			diffBody(c, t, it, v)
-		case len(v.diffs) > 0:
-			a.toolDiffsBody(c, t, it, v)
+		case showDiffs:
+			a.toolDiffsBody(c, t, it, v, diffLines)
 		default:
 			if it.args != "" {
 				note(c, truncate(it.args, bodyRunes), captionSize, t.TextMuted)
@@ -467,51 +468,90 @@ func (a *App) toolDetail(c *ui.Context, t *ui.Theme, it *item) {
 	})
 }
 
+func resolveToolPath(cwd, path string) string {
+	if !filepath.IsAbs(path) && cwd != "" {
+		path = filepath.Join(cwd, path)
+	}
+	return filepath.Clean(path)
+}
+
+func toolPathLabel(cwd, path string, line int) string {
+	label := relOrAbs(cwd, path)
+	if line > 0 {
+		return fmt.Sprintf("%s:%d", label, line)
+	}
+	return label
+}
+
 func (a *App) toolLocationHeader(
-	c *ui.Context, t *ui.Theme, it *item, v *callView, builtin bool,
-) {
+	c *ui.Context, t *ui.Theme, it *item, v *callView, builtin, showDiffs bool,
+) map[string]int {
+	cwd := a.current.cwd
 	if builtin && v.args.Path != "" {
-		path := location(a.current.cwd, it.tool, v)
-		target := v.args.Path
-		if !filepath.IsAbs(target) && a.current.cwd != "" {
-			target = filepath.Join(a.current.cwd, target)
-		}
+		path := location(cwd, it.tool, v)
 		line := 0
 		if it.tool == "read" && v.window.Start >= 1 {
 			line = v.window.Start
 		}
-		a.toolPathButton(c.Key("open-path"), t, path, target, line)
-		return
+		a.toolPathButton(c.Key("open-path"), t, path, resolveToolPath(cwd, v.args.Path), line)
+		return nil
 	}
 	if len(it.locations) == 0 {
-		return
+		return nil
+	}
+	var diffPaths map[string]bool
+	var diffLines map[string]int
+	if showDiffs {
+		diffPaths = make(map[string]bool, len(it.toolDiffs))
+		for i := range min(len(v.diffs), len(it.toolDiffs)) {
+			if p := it.toolDiffs[i].Path; p != "" {
+				diffPaths[resolveToolPath(cwd, p)] = true
+			}
+		}
+	}
+	var locs []protocol.ToolLocation
+	for _, loc := range it.locations {
+		target := resolveToolPath(cwd, loc.Path)
+		if diffPaths[target] {
+			// diff 块上方会渲染该文件路径，把首个行号转交过去，避免与顶部 locations 重复。
+			if loc.Line == 0 || diffLines[target] == loc.Line {
+				continue
+			}
+			if diffLines[target] == 0 {
+				if diffLines == nil {
+					diffLines = make(map[string]int)
+				}
+				diffLines[target] = loc.Line
+				continue
+			}
+		}
+		locs = append(locs, loc)
+	}
+	if len(locs) == 0 {
+		return diffLines
 	}
 	ui.Row(c).Wrap().Gap(space1).Children(func() {
-		for i, loc := range it.locations {
-			label := relOrAbs(a.current.cwd, loc.Path)
-			if loc.Line > 0 {
-				label += fmt.Sprintf(":%d", loc.Line)
-			}
-			target := loc.Path
-			if !filepath.IsAbs(target) && a.current.cwd != "" {
-				target = filepath.Join(a.current.cwd, target)
-			}
+		for i, loc := range locs {
 			a.toolPathButton(
-				c.Key(fmt.Sprintf("open-loc-%d", i)), t, label, target, loc.Line,
+				c.Key(fmt.Sprintf("open-loc-%d", i)), t,
+				toolPathLabel(cwd, loc.Path, loc.Line),
+				resolveToolPath(cwd, loc.Path), loc.Line,
 			)
 		}
 	})
+	return diffLines
 }
 
-func (a *App) toolDiffsBody(c *ui.Context, t *ui.Theme, it *item, v *callView) {
+func (a *App) toolDiffsBody(
+	c *ui.Context, t *ui.Theme, it *item, v *callView, diffLines map[string]int,
+) {
+	cwd := a.current.cwd
 	for i, d := range v.diffs {
 		if i < len(it.toolDiffs) && it.toolDiffs[i].Path != "" {
-			target := it.toolDiffs[i].Path
-			if !filepath.IsAbs(target) && a.current.cwd != "" {
-				target = filepath.Join(a.current.cwd, target)
-			}
+			target := resolveToolPath(cwd, it.toolDiffs[i].Path)
+			line := diffLines[target]
 			a.toolPathButton(c.Key(fmt.Sprintf("diff-path-%d", i)), t,
-				relOrAbs(a.current.cwd, it.toolDiffs[i].Path), target, 0)
+				toolPathLabel(cwd, it.toolDiffs[i].Path, line), target, line)
 		}
 		diffBox(c, t, []*editor.DiffState{d})
 	}

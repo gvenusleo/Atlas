@@ -56,9 +56,7 @@ func (a *App) leave() bool {
 		return false
 	}
 	ch.closePanels()
-	if ch.id != "" {
-		a.discard(ch)
-	}
+	a.discard(ch)
 	return true
 }
 
@@ -201,7 +199,7 @@ func (a *App) finishOpen(
 	}
 }
 
-// start 为新会话请求核心；外部 Agent 未连接时保持懒启动，推迟到首条消息发送时再连接。
+// start 为新会话请求核心；外部 Agent 未连接时保持懒启动，用户主动选择、点连接或发首条消息时再连接。
 func (a *App) start(ch *chat) { a.startSession(ch, true) }
 
 func (a *App) startSession(ch *chat, lazy bool) {
@@ -545,7 +543,7 @@ func (a *App) dropChat(id string) {
 			}
 		}
 		a.current = nil
-		a.newChatAt(cwd)
+		a.newChatAtLazy(cwd)
 		a.showTasks = showTasks
 	}
 }
@@ -679,18 +677,14 @@ func (a *App) setCwd(ch *chat, cwd string) {
 		a.fileCreate = nil
 	}
 	ch.cwd, a.newCwd, a.cwd = cwd, cwd, cwd
-	a.restart(ch)
+	a.restartWith(ch, ch.id == "" && !ch.starting)
 }
-
-// restart 丢掉还没发过消息的新会话在核心里的那一个，按它现在的工作目录再建一个。
-func (a *App) restart(ch *chat) { a.restartWith(ch, true) }
 
 func (a *App) restartNow(ch *chat) { a.restartWith(ch, false) }
 
+// restartWith 丢掉还没发过消息的新会话在核心里的那一个，按它现在的工作目录与 Agent 再建一个。
 func (a *App) restartWith(ch *chat, lazy bool) {
-	if ch.id != "" {
-		a.discard(ch)
-	}
+	a.discard(ch)
 	ch.id, ch.ready, ch.err, ch.options, ch.commands = "", false, "", nil, nil
 	ch.starting, ch.plans, ch.planOpen = false, nil, false
 	ch.cwdGone = false
@@ -882,17 +876,16 @@ func (a *App) submitPrompt(
 	}
 	req := protocol.SendPromptRequest{SessionID: ch.id, Prompt: prompt}
 	if ch.run.Running {
-		if (ch.agentID == "" || ch.caps.Compact) && len(prompt) == 1 &&
-			prompt[0].Type == protocol.ContentText && prompt[0].Text == "/compact" {
-			a.toast = "请在会话空闲时发送 /compact"
-			return false
-		}
 		req.RunID = ch.run.RunID
 		req.Delivery = protocol.PromptInTurn
 		if nextTurn {
 			req.Delivery = protocol.PromptNextTurn
 		} else if ch.run.Kind == protocol.RunCompaction {
 			a.toast = "手动压缩期间仅支持排到下一轮"
+			return false
+		} else if (ch.agentID == "" || ch.caps.Compact) && len(prompt) == 1 &&
+			prompt[0].Type == protocol.ContentText && prompt[0].Text == "/compact" {
+			a.toast = "/compact 仅支持排到下一轮"
 			return false
 		}
 	}
