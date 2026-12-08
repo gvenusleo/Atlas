@@ -87,27 +87,27 @@ func (a *App) activate(ch *chat, cur completion, opt option) string {
 	return ch.menu.apply(cur, opt)
 }
 
-// completionKey 处理补全列表显示时的按键：↑↓ 移动选中的行，Enter 选中、Tab 补全选中的项，
-// Esc 关闭；返回是否已处理，没处理的按键照常输入。
+// completionKey 处理补全列表显示时的按键：↑↓ 与 Ctrl+N/P 移动选中的行，Enter 选中、
+// Tab 补全选中的项，Esc 关闭；返回是否已处理，没处理的按键照常输入。
 func (a *App) completionKey(ch *chat, k ui.TextKey) bool {
 	m := &ch.menu
 	cur, text := m.cur, k.Text()
-	if len(cur.options) == 0 || k.Mods != 0 || text != cur.text {
+	if len(cur.options) == 0 || text != cur.text {
 		return false
 	}
 	i, n := m.row(len(cur.options)), len(cur.options)
-	switch k.Key {
-	case ui.KeyUp:
+	switch {
+	case k.Mods == 0 && k.Key == ui.KeyUp, k.Mods == ui.Ctrl && k.Key == ui.KeyP:
 		m.index, m.moved = (i+n-1)%n, true
-	case ui.KeyDown:
+	case k.Mods == 0 && k.Key == ui.KeyDown, k.Mods == ui.Ctrl && k.Key == ui.KeyN:
 		m.index, m.moved = (i+1)%n, true
-	case ui.KeyTab:
+	case k.Mods == 0 && k.Key == ui.KeyTab:
 		if !cur.options[i].disabled {
 			k.SetText(m.apply(cur, cur.options[i]))
 		}
-	case ui.KeyEscape:
+	case k.Mods == 0 && k.Key == ui.KeyEscape:
 		m.closed, m.closedAt = text, cur.from
-	case ui.KeyEnter:
+	case k.Mods == 0 && k.Key == ui.KeyEnter:
 		if !cur.options[i].disabled {
 			k.SetText(a.activate(ch, cur, cur.options[i]))
 		}

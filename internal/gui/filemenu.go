@@ -36,10 +36,10 @@ func (a *App) pathMenu(ch *chat, rel string) func(*ui.Menu) {
 		m.Separator()
 		pathItems(m, ch.cwd, rel, true)
 		m.Separator()
-		if m.Item("重命名…").Chosen() {
+		if m.Item("重命名…").Shortcut(ui.Cmd, ui.KeyR).Chosen() {
 			a.beginFileRename(ch, rel)
 		}
-		if m.Item("删除…").Chosen() {
+		if m.Item("删除…").Shortcut(ui.Cmd, ui.KeyBackspace).Chosen() {
 			a.beginFileDelete(ch, rel)
 		}
 	}

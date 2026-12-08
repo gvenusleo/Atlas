@@ -54,17 +54,29 @@ func (a *App) installAppMenu() {
 				Submenu: []*mygo.MenuItem{
 					{Label: "新建会话", Accelerator: "Cmd+N", Click: onMain(a.newChat)},
 					mygo.Separator(),
-					{Role: mygo.RoleClose},
+					{Label: "关闭", Accelerator: "Cmd+W", Click: a.handleMenuClose},
 				},
 			}
 		case mygo.RoleViewMenu:
+			a.menuChanges = &mygo.MenuItem{
+				Label: "更改", Accelerator: "Cmd+Shift+G", Click: onMain(a.toggleChanges),
+			}
+			a.menuOutline = &mygo.MenuItem{
+				Label: "会话大纲", Accelerator: "Cmd+Shift+O",
+				Click: onMain(func() {
+					if !a.showTasks {
+						a.current.toggleOutline()
+					}
+				}),
+			}
 			viewItems := []*mygo.MenuItem{
-				{Label: "搜索…", Accelerator: "Cmd+K", Click: onMain(a.openLauncher)},
+				{Label: "搜索…", Click: onMain(a.openLauncher)},
 				mygo.Separator(),
 				{Label: "切换侧栏", Accelerator: "Cmd+B", Click: onMain(a.toggleSidebar)},
-				{Label: "更改", Accelerator: "Cmd+Shift+G", Click: onMain(a.toggleChanges)},
+				a.menuChanges,
 				{Label: "文件", Accelerator: "Cmd+Shift+E", Click: onMain(a.toggleFiles)},
 				{Label: "终端", Accelerator: "Ctrl+`", Click: onMain(a.toggleTerminal)},
+				a.menuOutline,
 				{Label: "定时任务", Click: onMain(a.openTasks)},
 				mygo.Separator(),
 				{Role: mygo.RoleToggleFullScreen},
@@ -78,4 +90,60 @@ func (a *App) installAppMenu() {
 		}
 	}
 	mygo.App.SetMenu(mygo.NewMenu(items))
+}
+
+func (a *App) syncMenuState(ch *chat) {
+	if a.menuChanges != nil {
+		enabled := a.hasRepos(ch)
+		if a.menuChanges.IsEnabled() != enabled {
+			a.menuChanges.SetEnabled(enabled)
+		}
+	}
+	if a.menuOutline != nil {
+		enabled := !a.showTasks && ch.hasOutline()
+		if a.menuOutline.IsEnabled() != enabled {
+			a.menuOutline.SetEnabled(enabled)
+		}
+	}
+}
+
+func (a *App) handleMenuClose(_ *mygo.MenuItem, win *mygo.Window) {
+	if win == nil {
+		return
+	}
+	if win != a.win {
+		win.Close()
+		return
+	}
+	a.win.Update(a.closeActiveOrWindow)
+}
+
+func (a *App) closeActiveOrWindow() {
+	if !a.showTasks && a.sideFocused && a.closeActiveInspectorTab(a.current) {
+		return
+	}
+	a.win.Close()
+}
+
+func (a *App) closeActiveInspectorTab(ch *chat) bool {
+	if ch == nil {
+		return false
+	}
+	switch {
+	case ch.panelOpen(filesPanel) && ch.files != nil && len(ch.files.tabs) > 0:
+		if a.unsaved.ch == nil {
+			a.closeFileTab(ch, ch.files.tabs[ch.files.active])
+			if !a.unsaved.open {
+				ch.files.focus.Focus()
+			}
+		}
+		return true
+	case ch.panelOpen(termPanel) && len(ch.terms) > 0:
+		if a.closeTermConfirm == nil {
+			a.requestCloseTerms(ch, []*shell{ch.terms[ch.termTab]})
+		}
+		return true
+	default:
+		return false
+	}
 }

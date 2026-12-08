@@ -38,6 +38,7 @@ type filePanel struct {
 	tabs   []*fileTab
 	active int // 当前标签
 	bar    tabBar
+	focus  ui.Handle
 	next   int // 已建的标签数，用作标签的标识
 }
 
@@ -362,6 +363,8 @@ func (tb *fileTab) load(content tabContent) {
 		Buffer:   buf,
 		SoftWrap: (tb.render && isMarkdown(tb.path)) || extOf(tb.path) == ".txt",
 		Font:     codeFont, Label: filepath.Base(tb.path),
+		// 释放 ⌘K，避免编辑器和弦前缀拦截全局启动器快捷键。
+		Bindings: []editor.Binding{{Mods: ui.Cmd, Key: ui.KeyK, Command: editor.NoCommand}},
 		OnInput: func(ev ui.InputEvent) bool {
 			if ev.Kind == ui.InputKeyDown && ev.Mods == ui.Cmd {
 				switch ev.Key {
@@ -482,4 +485,16 @@ func (a *App) quoteFileToComposer(ch *chat, tb *fileTab) {
 	if start > 0 {
 		a.quoteLinesToComposer(ch, tb.path, start, end)
 	}
+}
+
+func (a *App) stepFileTab(ch *chat, delta int) {
+	fp := ch.files
+	if fp == nil || len(fp.tabs) < 2 {
+		return
+	}
+	n := len(fp.tabs)
+	fp.active = (fp.active + delta%n + n) % n
+	tb := fp.tabs[fp.active]
+	fp.bar.reveal = tb.id
+	a.syncTab(tb)
 }

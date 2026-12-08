@@ -120,6 +120,18 @@ func (a *App) actionResults(terms []string) []result {
 		{name: "检查更新…", icon: downloadIcon, run: updater.CheckForUpdates},
 		{name: "打开设置…", icon: settingsIcon, trail: "⌘,", run: a.openSettings},
 	}
+	if !a.showTasks && a.current.hasOutline() {
+		actions = slices.Insert(actions, 6, result{
+			name: "会话大纲", icon: listIcon, trail: "⌘⇧O",
+			run: func() { a.current.toggleOutline() },
+		})
+	}
+	if !a.showTasks && a.current.run.Running {
+		actions = slices.Insert(actions, 1, result{
+			name: "停止当前轮", icon: stopIcon, trail: "⌘.",
+			run: func() { a.cancelTurn(a.current) },
+		})
+	}
 	var results []result
 	for _, r := range actions {
 		if matchAll(strings.ToLower(r.name), terms) {

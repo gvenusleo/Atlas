@@ -203,26 +203,26 @@ func (a *App) sendButton(c *ui.Context, t *ui.Theme, ch *chat) {
 			label = "下一轮发送"
 		}
 		disabled := !ch.hasDraft() || !ch.canSend()
-		composerAction(c.Key("send"), t, sendIcon, label, false, disabled, func() {
+		composerAction(c.Key("send"), t, sendIcon, label, label, false, disabled, func() {
 			if a.send(ch, ch.input, nextTurn) {
 				ch.input = ""
 			}
 		})
 	}
 	if ch.run.Running {
-		composerAction(c.Key("stop"), t, stopIcon, "停止当前轮", true, false, func() {
-			a.cancelTurn(ch)
-		})
+		composerAction(c.Key("stop"), t, stopIcon, "停止当前轮", "停止当前轮 (⌘.)", true, false,
+			func() { a.cancelTurn(ch) })
 	}
 }
 
 func composerAction(
-	c *ui.Context, t *ui.Theme, glyph *ui.SVG, label string, danger, disabled bool, click func(),
+	c *ui.Context, t *ui.Theme, glyph *ui.SVG, label, tip string, danger, disabled bool,
+	click func(),
 ) {
 	btn := ui.ButtonBase(c).Size(composerButton, composerButton).Padding(0).
 		Radius(composerButton / 2).
 		AlignSelf(ui.End).Justify(ui.Center).AlignItems(ui.Center).
-		Label(label).Tooltip(label).Disabled(disabled)
+		Label(label).Tooltip(tip).Disabled(disabled)
 	fg := t.AccentText
 	if danger {
 		switch {

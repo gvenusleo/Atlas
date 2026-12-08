@@ -147,7 +147,7 @@ func (a *App) inspectorLayer(
 // inspectorCard 渲染单一右侧检查器浮动卡片：无框顶栏 + 当前面板正文。
 func (a *App) inspectorCard(c *ui.Context, t *ui.Theme, ch *chat, cardW float32) {
 	applyCardShadow(
-		ui.Column(c.Key(ch.key)).Grow(1).MinHeight(0).Radius(radiusMD).
+		ui.Column(c.Key(ch.key)).Bind(&a.sideFocus).Grow(1).MinHeight(0).Radius(radiusMD).
 			Background(surfaceCanvas(t)).Border(1, borderDefault(t)).Clip(),
 		t,
 	).Children(func() {

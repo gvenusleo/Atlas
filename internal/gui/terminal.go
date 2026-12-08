@@ -140,6 +140,9 @@ func (ch *chat) closeSelectedTerms(terms []*shell) {
 			ch.closeTerm(i)
 		}
 	}
+	if ch.panelOpen(termPanel) {
+		ch.focusTerm()
+	}
 }
 
 func (ch *chat) closeTerm(i int) {

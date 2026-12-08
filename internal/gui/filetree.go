@@ -61,11 +61,13 @@ func (a *App) fileOutline(c *ui.Context, t *ui.Theme, ch *chat) {
 	var clicked string
 	var prefix ui.Element
 	fp.tree.Prefix = func(r ui.OutlineRow) { prefix = filePrefix(c, t, r) }
-	outlineTree(c, t, &fp.tree, &fp.chosen, fp.kids[""], fp.children,
+	tree := outlineTree(c, t, &fp.tree, &fp.chosen, fp.kids[""], fp.children,
 		func(item string) {
 			prefix.ContextMenu(a.pathMenu(ch, item))
 			a.fileItem(c, t, ch, item, &clicked)
-		}).OnChange(func() { a.openChosen(ch) })
+		}).OnChange(func() { a.openChosen(ch) }).
+		OnSubmit(func() { a.activateFileTreeSelection(ch) })
+	a.handleFileEntryShortcuts(tree, ch, ch.files.selectedItem())
 	fp.tree.Prefix = nil
 	if fp.reveal != "" {
 		for i := range fp.tree.Rows() {
@@ -87,6 +89,45 @@ func (a *App) fileOutline(c *ui.Context, t *ui.Theme, ch *chat) {
 		}
 	}
 	fp.opened = opened
+}
+
+func (fp *filePanel) selectedItem() string {
+	var selected string
+	count := 0
+	for item := range fp.chosen.All() {
+		selected = item
+		count++
+		if count > 1 {
+			return ""
+		}
+	}
+	return selected
+}
+
+func (a *App) activateFileTreeSelection(ch *chat) {
+	fp := ch.files
+	rel := fp.selectedItem()
+	if rel == "" {
+		return
+	}
+	if fp.isDir[rel] {
+		chooseDir(&fp.chosen, &fp.tree.Open, rel)
+		return
+	}
+	a.openFile(ch, rel)
+}
+
+func (a *App) handleFileEntryShortcuts(el ui.Element, ch *chat, rel string) {
+	if rel == "" {
+		return
+	}
+	if el.Shortcut(ui.Cmd, ui.KeyBackspace) || el.Shortcut(ui.Cmd, ui.KeyDelete) {
+		a.beginFileDelete(ch, rel)
+		return
+	}
+	if el.Shortcut(ui.Cmd, ui.KeyR) || el.Shortcut(0, ui.KeyF2) {
+		a.beginFileRename(ch, rel)
+	}
 }
 
 func (a *App) openChosen(ch *chat) {
@@ -157,6 +198,7 @@ func (a *App) resultRow(c *ui.Context, t *ui.Theme, ch *chat, p string) {
 	if row.DoubleClicked() {
 		a.openFile(ch, p)
 	}
+	a.handleFileEntryShortcuts(row, ch, p)
 	row.Children(func() {
 		renderFileIcon(c, t, fileIcon(p))
 		ui.Column(c).Grow(1).MinWidth(0).Children(func() {

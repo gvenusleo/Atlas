@@ -23,17 +23,33 @@ const (
 // filesCard 渲染检查器中的「文件」面板正文：顶部文件标签栏、左侧文件树、右侧文件内容。
 func (a *App) filesCard(c *ui.Context, t *ui.Theme, ch *chat, cardW float32) {
 	fp := ch.files
-	ui.Column(c.Key("files-card")).Grow(1).MinHeight(0).Children(func() {
-		a.fileTabs(c, t, ch)
-		if fp.treeHidden {
-			a.fileContent(c, t, ch)
-			return
+	ui.Column(c.Key("files-card")).Grow(1).MinHeight(0).Focusable().Bind(&fp.focus).
+		Children(func() {
+			a.fileShortcuts(c, ch)
+			a.fileTabs(c, t, ch)
+			if fp.treeHidden {
+				a.fileContent(c, t, ch)
+				return
+			}
+			maxTree := max(cardW*0.45, treeMin)
+			fp.treeWidth = min(max(fp.treeWidth, treeMin), maxTree)
+			ui.Split(c, &fp.treeWidth, func() { a.fileTree(c, t, ch) },
+				func() { a.fileContent(c, t, ch) }).SplitReset(treeDefault).Grow(1).MinHeight(0)
+		})
+}
+
+func (a *App) fileShortcuts(c *ui.Context, ch *chat) {
+	fp := ch.files
+	c.OnShortcut(ui.Cmd, ui.KeyW, func() {
+		if len(fp.tabs) > 0 && a.unsaved.ch == nil {
+			a.closeFileTab(ch, fp.tabs[fp.active])
+			if !a.unsaved.open {
+				fp.focus.Focus(c)
+			}
 		}
-		maxTree := max(cardW*0.45, treeMin)
-		fp.treeWidth = min(max(fp.treeWidth, treeMin), maxTree)
-		ui.Split(c, &fp.treeWidth, func() { a.fileTree(c, t, ch) },
-			func() { a.fileContent(c, t, ch) }).SplitReset(treeDefault).Grow(1).MinHeight(0)
 	})
+	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyBracketLeft, func() { a.stepFileTab(ch, -1) })
+	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyBracketRight, func() { a.stepFileTab(ch, 1) })
 }
 
 func (a *App) fileTabs(c *ui.Context, t *ui.Theme, ch *chat) {
@@ -79,7 +95,7 @@ func (a *App) fileTabMenu(m *ui.Menu, ch *chat, tb *fileTab, busy bool) func() {
 	switch {
 	case m.Item("固定页签").Disabled(!tb.preview).Chosen():
 		return func() { tb.preview = false }
-	case m.Item("关闭").Disabled(busy).Chosen():
+	case m.Item("关闭").Shortcut(ui.Cmd, ui.KeyW).Disabled(busy).Chosen():
 		return func() { a.closeFileTab(ch, tb) }
 	case m.Item("关闭其他标签页").Disabled(busy || len(ch.files.tabs) < 2).Chosen():
 		return func() { a.closeFileTabs(ch, func(tab *fileTab) bool { return tab != tb }) }
