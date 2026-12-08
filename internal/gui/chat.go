@@ -166,6 +166,7 @@ type chat struct {
 	inspectorOpen     bool               // 右侧检查器是否打开
 	inspectorTab      sidePanel          // 右侧检查器当前页签
 	inspectorExpanded bool               // 检查器是否扩展到整个主区
+	inspectorDocked   bool               // 上一帧是否处于原生 Split 停靠态，用于切父容器时保焦点
 	unwatch           context.CancelFunc // 停止监视工作目录；没在监视时为空
 	unwatchHead       context.CancelFunc // 停止监视 Git 目录；未监视时为空，见 App.watchHead
 }

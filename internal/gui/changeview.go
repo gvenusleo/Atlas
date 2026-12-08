@@ -42,7 +42,7 @@ func (a *App) changesCard(c *ui.Context, t *ui.Theme, ch *chat, cardW float32) {
 			default:
 				maxTree := max(cardW*0.45, treeMin)
 				cp.treeWidth = min(max(cp.treeWidth, treeMin), maxTree)
-				ui.Split(c, &cp.treeWidth, func() { a.changeOutline(c, t, ch) },
+				quietSplit(c, t, &cp.treeWidth, t.Border, func() { a.changeOutline(c, t, ch) },
 					func() { a.changeContent(c, t, ch) }).
 					SplitReset(treeDefault).Grow(1).MinHeight(0)
 			}

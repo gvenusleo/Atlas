@@ -91,46 +91,76 @@ func cardTop(c *ui.Context) float32 {
 	return edge
 }
 
-// sideHandle 是对话区与检查器卡片之间的拖动条，平时隐形，悬停或拖动时居中显示 2px 竖线。
-func (a *App) sideHandle(c *ui.Context, t *ui.Theme) {
-	handle := ui.Row(c.Key("side-handle")).Absolute().Top(0).Bottom(0).
-		Right(edge + a.sideWidth).Width(handleWidth).Justify(ui.Center).
-		AlignItems(ui.Stretch).Cursor(ui.CursorResizeEW)
-	if dx, _, ok := handle.Dragged(); ok {
-		a.sideWidth -= dx
+func clampSideSlot(width, mainW float32) float32 {
+	return min(max(width, sideSlotMin), max(mainW-chatMin, sideSlotMin))
+}
+
+func inspectorFocusHandle(ch *chat) *ui.Handle {
+	if ch == nil || !ch.inspectorOpen {
+		return nil
 	}
-	if handle.DoubleClicked() {
-		a.sideWidth = sideDefault
-	}
-	if handle.Hovered() || handle.Dragging() {
-		color := t.TextMuted
-		if handle.Dragging() {
-			color = borderFocus(t)
+	switch ch.inspectorTab {
+	case termPanel:
+		if len(ch.terms) > 0 && ch.termTab >= 0 && ch.termTab < len(ch.terms) {
+			return &ch.terms[ch.termTab].focus
 		}
-		handle.Children(func() {
-			ui.Box(c).Width(2).Margin(cardTop(c)+space1, 0, edge+space1, 0).
-				Radius(radiusXS).Background(color)
-		})
+	case filesPanel:
+		if ch.files != nil {
+			return &ch.files.focus
+		}
+	case changesPanel:
+		if ch.changes != nil {
+			return &ch.changes.focus
+		}
+	}
+	return nil
+}
+
+// inspectorFocused 报告当前焦点是否位于右侧检查器内；同帧切换父容器后的二次构建里
+// 新建节点尚未布局（parent 链未建立），需同时检查当前面板句柄的 Focused 状态。
+func (a *App) inspectorFocused(c *ui.Context) bool {
+	if a.sideFocus.FocusWithin(c) {
+		return true
+	}
+	h := inspectorFocusHandle(a.current)
+	return h != nil && h.Focused(c)
+}
+
+// preserveInspectorFocus 在停靠态与浮层动画态切换父容器时保留检查器内已有的焦点。
+func (a *App) preserveInspectorFocus(c *ui.Context, ch *chat) {
+	if h := inspectorFocusHandle(ch); h != nil && h.FocusWithin(c) {
+		h.Focus(c)
 	}
 }
 
-// inspectorLayer 在主区顶层渲染单一右侧检查器及其拖动条：开关时整体沿右缘滑入滑出，
-// 扩展与还原时浮在对话区上方平滑伸缩至全宽，全程保持同一父容器不丢失焦点或滚动状态。
+// dockedMain 用原生 Split 布局停靠态的对话区与右侧检查器，拖动热区居中重合在卡片左边框上。
+func (a *App) dockedMain(c *ui.Context, t *ui.Theme, ch *chat, mainW float32) {
+	cardW := max(clampSideSlot(a.sideWidth, mainW)-edge, sideMin)
+	quietSplit(c.Key("main-split"), t, &a.sideWidth, ui.Transparent,
+		func() { a.conversation(c, t, ch) },
+		func() {
+			ui.Column(c.Key("side")).Fill().Padding(cardTop(c), edge, edge, 0).Children(func() {
+				a.inspectorCard(c, t, ch, cardW)
+			})
+		},
+	).SplitSecond().SplitGap(0).SplitReset(sideSlotDefault).
+		SplitLimits(ui.SplitLimits{FirstMin: chatMin, SecondMin: sideSlotMin}).Fill()
+}
+
+// inspectorLayer 在滑入滑出与扩展还原期间渲染右侧检查器浮层，避免对话区随动画重排。
 func (a *App) inspectorLayer(
-	c *ui.Context, t *ui.Theme, ch *chat, mainW, shown, expanded float32,
+	c *ui.Context, t *ui.Theme, ch *chat, mainW, sideW, shown, expanded float32,
 ) {
 	normalTop := cardTop(c)
 	expandedTop := normalTop + (1-a.nav.shown)*max(titleBarHeight(c)-normalTop, 0)
 	top := normalTop + (expandedTop-normalTop)*expanded
+	baseW := max(sideW-edge, sideMin)
 	fullW := max(mainW-2*edge, sideMin)
-	cardW := a.sideWidth + (fullW-a.sideWidth)*expanded
+	cardW := baseW + (fullW-baseW)*expanded
 
 	if expanded >= 1 {
 		ui.Row(c.Key("expanded-drag")).Absolute().Top(0).Left(0).Right(0).
 			Height(top).DragWindow()
-	}
-	if shown >= 1 && expanded == 0 {
-		a.sideHandle(c, t)
 	}
 	panel := ui.Column(c.Key("side")).Absolute().Top(top).Bottom(edge).Right(edge)
 	if expanded >= 1 && shown >= 1 {
@@ -139,7 +169,7 @@ func (a *App) inspectorLayer(
 		panel.Width(cardW)
 	}
 	if shown < 1 {
-		panel.Translate((1-shown)*(cardW+handleWidth+edge), 0)
+		panel.Translate((1-shown)*sideW, 0)
 	}
 	panel.Children(func() { a.inspectorCard(c, t, ch, cardW) })
 }

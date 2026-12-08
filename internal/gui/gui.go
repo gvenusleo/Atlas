@@ -68,7 +68,7 @@ type App struct {
 	fromTasks      bool // 当前会话是从定时任务视图打开的：标题栏的面包屑通向视图
 	crumb          int  // 面包屑上刚点的一项
 	launch         launcher
-	sideWidth      float32   // 右侧检查器宽度
+	sideWidth      float32   // 右侧检查器槽宽度（含右缘空隙）
 	mainBox        ui.Handle // 主区容器标识，用于读取精确可用宽度
 	sideFocus      ui.Handle // 右侧检查器焦点容器
 	sideFocused    bool      // 当前焦点是否位于右侧检查器内
@@ -169,7 +169,7 @@ func newApp() *App {
 		badges:    map[string]sessionBadge{},
 		viewCache: map[string]sessionViewMemo{},
 		nav:       sidebarState{width: sidebarDefault, shown: 1, more: map[string]bool{}},
-		sideWidth: sideDefault,
+		sideWidth: sideSlotDefault,
 	}
 	a.initMarkdown()
 	a.prefs = loadAppPrefs()

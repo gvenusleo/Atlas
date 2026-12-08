@@ -33,7 +33,7 @@ func (a *App) filesCard(c *ui.Context, t *ui.Theme, ch *chat, cardW float32) {
 			}
 			maxTree := max(cardW*0.45, treeMin)
 			fp.treeWidth = min(max(fp.treeWidth, treeMin), maxTree)
-			ui.Split(c, &fp.treeWidth, func() { a.fileTree(c, t, ch) },
+			quietSplit(c, t, &fp.treeWidth, t.Border, func() { a.fileTree(c, t, ch) },
 				func() { a.fileContent(c, t, ch) }).SplitReset(treeDefault).Grow(1).MinHeight(0)
 		})
 }

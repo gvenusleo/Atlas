@@ -31,7 +31,6 @@ const (
 	formLabelWidth   = 96 // 表单定宽标签列宽度
 
 	edge         = 6 // 浮动卡片与窗口边缘的空隙
-	handleWidth  = 6 // 拖动条的宽度
 	barButton    = controlHeightSM
 	actionButton = 20 // 消息悬停操作按钮的边长
 	barInset     = space3
@@ -42,13 +41,15 @@ const (
 	edgeHeight   = 32 // 消息列表上下沿的渐隐带的高度
 	edgePad      = space4
 
-	sideMin     = 340 // 右侧检查器的最小宽度
-	sideDefault = 480 // 右侧检查器的默认宽度
-	chatMin     = 360 // 打开右侧检查器时对话区的最小宽度
-	treeMin     = 140 // 树列的最小宽度
-	treeDefault = 200 // 树列的默认宽度
-	treeIndent  = 14  // 树每深一层缩进的宽度
-	barGap      = space1
+	sideMin         = 340            // 右侧检查器卡片的最小宽度
+	sideDefault     = 480            // 右侧检查器卡片的默认宽度
+	sideSlotMin     = sideMin + edge // 右侧检查器槽（含右缘空隙）的最小宽度
+	sideSlotDefault = sideDefault + edge
+	chatMin         = 360 // 打开右侧检查器时对话区的最小宽度
+	treeMin         = 140 // 树列的最小宽度
+	treeDefault     = 200 // 树列的默认宽度
+	treeIndent      = 14  // 树每深一层缩进的宽度
+	barGap          = space1
 
 	sidebarMin     = 200 // 侧栏可拖动到的最小宽度
 	sidebarMax     = 360 // 侧栏可拖动到的最大宽度
@@ -295,6 +296,24 @@ func quietRows(c *ui.Context, t *ui.Theme, fn func()) {
 	c.SetTheme(&local)
 	fn()
 	c.SetTheme(t)
+}
+
+// quietSplit 构造悬停与拖动时不变色的原生分割容器；line 为悬停与拖动时分隔线的颜色。
+func quietSplit(
+	c *ui.Context, t *ui.Theme, size *float32, line ui.Color, first, second func(),
+) ui.Element {
+	local := *t
+	local.Accent = line
+	c.SetTheme(&local)
+	restore := func(fn func()) func() {
+		return func() {
+			c.SetTheme(t)
+			fn()
+		}
+	}
+	el := ui.Split(c, size, restore(first), restore(second))
+	c.SetTheme(t)
+	return el
 }
 
 // applyTheme 在系统的亮色或暗色主题上换成当前配色的色板与选定的界面字体，返回本帧的主题。
