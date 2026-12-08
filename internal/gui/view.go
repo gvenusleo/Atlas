@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+
+	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
 // view 构建主窗口：左侧会话列表，右侧当前会话与单一检查器，以及全局弹层。
@@ -142,11 +144,68 @@ func (a *App) titleBar(c *ui.Context, t *ui.Theme, title string) ui.Element {
 			a.runCrumbs(c, title)
 		} else if title != "" {
 			ui.Text(c, title).FontSize(uiSize).SingleLine().MinWidth(0).Shrink(1)
+			if ch.agentID != "" {
+				a.titleAgentPill(c, t, ch)
+			}
 		}
 		ui.Box(c).Grow(1).MinWidth(0)
 		a.diagnosticsButton(c, t, ch)
 		a.panelButtons(c, t)
 	})
+}
+
+func (a *App) titleAgentPill(c *ui.Context, t *ui.Theme, ch *chat) {
+	name := cmp.Or(ch.agentName, a.agentDisplayName(ch.agentID))
+	disconnected := ch.agentStatus == protocol.AgentDisconnected ||
+		ch.agentStatus == protocol.AgentError
+	btn := ui.ButtonBase(c.Key("title-agent-pill")).Height(agentTitlePillH).Padding(0, space2).
+		Radius(radiusXS).AlignItems(ui.Center).Gap(space1).Shrink(0).
+		Background(fillSubtle(t)).Label("外部 Agent：" + name).Tooltip("查看外部 Agent 连接状态")
+	if btn.Pressed() {
+		btn.Background(fillPressed(t))
+	} else if btn.Hovered() {
+		btn.Background(fillHover(t))
+	}
+	btn.OnClick(func() { ch.agentStatusOpen = !ch.agentStatusOpen })
+	btn.Children(func() {
+		if disconnected {
+			ui.Row(c).Size(statusDotSize, statusDotSize).Radius(radiusXS).Background(t.Danger)
+		}
+		ui.Text(c, name).FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
+	})
+	if !ch.agentStatusOpen {
+		return
+	}
+	ui.PopoverBase(c.Key("agent-status-popover"), btn, &ch.agentStatusOpen, func(panel ui.Element) {
+		popupPanel(panel, t).Width(agentPopoverW).Margin(space1, 0, space1, 0).
+			Padding(space3).Gap(space2).Children(func() {
+			ui.Text(c, name).FontSize(uiSize).Bold()
+			statusText, statusColor := agentStatusSummary(t, ch)
+			ui.Text(c, statusText).FontSize(captionSize).TextColor(statusColor).Selectable()
+			ui.Row(c).Justify(ui.End).Gap(space2).Children(func() {
+				uiButton(c.Key("popover-reconnect"), t, btnSecondary, rotateCCWIcon, "重新连接",
+					ch.reconnecting || ch.agentStatus == protocol.AgentStarting, func() {
+						ch.agentStatusOpen = false
+						a.reconnectAgent(ch)
+					})
+			})
+		})
+	})
+}
+
+func agentStatusSummary(t *ui.Theme, ch *chat) (string, ui.Color) {
+	switch ch.agentStatus {
+	case protocol.AgentReady:
+		return "已连接", t.Success
+	case protocol.AgentStarting:
+		return "正在连接…", t.TextMuted
+	case protocol.AgentAuthRequired:
+		return "需要登录鉴权", t.Warning
+	case protocol.AgentDisconnected, protocol.AgentError:
+		return cmp.Or(ch.agentError, "进程已断开"), t.Danger
+	default:
+		return "未连接", t.TextMuted
+	}
 }
 
 func (a *App) diagnosticsButton(c *ui.Context, t *ui.Theme, ch *chat) {

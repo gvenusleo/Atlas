@@ -98,6 +98,9 @@ func (a *App) canEvictChat(ch *chat) bool {
 	if ch == nil || ch == a.current || ch.id == "" || !ch.saved {
 		return false
 	}
+	if ch.agentID != "" && !ch.caps.CanReload {
+		return false
+	}
 	if ch.run.Running || ch.loading || ch.paging || ch.choosing || ch.loadingRetry ||
 		ch.refreshingOptions != 0 || ch.resuming || ch.preparing != 0 {
 		return false

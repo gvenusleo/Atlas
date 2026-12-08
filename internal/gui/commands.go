@@ -44,7 +44,7 @@ func (ch *chat) findCommandCompletion(text string, caret, end int) completion {
 		run := cmd.Input == nil
 		canRun := standalone && len(ch.attachments) == 0 && ch.preparing == 0 &&
 			!ch.run.Running && ch.queueEditing == nil
-		if (run && !canRun) || !strings.HasPrefix(name, prefix) {
+		if (run && !canRun) || !strings.HasPrefix(strings.ToLower(name), prefix) {
 			continue
 		}
 		hint := cmd.Description
@@ -55,7 +55,12 @@ func (ch *chat) findCommandCompletion(text string, caret, end int) completion {
 		}
 		opt := option{name: name, hint: hint, insert: name + separator, run: run}
 		if !run {
-			opt.tag, opt.insert = "Skill", name+cmp.Or(separator, " ")
+			opt.insert = name + cmp.Or(separator, " ")
+			if ch.agentID == "" {
+				opt.tag = "Skill"
+			} else if cmd.Input != nil && cmd.Input.Hint != "" {
+				opt.tag = cmd.Input.Hint
+			}
 		}
 		cur.options = append(cur.options, opt)
 	}

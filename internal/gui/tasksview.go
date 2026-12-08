@@ -291,7 +291,7 @@ func (a *App) historyRow(c *ui.Context, t *ui.Theme, info protocol.SessionInfo, 
 	row.OnClick(func() { a.openRun(info) })
 	menu := func(m *ui.Menu) {
 		if m.Item("删除…").Chosen() {
-			a.dialog.deleteID, a.dialog.deleteOpen = info.SessionID, true
+			a.askDeleteSession(info.SessionID, false)
 		}
 	}
 	row.Children(func() {

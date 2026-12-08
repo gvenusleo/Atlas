@@ -7,6 +7,8 @@ import (
 
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
+
+	"github.com/gvenusleo/atlas/internal/shellenv"
 )
 
 type shell struct {
@@ -23,7 +25,9 @@ type closeTermRequest struct {
 
 func (a *App) toggleTerminal() { a.togglePanel(termPanel) }
 
-func (a *App) newTerminal(ch *chat) {
+func (a *App) newTerminal(ch *chat) { a.newTerminalWith(ch, nil, nil) }
+
+func (a *App) newTerminalWith(ch *chat, command []string, extraEnv map[string]string) {
 	a.shells++
 	if a.worktreeBlocked(ch.cwd) || a.wt.recoveries[ch.id].Root != "" {
 		ch.termErr = "工作树不可用，请恢复后再打开终端"
@@ -33,7 +37,7 @@ func (a *App) newTerminal(ch *chat) {
 		ch.termErr = "工作目录不可用，请先恢复工作目录"
 		return
 	}
-	term, err := terminal.New(terminal.Options{
+	opts := terminal.Options{
 		Dir:              ch.cwd,
 		Font:             termFont,
 		Theme:            termTheme(activeScheme.light, activeScheme.lightANSI),
@@ -42,7 +46,19 @@ func (a *App) newTerminal(ch *chat) {
 		ShellIntegration: true,
 		OnTitle:          func(string) { a.win.Invalidate() },
 		OnExit:           func(int) { a.win.Update(ch.pruneTerms) },
-	})
+	}
+	if len(command) > 0 {
+		env := shellenv.Merge(extraEnv)
+		bin, err := shellenv.LookPath(command[0], env)
+		if err != nil {
+			ch.termErr = fmt.Sprintf("找不到登录命令 %q：%v", command[0], err)
+			return
+		}
+		opts.Command = append([]string{bin}, command[1:]...)
+		opts.Env = env
+		opts.ShellIntegration = false
+	}
+	term, err := terminal.New(opts)
 	if err != nil {
 		ch.termErr = err.Error()
 		return

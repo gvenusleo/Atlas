@@ -89,12 +89,18 @@ func (a *App) sessionResults(terms []string) []result {
 	for _, info := range infos {
 		title := cmp.Or(info.Title, "新会话")
 		dir := filepath.Base(info.Cwd)
-		haystack := strings.ToLower(title + " " + dir)
+		agentName := ""
+		hint := dir
+		if info.AgentID != "" {
+			agentName = a.sessionAgentName(info)
+			hint = agentName + " · " + dir
+		}
+		haystack := strings.ToLower(title + " " + agentName + " " + dir)
 		if !matchAll(haystack, terms) {
 			continue
 		}
 		r := result{
-			group: "会话", id: info.SessionID, name: title, hint: dir, trail: ago(info.UpdatedAt),
+			group: "会话", id: info.SessionID, name: title, hint: hint, trail: ago(info.UpdatedAt),
 			icon: scrollIcon, run: func() { a.openSession(info) },
 		}
 		if len(terms) > 0 && strings.HasPrefix(strings.ToLower(title), terms[0]) {
@@ -119,6 +125,19 @@ func (a *App) actionResults(terms []string) []result {
 		{name: "切换外观主题", icon: paletteIcon, run: a.cycleTheme},
 		{name: "检查更新…", icon: downloadIcon, run: updater.CheckForUpdates},
 		{name: "打开设置…", icon: settingsIcon, trail: "⌘,", run: a.openSettings},
+	}
+	if a.hasExternalAgents() && a.defaultAgentID() != "" {
+		actions = append(actions, result{
+			name: "用 Atlas（内置）新建会话", icon: plusIcon,
+			run: func() { a.newChatWithAgent(a.newCwd, "") },
+		})
+	}
+	for _, ag := range a.externalAgents() {
+		id := ag.ID
+		actions = append(actions, result{
+			name: "用 " + ag.Name + " 新建会话", icon: plugIcon,
+			run: func() { a.newChatWithAgent(a.newCwd, id) },
+		})
 	}
 	if !a.showTasks && a.current.hasOutline() {
 		actions = slices.Insert(actions, 6, result{

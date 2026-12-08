@@ -48,6 +48,7 @@ type sessionDialogs struct {
 	renameID, renameText string
 	renameOpen           bool
 	deleteID             string
+	deleteRemoveOnly     bool
 	deleteOpen           bool
 	groupDelete          groupDeletion
 
@@ -58,6 +59,27 @@ type sessionDialogs struct {
 
 	reopenChat *chat
 	reopenOpen bool
+}
+
+// askDeleteSession 统一打开单会话删除/移除确认框，避免跨路径残留 deleteRemoveOnly 状态。
+func (a *App) askDeleteSession(id string, removeOnly bool) {
+	a.dialog.deleteID = id
+	a.dialog.deleteRemoveOnly = removeOnly
+	a.dialog.deleteOpen = true
+}
+
+func (a *App) askDeleteSessionByID(id string) {
+	removeOnly := false
+	for _, info := range a.nav.infos {
+		if info.SessionID == id {
+			removeOnly = info.AgentID != "" && !info.Capabilities.Delete
+			break
+		}
+	}
+	if ch := a.chats[id]; ch != nil {
+		removeOnly = ch.agentID != "" && !ch.caps.Delete
+	}
+	a.askDeleteSession(id, removeOnly)
 }
 
 // clearTransient 关闭只针对当前会话的提示框。
@@ -84,15 +106,23 @@ func (a *App) dialogs(c *ui.Context) {
 			uiButton(c, t, btnPrimary, nil, "保存", false, save)
 		})
 	})
-	message := "删除后无法恢复"
+	deleteTitle, deleteAction, message := "删除这个会话？", "删除会话", "删除后无法恢复"
+	if d.deleteRemoveOnly {
+		deleteTitle, deleteAction = "从列表移除这个会话？", "从列表移除"
+		message = "仅从 Atlas 侧栏移除记录，不会删除外部 Agent 侧的历史"
+	}
 	if ch := a.chats[d.deleteID]; ch != nil {
 		if n := ch.dirtyTabs(); n > 0 {
-			message = fmt.Sprintf("删除后无法恢复，文件面板里 %d 个未保存的修改也会丢掉", n)
+			if d.deleteRemoveOnly {
+				message = fmt.Sprintf("将从侧栏移除记录，文件面板里 %d 个未保存的修改也会丢掉", n)
+			} else {
+				message = fmt.Sprintf("删除后无法恢复，文件面板里 %d 个未保存的修改也会丢掉", n)
+			}
 		}
 	}
 	if confirmDialog(c, "delete-session", &d.deleteOpen,
-		"删除这个会话？", message, "删除会话", true) {
-		a.deleteSession(d.deleteID)
+		deleteTitle, message, deleteAction, true) {
+		a.deleteSession(d.deleteID, d.deleteRemoveOnly)
 	}
 	a.cwdGoneDialog(c)
 	a.worktreeDialogs(c)
@@ -125,12 +155,28 @@ func (a *App) groupDeleteDialog(c *ui.Context) {
 		}
 	}
 	title := fmt.Sprintf("永久删除 %d 个会话？", len(p.ids))
-	message := fmt.Sprintf("「%s」组涉及 %d 个工作目录。\n", p.title, p.cwdCount) +
-		"会话记录删除后无法恢复，文件和运行中的会话将保留"
+	action := "删除会话"
+	var message string
+	switch {
+	case p.removeOnlyCount == len(p.ids):
+		title = fmt.Sprintf("从列表移除 %d 个外部会话？", len(p.ids))
+		action = "从列表移除"
+		message = fmt.Sprintf("「%s」组涉及 %d 个工作目录。\n", p.title, p.cwdCount) +
+			"仅从 Atlas 侧栏移除记录，不会删除外部 Agent 侧的历史"
+	case p.removeOnlyCount > 0:
+		title = fmt.Sprintf("清理 %d 个会话？", len(p.ids))
+		message = fmt.Sprintf(
+			"「%s」组涉及 %d 个工作目录。其中 %d 个会话将永久删除且无法恢复，%d 个外部会话仅从侧栏移除，文件和运行中的会话将保留",
+			p.title, p.cwdCount, len(p.ids)-p.removeOnlyCount, p.removeOnlyCount,
+		)
+	default:
+		message = fmt.Sprintf("「%s」组涉及 %d 个工作目录。\n", p.title, p.cwdCount) +
+			"会话记录删除后无法恢复，文件和运行中的会话将保留"
+	}
 	if dirty > 0 {
 		message += fmt.Sprintf("。\n有 %d 个文件标签尚未保存，删除对应会话会丢失这些修改", dirty)
 	}
-	if confirmDialog(c, "group-delete", &p.open, title, message, "删除会话", true) {
+	if confirmDialog(c, "group-delete", &p.open, title, message, action, true) {
 		a.deleteGroupSessions()
 	} else if !p.open {
 		*p = groupDeletion{}
@@ -185,9 +231,14 @@ func (a *App) cwdGoneDialog(c *ui.Context) {
 				d.cwdGoneOpen, d.cwdGoneErr = false, ""
 			})
 			if ch.id != "" {
-				uiButton(c, t, btnDanger, nil, "删除会话", a.worktreeBlocked(ch.cwd), func() {
+				removeOnly := ch.agentID != "" && !ch.caps.Delete
+				delLabel := "删除会话"
+				if removeOnly {
+					delLabel = "从列表移除"
+				}
+				uiButton(c, t, btnDanger, nil, delLabel, a.worktreeBlocked(ch.cwd), func() {
 					d.cwdGoneOpen, d.cwdGoneErr = false, ""
-					d.deleteID, d.deleteOpen = ch.id, true
+					a.askDeleteSession(ch.id, removeOnly)
 				})
 			}
 			uiButton(c, t, btnPrimary, nil, action,

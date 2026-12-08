@@ -101,13 +101,33 @@ func (a *App) sidebarFooter(c *ui.Context, t *ui.Theme) {
 // entries 画列表上方不随之滚动的固定入口：新建会话、搜索（启动器）与定时任务。
 func (a *App) entries(c *ui.Context, t *ui.Theme) {
 	ui.Column(c).Padding(0, sidebarInset, space1).Gap(space1 / 2).Children(func() {
-		entry(c, t, entrySpec{icon: plusIcon, label: "新建会话", primary: true, click: a.newChat})
+		newBtn := entry(c, t, entrySpec{
+			icon: plusIcon, label: "新建会话", primary: true, click: a.newChat,
+		})
+		if a.hasExternalAgents() {
+			newBtn.ContextMenu(a.newAgentMenu(a.newCwd))
+		}
 		entry(c, t, entrySpec{icon: searchIcon, label: "搜索", click: a.openLauncher})
 		entry(c, t, entrySpec{
 			icon: clockIcon, label: "定时任务", active: a.showTasks,
 			dot: a.tasksNeedLook(), click: a.openTasks,
 		})
 	})
+}
+
+func (a *App) newAgentMenu(cwd string) func(*ui.Menu) {
+	return func(m *ui.Menu) {
+		if m.Item("用 Atlas（内置）新建会话").Chosen() {
+			a.newChatWithAgent(cwd, "")
+		}
+		m.Separator()
+		for _, ag := range a.externalAgents() {
+			id := ag.ID
+			if m.Item("用 " + ag.Name + " 新建会话").Chosen() {
+				a.newChatWithAgent(cwd, id)
+			}
+		}
+	}
 }
 
 // entrySpec 是侧栏一个入口的样子：primary 的图标放在圆形底色里，突出它是主要操作；
@@ -121,7 +141,7 @@ type entrySpec struct {
 }
 
 // entry 画一个入口：图标加文字，外观与会话行一致，选中时与选中的会话行一样。
-func entry(c *ui.Context, t *ui.Theme, e entrySpec) {
+func entry(c *ui.Context, t *ui.Theme, e entrySpec) ui.Element {
 	btn := ui.ButtonBase(c).Justify(ui.Start).AlignItems(ui.Center).Gap(space2).
 		Padding(space1, space2).Radius(radiusSM).Label(e.label)
 	switch {
@@ -147,6 +167,7 @@ func entry(c *ui.Context, t *ui.Theme, e entrySpec) {
 			statusDot(c, accentFg(t))
 		}
 	})
+	return btn
 }
 
 // statusDot 画一个小圆点，放在与运行中指示器同大的方框里居中，两者的中心对齐。
@@ -189,6 +210,17 @@ func (a *App) groupMenu(g group) func(*ui.Menu) {
 		if g.cwd != "" {
 			if m.Item("在此组内新建会话").Chosen() {
 				a.newChatAt(g.cwd)
+			}
+			if a.hasExternalAgents() {
+				if a.defaultAgentID() != "" && m.Item("在此组内用 Atlas（内置）新建会话").Chosen() {
+					a.newChatWithAgent(g.cwd, "")
+				}
+				for _, ag := range a.externalAgents() {
+					id := ag.ID
+					if m.Item("在此组内用 " + ag.Name + " 新建会话").Chosen() {
+						a.newChatWithAgent(g.cwd, id)
+					}
+				}
 			}
 			m.Separator()
 			dirItems(m, g.cwd)
@@ -359,10 +391,34 @@ func (a *App) session(
 	}
 	menu := a.sessionMenu(info, groupCwd)
 	tip := label + "\n" + info.Cwd + "\n" + info.UpdatedAt.Local().Format("2006-01-02 15:04")
+	if info.AgentID != "" {
+		tip = label + "\nAgent：" + a.sessionAgentName(info) + "\n" + info.Cwd + "\n" +
+			info.UpdatedAt.Local().Format("2006-01-02 15:04")
+	}
 	row := sidebarItem(c, t, info.SessionID, label, selected).ContextMenu(menu).Tooltip(tip)
 	showMenu := row.Hovered() || row.Focused()
 	ch := a.chats[info.SessionID]
-	row.Children(func() { a.trail(c, t, info.SessionID, info.UpdatedAt, ch, showMenu, menu) })
+	row.Children(func() {
+		if info.AgentID != "" {
+			agentBadge(c, t, agentShortCode(info.AgentID, a.sessionAgentName(info)))
+		}
+		a.trail(c, t, info.SessionID, info.UpdatedAt, ch, showMenu, menu)
+	})
+}
+
+func (a *App) sessionAgentName(info protocol.SessionInfo) string {
+	if info.AgentName != "" {
+		return info.AgentName
+	}
+	return a.agentDisplayName(info.AgentID)
+}
+
+// agentBadge 画外部 Agent 会话的定宽极简代号微标，位于标题右侧、行尾槽之前。
+func agentBadge(c *ui.Context, t *ui.Theme, code string) {
+	ui.Row(c).Width(agentBadgeW).Shrink(0).Radius(radiusXS).Background(fillSubtle(t)).
+		Padding(1, 0).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, code).FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
+	})
 }
 
 // trail 画行尾：定宽的槽里平时是相对时间，运行中换成脉动的指示器，出错或未看过换成状态点，
@@ -425,18 +481,33 @@ func ago(at time.Time) string {
 
 // sessionMenu 是会话的菜单，右键与行尾的 ⋯ 共用。
 func (a *App) sessionMenu(info protocol.SessionInfo, groupCwd string) func(*ui.Menu) {
+	canRename := info.AgentID == "" || info.Capabilities.Rename
+	canDelete := info.AgentID == "" || info.Capabilities.Delete
 	return func(m *ui.Menu) {
-		if m.Item("重命名…").Shortcut(ui.Cmd, ui.KeyR).Chosen() {
-			a.dialog.renameID, a.dialog.renameText, a.dialog.renameOpen =
-				info.SessionID, info.Title, true
+		hasAbove := false
+		if canRename {
+			hasAbove = true
+			if m.Item("重命名…").Shortcut(ui.Cmd, ui.KeyR).Chosen() {
+				a.dialog.renameID, a.dialog.renameText, a.dialog.renameOpen =
+					info.SessionID, info.Title, true
+			}
 		}
 		if info.Cwd != "" && info.Cwd != groupCwd {
-			m.Separator()
+			if hasAbove {
+				m.Separator()
+			}
+			hasAbove = true
 			dirItems(m, info.Cwd)
 		}
-		m.Separator()
-		if m.Item("删除此会话…").Shortcut(ui.Cmd, ui.KeyBackspace).Chosen() {
-			a.dialog.deleteID, a.dialog.deleteOpen = info.SessionID, true
+		if hasAbove {
+			m.Separator()
+		}
+		deleteLabel := "删除此会话…"
+		if !canDelete {
+			deleteLabel = "从列表移除…"
+		}
+		if m.Item(deleteLabel).Shortcut(ui.Cmd, ui.KeyBackspace).Chosen() {
+			a.askDeleteSession(info.SessionID, !canDelete)
 		}
 	}
 }

@@ -158,6 +158,11 @@ func (a *App) chooseSettingsCategory() {
 		a.leaveModelSettings(next, s.models.provider)
 		return
 	}
+	if s.category == categoryAgents {
+		s.navCategory = s.category
+		a.leaveAgentSettings(next)
+		return
+	}
 	s.category = next
 }
 

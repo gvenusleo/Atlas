@@ -26,6 +26,7 @@ const (
 	categoryGeneral = iota
 	categoryAppearance
 	categoryModels
+	categoryAgents
 	categoryInstructions
 )
 
@@ -33,6 +34,7 @@ var settingsCategories = []settingsCategory{
 	{"通用", computerIcon},
 	{"外观", paletteIcon},
 	{"模型服务", packageIcon},
+	{"外部 Agent", plugIcon},
 	{"全局指令", scrollIcon},
 }
 
@@ -40,7 +42,8 @@ var settingsCategories = []settingsCategory{
 func (a *App) settingsView(c *ui.Context) {
 	t := a.applyTheme(c)
 	if !a.settings.closeConfirmOpen && !a.settings.models.leaveOpen &&
-		!a.settings.models.deleteOpen {
+		!a.settings.models.deleteOpen && !a.settings.agents.leaveOpen &&
+		!a.settings.agents.deleteOpen {
 		c.OnShortcut(ui.Cmd, ui.KeyK, func() {
 			if a.win != nil {
 				a.win.Update(func() {
@@ -61,6 +64,7 @@ func (a *App) settingsView(c *ui.Context) {
 	})
 
 	a.confirmModelSettingsAction(c)
+	a.confirmAgentSettingsAction(c)
 
 	a.settingsCloseDialog(c)
 }
@@ -144,10 +148,18 @@ func (a *App) settingsContent(c *ui.Context, t *ui.Theme) {
 				a.drawModelSettingsTitle(c)
 				return
 			}
+			if s.category == categoryAgents {
+				a.drawAgentSettingsTitle(c)
+				return
+			}
 			ui.Text(c, settingsCategories[s.category].name).FontSize(headingSize).Bold()
 		})
 		if s.category == categoryModels {
 			a.drawModelSettings(c, t)
+			return
+		}
+		if s.category == categoryAgents {
+			a.drawAgentSettings(c, t)
 			return
 		}
 		if s.category == categoryInstructions {
@@ -348,7 +360,7 @@ func (a *App) appearance(c *ui.Context, t *ui.Theme) {
 func (a *App) instructions(c *ui.Context, t *ui.Theme) {
 	g := &a.settings.global
 	ui.Row(c).AlignItems(ui.Center).Gap(space2).Children(func() {
-		ui.Text(c, "保存在 ~/.atlas/AGENTS.md，对所有会话生效").
+		ui.Text(c, "保存在 ~/.atlas/AGENTS.md，仅对内置 Atlas 会话生效").
 			FontSize(uiSize).TextColor(t.TextMuted).Grow(1).MinWidth(0)
 		switch {
 		case g.saving:

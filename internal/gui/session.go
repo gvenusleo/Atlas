@@ -84,8 +84,12 @@ func (a *App) openSession(info protocol.SessionInfo) bool {
 		return true
 	}
 	a.keys++
-	ch := &chat{key: "chat-" + strconv.Itoa(a.keys), id: id, cwd: info.Cwd,
-		title: info.Title, saved: true, err: badge.err, inspectorTab: changesPanel}
+	ch := &chat{
+		key: "chat-" + strconv.Itoa(a.keys), id: id, cwd: info.Cwd,
+		agentID: info.AgentID, agentName: cmp.Or(info.AgentName, a.agentDisplayName(info.AgentID)),
+		caps:  info.Capabilities,
+		title: info.Title, saved: true, err: badge.err, inspectorTab: changesPanel,
+	}
 	a.chats[id], a.current = ch, ch
 	a.touchChat(ch)
 	a.evictIdleChats()
@@ -197,8 +201,10 @@ func (a *App) finishOpen(
 	}
 }
 
-// start 为新会话请求核心。工作目录变更后，旧请求返回的会话需要关闭。
-func (a *App) start(ch *chat) {
+// start 为新会话请求核心；外部 Agent 未连接时保持懒启动，推迟到首条消息发送时再连接。
+func (a *App) start(ch *chat) { a.startSession(ch, true) }
+
+func (a *App) startSession(ch *chat, lazy bool) {
 	if a.win == nil || a.worktreeBlocked(ch.cwd) {
 		return
 	}
@@ -213,8 +219,20 @@ func (a *App) start(ch *chat) {
 	ch.branch = branchState{}
 	ch.stopWatchHead()
 	a.refreshBranch(ch, true)
+	if lazy && ch.agentID != "" && ch.job == nil {
+		ag, ok := a.agentInfo(ch.agentID)
+		if !ok || ag.Status != protocol.AgentReady {
+			ch.starting = false
+			if ok {
+				ch.agentStatus, ch.agentError, ch.agentStderr = ag.Status, ag.Error, ag.Stderr
+				ch.auth, ch.caps = ag.Auth, ag.Capabilities
+			}
+			return
+		}
+	}
 	gen, optionsGen := ch.starts, a.optionsRefresh
 	req := a.newSessionRequest(ch)
+	ch.starting = true
 	launchTask := ch.job != nil
 	endOpen := a.trackSessionOpen(req.Cwd)
 	go func() {
@@ -229,17 +247,24 @@ func (a *App) start(ch *chat) {
 				}
 				return
 			case err != nil:
+				ch.starting = false
 				ch.err = err.Error()
 				if launchTask {
 					a.failTask(ch, err)
 				} else if errors.Is(err, fs.ErrNotExist) {
 					a.askCwdGone(ch)
+				} else if ch.agentID != "" {
+					a.refreshAgents()
 				}
 				return
 			}
+			ch.starting = false
 			ch.id, ch.err = id, ""
 			a.chats[id] = ch
 			ch.attach(resp.ConfigOptions, resp.State)
+			if ch.agentID != "" {
+				a.refreshAgents()
+			}
 			if launchTask {
 				a.sendTask(ch) // 后台触发的会话不改默认的工作目录
 				return
@@ -247,7 +272,7 @@ func (a *App) start(ch *chat) {
 			if a.current == ch {
 				a.cwd = resp.State.Cwd
 			}
-			if optionsGen != a.optionsRefresh {
+			if optionsGen != a.optionsRefresh && ch.agentID == "" {
 				a.refreshDraftOptions(ch)
 			}
 		})
@@ -255,11 +280,12 @@ func (a *App) start(ch *chat) {
 }
 
 func (a *App) newSessionRequest(ch *chat) protocol.NewSessionRequest {
-	req := protocol.NewSessionRequest{Cwd: ch.cwd}
+	req := protocol.NewSessionRequest{Cwd: ch.cwd, AgentID: ch.agentID}
 	switch {
 	case ch.job != nil:
+		req.AgentID = ""
 		req.Type, req.OwnerID = protocol.SessionScheduled, ch.job.task.ID
-	default:
+	case ch.agentID == "":
 		req.Model, req.Thinking = a.newModel, a.newThinking
 	}
 	return req
@@ -482,9 +508,9 @@ func (a *App) renameSession(id, title string) {
 	}()
 }
 
-func (a *App) deleteSession(id string) {
+func (a *App) deleteSession(id string, localOnly bool) {
 	win, service := a.win, a.service
-	req := protocol.DeleteSessionRequest{SessionID: id}
+	req := protocol.DeleteSessionRequest{SessionID: id, LocalOnly: localOnly}
 	go func() {
 		err := service.DeleteSession(context.Background(), req)
 		win.Update(func() {
@@ -524,13 +550,15 @@ func (a *App) dropChat(id string) {
 	}
 }
 
-// groupDeletion 固定待确认的会话，侧栏刷新不会改变删除范围。
+// groupDeletion 固定待确认的会话与每条的本地移除语义，侧栏刷新不会改变删除范围。
 type groupDeletion struct {
-	title    string
-	ids      []string
-	cwdCount int
-	open     bool
-	deleting bool
+	title           string
+	ids             []string
+	localOnly       map[string]bool
+	cwdCount        int
+	removeOnlyCount int
+	open            bool
+	deleting        bool
 }
 
 func (a *App) askDeleteGroup(g group) {
@@ -538,13 +566,20 @@ func (a *App) askDeleteGroup(g group) {
 		return
 	}
 	ids := make([]string, 0, len(g.infos))
+	localOnly := make(map[string]bool)
 	cwds := make(map[string]struct{})
+	removeOnly := 0
 	for _, info := range g.infos {
 		ids = append(ids, info.SessionID)
 		cwds[info.Cwd] = struct{}{}
+		if info.AgentID != "" && !info.Capabilities.Delete {
+			localOnly[info.SessionID] = true
+			removeOnly++
+		}
 	}
 	a.dialog.groupDelete = groupDeletion{
-		title: g.title, ids: ids, cwdCount: len(cwds), open: true,
+		title: g.title, ids: ids, localOnly: localOnly,
+		cwdCount: len(cwds), removeOnlyCount: removeOnly, open: true,
 	}
 }
 
@@ -552,11 +587,14 @@ func (a *App) askDeleteGroup(g group) {
 func (a *App) deleteGroupSessions() {
 	a.dialog.groupDelete.deleting = true
 	ids := a.dialog.groupDelete.ids
+	localOnly := maps.Clone(a.dialog.groupDelete.localOnly)
 	go func() {
 		ctx := context.Background()
 		var deleted, reasons []string
 		for _, id := range ids {
-			err := a.service.DeleteSession(ctx, protocol.DeleteSessionRequest{SessionID: id})
+			err := a.service.DeleteSession(ctx, protocol.DeleteSessionRequest{
+				SessionID: id, LocalOnly: localOnly[id],
+			})
 			if err == nil {
 				deleted = append(deleted, id)
 			} else if reason := err.Error(); !slices.Contains(reasons, reason) {
@@ -577,17 +615,26 @@ func (a *App) deleteGroupSessions() {
 	}()
 }
 
-// choose 让核心保存选择，由配置项更新重绘选择器。等待响应期间串行处理切换请求。
+// choose 让后端保存配置选择，由配置项更新重绘选择器。等待响应期间串行处理切换请求。
 func (a *App) choose(ch *chat, id, value, thinking string) {
+	a.chooseOption(ch, protocol.SetConfigOptionRequest{
+		SessionID: ch.id, ConfigID: id, Value: value, Thinking: thinking,
+	})
+}
+
+func (a *App) chooseBool(ch *chat, id string, value bool) {
+	a.chooseOption(ch, protocol.SetConfigOptionRequest{
+		SessionID: ch.id, ConfigID: id, BoolValue: new(value),
+	})
+}
+
+func (a *App) chooseOption(ch *chat, req protocol.SetConfigOptionRequest) {
 	if !ch.ready || ch.choosing || ch.refreshingOptions != 0 {
 		return
 	}
 	ch.choosing = true
 	starts, optionsGen := ch.starts, a.optionsRefresh
-	newChat := ch.job == nil && ch.fresh()
-	req := protocol.SetConfigOptionRequest{
-		SessionID: ch.id, ConfigID: id, Value: value, Thinking: thinking,
-	}
+	newChat := ch.job == nil && ch.fresh() && ch.agentID == ""
 	go func() {
 		resp, err := a.service.SetConfigOption(context.Background(), req)
 		a.win.Update(func() {
@@ -636,14 +683,19 @@ func (a *App) setCwd(ch *chat, cwd string) {
 }
 
 // restart 丢掉还没发过消息的新会话在核心里的那一个，按它现在的工作目录再建一个。
-func (a *App) restart(ch *chat) {
+func (a *App) restart(ch *chat) { a.restartWith(ch, true) }
+
+func (a *App) restartNow(ch *chat) { a.restartWith(ch, false) }
+
+func (a *App) restartWith(ch *chat, lazy bool) {
 	if ch.id != "" {
 		a.discard(ch)
 	}
 	ch.id, ch.ready, ch.err, ch.options, ch.commands = "", false, "", nil, nil
+	ch.starting, ch.plans, ch.planOpen = false, nil, false
 	ch.cwdGone = false
 	ch.usage = protocol.Usage{}
-	a.start(ch)
+	a.startSession(ch, lazy)
 }
 
 // refreshOptions 在设置变更后让已打开的会话重新读取模型清单。
@@ -652,7 +704,7 @@ func (a *App) refreshOptions() {
 	gen := a.optionsRefresh
 	a.settings.models.refreshErr = ""
 	for _, ch := range slices.Collect(maps.Values(a.chats)) {
-		if ch.job != nil || !ch.ready || a.worktreeBlocked(ch.cwd) {
+		if ch.job != nil || ch.agentID != "" || !ch.ready || a.worktreeBlocked(ch.cwd) {
 			continue
 		}
 		if !ch.saved {
@@ -825,13 +877,13 @@ func (a *App) submitPrompt(
 	if slices.ContainsFunc(prompt, func(b protocol.ContentBlock) bool {
 		return b.Type == protocol.ContentImage
 	}) && !ch.acceptsImages() {
-		a.toast = noImagesHint
+		a.toast = ch.noImagesHint()
 		return false
 	}
 	req := protocol.SendPromptRequest{SessionID: ch.id, Prompt: prompt}
 	if ch.run.Running {
-		if len(prompt) == 1 && prompt[0].Type == protocol.ContentText &&
-			prompt[0].Text == "/compact" {
+		if (ch.agentID == "" || ch.caps.Compact) && len(prompt) == 1 &&
+			prompt[0].Type == protocol.ContentText && prompt[0].Text == "/compact" {
 			a.toast = "请在会话空闲时发送 /compact"
 			return false
 		}
@@ -853,11 +905,20 @@ func (a *App) submitPrompt(
 }
 
 func (ch *chat) canRetryRun() bool {
-	return !ch.run.Running && ch.runPromptSeq > 0 && ch.err != "" && ch.err == ch.run.Error
+	if ch.run.Running || ch.err == "" || ch.err != ch.run.Error {
+		return false
+	}
+	return ch.runPromptSeq > 0 || (ch.agentID != "" && len(ch.lastPrompt) > 0)
 }
 
 func (a *App) retryFailedRun(ch *chat) {
 	if !ch.canRetryRun() || !ch.canSend() || ch.loadingRetry {
+		return
+	}
+	if ch.agentID != "" && ch.runPromptSeq <= 0 && len(ch.lastPrompt) > 0 {
+		prompt := slices.Clone(ch.lastPrompt)
+		draft := ch.promptDraftFrom(prompt)
+		a.submitPrompt(ch, draft, prompt, false)
 		return
 	}
 	ch.loadingRetry = true
@@ -892,6 +953,10 @@ func (a *App) retryFailedRun(ch *chat) {
 func (a *App) sendNext(ch *chat) {
 	submission := ch.submissions[0]
 	id, ready, gen, cwd := ch.id, ch.ready, ch.starts, ch.cwd
+	if id == "" && ch.agentID != "" {
+		a.sendLazyExternal(ch, submission, gen)
+		return
+	}
 	record := a.wt.recoveries[id]
 	var waitOp, finishOp func()
 	if !ready {
@@ -924,9 +989,60 @@ func (a *App) sendNext(ch *chat) {
 	}()
 }
 
+// sendLazyExternal 为尚未冷启动的外部 Agent 新会话在首条消息发送时建立会话并紧接着发送。
+func (a *App) sendLazyExternal(ch *chat, submission promptSubmission, gen int) {
+	newReq := a.newSessionRequest(ch)
+	ch.starting = true
+	endOpen := a.trackSessionOpen(newReq.Cwd)
+	go func() {
+		ctx := context.Background()
+		resp, err := a.service.NewSession(ctx, newReq)
+		if err != nil {
+			a.win.Update(func() {
+				endOpen()
+				if ch.starts == gen {
+					ch.starting = false
+					a.refreshAgents()
+				}
+				a.finishSubmission(ch, submission, gen, err)
+			})
+			return
+		}
+		attached := make(chan bool, 1)
+		a.win.Update(func() {
+			endOpen()
+			if ch.starts != gen {
+				a.closeSession(resp.SessionID)
+				attached <- false
+				return
+			}
+			ch.starting = false
+			ch.id, ch.err = resp.SessionID, ""
+			a.chats[resp.SessionID] = ch
+			ch.attach(resp.ConfigOptions, resp.State)
+			if len(ch.submissions) > 0 {
+				ch.submissions[0].request.SessionID = resp.SessionID
+			}
+			if a.current == ch {
+				a.cwd = resp.State.Cwd
+			}
+			a.refreshAgents()
+			attached <- true
+		})
+		if !<-attached {
+			return
+		}
+		submission.request.SessionID = resp.SessionID
+		_, sendErr := a.service.SendPrompt(ctx, submission.request)
+		a.win.Update(func() { a.finishSubmission(ch, submission, gen, sendErr) })
+	}()
+}
+
 func (a *App) finishSubmission(ch *chat, finished promptSubmission, gen int, err error) {
 	id := finished.request.SessionID
-	if ch.id != id || a.chats[id] != ch || len(ch.submissions) == 0 {
+	live := (id != "" && ch.id == id && a.chats[id] == ch) ||
+		(id == "" && ch.id == "" && ch.starts == gen)
+	if !live || len(ch.submissions) == 0 {
 		return
 	}
 	ch.submissions = slices.Delete(ch.submissions, 0, 1)
@@ -954,7 +1070,8 @@ func (a *App) finish(ch *chat, err error) {
 		a.toast = err.Error()
 	case err != nil:
 		ch.err = err.Error()
-		if errors.Is(err, protocol.ErrConflict) || errors.Is(err, protocol.ErrNotFound) {
+		if ch.id != "" &&
+			(errors.Is(err, protocol.ErrConflict) || errors.Is(err, protocol.ErrNotFound)) {
 			a.askReopen(ch)
 		}
 		// 发送时才发现工作目录没了：与打开时一样给出恢复的对话框。
