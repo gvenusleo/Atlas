@@ -21,7 +21,6 @@ type option struct {
 	icon       *ui.SVG // 名称前的图标，没有时为空
 	tag        string  // 名称后的标记，如技能的 Skill
 	insert     string  // 选中后换进输入框的文本
-	run        bool    // 内置命令：选中就执行，不是补全
 	disabled   bool    // 仅展示信息（如“正在索引文件…”），不可选中
 }
 
@@ -78,16 +77,7 @@ func (a *App) findCompletion(ch *chat, input ui.Element) completion {
 	return cur
 }
 
-// activate 选中一个选项，返回此后输入框里的文本：内置命令直接执行，输入框清空；
-// 其余换进输入框里正在补全的词。
-func (a *App) activate(ch *chat, cur completion, opt option) string {
-	if opt.run && a.send(ch, opt.name, false) {
-		return ""
-	}
-	return ch.menu.apply(cur, opt)
-}
-
-// completionKey 处理补全列表显示时的按键：↑↓ 与 Ctrl+N/P 移动选中的行，Enter 选中、
+// completionKey 处理补全列表显示时的按键：↑↓ 与 Ctrl+N/P 移动选中的行，Enter 与
 // Tab 补全选中的项，Esc 关闭；返回是否已处理，没处理的按键照常输入。
 func (a *App) completionKey(ch *chat, k ui.TextKey) bool {
 	m := &ch.menu
@@ -101,16 +91,12 @@ func (a *App) completionKey(ch *chat, k ui.TextKey) bool {
 		m.index, m.moved = (i+n-1)%n, true
 	case k.Mods == 0 && k.Key == ui.KeyDown, k.Mods == ui.Ctrl && k.Key == ui.KeyN:
 		m.index, m.moved = (i+1)%n, true
-	case k.Mods == 0 && k.Key == ui.KeyTab:
+	case k.Mods == 0 && (k.Key == ui.KeyTab || k.Key == ui.KeyEnter):
 		if !cur.options[i].disabled {
 			k.SetText(m.apply(cur, cur.options[i]))
 		}
 	case k.Mods == 0 && k.Key == ui.KeyEscape:
 		m.closed, m.closedAt = text, cur.from
-	case k.Mods == 0 && k.Key == ui.KeyEnter:
-		if !cur.options[i].disabled {
-			k.SetText(a.activate(ch, cur, cur.options[i]))
-		}
 	default:
 		return false
 	}
@@ -173,7 +159,7 @@ func (a *App) menuPanel(
 				for i, opt := range m.cur.options {
 					pick := func() {
 						if !opt.disabled {
-							ch.input = a.activate(ch, m.cur, opt)
+							ch.input = m.apply(m.cur, opt)
 						}
 					}
 					row := completionRow(c.Key(cmp.Or(opt.insert, opt.name)), t, opt, nameW, pick)

@@ -115,6 +115,10 @@ func (a *App) configPickers(c *ui.Context, t *ui.Theme, ch *chat) {
 	}
 	ordered := orderedConfigOptions(ch.options)
 	if len(ordered) == 0 {
+		if ch.canConnect() {
+			uiTextButton(c.Key("agent-connect"), t, "连接", "连接外部 Agent 以加载模型与配置项",
+				a.worktreeBlocked(ch.cwd), func() { a.restartNow(ch) })
+		}
 		return
 	}
 	maxInline := 3

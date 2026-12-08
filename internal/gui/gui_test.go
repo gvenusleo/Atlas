@@ -340,3 +340,74 @@ func TestExternalChatCrossEpochAttachAndRetry(t *testing.T) {
 			ch.canRetryRun(), ch.lastPrompt)
 	}
 }
+
+type newSessionSpy struct {
+	protocol.Service
+	started chan protocol.NewSessionRequest
+	release chan struct{}
+}
+
+func (s *newSessionSpy) NewSession(
+	_ context.Context, req protocol.NewSessionRequest,
+) (protocol.NewSessionResponse, error) {
+	select {
+	case s.started <- req:
+	default:
+	}
+	<-s.release
+	return protocol.NewSessionResponse{}, protocol.ErrClosed
+}
+
+// 被动落到未连接的外部默认 Agent 时保持懒启动；主动选择外部 Agent 时立即发起 NewSession，
+// 且在会话建好前离开或工作树受阻重启必须递增 starts 使在途结果失效。
+func TestExternalNewChatConnectAndLeaveInFlight(t *testing.T) {
+	cwd := t.TempDir()
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	svc := &newSessionSpy{started: make(chan protocol.NewSessionRequest, 4), release: release}
+	a := &App{
+		win: &mygo.Window{}, service: svc, chats: map[string]*chat{},
+		agents: []protocol.AgentInfo{{
+			ID: "claude", Name: "Claude Code", Kind: protocol.AgentACP,
+			Status: protocol.AgentIdle, Default: true,
+		}},
+	}
+	ch := &chat{key: "chat-1", cwd: cwd}
+	a.current = ch
+
+	a.applyAgent(ch, "claude", false)
+	if ch.starting || !ch.isLazyExternal() {
+		t.Fatalf("被动默认外部 Agent 不应立即启动：starting=%v lazy=%v",
+			ch.starting, ch.isLazyExternal())
+	}
+	select {
+	case req := <-svc.started:
+		t.Fatalf("被动默认外部 Agent 意外发起了 NewSession：%+v", req)
+	case <-time.After(30 * time.Millisecond):
+	}
+	if !a.newChatWithAgent(cwd, "claude") || !a.current.starting {
+		t.Fatal("主动新建外部 Agent 会话应立即进入连接中状态")
+	}
+	active := a.current
+	select {
+	case req := <-svc.started:
+		if req.AgentID != "claude" || req.Cwd != cwd {
+			t.Fatalf("NewSession 请求参数异常：%+v", req)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("主动新建外部 Agent 会话未发起 NewSession")
+	}
+	gen, watchStopped := active.starts, false
+	active.unwatchHead = func() { watchStopped = true }
+	if !a.leave() || active.starts == gen || !watchStopped {
+		t.Fatalf("离开在途新会话未使其失效：starts=%d(原 %d) watchStopped=%v",
+			active.starts, gen, watchStopped)
+	}
+	// 工作树受阻时重启在途新会话也必须递增 starts。
+	a.wt.mutating = resolveWorktreePath(cwd)
+	prev := active.starts
+	a.restartNow(active)
+	if active.starts == prev {
+		t.Fatalf("受阻重启在途新会话未递增 starts：%d", active.starts)
+	}
+}
