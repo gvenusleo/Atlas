@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -106,6 +108,111 @@ func (d *DB) Context(ctx context.Context, id string) (Info, []Record, error) {
 	return info, records, nil
 }
 
+// Exists 检查会话是否存在，只查主表主键，兼容各版本数据库。
+func (d *DB) Exists(ctx context.Context, id string) error {
+	var exists int
+	err := d.db.QueryRowContext(ctx, "SELECT 1 FROM sessions WHERE id = ?", id).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	return err
+}
+
+// Range 读取指定序号区间 [from, to] 内的记录，正序；from<=0 从 1 起，to<=0 表示不设上限。
+func (d *DB) Range(ctx context.Context, id string, from, to int64) ([]Record, error) {
+	if err := d.Exists(ctx, id); err != nil {
+		return nil, err
+	}
+	where, args, empty := rangeWhere(id, from, to, nil)
+	if empty {
+		return nil, nil
+	}
+	var records []Record
+	err := d.scan(ctx, where+" ORDER BY seq", args, func(r Record) (bool, error) {
+		records = append(records, r)
+		return true, nil
+	})
+	return records, err
+}
+
+// RangePage 按序号区间与排除种类分页读取记录并返回匹配总数，仅读取当前页正文。
+func (d *DB) RangePage(
+	ctx context.Context, id string, from, to int64, excludeKinds []string, offset, limit int,
+) ([]Record, int, error) {
+	if err := d.Exists(ctx, id); err != nil {
+		return nil, 0, err
+	}
+	where, args, empty := rangeWhere(id, from, to, excludeKinds)
+	if empty {
+		return nil, 0, nil
+	}
+	var total int
+	if err := d.db.QueryRowContext(
+		ctx, "SELECT COUNT(*) FROM messages WHERE "+where, args...,
+	).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	if total == 0 || offset >= total || limit <= 0 {
+		return nil, total, nil
+	}
+	pageArgs := append(slices.Clone(args), limit, offset)
+	var records []Record
+	err := d.scan(
+		ctx, where+" ORDER BY seq LIMIT ? OFFSET ?", pageArgs,
+		func(r Record) (bool, error) {
+			records = append(records, r)
+			return true, nil
+		},
+	)
+	return records, total, err
+}
+
+// ScanRange 按序号正序逐条扫描记录；回调返回 false 或错误时提前结束。
+func (d *DB) ScanRange(
+	ctx context.Context, id string, from, to int64, excludeKinds []string,
+	fn func(Record) (bool, error),
+) error {
+	if err := d.Exists(ctx, id); err != nil {
+		return err
+	}
+	where, args, empty := rangeWhere(id, from, to, excludeKinds)
+	if empty {
+		return nil
+	}
+	return d.scan(ctx, where+" ORDER BY seq", args, fn)
+}
+
+// ScanKind 按序号正序逐条扫描指定种类的记录；回调返回 false 或错误时提前结束。
+func (d *DB) ScanKind(
+	ctx context.Context, id, kind string, fn func(Record) (bool, error),
+) error {
+	if err := d.Exists(ctx, id); err != nil {
+		return err
+	}
+	return d.scan(ctx, "session_id = ? AND kind = ? ORDER BY seq", []any{id, kind}, fn)
+}
+
+func rangeWhere(id string, from, to int64, excludeKinds []string) (string, []any, bool) {
+	if from <= 0 {
+		from = 1
+	}
+	if to <= 0 {
+		to = math.MaxInt64
+	}
+	if from > to {
+		return "", nil, true
+	}
+	where := "session_id = ? AND seq >= ? AND seq <= ?"
+	args := []any{id, from, to}
+	if len(excludeKinds) > 0 {
+		where += " AND kind NOT IN (" + strings.Repeat("?,", len(excludeKinds)-1) + "?)"
+		for _, k := range excludeKinds {
+			args = append(args, k)
+		}
+	}
+	return where, args, false
+}
+
 // Page 取 before 之前的 limit 条记录，正序；before 为 0 时取最新的一页。
 func (d *DB) Page(ctx context.Context, id string, before int64, limit int) ([]Record, error) {
 	if before == 0 {
@@ -150,20 +257,36 @@ func (d *DB) Blob(ctx context.Context, id, hash string) (Blob, error) {
 
 // query 按条件读出一个会话的记录。
 func (d *DB) query(ctx context.Context, id, where string, args ...any) ([]Record, error) {
+	var records []Record
+	err := d.scan(ctx, "session_id = ? AND "+where, append([]any{id}, args...),
+		func(r Record) (bool, error) {
+			records = append(records, r)
+			return true, nil
+		})
+	return records, err
+}
+
+func (d *DB) scan(
+	ctx context.Context, where string, args []any, fn func(Record) (bool, error),
+) error {
 	rows, err := d.db.QueryContext(ctx,
-		"SELECT seq, kind, body FROM messages WHERE session_id = ? AND "+where,
-		append([]any{id}, args...)...)
+		"SELECT seq, kind, body FROM messages WHERE "+where, args...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
-	var records []Record
 	for rows.Next() {
 		var r Record
 		if err := rows.Scan(&r.Seq, &r.Kind, &r.Body); err != nil {
-			return nil, err
+			return err
 		}
-		records = append(records, r)
+		cont, err := fn(r)
+		if err != nil {
+			return err
+		}
+		if !cont {
+			return nil
+		}
 	}
-	return records, rows.Err()
+	return rows.Err()
 }

@@ -1,7 +1,9 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"uuid"
@@ -60,5 +62,96 @@ func TestAppendAndRead(t *testing.T) {
 	}
 	if b, err := db.Blob(ctx, id, "h"); err != nil || string(b.Data) != "\x01\x02\x03" {
 		t.Errorf("Blob = %v（%v），期望取回写入的数据", b, err)
+	}
+	rng, err := db.Range(ctx, id, 2, 4)
+	if err != nil || len(rng) != 3 || rng[0].Seq != 2 || rng[2].Seq != 4 {
+		t.Errorf("Range(2, 4) = %v（%v），期望第 2..4 条", rng, err)
+	}
+	if _, err := db.Range(ctx, "missing-session", 1, 10); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Range(不存在) = %v，期望 ErrNotFound", err)
+	}
+}
+
+func TestOpenReadOnly(t *testing.T) {
+	ctx := t.Context()
+	missing := filepath.Join(t.TempDir(), "missing.db")
+	if _, err := OpenReadOnly(ctx, missing); err == nil {
+		t.Fatal("打开不存在的数据库应当失败")
+	}
+	if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("OpenReadOnly 不应创建文件，stat err = %v", err)
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "atlas.db")
+	rw, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rw.Close() })
+
+	id := uuid.NewV7().String()
+	if _, err := rw.Create(ctx, Info{ID: id, Cwd: "/", Model: "p/m"},
+		Entry{Kind: "user", Body: `{"text":"hello"}`}); err != nil {
+		t.Fatal(err)
+	}
+
+	ro, err := OpenReadOnly(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ro.Close() })
+
+	records, err := ro.Range(ctx, id, 0, 0)
+	if err != nil || len(records) != 1 || records[0].Seq != 1 {
+		t.Fatalf("只读读取失败：records=%v err=%v", records, err)
+	}
+	if err := ro.Rename(ctx, id, "mutated"); err == nil {
+		t.Fatal("只读连接应当拒绝写入")
+	}
+
+	// 验证 v1 旧表结构（无 session_type/owner_id）下只读分页与流式扫描均正常工作。
+	v1Path := filepath.Join(t.TempDir(), "v1.db")
+	raw, err := sql.Open("sqlite", v1Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1SQL := `
+		CREATE TABLE sessions (
+			id TEXT PRIMARY KEY, title TEXT NOT NULL, cwd TEXT NOT NULL,
+			model TEXT NOT NULL, thinking TEXT NOT NULL,
+			last_seq INTEGER NOT NULL, context_from INTEGER NOT NULL,
+			created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+		);
+		CREATE TABLE messages (
+			session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+			kind TEXT NOT NULL, body TEXT NOT NULL,
+			PRIMARY KEY (session_id, seq)
+		);
+		PRAGMA user_version = 1;
+		INSERT INTO sessions VALUES ('s1', 't', '/', 'p/m', '', 2, 1, 1, 1);
+		INSERT INTO messages VALUES ('s1', 1, 'system_prompt', '{}');
+		INSERT INTO messages VALUES ('s1', 2, 'tool_result', '{}');
+	`
+	if _, err := raw.ExecContext(ctx, v1SQL); err != nil {
+		t.Fatal(err)
+	}
+	_ = raw.Close()
+
+	roV1, err := OpenReadOnly(ctx, v1Path)
+	if err != nil {
+		t.Fatalf("打开 v1 只读库失败：%v", err)
+	}
+	t.Cleanup(func() { _ = roV1.Close() })
+	page, total, err := roV1.RangePage(ctx, "s1", 0, 0, []string{"system_prompt"}, 0, 10)
+	if err != nil || total != 1 || len(page) != 1 || page[0].Seq != 2 {
+		t.Fatalf("v1 RangePage 异常：total=%d page=%v err=%v", total, page, err)
+	}
+	scanned := 0
+	err = roV1.ScanKind(ctx, "s1", "tool_result", func(r Record) (bool, error) {
+		scanned++
+		return true, nil
+	})
+	if err != nil || scanned != 1 {
+		t.Fatalf("v1 ScanKind 异常：scanned=%d err=%v", scanned, err)
 	}
 }

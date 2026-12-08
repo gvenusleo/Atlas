@@ -26,7 +26,16 @@ var (
 
 // DB 可供多个会话并发使用；Close 前须等待全部数据库操作结束。
 type DB struct {
-	db *sql.DB
+	db   *sql.DB
+	path string
+}
+
+// Path 返回当前打开的数据库绝对路径。
+func (d *DB) Path() string {
+	if d == nil {
+		return ""
+	}
+	return d.path
 }
 
 // Info 是会话的元信息，时间以 UTC 返回。
@@ -92,7 +101,51 @@ func Open(ctx context.Context, path string) (*DB, error) {
 	if err := initSchema(ctx, db); err != nil {
 		return nil, errors.Join(fmt.Errorf("初始化 %s 失败: %w", path, err), db.Close())
 	}
-	return &DB{db: db}, nil
+	return &DB{db: db, path: path}, nil
+}
+
+// OpenReadOnly 以只读模式打开已有数据库，不创建新库也不执行迁移。
+func OpenReadOnly(ctx context.Context, path string) (*DB, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("数据库路径解析失败: %w", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("打开 %s 失败: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s 不是普通文件", path)
+	}
+	uriPath := filepath.ToSlash(path)
+	if !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
+	u := url.URL{Scheme: "file", Path: uriPath}
+	u.RawQuery = url.Values{"mode": {"ro"}, "_busy_timeout": {"5000"}}.Encode()
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, fmt.Errorf("只读打开 %s 失败: %w", path, err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(ctx, "PRAGMA query_only = ON"); err != nil {
+		return nil, errors.Join(fmt.Errorf("设置只读模式失败: %w", err), db.Close())
+	}
+	var version int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return nil, errors.Join(fmt.Errorf("读取数据库版本失败: %w", err), db.Close())
+	}
+	switch {
+	case version < 1:
+		return nil, errors.Join(errors.New("数据库没有有效的 Atlas 版本标记"), db.Close())
+	case version > schemaVersion:
+		return nil, errors.Join(
+			fmt.Errorf("数据库版本 %d 比当前程序支持的 %d 新：请升级 Atlas",
+				version, schemaVersion),
+			db.Close(),
+		)
+	}
+	return &DB{db: db, path: path}, nil
 }
 
 // Close 关闭连接池；调用方须先结束全部数据库操作。
