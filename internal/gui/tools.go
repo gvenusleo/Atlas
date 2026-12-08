@@ -146,20 +146,14 @@ func (it *item) title() (verb, subject, tip string) {
 	return verb, subject, tip
 }
 
-// stepGroup 构建一组连续的思考与工具调用；仅当组内含进行中步骤时默认展开，用户手动切换后锁定状态。
-func (a *App) stepGroup(c *ui.Context, t *ui.Theme, items []*item, final bool) {
+// stepGroup 构建一组连续的思考与工具调用；默认折叠，由用户手动展开或收起。
+func (a *App) stepGroup(c *ui.Context, t *ui.Theme, items []*item) {
 	if len(items) == 1 {
 		a.stepRow(c, t, items[0], false)
 		return
 	}
-	open := items[0].shown
-	if !items[0].shownSet {
-		active := !final && slices.ContainsFunc(items, func(it *item) bool { return !it.done })
-		open = active
-	}
-	nextOpen := open
 	label, added, removed := groupSummary(items)
-	expandable(c, t, &nextOpen, label, false, func() {
+	expandable(c, t, &items[0].shown, label, false, func() {
 		ui.Text(c, label).FontSize(uiSize).TextColor(t.TextMuted).SingleLine()
 		if added+removed > 0 {
 			diffPill(c, t, added, removed)
@@ -177,10 +171,6 @@ func (a *App) stepGroup(c *ui.Context, t *ui.Theme, items []*item, final bool) {
 				}
 			})
 	})
-	if nextOpen != open {
-		items[0].shown = nextOpen
-		items[0].shownSet = true
-	}
 }
 
 func (a *App) stepRow(c *ui.Context, t *ui.Theme, it *item, card bool) {

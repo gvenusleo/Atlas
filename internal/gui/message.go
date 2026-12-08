@@ -41,20 +41,20 @@ func (a *App) reply(c *ui.Context, t *ui.Theme, items []*item, final bool) {
 	col.Children(func() {
 		ui.Column(c).Gap(space2 + 2).Children(func() {
 			for _, p := range parts(items) {
-				ui.Column(c.Key(p[0].id)).Children(func() { a.part(c, t, p, final) })
+				ui.Column(c.Key(p[0].id)).Children(func() { a.part(c, t, p) })
 			}
 		})
 		a.assistantActions(c, t, items[0], at, text, shown)
 	})
 }
 
-func (a *App) part(c *ui.Context, t *ui.Theme, items []*item, final bool) {
+func (a *App) part(c *ui.Context, t *ui.Theme, items []*item) {
 	it := items[0]
 	switch it.kind {
 	case itemAssistant:
 		a.showItemMarkdown(c, it)
 	case itemThinking, itemTool:
-		a.stepGroup(c, t, items, final)
+		a.stepGroup(c, t, items)
 	case itemNotice:
 		ui.Text(c, it.text).FontSize(uiSize).TextColor(t.TextMuted).Selectable()
 	case itemCompaction:

@@ -47,7 +47,6 @@ type item struct {
 
 	callID     string // 工具卡片：调用 ID、名称、参数与结果
 	shown      bool   // 一组步骤是否展开，记在组的第一项上
-	shownSet   bool   // 用户是否手动切换过步骤组展开状态
 	call       *callView
 	tool       string
 	args       string
@@ -438,8 +437,8 @@ func (ch *chat) finishAssistant(u protocol.AssistantMessageSaved) {
 		})
 		if i >= 0 {
 			old := streamed[i]
-			it.id, it.open, it.shown, it.shownSet, it.anchor =
-				old.id, old.open, old.shown, old.shownSet, old.anchor
+			it.id, it.open, it.shown, it.anchor =
+				old.id, old.open, old.shown, old.anchor
 			if it.startedAt.IsZero() {
 				it.startedAt = old.startedAt
 			}
