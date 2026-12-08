@@ -4,6 +4,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"errors"
 	"log"
 	"net/http"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"github.com/gvenusleo/atlas/internal/config"
 	"github.com/gvenusleo/atlas/internal/core"
 	"github.com/gvenusleo/atlas/internal/gui"
+	"github.com/gvenusleo/atlas/internal/hub"
 	"github.com/gvenusleo/atlas/internal/store"
 	"github.com/gvenusleo/atlas/internal/tools"
 )
@@ -28,18 +30,27 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	version := cmp.Or(mygo.App.Version(), "dev")
 	// 默认的传输层只认 HTTP(S)_PROXY 环境变量，而从 Dock 启动的应用拿不到 shell 里设的；
 	// netproxy 在没有环境变量时按系统设置里的代理走，与浏览器一致。不设整体超时，流可以很长。
 	c := core.New(db, core.Options{
 		HTTPClient: &http.Client{Transport: netproxy.Transport()},
-		UserAgent:  "Atlas/" + cmp.Or(mygo.App.Version(), "dev"),
+		UserAgent:  "Atlas/" + version,
+	})
+	h := hub.New(c.Connect, hub.Options{
+		ConfigDir:     dir,
+		ClientName:    "atlas",
+		ClientVersion: version,
 	})
 	go func() {
 		if err := tools.PruneShellLogs(time.Now()); err != nil {
 			log.Printf("清理命令日志失败: %v", err)
 		}
 	}()
-	if err := gui.Run(c.Connect, c.Close); err != nil {
+	shutdown := func(ctx context.Context) error {
+		return errors.Join(h.Close(ctx), c.Close(ctx))
+	}
+	if err := gui.Run(h.Connect, shutdown); err != nil {
 		log.Fatal(err)
 	}
 }

@@ -1,0 +1,965 @@
+package acpclient
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	acp "github.com/coder/acp-go-sdk"
+
+	"github.com/gvenusleo/atlas/internal/protocol"
+)
+
+type session struct {
+	client   *Client
+	remoteID string
+
+	emitMu sync.Mutex // 串行化该会话的状态与队列更新推送，防止解锁后乱序
+
+	mu             sync.Mutex
+	epoch          uint64
+	cwd            string
+	title          string
+	saved          bool
+	closed         bool // 客户端已取消订阅；空闲且队列为空后自动卸载
+	invalidated    bool
+	options        []protocol.ConfigOption
+	modes          *acp.SessionModeState
+	commands       []protocol.Command
+	usage          protocol.Usage
+	plans          []protocol.PlanState
+	compactions    map[string]*compactionState
+	runState       protocol.RunStateUpdate
+	runSeq         uint64
+	turnCancel     context.CancelCauseFunc
+	cancelSent     bool
+	cancelTimer    *time.Timer
+	queue          protocol.PromptQueue
+	nextQueueID    uint64
+	replaying      bool
+	history        []historyEntry
+	histSeq        int64
+	msgSeq         int
+	activeUserMsg  string
+	activeAgentMsg string
+}
+
+type historyEntry struct {
+	seq    int64
+	update protocol.Update
+}
+
+type seqUpdate struct {
+	seq    int64
+	update protocol.Update
+}
+
+type compactionState struct {
+	status  protocol.CompactionStatus
+	summary strings.Builder
+	errText string
+}
+
+// NewSession 在外部 ACP Agent 上创建新会话并登记到内存中。
+func (c *Client) NewSession(
+	ctx context.Context, req protocol.NewSessionRequest,
+) (protocol.NewSessionResponse, error) {
+	if err := checkCwd(req.Cwd); err != nil {
+		return protocol.NewSessionResponse{}, err
+	}
+	conn, err := c.EnsureConnected(ctx)
+	if err != nil {
+		return protocol.NewSessionResponse{}, err
+	}
+	resp, err := conn.NewSession(ctx, acp.NewSessionRequest{
+		Cwd:        req.Cwd,
+		McpServers: []acp.McpServer{},
+	})
+	if err != nil {
+		return protocol.NewSessionResponse{}, c.handleRPCError(err)
+	}
+	c.clearAuthRequired()
+	remoteID := string(resp.SessionId)
+	if remoteID == "" {
+		return protocol.NewSessionResponse{}, errors.New("外部 Agent 返回了空的会话标识")
+	}
+	options := translateConfigOptions(resp.ConfigOptions, resp.Modes)
+
+	c.mu.Lock()
+	epoch := c.nextEpochLocked()
+	s := &session{
+		client:      c,
+		remoteID:    remoteID,
+		epoch:       epoch,
+		cwd:         req.Cwd,
+		options:     options,
+		modes:       resp.Modes,
+		compactions: make(map[string]*compactionState),
+	}
+	c.sessions[remoteID] = s
+	state := c.buildSessionStateLocked(s)
+	c.mu.Unlock()
+
+	return protocol.NewSessionResponse{
+		SessionID:     remoteID,
+		ConfigOptions: slices.Clone(options),
+		State:         state,
+	}, nil
+}
+
+// OpenSession 打开已有外部会话：按单会话串行锁防并发重放，复用内存态或走 session/load、session/resume。
+func (c *Client) OpenSession(
+	ctx context.Context, remoteID, cwd, title string,
+) (protocol.OpenSessionResponse, error) {
+	unlock := c.lockSession(remoteID)
+	defer unlock()
+
+	conn, err := c.EnsureConnected(ctx)
+	if err != nil {
+		return protocol.OpenSessionResponse{}, err
+	}
+	if existing := c.reuseSession(remoteID, cwd, title); existing != nil {
+		return c.openResponse(existing), nil
+	}
+	return c.loadRemoteSession(ctx, conn, remoteID, cwd, title)
+}
+
+func (c *Client) reuseSession(remoteID, cwd, title string) *session {
+	c.mu.Lock()
+	existing := c.sessions[remoteID]
+	c.mu.Unlock()
+	if existing == nil {
+		return nil
+	}
+	existing.mu.Lock()
+	if existing.invalidated {
+		existing.mu.Unlock()
+		return nil
+	}
+	existing.closed = false
+	if cwd != "" && existing.cwd == "" {
+		existing.cwd = cwd
+	}
+	if title != "" && existing.title == "" {
+		existing.title = title
+	}
+	existing.mu.Unlock()
+	return existing
+}
+
+func (c *Client) openResponse(s *session) protocol.OpenSessionResponse {
+	s.mu.Lock()
+	options := slices.Clone(s.options)
+	lastSeq := s.histSeq
+	s.mu.Unlock()
+	c.mu.Lock()
+	state := c.buildSessionStateLocked(s)
+	c.mu.Unlock()
+	return protocol.OpenSessionResponse{
+		ConfigOptions: options, State: state, LastSeq: lastSeq,
+	}
+}
+
+func (c *Client) loadRemoteSession(
+	ctx context.Context, conn *acp.ClientSideConnection, remoteID, cwd, title string,
+) (protocol.OpenSessionResponse, error) {
+	c.mu.Lock()
+	canLoad := c.agentCaps.LoadSession
+	canResume := c.agentCaps.SessionCapabilities.Resume != nil
+	epoch := c.nextEpochLocked()
+	c.mu.Unlock()
+
+	if !canLoad && !canResume {
+		return protocol.OpenSessionResponse{}, errors.New("该 Agent 不支持重新加载历史会话")
+	}
+	if err := checkCwd(cwd); err != nil {
+		return protocol.OpenSessionResponse{}, err
+	}
+
+	s := &session{
+		client:      c,
+		remoteID:    remoteID,
+		epoch:       epoch,
+		cwd:         cwd,
+		title:       title,
+		saved:       true,
+		compactions: make(map[string]*compactionState),
+		replaying:   canLoad,
+	}
+	c.mu.Lock()
+	c.sessions[remoteID] = s
+	c.mu.Unlock()
+
+	options, modes, err := c.invokeLoadOrResume(ctx, conn, remoteID, cwd, canLoad)
+	if err != nil {
+		c.forgetSession(remoteID, s)
+		return protocol.OpenSessionResponse{}, c.handleRPCError(err)
+	}
+	c.clearAuthRequired()
+
+	s.mu.Lock()
+	s.replaying = false
+	s.activeUserMsg, s.activeAgentMsg = "", ""
+	if len(options) > 0 {
+		s.options = options
+	}
+	if modes != nil {
+		s.modes = modes
+	}
+	s.mu.Unlock()
+	return c.openResponse(s), nil
+}
+
+func (c *Client) invokeLoadOrResume(
+	ctx context.Context, conn *acp.ClientSideConnection, remoteID, cwd string, canLoad bool,
+) ([]protocol.ConfigOption, *acp.SessionModeState, error) {
+	if canLoad {
+		resp, err := conn.LoadSession(ctx, acp.LoadSessionRequest{
+			SessionId:  acp.SessionId(remoteID),
+			Cwd:        cwd,
+			McpServers: []acp.McpServer{},
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		return translateConfigOptions(resp.ConfigOptions, resp.Modes), resp.Modes, nil
+	}
+	resp, err := conn.ResumeSession(ctx, acp.ResumeSessionRequest{
+		SessionId:  acp.SessionId(remoteID),
+		Cwd:        cwd,
+		McpServers: []acp.McpServer{},
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return translateConfigOptions(resp.ConfigOptions, resp.Modes), resp.Modes, nil
+}
+
+func (c *Client) forgetSession(remoteID string, target *session) {
+	c.mu.Lock()
+	if c.sessions[remoteID] == target {
+		delete(c.sessions, remoteID)
+	}
+	c.mu.Unlock()
+}
+
+// ListHistory 返回已缓冲的外部会话历史；before > 0 时仅返回序号小于 before 的记录，
+// 与 OpenSessionResponse.LastSeq 配合避免和实时通知重复。
+func (c *Client) ListHistory(
+	remoteID string, before int64,
+) (protocol.ListHistoryResponse, error) {
+	s, err := c.lookupSession(remoteID)
+	if err != nil {
+		return protocol.ListHistoryResponse{}, err
+	}
+	s.mu.Lock()
+	updates := make([]protocol.Update, 0, len(s.history))
+	for _, entry := range s.history {
+		if before <= 0 || entry.seq < before {
+			updates = append(updates, entry.update)
+		}
+	}
+	s.mu.Unlock()
+	return protocol.ListHistoryResponse{Updates: updates, Oldest: 0}, nil
+}
+
+// ListSessions 当进程已连接且 Agent 支持 session/list 时查询远端会话列表。
+// complete 为真表示已自然翻完所有分页，未因页数上限或重复游标提前截断。
+func (c *Client) ListSessions(
+	ctx context.Context, cwd string,
+) (sessions []protocol.SessionInfo, supported, complete bool, err error) {
+	c.mu.Lock()
+	conn := c.conn
+	canList := c.agentCaps.SessionCapabilities.List != nil
+	agentID, agentName, caps := c.cfg.ID, c.cfg.Name, c.protoCaps
+	c.mu.Unlock()
+
+	if conn == nil || !canList {
+		return nil, false, false, nil
+	}
+	req := acp.ListSessionsRequest{}
+	if cwd != "" {
+		req.Cwd = new(cwd)
+	}
+	seenCursors := make(map[string]bool)
+	var out []protocol.SessionInfo
+	for range 20 {
+		resp, err := conn.ListSessions(ctx, req)
+		if err != nil {
+			return nil, true, false, c.handleRPCError(err)
+		}
+		c.clearAuthRequired()
+		for _, item := range resp.Sessions {
+			if item.SessionId == "" {
+				continue
+			}
+			out = append(out, protocol.SessionInfo{
+				SessionID:    string(item.SessionId),
+				AgentID:      agentID,
+				AgentName:    agentName,
+				Capabilities: caps,
+				Cwd:          item.Cwd,
+				Title:        deref(item.Title),
+				UpdatedAt:    parseUpdatedAt(item.UpdatedAt),
+				Type:         protocol.SessionInteractive,
+			})
+		}
+		if resp.NextCursor == nil || *resp.NextCursor == "" {
+			return out, true, true, nil
+		}
+		if seenCursors[*resp.NextCursor] {
+			return out, true, false, nil
+		}
+		seenCursors[*resp.NextCursor] = true
+		req.Cursor = resp.NextCursor
+	}
+	return out, true, false, nil
+}
+
+// CloseSession 取消订阅：空闲且队列为空时卸载并通知远端 session/close；运行中不中止。
+func (c *Client) CloseSession(ctx context.Context, remoteID string) error {
+	unlock := c.lockSession(remoteID)
+	defer unlock()
+
+	c.mu.Lock()
+	s := c.sessions[remoteID]
+	c.mu.Unlock()
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	s.closed = true
+	idle := !s.runState.Running && len(s.queue.Items) == 0
+	s.mu.Unlock()
+	if idle {
+		c.unloadSession(ctx, s)
+	}
+	return nil
+}
+
+func (c *Client) unloadIfClosed(s *session) {
+	s.mu.Lock()
+	shouldUnload := s.closed && !s.runState.Running && len(s.queue.Items) == 0
+	s.mu.Unlock()
+	if shouldUnload {
+		c.unloadSession(context.Background(), s)
+	}
+}
+
+func (c *Client) unloadSession(ctx context.Context, s *session) {
+	c.mu.Lock()
+	if c.sessions[s.remoteID] != s {
+		c.mu.Unlock()
+		return
+	}
+	delete(c.sessions, s.remoteID)
+	conn := c.conn
+	canClose := c.agentCaps.SessionCapabilities.Close != nil
+	c.mu.Unlock()
+
+	if conn != nil && canClose {
+		_, _ = conn.CloseSession(ctx, acp.CloseSessionRequest{
+			SessionId: acp.SessionId(s.remoteID),
+		})
+	}
+}
+
+// DeleteSession 在 Agent 支持 session/delete 时删除空闲远端会话，否则返回 ErrUnsupported。
+func (c *Client) DeleteSession(ctx context.Context, remoteID string) error {
+	unlock := c.lockSession(remoteID)
+	defer unlock()
+
+	conn, err := c.EnsureConnected(ctx)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	canDelete := c.agentCaps.SessionCapabilities.Delete != nil
+	s := c.sessions[remoteID]
+	c.mu.Unlock()
+	if !canDelete {
+		return protocol.ErrUnsupported
+	}
+	if s != nil {
+		s.mu.Lock()
+		busy := s.runState.Running || len(s.queue.Items) > 0
+		s.mu.Unlock()
+		if busy {
+			return protocol.ErrBusy
+		}
+	}
+	if _, err := conn.DeleteSession(ctx, acp.DeleteSessionRequest{
+		SessionId: acp.SessionId(remoteID),
+	}); err != nil {
+		return c.handleRPCError(err)
+	}
+	c.clearAuthRequired()
+	if s != nil {
+		s.mu.Lock()
+		s.invalidated = true
+		s.mu.Unlock()
+		c.forgetSession(remoteID, s)
+	}
+	if c.opts.OnSessionRemoved != nil {
+		c.opts.OnSessionRemoved(remoteID)
+	}
+	return nil
+}
+
+// RenameSession 在 Agent 支持 session/set_title 时修改远端标题，否则返回 ErrUnsupported。
+func (c *Client) RenameSession(ctx context.Context, remoteID, title string) error {
+	conn, err := c.EnsureConnected(ctx)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	canTitle := c.agentCaps.SessionCapabilities.Title != nil
+	s := c.sessions[remoteID]
+	agentID, agentName, caps := c.cfg.ID, c.cfg.Name, c.protoCaps
+	c.mu.Unlock()
+	if !canTitle {
+		return protocol.ErrUnsupported
+	}
+	if _, err := conn.UnstableSetSessionTitle(ctx, acp.UnstableSetSessionTitleRequest{
+		SessionId: acp.SessionId(remoteID),
+		Title:     title,
+	}); err != nil {
+		return c.handleRPCError(err)
+	}
+	c.clearAuthRequired()
+	if s != nil {
+		s.mu.Lock()
+		s.title = title
+		cwd := s.cwd
+		s.mu.Unlock()
+		c.emit(s, protocol.SessionInfoUpdate{Title: title})
+		if c.opts.OnSessionTouched != nil {
+			c.opts.OnSessionTouched(protocol.SessionInfo{
+				SessionID: remoteID, AgentID: agentID, AgentName: agentName,
+				Capabilities: caps, Cwd: cwd, Title: title,
+				UpdatedAt: time.Now(), Type: protocol.SessionInteractive,
+			}, true)
+		}
+		return nil
+	}
+	if c.opts.OnSessionTouched != nil {
+		c.opts.OnSessionTouched(protocol.SessionInfo{
+			SessionID: remoteID, AgentID: agentID, AgentName: agentName,
+			Capabilities: caps, Title: title,
+			UpdatedAt: time.Now(), Type: protocol.SessionInteractive,
+		}, true)
+	}
+	return nil
+}
+
+// SetConfigOption 切换外部会话的配置项或模式。
+func (c *Client) SetConfigOption(
+	ctx context.Context, req protocol.SetConfigOptionRequest,
+) (protocol.SetConfigOptionResponse, error) {
+	conn, err := c.EnsureConnected(ctx)
+	if err != nil {
+		return protocol.SetConfigOptionResponse{}, err
+	}
+	s, err := c.lookupSession(req.SessionID)
+	if err != nil {
+		return protocol.SetConfigOptionResponse{}, err
+	}
+	if req.ConfigID == virtualModeConfigID {
+		return c.setVirtualMode(ctx, conn, s, req.Value)
+	}
+	acpReq := buildSetConfigRequest(req)
+	resp, err := conn.SetSessionConfigOption(ctx, acpReq)
+	if err != nil {
+		return protocol.SetConfigOptionResponse{}, c.handleRPCError(err)
+	}
+	c.clearAuthRequired()
+	s.mu.Lock()
+	s.options = translateConfigOptions(resp.ConfigOptions, s.modes)
+	options := slices.Clone(s.options)
+	s.mu.Unlock()
+	c.emit(s, protocol.ConfigOptionUpdate{ConfigOptions: options})
+	return protocol.SetConfigOptionResponse{ConfigOptions: options}, nil
+}
+
+func (c *Client) setVirtualMode(
+	ctx context.Context, conn *acp.ClientSideConnection, s *session, modeID string,
+) (protocol.SetConfigOptionResponse, error) {
+	if _, err := conn.SetSessionMode(ctx, acp.SetSessionModeRequest{
+		SessionId: acp.SessionId(s.remoteID),
+		ModeId:    acp.SessionModeId(modeID),
+	}); err != nil {
+		return protocol.SetConfigOptionResponse{}, c.handleRPCError(err)
+	}
+	c.clearAuthRequired()
+	options := s.applyModeChange(modeID)
+	c.emit(s, protocol.ConfigOptionUpdate{ConfigOptions: options})
+	return protocol.SetConfigOptionResponse{ConfigOptions: options}, nil
+}
+
+func buildSetConfigRequest(req protocol.SetConfigOptionRequest) acp.SetSessionConfigOptionRequest {
+	var acpReq acp.SetSessionConfigOptionRequest
+	if req.BoolValue != nil {
+		acpReq.Boolean = &acp.SetSessionConfigOptionBoolean{
+			SessionId: acp.SessionId(req.SessionID),
+			ConfigId:  acp.SessionConfigId(req.ConfigID),
+			Type:      protocol.ConfigTypeBoolean,
+			Value:     *req.BoolValue,
+		}
+		return acpReq
+	}
+	acpReq.ValueId = &acp.SetSessionConfigOptionValueId{
+		SessionId: acp.SessionId(req.SessionID),
+		ConfigId:  acp.SessionConfigId(req.ConfigID),
+		Value:     acp.SessionConfigValueId(req.Value),
+	}
+	return acpReq
+}
+
+func (c *Client) lookupSession(remoteID string) (*session, error) {
+	c.mu.Lock()
+	s := c.sessions[remoteID]
+	c.mu.Unlock()
+	if s == nil {
+		return nil, protocol.ErrNotFound
+	}
+	s.mu.Lock()
+	invalid := s.invalidated
+	s.mu.Unlock()
+	if invalid {
+		return nil, protocol.ErrNotFound
+	}
+	return s, nil
+}
+
+func (c *Client) buildSessionStateLocked(s *session) protocol.SessionState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return protocol.SessionState{
+		Epoch:        s.epoch,
+		AgentID:      c.cfg.ID,
+		AgentName:    c.cfg.Name,
+		AgentStatus:  c.status,
+		AgentError:   c.errText,
+		AgentStderr:  c.stderr,
+		Auth:         cloneAuth(c.auth),
+		Capabilities: c.protoCaps,
+		Cwd:          s.cwd,
+		Title:        s.title,
+		Commands:     slices.Clone(s.commands),
+		Usage:        s.usage,
+		Run:          s.runState,
+		Queue:        s.queueSnapshotLocked(),
+		Plans:        slices.Clone(s.plans),
+	}
+}
+
+func (c *Client) emit(s *session, updates ...protocol.Update) {
+	if len(updates) == 0 {
+		return
+	}
+	items := make([]seqUpdate, len(updates))
+	for i, u := range updates {
+		items[i] = seqUpdate{update: u}
+	}
+	c.emitSeq(s, items...)
+}
+
+func (c *Client) emitSeq(s *session, items ...seqUpdate) {
+	if c.opts.OnNotify == nil || len(items) == 0 {
+		return
+	}
+	s.emitMu.Lock()
+	defer s.emitMu.Unlock()
+	for _, it := range items {
+		c.opts.OnNotify(protocol.Notification{
+			SessionID: s.remoteID, Epoch: s.epoch, Seq: it.seq, Update: it.update,
+		})
+	}
+}
+
+func (c *Client) touchSession(s *session, titleExplicit bool) {
+	if c.opts.OnSessionTouched == nil {
+		return
+	}
+	s.mu.Lock()
+	if !s.saved {
+		s.mu.Unlock()
+		return
+	}
+	cwd, title := s.cwd, s.title
+	s.mu.Unlock()
+
+	c.mu.Lock()
+	info := protocol.SessionInfo{
+		SessionID:    s.remoteID,
+		AgentID:      c.cfg.ID,
+		AgentName:    c.cfg.Name,
+		Capabilities: c.protoCaps,
+		Cwd:          cwd,
+		Title:        title,
+		UpdatedAt:    time.Now(),
+		Type:         protocol.SessionInteractive,
+	}
+	c.mu.Unlock()
+	c.opts.OnSessionTouched(info, titleExplicit)
+}
+
+func (s *session) applyModeChange(modeID string) []protocol.ConfigOption {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.modes != nil {
+		s.modes.CurrentModeId = acp.SessionModeId(modeID)
+	}
+	for i := range s.options {
+		if s.options[i].ID == virtualModeConfigID ||
+			s.options[i].Category == protocol.ConfigCategoryMode {
+			s.options[i].CurrentValue = modeID
+		}
+	}
+	return slices.Clone(s.options)
+}
+
+func (s *session) nextMessageIDLocked(prefix string) string {
+	s.msgSeq++
+	return prefix + strconv.Itoa(s.msgSeq)
+}
+
+func (c *Client) handleSessionUpdate(remoteID string, u acp.SessionUpdate) {
+	s, err := c.lookupSession(remoteID)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	updates, touched := s.applyACPUpdateLocked(u)
+	replaying := s.replaying
+	items := make([]seqUpdate, len(updates))
+	for i, up := range updates {
+		items[i] = seqUpdate{seq: s.appendHistoryLocked(up), update: up}
+	}
+	s.mu.Unlock()
+
+	if len(items) == 0 {
+		return
+	}
+	if !replaying {
+		c.emitSeq(s, items...)
+	}
+	if touched {
+		c.touchSession(s, true)
+	}
+}
+
+func (s *session) appendHistoryLocked(up protocol.Update) int64 {
+	switch u := up.(type) {
+	case protocol.CompactionUpdate:
+		s.histSeq++
+		for i := len(s.history) - 1; i >= 0; i-- {
+			if prev, ok := s.history[i].update.(protocol.CompactionUpdate); ok &&
+				prev.CompactionID == u.CompactionID {
+				s.history[i] = historyEntry{seq: s.histSeq, update: u}
+				return s.histSeq
+			}
+		}
+		s.history = append(s.history, historyEntry{seq: s.histSeq, update: u})
+		return s.histSeq
+	case protocol.UserMessageChunk,
+		protocol.AgentMessageChunk,
+		protocol.AgentThoughtChunk,
+		protocol.ToolCall,
+		protocol.ToolCallUpdate,
+		protocol.Notice:
+		s.histSeq++
+		s.history = append(s.history, historyEntry{seq: s.histSeq, update: u})
+		return s.histSeq
+	}
+	return 0
+}
+
+func (s *session) applyACPUpdateLocked(u acp.SessionUpdate) ([]protocol.Update, bool) {
+	if updates, ok := s.applyContentUpdateLocked(u); ok {
+		return updates, false
+	}
+	if updates, ok := s.applyToolOrPlanUpdateLocked(u); ok {
+		return updates, false
+	}
+	return s.applyMetaUpdateLocked(u)
+}
+
+func (s *session) applyContentUpdateLocked(u acp.SessionUpdate) ([]protocol.Update, bool) {
+	switch {
+	case u.UserMessageChunk != nil:
+		if !s.replaying {
+			return nil, true
+		}
+		s.activeAgentMsg = ""
+		blk, ok := translateContentBlock(u.UserMessageChunk.Content)
+		if !ok {
+			return nil, true
+		}
+		msgID := s.userMessageIDLocked(u.UserMessageChunk.MessageId)
+		return []protocol.Update{protocol.UserMessageChunk{
+			MessageID: msgID, Content: blk, At: time.Now(),
+		}}, true
+	case u.AgentMessageChunk != nil:
+		s.activeUserMsg = ""
+		blk, ok := translateContentBlock(u.AgentMessageChunk.Content)
+		if !ok {
+			return nil, true
+		}
+		return []protocol.Update{protocol.AgentMessageChunk{
+			MessageID: s.agentMessageIDLocked(u.AgentMessageChunk.MessageId),
+			Content:   blk,
+			At:        time.Now(),
+		}}, true
+	case u.AgentThoughtChunk != nil:
+		s.activeUserMsg = ""
+		blk, ok := translateContentBlock(u.AgentThoughtChunk.Content)
+		if !ok {
+			return nil, true
+		}
+		return []protocol.Update{protocol.AgentThoughtChunk{
+			MessageID: s.agentMessageIDLocked(u.AgentThoughtChunk.MessageId),
+			Content:   blk,
+		}}, true
+	}
+	return nil, false
+}
+
+func (s *session) applyToolOrPlanUpdateLocked(u acp.SessionUpdate) ([]protocol.Update, bool) {
+	switch {
+	case u.ToolCall != nil:
+		s.activeUserMsg = ""
+		tc := u.ToolCall
+		return []protocol.Update{protocol.ToolCall{
+			ToolCallID: string(tc.ToolCallId),
+			Name:       deref(tc.Name),
+			Title:      tc.Title,
+			Kind:       translateToolKind(tc.Kind),
+			Status:     translateToolStatus(tc.Status),
+			RawInput:   rawJSON(tc.RawInput),
+			Locations:  translateToolLocations(tc.Locations),
+			Content:    translateToolContents(tc.Content),
+		}}, true
+	case u.ToolCallUpdate != nil:
+		s.activeUserMsg = ""
+		return []protocol.Update{translateToolCallUpdate(u.ToolCallUpdate)}, true
+	case u.Plan != nil:
+		p := protocol.PlanState{Entries: translatePlanEntries(u.Plan.Entries)}
+		s.upsertPlanLocked(p)
+		return []protocol.Update{protocol.PlanUpdate{Plan: p}}, true
+	case u.PlanUpdate != nil:
+		p, ok := translatePlanUpdate(u.PlanUpdate)
+		if !ok {
+			return nil, true
+		}
+		s.upsertPlanLocked(p)
+		return []protocol.Update{protocol.PlanUpdate{Plan: p}}, true
+	case u.PlanRemoved != nil:
+		id := string(u.PlanRemoved.PlanId)
+		s.plans = slices.DeleteFunc(s.plans, func(p protocol.PlanState) bool {
+			return p.ID == id
+		})
+		return []protocol.Update{protocol.PlanUpdate{
+			Plan: protocol.PlanState{ID: id}, Removed: true,
+		}}, true
+	}
+	return nil, false
+}
+
+func (s *session) applyMetaUpdateLocked(u acp.SessionUpdate) ([]protocol.Update, bool) {
+	switch {
+	case u.AvailableCommandsUpdate != nil:
+		cmds := translateCommands(u.AvailableCommandsUpdate.AvailableCommands)
+		s.commands = cmds
+		return []protocol.Update{protocol.AvailableCommandsUpdate{Commands: cmds}}, false
+	case u.ConfigOptionUpdate != nil:
+		s.options = translateConfigOptions(u.ConfigOptionUpdate.ConfigOptions, s.modes)
+		return []protocol.Update{protocol.ConfigOptionUpdate{
+			ConfigOptions: slices.Clone(s.options),
+		}}, false
+	case u.CurrentModeUpdate != nil:
+		modeID := string(u.CurrentModeUpdate.CurrentModeId)
+		if s.modes != nil {
+			s.modes.CurrentModeId = u.CurrentModeUpdate.CurrentModeId
+		}
+		for i := range s.options {
+			if s.options[i].ID == virtualModeConfigID ||
+				s.options[i].Category == protocol.ConfigCategoryMode {
+				s.options[i].CurrentValue = modeID
+			}
+		}
+		return []protocol.Update{protocol.ConfigOptionUpdate{
+			ConfigOptions: slices.Clone(s.options),
+		}}, false
+	case u.SessionInfoUpdate != nil:
+		if title, ok := u.SessionInfoUpdate.Title.Value(); ok && title != "" {
+			s.title, s.saved = title, true
+			return []protocol.Update{protocol.SessionInfoUpdate{Title: title}}, true
+		}
+	case u.UsageUpdate != nil:
+		s.usage = protocol.Usage{
+			Used:          int64(u.UsageUpdate.Used),
+			ContextWindow: int64(u.UsageUpdate.Size),
+		}
+		return []protocol.Update{protocol.UsageUpdate{Usage: s.usage}}, false
+	case u.Notice != nil:
+		title := u.Notice.Title
+		if desc := deref(u.Notice.Description); desc != "" {
+			title += "：" + desc
+		}
+		return []protocol.Update{protocol.Notice{
+			Severity: string(u.Notice.Severity), Title: title,
+		}}, false
+	case u.CompactionUpdate != nil:
+		return s.applyCompactionUpdateLocked(u.CompactionUpdate), false
+	case u.CompactionSummaryChunk != nil:
+		return s.applyCompactionChunkLocked(u.CompactionSummaryChunk), false
+	}
+	return nil, false
+}
+
+func translateToolCallUpdate(tu *acp.SessionToolCallUpdate) protocol.ToolCallUpdate {
+	up := protocol.ToolCallUpdate{ToolCallID: string(tu.ToolCallId)}
+	if v, ok := tu.Title.Value(); ok {
+		up.Title = v
+	}
+	if v, ok := tu.Kind.Value(); ok {
+		up.Kind = translateToolKind(v)
+	}
+	if v, ok := tu.Status.Value(); ok {
+		up.Status = translateToolStatus(v)
+	}
+	if v, ok := tu.RawInput.Value(); ok {
+		up.RawInput = rawJSON(v)
+	}
+	if v, ok := tu.RawOutput.Value(); ok {
+		up.RawOutput = rawJSON(v)
+	}
+	if v, ok := tu.Locations.Value(); ok {
+		up.Locations = translateToolLocations(v)
+	}
+	if v, ok := tu.Content.Value(); ok {
+		up.Content = translateToolContents(v)
+	}
+	return up
+}
+
+func translatePlanUpdate(u *acp.SessionPlanUpdate) (protocol.PlanState, bool) {
+	switch {
+	case u.Plan.Items != nil:
+		return protocol.PlanState{
+			ID:      string(u.Plan.Items.PlanId),
+			Entries: translatePlanEntries(u.Plan.Items.Entries),
+		}, true
+	case u.Plan.Markdown != nil:
+		return protocol.PlanState{
+			ID:       string(u.Plan.Markdown.PlanId),
+			Title:    deref(u.Plan.Markdown.Path),
+			Markdown: u.Plan.Markdown.Content,
+		}, true
+	}
+	return protocol.PlanState{}, false
+}
+
+func (s *session) userMessageIDLocked(id *acp.MessageId) string {
+	if id != nil && *id != "" {
+		s.activeUserMsg = string(*id)
+		return s.activeUserMsg
+	}
+	if s.activeUserMsg == "" {
+		s.activeUserMsg = s.nextMessageIDLocked("u")
+	}
+	return s.activeUserMsg
+}
+
+func (s *session) agentMessageIDLocked(id *acp.MessageId) string {
+	if id != nil && *id != "" {
+		s.activeAgentMsg = string(*id)
+		return s.activeAgentMsg
+	}
+	if s.activeAgentMsg == "" {
+		s.activeAgentMsg = s.nextMessageIDLocked("a")
+	}
+	return s.activeAgentMsg
+}
+
+func (s *session) upsertPlanLocked(p protocol.PlanState) {
+	i := slices.IndexFunc(s.plans, func(x protocol.PlanState) bool { return x.ID == p.ID })
+	if i >= 0 {
+		s.plans[i] = p
+		return
+	}
+	s.plans = append(s.plans, p)
+}
+
+func (s *session) applyCompactionUpdateLocked(u *acp.SessionCompactionUpdate) []protocol.Update {
+	id := string(u.CompactionId)
+	st := s.compactions[id]
+	if st == nil {
+		st = &compactionState{}
+		s.compactions[id] = st
+	}
+	st.status = protocol.CompactionStatus(u.Status)
+	if u.Error.IsNull() {
+		st.errText = ""
+	} else if v, ok := u.Error.Value(); ok {
+		st.errText = v
+	}
+	if u.Summary.IsNull() {
+		st.summary.Reset()
+	} else if blocks, ok := u.Summary.Value(); ok {
+		st.summary.Reset()
+		for _, b := range blocks {
+			if pb, ok := translateContentBlock(b); ok && pb.Text != "" {
+				st.summary.WriteString(pb.Text)
+			}
+		}
+	}
+	return []protocol.Update{protocol.CompactionUpdate{
+		CompactionID: id,
+		Status:       st.status,
+		Summary:      st.summary.String(),
+		Error:        st.errText,
+	}}
+}
+
+func (s *session) applyCompactionChunkLocked(
+	u *acp.SessionUpdateCompactionSummaryChunk,
+) []protocol.Update {
+	id := string(u.CompactionId)
+	st := s.compactions[id]
+	if st == nil {
+		st = &compactionState{status: protocol.CompactionInProgress}
+		s.compactions[id] = st
+	}
+	if pb, ok := translateContentBlock(u.Content); ok && pb.Text != "" {
+		st.summary.WriteString(pb.Text)
+	}
+	return []protocol.Update{protocol.CompactionUpdate{
+		CompactionID: id,
+		Status:       st.status,
+		Summary:      st.summary.String(),
+		Error:        st.errText,
+	}}
+}
+
+func checkCwd(cwd string) error {
+	if !filepath.IsAbs(cwd) {
+		return fmt.Errorf("会话工作目录 %q 不是绝对路径", cwd)
+	}
+	info, err := os.Stat(cwd)
+	if err != nil {
+		return fmt.Errorf("检查会话工作目录 %s 失败: %w", cwd, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("会话工作目录 %s 不是目录", cwd)
+	}
+	return nil
+}
