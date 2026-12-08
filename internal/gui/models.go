@@ -49,6 +49,7 @@ type modelsPage struct {
 	keys          map[string]bool  // 各服务是否有可用的 API Key（auth.json 或内联 api_key）
 	pickModel     string           // 默认模型下拉中选中的模型引用，空表示自动
 	pickThinking  string           // 默认模型下拉中选中的思考深度，空表示模型默认
+	pickCacheTTL  int              // 全局默认缓存失效时间（秒），0 表示停用
 	loadErr       string
 	saveErr       string
 	refreshErr    string
@@ -84,6 +85,7 @@ func (a *App) loadModels() {
 	}
 	p.cfg, p.snapshot = cfg, snapshot
 	p.pickModel, p.pickThinking = cfg.DefaultModel, cfg.DefaultThinking
+	p.pickCacheTTL = int(cfg.EffectiveCacheTTL().Seconds())
 	p.refreshKeys(dir)
 }
 
@@ -244,6 +246,7 @@ func (a *App) commitModels(edit func(next *config.Settings), changes ...config.K
 	a.tasks.modelConfigGen++
 	a.tasks.modelConfig = &next
 	p.pickModel, p.pickThinking = next.DefaultModel, next.DefaultThinking
+	p.pickCacheTTL = int(next.EffectiveCacheTTL().Seconds())
 	p.refreshKeys(dir)
 	if err != nil {
 		a.toastSettingsError(err.Error())
@@ -265,6 +268,56 @@ func (a *App) chooseDefaultModel(model, thinking string) {
 	}); err != nil {
 		p.saveErr = "保存失败：" + err.Error()
 		p.pickModel, p.pickThinking = p.cfg.DefaultModel, p.cfg.DefaultThinking
+	}
+}
+
+var cacheTTLPresets = []int{0, 300, 600, 1800, 3600}
+
+func (p *modelsPage) cacheTTLOptions() []int {
+	options := slices.Clone(cacheTTLPresets)
+	if !slices.Contains(options, p.pickCacheTTL) {
+		options = append(options, p.pickCacheTTL)
+		slices.Sort(options)
+	}
+	return options
+}
+
+func formatCacheTTL(seconds int) string {
+	switch seconds {
+	case 0:
+		return "停用"
+	case 300:
+		return "5 分钟（默认）"
+	}
+	if seconds%3600 == 0 {
+		return fmt.Sprintf("%d 小时", seconds/3600)
+	}
+	if seconds%60 == 0 {
+		return fmt.Sprintf("%d 分钟", seconds/60)
+	}
+	return fmt.Sprintf("%d 秒", seconds)
+}
+
+func (a *App) chooseCacheTTL() {
+	p := &a.settings.models
+	if p.cfg == nil {
+		return
+	}
+	prev := int(p.cfg.EffectiveCacheTTL().Seconds())
+	if p.pickCacheTTL == prev {
+		return
+	}
+	chosen := p.pickCacheTTL
+	p.saveErr = ""
+	if err := a.commitModels(func(next *config.Settings) {
+		if chosen == int(config.DefaultCacheTTL.Seconds()) {
+			next.CacheTTLSeconds = nil
+		} else {
+			next.CacheTTLSeconds = new(chosen)
+		}
+	}); err != nil {
+		p.saveErr = "保存失败：" + err.Error()
+		p.pickCacheTTL = prev
 	}
 }
 

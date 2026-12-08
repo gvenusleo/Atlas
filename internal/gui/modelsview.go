@@ -101,26 +101,26 @@ func modelSettingsScroll(c *ui.Context, scroll *ui.ScrollState, draw func()) {
 }
 
 func (a *App) drawProviderList(c *ui.Context, t *ui.Theme, p *modelsPage) {
-	if len(p.cfg.Providers) == 0 && p.pickModel == "" {
-		panelEmpty(c, t, packageIcon, "尚未添加模型服务", "添加服务后即可配置模型",
-			"添加服务…", func() { a.editProvider("") })
-		return
-	}
 	modelSettingsScroll(c, &p.serviceScroll, func() {
 		a.drawDefaultModel(c, t, p)
-		ui.Column(c.Key("service-list")).Gap(space2).Children(func() {
-			drawModelSectionHeader(c, t, "服务", "添加服务…", func() { a.editProvider("") })
-			if names := p.providerNames(); len(names) > 0 {
-				settingCard(c, t, func() {
-					for i, name := range names {
-						if i > 0 {
-							ui.Divider(c.Key([2]string{"before", name}))
+		if len(p.cfg.Providers) == 0 && p.pickModel == "" {
+			panelEmpty(c, t, packageIcon, "尚未添加模型服务", "添加服务后即可配置模型",
+				"添加服务…", func() { a.editProvider("") })
+		} else {
+			ui.Column(c.Key("service-list")).Gap(space2).Children(func() {
+				drawModelSectionHeader(c, t, "服务", "添加服务…", func() { a.editProvider("") })
+				if names := p.providerNames(); len(names) > 0 {
+					settingCard(c, t, func() {
+						for i, name := range names {
+							if i > 0 {
+								ui.Divider(c.Key([2]string{"before", name}))
+							}
+							a.drawProviderRow(c, t, p, name)
 						}
-						a.drawProviderRow(c, t, p, name)
-					}
-				})
-			}
-		})
+					})
+				}
+			})
+		}
 		a.drawModelSettingsErrors(c, t)
 	})
 }
@@ -128,17 +128,26 @@ func (a *App) drawProviderList(c *ui.Context, t *ui.Theme, p *modelsPage) {
 func (a *App) drawDefaultModel(c *ui.Context, t *ui.Theme, p *modelsPage) {
 	choices := p.defaultModelChoices()
 	level := p.effectiveDefaultThinking(p.pickModel, p.pickThinking)
-	settingCard(c.Key("default-model-card"), t, func() {
-		settingItem(c, t, "默认模型", "", func() {
-			if len(choices) == 1 {
-				ui.Text(c, "尚无模型").FontSize(uiSize).TextColor(t.TextMuted)
-				return
-			}
-			summary := summarizeModelChoice(choices, p.pickModel, "自动", level)
-			modelThinkingPicker(c, t, "settings-default-model", "默认模型", summary, true, false,
-				choices, p.pickModel, level, a.chooseDefaultModel)
-		})
-	})
+	ttlOptions := p.cacheTTLOptions()
+	settingCard(c.Key("default-model-card"), t,
+		func() {
+			settingItem(c, t, "默认模型", "", func() {
+				if len(choices) == 1 {
+					ui.Text(c, "尚无模型").FontSize(uiSize).TextColor(t.TextMuted)
+					return
+				}
+				summary := summarizeModelChoice(choices, p.pickModel, "自动", level)
+				modelThinkingPicker(c, t, "settings-default-model", "默认模型", summary, true, false,
+					choices, p.pickModel, level, a.chooseDefaultModel)
+			})
+		},
+		func() {
+			settingItem(c, t, "缓存失效时间", "空闲超时后自动折叠旧工具输出", func() {
+				fieldSelect(c, t, "settings-cache-ttl", "缓存失效时间", &p.pickCacheTTL,
+					ttlOptions, formatCacheTTL, false, a.chooseCacheTTL)
+			})
+		},
+	)
 }
 
 func (a *App) drawProviderRow(c *ui.Context, t *ui.Theme, p *modelsPage, name string) {
