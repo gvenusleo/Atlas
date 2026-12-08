@@ -125,22 +125,40 @@ type Message interface {
 	Role() Role
 }
 
-// SystemMessageType 区分系统提示词快照、对话中的系统通知与上下文压缩记录。
+// SystemMessageType 区分系统提示词快照、对话中的系统通知、工具结果折叠与上下文压缩记录。
 type SystemMessageType string
 
 const (
 	SystemMessageTypeSystemPrompt SystemMessageType = "system_prompt"
 	SystemMessageTypeNotice       SystemMessageType = "notice"
 	SystemMessageTypeCompaction   SystemMessageType = "compaction"
+	SystemMessageTypeMask         SystemMessageType = "mask"
 )
 
-// SystemMessage 是系统提示词快照、系统通知或压缩记录；Type 必须显式指定。
-// 压缩记录的 Content 是较早对话的摘要，Kept 是它之前的消息里原样保留的最近条数：
-// 发给模型的上下文是这条摘要加上保留的那些消息，更早的消息只留在历史里。
+// SummaryBlock 是一段不可变的历史摘要块及其覆盖的原始历史序号范围。
+type SummaryBlock struct {
+	Content string `json:"content"`
+	FromSeq int64  `json:"from_seq,omitzero"`
+	ToSeq   int64  `json:"to_seq,omitzero"`
+}
+
+// MaskedTool 描述批量折叠中某条被替换的工具结果。
+type MaskedTool struct {
+	ToolCallID  string `json:"tool_call_id"`
+	Placeholder string `json:"placeholder"`
+}
+
+// SystemMessage 是系统提示词快照、系统通知、工具结果折叠或压缩记录；Type 必须显式指定。
+// 压缩记录的 Content 是本段新摘要，Kept 是它之前的非摘要消息里原样保留的最近条数，
+// Prior 是此前保留的摘要块快照，FromSeq/ToSeq 是本段摘要覆盖的原历史序号范围。
 type SystemMessage struct {
 	Type      SystemMessageType `json:"type"`
 	Content   string            `json:"content"`
 	Kept      int               `json:"kept,omitzero"`
+	FromSeq   int64             `json:"from_seq,omitzero"`
+	ToSeq     int64             `json:"to_seq,omitzero"`
+	Prior     []SummaryBlock    `json:"prior,omitempty"`
+	Masked    []MaskedTool      `json:"masked,omitempty"`
 	Timestamp time.Time         `json:"timestamp"`
 }
 
@@ -177,7 +195,9 @@ type AssistantMessage struct {
 	ErrorMessage string     `json:"error_message,omitempty"`
 	// ErrorKind 只在 StopReason 为 error 时有意义，由流函数设置；空表示不应重试。
 	ErrorKind ErrorKind `json:"-"`
-	Timestamp time.Time `json:"timestamp"`
+	// usageStale 标记在折叠旧工具输出后，该条消息记录的 Usage.TotalTokens 已不再代表当前上下文。
+	usageStale bool
+	Timestamp  time.Time `json:"timestamp"`
 }
 
 // Role 返回助手消息角色。
@@ -350,9 +370,15 @@ type Input struct {
 	Messages     []Message // 上下文，见 Fold
 	// MaxRequests 是一轮最多请求模型的次数，0 为不限；到了就追加通知并停止。
 	MaxRequests int
+	// CacheTTL 是全局默认前缀缓存失效时间；为 0 时不按空闲超时触发批量工具输出折叠。
+	CacheTTL time.Duration
 	// ReadModel 在准备后续对话请求时成对读取模型和思考深度。首个请求使用初始值。
 	ReadModel func() (Model, ThinkingLevel)
 	// PollPrompts 按下一次请求的图片支持情况取本轮的新消息。ending 表示没有工具需要继续，
 	// atLimit 表示只检查是否有待发消息，此时不得取出消息。
 	PollPrompts func(acceptsImages, ending, atLimit bool) (prompts []UserMessage, waiting bool)
+	// CompactionRange 返回当前上下文切片 [start:end) 在历史中的起止序号；未提供时返回 0。
+	CompactionRange func(start, end int) (fromSeq, toSeq int64)
+	// Now 返回当前时间；为空时使用 time.Now。
+	Now func() time.Time
 }

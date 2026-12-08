@@ -74,3 +74,37 @@ func expireShellLogs(t *testing.T, path string) error {
 	}
 	return nil
 }
+
+func TestBuildShellEnvPrependsPathAndDeduplicates(t *testing.T) {
+	sep := string(os.PathListSeparator)
+	dirA := filepath.Join(t.TempDir(), "atlas-bin")
+	dirB := filepath.Join(t.TempDir(), "homebrew-bin")
+	base := []string{
+		"PATH=" + dirB,
+		"PATH=" + dirB + sep + dirA,
+		"FOO=old",
+	}
+	env := buildShellEnv(base, []string{"FOO=new", "BAR=1"}, dirA)
+	pathCount := 0
+	var gotPath, gotFoo string
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		if k == "PATH" {
+			pathCount++
+			gotPath = v
+		}
+		if k == "FOO" {
+			gotFoo = v
+		}
+	}
+	if pathCount != 1 {
+		t.Fatalf("PATH 应去重为 1 项，实际 %d：%v", pathCount, env)
+	}
+	wantPath := filepath.Clean(dirA) + sep + dirB
+	if gotPath != wantPath {
+		t.Fatalf("PATH 应优先前置随包目录：got=%q want=%q", gotPath, wantPath)
+	}
+	if gotFoo != "new" {
+		t.Fatalf("附加环境变量应覆盖旧值：got=%q", gotFoo)
+	}
+}

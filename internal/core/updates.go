@@ -86,6 +86,9 @@ func (t *translator) end(m agent.Message, seq int64) []protocol.Update {
 		return append(out, protocol.AssistantMessageSaved{
 			MessageID: t.msg, Updates: assistantUpdates(m, t.msg)})
 	case agent.SystemMessage:
+		if m.Type == agent.SystemMessageTypeMask {
+			return nil
+		}
 		if t.compaction == "" {
 			break
 		}

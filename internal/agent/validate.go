@@ -34,7 +34,9 @@ func validateSystem(m SystemMessage) error {
 		if strings.TrimSpace(m.Content) == "" {
 			return errors.New("系统提示词快照不能为空")
 		}
+		return validateEmptySystemExtras(m)
 	case SystemMessageTypeNotice:
+		return validateEmptySystemExtras(m)
 	case SystemMessageTypeCompaction:
 		if strings.TrimSpace(m.Content) == "" {
 			return errors.New("压缩记录的摘要不能为空")
@@ -42,8 +44,51 @@ func validateSystem(m SystemMessage) error {
 		if m.Kept < 0 {
 			return errors.New("压缩记录保留的消息数不能为负")
 		}
+		if err := validateSeqRange(m.FromSeq, m.ToSeq); err != nil {
+			return err
+		}
+		if len(m.Masked) > 0 {
+			return errors.New("压缩记录不能包含折叠列表")
+		}
+		for _, block := range m.Prior {
+			if strings.TrimSpace(block.Content) == "" {
+				return errors.New("先前摘要块内容不能为空")
+			}
+			if err := validateSeqRange(block.FromSeq, block.ToSeq); err != nil {
+				return err
+			}
+		}
+	case SystemMessageTypeMask:
+		if m.Content != "" || m.Kept != 0 || m.FromSeq != 0 || m.ToSeq != 0 || len(m.Prior) > 0 {
+			return errors.New("工具折叠记录不能包含摘要或序号字段")
+		}
+		if len(m.Masked) == 0 {
+			return errors.New("工具折叠记录不能为空")
+		}
+		for _, item := range m.Masked {
+			if item.ToolCallID == "" || strings.TrimSpace(item.Placeholder) == "" {
+				return errors.New("工具折叠条目缺少调用 ID 或占位文本")
+			}
+		}
 	default:
 		return fmt.Errorf("未知系统消息类型 %q", m.Type)
+	}
+	return nil
+}
+
+func validateEmptySystemExtras(m SystemMessage) error {
+	if m.Kept != 0 || m.FromSeq != 0 || m.ToSeq != 0 || len(m.Prior) > 0 || len(m.Masked) > 0 {
+		return fmt.Errorf("%s 记录不能包含压缩或折叠字段", m.Type)
+	}
+	return nil
+}
+
+func validateSeqRange(from, to int64) error {
+	if from < 0 || to < 0 {
+		return errors.New("历史序号不能为负")
+	}
+	if (from > 0 || to > 0) && (from == 0 || to < from) {
+		return errors.New("历史序号区间无效")
 	}
 	return nil
 }

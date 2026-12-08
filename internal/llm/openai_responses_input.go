@@ -79,10 +79,19 @@ func itemsOf(modelRef string, m agent.Message) ([]inputItem, error) {
 		case agent.SystemMessageTypeCompaction:
 			// 摘要以用户消息的身份回放，模型把它当作此前对话的交代而不是指令。
 			text := "此前的对话已压缩成下面的摘要：\n\n<summary>\n" + v.Content + "\n</summary>"
+			if v.FromSeq > 0 && v.ToSeq >= v.FromSeq {
+				text += fmt.Sprintf(
+					"\n\n[对应历史 seq %d..%d；核对原文："+
+						"atlas history list --from %d --to %d 或 "+
+						"atlas history search <关键词> --from %d --to %d]",
+					v.FromSeq, v.ToSeq, v.FromSeq, v.ToSeq, v.FromSeq, v.ToSeq,
+				)
+			}
 			return []inputItem{textItem(responses.EasyInputMessageRoleUser, text)}, nil
-		case agent.SystemMessageTypeSystemPrompt, agent.SystemMessageTypeNotice:
+		case agent.SystemMessageTypeSystemPrompt, agent.SystemMessageTypeNotice,
+			agent.SystemMessageTypeMask:
 			return nil, fmt.Errorf("消息历史不能包含 %s 记录：系统提示词请通过 SystemPrompt 传入，"+
-				"通知不属于上下文", v.Type)
+				"通知与内部折叠记录不属于上下文", v.Type)
 		default:
 			return nil, fmt.Errorf("消息历史中的未知 system 消息类型 %q", v.Type)
 		}
