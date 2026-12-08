@@ -45,14 +45,21 @@ func (s *session) sendPrompt(req protocol.SendPromptRequest) error {
 	}
 }
 
-func (s *session) startTurn(blocks []protocol.ContentBlock) error {
+func promptKind(blocks []protocol.ContentBlock) (protocol.RunKind, error) {
 	trimmed := strings.TrimSpace(agent.TextOf(userMessage(blocks).Content))
 	if trimmed == "" {
-		return errors.New("请输入消息或添加图片")
+		return "", errors.New("请输入消息或添加图片")
 	}
-	kind := protocol.RunConversation
 	if trimmed == "/compact" {
-		kind = protocol.RunCompaction
+		return protocol.RunCompaction, nil
+	}
+	return protocol.RunConversation, nil
+}
+
+func (s *session) startTurn(blocks []protocol.ContentBlock) error {
+	kind, err := promptKind(blocks)
+	if err != nil {
+		return err
 	}
 	s.mu.Lock()
 	switch {
@@ -106,10 +113,13 @@ func (s *session) prepareTurn(
 	}
 	s.mu.Unlock()
 	if t.kind == protocol.RunCompaction {
+		if t.ctx.Err() != nil {
+			return agent.Input{}, agent.UserMessage{}, t.ctx.Err()
+		}
 		if !agent.Compactable(in.Messages, in.Model.ContextWindow) {
 			return agent.Input{}, agent.UserMessage{}, protocol.ErrNothingToCompact
 		}
-		return in, agent.UserMessage{}, t.ctx.Err()
+		return in, agent.UserMessage{}, nil
 	}
 	user, err := s.prepareUserPrompt(blocks, !in.Model.Images)
 	if err == nil {
@@ -140,6 +150,9 @@ func (s *session) runTurns(t *turn, in agent.Input, user agent.UserMessage) {
 			var err error
 			in, user, err = s.prepareTurn(t, t.queued.Prompt)
 			if err != nil {
+				if errors.Is(err, protocol.ErrNothingToCompact) {
+					s.broadcast(s.promptSaved(t.queued.ID))
+				}
 				s.finishTurn(t, turnResult(t, nil, false, err, nil))
 				return
 			}
@@ -245,7 +258,7 @@ func (s *session) runTurn(
 				t.cancel()
 				return
 			}
-			if _, ok := e.Message.(agent.UserMessage); ok && len(pendingIDs) != 0 {
+			if len(pendingIDs) != 0 && completesQueuedPrompt(t.kind, e.Message) {
 				queue = new(s.promptSaved(pendingIDs[0]))
 				pendingIDs = pendingIDs[1:]
 			}
@@ -300,6 +313,15 @@ func turnResult(
 		}
 	}
 	return state
+}
+
+func completesQueuedPrompt(kind protocol.RunKind, m agent.Message) bool {
+	if kind == protocol.RunCompaction {
+		sm, ok := m.(agent.SystemMessage)
+		return ok && sm.Type == agent.SystemMessageTypeCompaction
+	}
+	_, ok := m.(agent.UserMessage)
+	return ok
 }
 
 func invalidSessionError(err error) bool {
