@@ -47,6 +47,9 @@ func (a *App) continueClosingTabs() {
 		p.ch.files.removeTab(tb)
 		p.tabs = p.tabs[1:]
 	}
+	if p.ch != nil && p.ch.filesOpen() {
+		p.ch.files.focus.Focus()
+	}
 	*p = unsavedAsk{}
 }
 

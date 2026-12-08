@@ -17,6 +17,14 @@ func (ch *chat) panelOpen(p sidePanel) bool {
 
 func (a *App) togglePanel(p sidePanel) {
 	ch := a.current
+	if p == changesPanel && !a.hasRepos(ch) {
+		return
+	}
+	if a.showTasks {
+		a.showTasks = false
+		a.switchInspectorTab(ch, p)
+		return
+	}
 	if ch.panelOpen(p) {
 		a.closeInspector(ch)
 		return

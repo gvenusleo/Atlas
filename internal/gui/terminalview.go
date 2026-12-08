@@ -11,7 +11,8 @@ import (
 )
 
 func (a *App) drawTerminalPanel(c *ui.Context, t *ui.Theme, ch *chat) {
-	ui.Column(c.Key("term-card")).Grow(1).MinHeight(0).Children(func() {
+	ui.Column(c.Key("term-card")).Grow(1).MinHeight(0).Focusable().Children(func() {
+		a.terminalShortcuts(c, ch)
 		a.drawTerminalTabs(c, t, ch)
 		switch {
 		case len(ch.terms) > 0:
@@ -25,6 +26,27 @@ func (a *App) drawTerminalPanel(c *ui.Context, t *ui.Theme, ch *chat) {
 			})
 		}
 	})
+}
+
+func (a *App) terminalShortcuts(c *ui.Context, ch *chat) {
+	c.OnShortcut(ui.Cmd, ui.KeyT, func() { a.newTerminal(ch) })
+	c.OnShortcut(ui.Cmd, ui.KeyW, func() {
+		if len(ch.terms) > 0 && a.closeTermConfirm == nil {
+			a.requestCloseTerms(ch, []*shell{ch.terms[ch.termTab]})
+		}
+	})
+	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyBracketLeft, func() { stepTermTab(ch, -1) })
+	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyBracketRight, func() { stepTermTab(ch, 1) })
+}
+
+func stepTermTab(ch *chat, delta int) {
+	if len(ch.terms) < 2 {
+		return
+	}
+	n := len(ch.terms)
+	ch.termTab = (ch.termTab + delta%n + n) % n
+	ch.termBar.reveal = ch.terms[ch.termTab].id
+	ch.focusTerm()
 }
 
 func termTabLabel(i int, sh *shell) string {
@@ -55,7 +77,7 @@ func (a *App) drawTerminalTabs(c *ui.Context, t *ui.Theme, ch *chat) {
 		Padding(0, tabInset).DragWindow().
 		Children(func() {
 			a.tabStrip(c, t, "term", items, ch.termTab, &ch.termBar, ch.moveTerm)
-			iconButton(c.Key("new-terminal"), t, plusIcon, "新建终端", barButton,
+			iconButton(c.Key("new-terminal"), t, plusIcon, "新建终端 (⌘T)", barButton,
 				func() { a.newTerminal(ch) })
 			ui.Box(c).Grow(1).MinWidth(0)
 			a.inspectorActions(c, t, ch)
@@ -64,12 +86,12 @@ func (a *App) drawTerminalTabs(c *ui.Context, t *ui.Theme, ch *chat) {
 
 func (a *App) buildTerminalTabMenu(m *ui.Menu, ch *chat, sh *shell) func() {
 	switch {
-	case m.Item("清屏").Chosen():
+	case m.Item("清屏").Shortcut(ui.Cmd, ui.KeyK).Chosen():
 		return func() {
 			sh.term.ClearScreen()
 			sh.term.ClearScrollback()
 		}
-	case m.Item("关闭").Chosen():
+	case m.Item("关闭").Shortcut(ui.Cmd, ui.KeyW).Chosen():
 		return func() { a.requestCloseTerms(ch, []*shell{sh}) }
 	case m.Item("关闭其他终端").Disabled(len(ch.terms) < 2).Chosen():
 		return func() {

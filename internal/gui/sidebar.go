@@ -426,7 +426,7 @@ func ago(at time.Time) string {
 // sessionMenu 是会话的菜单，右键与行尾的 ⋯ 共用。
 func (a *App) sessionMenu(info protocol.SessionInfo, groupCwd string) func(*ui.Menu) {
 	return func(m *ui.Menu) {
-		if m.Item("重命名…").Chosen() {
+		if m.Item("重命名…").Shortcut(ui.Cmd, ui.KeyR).Chosen() {
 			a.dialog.renameID, a.dialog.renameText, a.dialog.renameOpen =
 				info.SessionID, info.Title, true
 		}
@@ -435,7 +435,7 @@ func (a *App) sessionMenu(info protocol.SessionInfo, groupCwd string) func(*ui.M
 			dirItems(m, info.Cwd)
 		}
 		m.Separator()
-		if m.Item("删除此会话…").Chosen() {
+		if m.Item("删除此会话…").Shortcut(ui.Cmd, ui.KeyBackspace).Chosen() {
 			a.dialog.deleteID, a.dialog.deleteOpen = info.SessionID, true
 		}
 	}

@@ -361,10 +361,7 @@ func filterSelectOptions[T any](options []T, query string, name func(T) string) 
 func handleSearchSelectKey[T any](
 	k ui.TextKey, st *selectSearchState, filtered []T, pick func(T),
 ) bool {
-	if k.Mods != 0 {
-		return false
-	}
-	if k.Key == ui.KeyEscape {
+	if k.Mods == 0 && k.Key == ui.KeyEscape {
 		st.open = false
 		return true
 	}
@@ -373,12 +370,12 @@ func handleSearchSelectKey[T any](
 		return false
 	}
 	i := st.nav.row(n)
-	switch k.Key {
-	case ui.KeyUp:
+	switch {
+	case k.Mods == 0 && k.Key == ui.KeyUp, k.Mods == ui.Ctrl && k.Key == ui.KeyP:
 		st.nav.index, st.nav.moved = (i+n-1)%n, true
-	case ui.KeyDown:
+	case k.Mods == 0 && k.Key == ui.KeyDown, k.Mods == ui.Ctrl && k.Key == ui.KeyN:
 		st.nav.index, st.nav.moved = (i+1)%n, true
-	case ui.KeyEnter:
+	case k.Mods == 0 && k.Key == ui.KeyEnter:
 		pick(filtered[i])
 	default:
 		return false

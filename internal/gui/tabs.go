@@ -82,11 +82,15 @@ func (a *App) tabStrip(
 			}
 			if bar.reveal == it.id {
 				row.ScrollIntoView()
-				a.win.Update(func() {
-					if bar.reveal == it.id {
-						bar.reveal = 0
-					}
-				})
+				if a.win != nil {
+					a.win.Update(func() {
+						if bar.reveal == it.id {
+							bar.reveal = 0
+						}
+					})
+				} else {
+					bar.reveal = 0
+				}
 			}
 			if it.menu != nil {
 				row.ContextMenu(func(m *ui.Menu) { menuAction = it.menu(m) })

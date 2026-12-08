@@ -41,7 +41,7 @@ func (m *mermaidRenderer) showPreview(c *ui.Context) {
 		W: max(1, width-2*padding), H: max(1, height-2*padding-mermaidToolbarHeight-gap),
 	}
 	open := true
-	showModal(c, "mermaid-preview", &open, func() {
+	modal := showModal(c, "mermaid-preview", &open, func() {
 		p.showToolbar(c, t, view, func() { m.preview = nil })
 		if p.mode == 0 {
 			p.showCanvas(c, t, view)
@@ -50,6 +50,14 @@ func (m *mermaidRenderer) showPreview(c *ui.Context) {
 		}
 	}).Size(width, height).Padding(padding).Gap(gap).Label(label).
 		OnShortcut(0, ui.KeyEscape, func() { m.preview = nil })
+	if p.mode == 0 {
+		zoomIn := func() { p.zoomBy(view, view.W/2, view.H/2, mermaidZoomStep) }
+		zoomOut := func() { p.zoomBy(view, view.W/2, view.H/2, 1/mermaidZoomStep) }
+		modal.OnShortcut(ui.Cmd, ui.KeyEqual, zoomIn).
+			OnShortcut(ui.Cmd|ui.Shift, ui.KeyEqual, zoomIn).
+			OnShortcut(ui.Cmd, ui.KeyMinus, zoomOut).
+			OnShortcut(ui.Cmd, ui.Key0, p.fitWindow)
+	}
 	if !open {
 		m.preview = nil
 	}
@@ -88,15 +96,15 @@ func (p *mermaidPreview) showZoomButtons(c *ui.Context, t *ui.Theme, view ui.Rec
 	centerX, centerY := view.W/2, view.H/2
 	ui.Row(c.Key("zoom-controls")).Gap(space1/2).Padding(space1/2).
 		Border(1, borderDefault(t)).Radius(radiusSM).Shrink(0).Children(func() {
-		uiIconButton(c.Key("zoom-in"), t, plusIcon, "放大", barButton,
+		uiIconButton(c.Key("zoom-in"), t, plusIcon, "放大 (⌘+)", barButton,
 			false, scale >= mermaidMaxZoom, func() {
 				p.zoomBy(view, centerX, centerY, mermaidZoomStep)
 			})
-		uiIconButton(c.Key("zoom-out"), t, minusIcon, "缩小", barButton,
+		uiIconButton(c.Key("zoom-out"), t, minusIcon, "缩小 (⌘-)", barButton,
 			false, scale <= p.minScale(view), func() {
 				p.zoomBy(view, centerX, centerY, 1/mermaidZoomStep)
 			})
-		uiIconButton(c.Key("reset-zoom"), t, rotateCCWIcon, "还原", barButton,
+		uiIconButton(c.Key("reset-zoom"), t, rotateCCWIcon, "还原 (⌘0)", barButton,
 			false, p.zoom == 0, p.fitWindow)
 	})
 }

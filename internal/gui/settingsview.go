@@ -35,6 +35,17 @@ var settingsCategories = []settingsCategory{
 // settingsView 渲染独立设置窗口及其确认对话框。
 func (a *App) settingsView(c *ui.Context) {
 	t := a.applyTheme(c)
+	if !a.settings.closeConfirmOpen && !a.settings.models.leaveOpen &&
+		!a.settings.models.deleteOpen {
+		c.OnShortcut(ui.Cmd, ui.KeyK, func() {
+			if a.win != nil {
+				a.win.Update(func() {
+					a.reveal()
+					a.openLauncher()
+				})
+			}
+		})
+	}
 	for _, toast := range a.settingsToasts {
 		c.AddToast(toast)
 	}

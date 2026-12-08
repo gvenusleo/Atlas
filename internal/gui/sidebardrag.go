@@ -112,14 +112,19 @@ func (a *App) moveGroup(from, gap int) bool {
 }
 
 func (a *App) handleSessionListShortcuts(list ui.Element, selected string) {
-	if selected == "" || !a.nav.keyNav {
+	if selected == "" {
+		return
+	}
+	if list.Shortcut(0, ui.KeyEnter) {
+		a.open(selected)
+		a.focusComposer()
 		return
 	}
 	if list.Shortcut(ui.Cmd, ui.KeyBackspace) || list.Shortcut(ui.Cmd, ui.KeyDelete) {
 		a.dialog.deleteID, a.dialog.deleteOpen = selected, true
 		return
 	}
-	if list.Shortcut(0, ui.KeyF2) {
+	if list.Shortcut(ui.Cmd, ui.KeyR) || list.Shortcut(0, ui.KeyF2) {
 		for _, info := range a.nav.infos {
 			if info.SessionID == selected {
 				a.dialog.renameID, a.dialog.renameText, a.dialog.renameOpen =

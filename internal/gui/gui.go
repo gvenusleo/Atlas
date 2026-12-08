@@ -66,7 +66,11 @@ type App struct {
 	launch         launcher
 	sideWidth      float32   // 右侧检查器宽度
 	mainBox        ui.Handle // 主区容器标识，用于读取精确可用宽度
-	shells         int       // 已创建的终端数，用作终端标签的标识
+	sideFocus      ui.Handle // 右侧检查器焦点容器
+	sideFocused    bool      // 当前焦点是否位于右侧检查器内
+	menuChanges    *mygo.MenuItem
+	menuOutline    *mygo.MenuItem
+	shells         int // 已创建的终端数，用作终端标签的标识
 	hasUpdate      bool
 	err            string
 	toast          string     // 待显示的一次性提示，下一帧弹出后清空

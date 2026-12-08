@@ -14,9 +14,13 @@ func (a *App) view(c *ui.Context) {
 	t := a.applyTheme(c)
 	a.nav.keyNav = false
 	ch := a.current
+	a.sideFocused = a.sideFocus.FocusWithin(c)
+	a.syncMenuState(ch)
 	c.OnShortcut(ui.Cmd, ui.KeyB, a.toggleSidebar)
 	c.OnShortcut(ui.Cmd, ui.KeyN, a.newChat)
-	c.OnShortcut(ui.Cmd, ui.KeyK, a.openLauncher)
+	if !a.terminalFocused(c, ch) {
+		c.OnShortcut(ui.Cmd, ui.KeyK, a.openLauncher)
+	}
 	if runtime.GOOS != "darwin" {
 		c.OnShortcut(ui.Cmd, ui.KeyComma, a.openSettings)
 	}
@@ -27,7 +31,17 @@ func (a *App) view(c *ui.Context) {
 		}
 	})
 	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyE, a.toggleFiles)
-	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyO, ch.toggleOutline)
+	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyO, func() {
+		if !a.showTasks {
+			ch.toggleOutline()
+		}
+	})
+	c.OnShortcut(ui.Cmd, ui.KeyL, a.focusComposer)
+	c.OnShortcut(ui.Cmd, ui.KeyPeriod, func() {
+		if !a.showTasks && ch.run.Running {
+			a.cancelTurn(ch)
+		}
+	})
 
 	ui.Column(c).Fill().Children(func() {
 		a.panes(c, t)
@@ -46,6 +60,17 @@ func (a *App) view(c *ui.Context) {
 		c.Toast(a.toast)
 		a.toast = ""
 	}
+}
+
+func (a *App) focusComposer() {
+	a.showTasks = false
+	a.current.inspectorExpanded = false
+	a.current.focusInput = true
+}
+
+func (a *App) terminalFocused(c *ui.Context, ch *chat) bool {
+	return !a.showTasks && ch.panelOpen(termPanel) && len(ch.terms) > 0 &&
+		ch.terms[ch.termTab].focus.Focused(c)
 }
 
 func clampSidebar(w float32) float32 {

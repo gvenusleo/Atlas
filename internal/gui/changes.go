@@ -217,8 +217,11 @@ func (v *changeView) show(before, after, note string) {
 	v.diff = &editor.DiffState{
 		Old: old, New: text, Wrap: true, Font: codeFont, ScrollPastEnd: true,
 		LineSelection: true,
-		// 释放 ⌘L，让光标在 diff 内时也能由外层快捷键引用选中行到对话。
-		Bindings: []editor.Binding{{Mods: ui.Cmd, Key: ui.KeyL, Command: editor.NoCommand}},
+		// 释放 ⌘L 与 ⌘K，让光标在 diff 内时也能由外层快捷键引用选中行或打开启动器。
+		Bindings: []editor.Binding{
+			{Mods: ui.Cmd, Key: ui.KeyL, Command: editor.NoCommand},
+			{Mods: ui.Cmd, Key: ui.KeyK, Command: editor.NoCommand},
+		},
 	}
 	v.firstHunkPending = true
 }
