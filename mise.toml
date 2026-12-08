@@ -3,11 +3,26 @@ go = "1.27.4"
 
 [tasks.dev]
 description = "启动桌面应用（热重载）"
+depends = ["build-cli"]
 run = "go tool mygo dev -background"
 
 [tasks.build]
 description = "编译安装包"
+depends = ["build-cli"]
 run = "go tool mygo build"
+
+[tasks.build-cli]
+description = "编译独立命令行工具 atlas（写入按平台资源目录供 MyGo 一并打包签名）"
+run = """
+os=$(go env GOOS)
+arch=$(go env GOARCH)
+ext=""
+[ "$os" = "windows" ] && ext=".exe"
+ver=$(sed -n 's/.*"version": *"\\([^"]*\\)".*/\\1/p' mygo.json)
+out="resources/${os}-${arch}/bin/atlas${ext}"
+mkdir -p "$(dirname "$out")"
+CGO_ENABLED=0 go build -ldflags "-X main.version=${ver}" -o "$out" ./cmd/atlas-cli
+"""
 
 [tasks.install]
 description = "安装 macOS App"
@@ -44,4 +59,4 @@ run = "go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./..."
 
 [tasks.ci]
 description = "CI：fmt-check → vet → test → build → vuln"
-depends = ["fmt-check", "vet", "test", "build", "vuln"]
+run = "mise run fmt-check && mise run vet && mise run test && mise run build && mise run vuln"

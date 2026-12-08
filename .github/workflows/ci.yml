@@ -39,9 +39,14 @@ jobs:
           go-version-file: go.mod
       - name: 构建并验证安装包
         run: |
-          go tool mygo build -platform darwin/arm64 -sign - -skip-notarize
           version=$(jq -er .version mygo.json)
+          mkdir -p resources/darwin-arm64/bin
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build \
+            -ldflags "-X main.version=${version}" -o resources/darwin-arm64/bin/atlas ./cmd/atlas-cli
+          go tool mygo build -platform darwin/arm64 -sign - -skip-notarize
           test -d build/darwin-arm64/Atlas.app
+          test -x build/darwin-arm64/Atlas.app/Contents/Resources/bin/atlas
+          codesign --verify --deep --strict build/darwin-arm64/Atlas.app
           hdiutil verify "build/darwin-arm64/atlas-${version}-arm64.dmg"
   tools-windows:
     name: Windows shell 回归

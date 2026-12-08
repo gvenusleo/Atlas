@@ -78,6 +78,21 @@ jobs:
             echo '找不到与 mygo.json 配置一致的有效签名身份' >&2
             exit 1
           fi
+      - name: 编译独立命令行工具 atlas
+        shell: bash
+        run: |
+          version=$(jq -er .version mygo.json)
+          IFS=',' read -ra targets <<< "${{ matrix.platform }}"
+          for target in "${targets[@]}"; do
+            goos="${target%/*}"
+            goarch="${target#*/}"
+            ext=""
+            if [ "$goos" = "windows" ]; then ext=".exe"; fi
+            out="resources/${goos}-${goarch}/bin/atlas${ext}"
+            mkdir -p "$(dirname "$out")"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build \
+              -ldflags "-X main.version=${version}" -o "$out" ./cmd/atlas-cli
+          done
       - name: 构建并上传
         env:
           GH_TOKEN: ${{ github.token }}
