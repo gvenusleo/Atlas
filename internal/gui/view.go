@@ -16,7 +16,7 @@ func (a *App) view(c *ui.Context) {
 	t := a.applyTheme(c)
 	a.nav.keyNav = false
 	ch := a.current
-	a.sideFocused = a.sideFocus.FocusWithin(c)
+	a.sideFocused = a.inspectorFocused(c)
 	a.syncMenuState(ch)
 	c.OnShortcut(ui.Cmd, ui.KeyB, a.toggleSidebar)
 	c.OnShortcut(ui.Cmd, ui.KeyN, a.newChat)
@@ -90,7 +90,8 @@ func (a *App) panes(c *ui.Context, t *ui.Theme) {
 	a.nav.width = clampSidebar(a.nav.width)
 	switch {
 	case a.nav.shown >= 1:
-		ui.Split(c, &a.nav.width, func() { a.sidebar(c, t) }, func() { a.main(c, t) }).
+		quietSplit(c, t, &a.nav.width, t.Border,
+			func() { a.sidebar(c, t) }, func() { a.main(c, t) }).
 			SplitReset(sidebarDefault).Fill()
 		a.nav.width = clampSidebar(a.nav.width)
 	case a.nav.shown > 0:
@@ -255,7 +256,7 @@ func column(c *ui.Context, vertical float32, fn func()) ui.Element {
 	})
 }
 
-// main 构建主区：对话在底层，单一右侧检查器浮于右缘，支持滑入滑出与连续扩展覆盖主区。
+// main 构建主区：停靠态以原生 Split 并排对话与右侧检查器，动画与扩展态以浮层承载检查器。
 func (a *App) main(c *ui.Context, t *ui.Theme) {
 	if a.showTasks {
 		a.tasksView(c, t)
@@ -281,15 +282,19 @@ func (a *App) main(c *ui.Context, t *ui.Theme) {
 		shown := probe.AnimateTo("shown", openTarget, animation)
 		animation.Duration = 180 * time.Millisecond
 		expanded := probe.AnimateTo("expanded", expandTarget, animation)
+		docked := shown >= 1 && expanded == 0
+		if docked != ch.inspectorDocked {
+			ch.inspectorDocked = docked
+			a.preserveInspectorFocus(c, ch)
+		}
+		if docked {
+			a.dockedMain(c, t, ch, mainW)
+			return
+		}
 		if shown > 0 && shown < 1 {
 			root.ClipX()
 		}
-		if shown > 0 {
-			maxSide := max(mainW-chatMin-handleWidth-edge, sideMin)
-			a.sideWidth = min(max(a.sideWidth, sideMin), maxSide)
-		}
-		totalSide := handleWidth + a.sideWidth + edge
-
+		sideW := clampSideSlot(a.sideWidth, mainW)
 		// 底层对话区仅扣除停靠态检查器宽度；扩展或还原期间对话区宽度不变、零重排。
 		if expanded < 1 {
 			ui.Row(c.Key("chat-layer")).Fill().AlignItems(ui.Stretch).Children(func() {
@@ -297,12 +302,12 @@ func (a *App) main(c *ui.Context, t *ui.Theme) {
 					a.conversation(c, t, ch)
 				})
 				if shown > 0 {
-					ui.Box(c).Width(totalSide * shown).Shrink(0)
+					ui.Box(c).Width(sideW * shown).Shrink(0)
 				}
 			})
 		}
 		if shown > 0 {
-			a.inspectorLayer(c, t, ch, mainW, shown, expanded)
+			a.inspectorLayer(c, t, ch, mainW, sideW, shown, expanded)
 		}
 	})
 }
