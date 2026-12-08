@@ -28,11 +28,6 @@ func (a *App) view(c *ui.Context) {
 	})
 	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyE, a.toggleFiles)
 	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyO, ch.toggleOutline)
-	c.OnShortcut(0, ui.KeyEscape, func() {
-		if !a.showTasks && !a.hasBlockingOverlay(ch) && ch.run.Running {
-			a.cancelTurn(ch)
-		}
-	})
 
 	ui.Column(c).Fill().Children(func() {
 		a.panes(c, t)
@@ -51,25 +46,6 @@ func (a *App) view(c *ui.Context) {
 		c.Toast(a.toast)
 		a.toast = ""
 	}
-}
-
-func (a *App) hasBlockingOverlay(ch *chat) bool {
-	if a.launch.open || a.unsaved.open || a.quitDirty > 0 ||
-		a.fileCreate != nil || a.fileDelete != nil || a.fileRename != nil ||
-		a.branchCreate != nil || a.closeTermConfirm != nil ||
-		a.mermaid.preview != nil || a.lightbox != nil ||
-		a.tasks.form != nil || a.tasks.deleteOpen ||
-		a.dialog.renameOpen || a.dialog.deleteOpen || a.dialog.groupDelete.open ||
-		a.dialog.cwdGoneOpen || a.dialog.reopenOpen ||
-		ch.outline.open || ch.diagnosticsOpen || ch.queueEditing != nil ||
-		len(ch.menu.cur.options) > 0 {
-		return true
-	}
-	if p := a.wt.picker; p != nil &&
-		(p.open || p.createOpen || p.confirmCwd != "" || p.removal != nil) {
-		return true
-	}
-	return false
 }
 
 func clampSidebar(w float32) float32 {
