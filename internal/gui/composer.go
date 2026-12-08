@@ -210,7 +210,7 @@ func (a *App) sendButton(c *ui.Context, t *ui.Theme, ch *chat) {
 		})
 	}
 	if ch.run.Running {
-		composerAction(c.Key("stop"), t, stopIcon, "停止当前轮 (Esc)", true, false, func() {
+		composerAction(c.Key("stop"), t, stopIcon, "停止当前轮", true, false, func() {
 			a.cancelTurn(ch)
 		})
 	}
