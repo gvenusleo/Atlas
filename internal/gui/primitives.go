@@ -539,6 +539,19 @@ func panelError(
 func panelEmpty(
 	c *ui.Context, t *ui.Theme, glyph *ui.SVG, title, hint, actionLabel string, action func(),
 ) {
+	var actions func()
+	if action != nil && actionLabel != "" {
+		actions = func() {
+			uiButton(c, t, btnSecondary, nil, actionLabel, false, action)
+		}
+	}
+	panelEmptyActions(c, t, glyph, title, hint, actions)
+}
+
+// panelEmptyActions 渲染空状态，并在说明下方水平排布一组操作按钮。
+func panelEmptyActions(
+	c *ui.Context, t *ui.Theme, glyph *ui.SVG, title, hint string, actions func(),
+) {
 	ui.Column(c).Grow(1).Justify(ui.Center).AlignItems(ui.Center).Gap(space2).Padding(space6).
 		Children(func() {
 			if glyph != nil {
@@ -548,8 +561,8 @@ func panelEmpty(
 			if hint != "" {
 				ui.Text(c, hint).FontSize(captionSize).TextColor(t.TextMuted).TextAlign(ui.Center)
 			}
-			if action != nil && actionLabel != "" {
-				uiButton(c, t, btnSecondary, nil, actionLabel, false, action).Margin(space1, 0, 0)
+			if actions != nil {
+				ui.Row(c).AlignItems(ui.Center).Gap(space2).Margin(space1, 0, 0).Children(actions)
 			}
 		})
 }

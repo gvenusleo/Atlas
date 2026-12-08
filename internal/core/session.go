@@ -263,7 +263,9 @@ func toolset(cwd, sessionID, dbPath string) []agent.Tool {
 }
 
 // subscribe 让 sub 收到这个会话的更新，并在同一边界取得历史位置。
-func (s *session) subscribe(sub protocol.Subscriber, title string) (protocol.SessionState, int64, error) {
+func (s *session) subscribe(
+	sub protocol.Subscriber, title string,
+) (protocol.SessionState, int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.runState.Invalidated {
@@ -324,8 +326,12 @@ func (s *session) newID() string {
 
 // state 是会话随打开响应给出的状态。调用方持有 mu。
 func (s *session) state(title string) protocol.SessionState {
-	return protocol.SessionState{Epoch: s.epoch, Cwd: s.cwd, Title: title, Commands: commands(s.skills),
-		Diagnostics: s.diagnostics, Usage: s.usage(), Run: s.runState, Queue: s.queueSnapshot()}
+	return protocol.SessionState{
+		Epoch: s.epoch, AgentName: "Atlas", AgentStatus: protocol.AgentReady,
+		Capabilities: protocol.BuiltinCapabilities(), Cwd: s.cwd, Title: title,
+		Commands: commands(s.skills), Diagnostics: s.diagnostics,
+		Usage: s.usage(), Run: s.runState, Queue: s.queueSnapshot(),
+	}
 }
 
 // usage 是上下文的占用；调用方持有 mu。

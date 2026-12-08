@@ -48,6 +48,10 @@ type App struct {
 	sessionOps     map[string]chan struct{}   // 同一会话的打开与关闭按发起顺序串行
 	current        *chat
 	newCwd         string // 新建页选择的工作目录
+	newAgent       string // 新建页选择的外部 Agent，空表示内置 Atlas
+	newAgentPicked bool   // 用户在本次运行中是否手动切换过新建页 Agent
+	agents         []protocol.AgentInfo
+	agentsLoaded   bool
 	newModel       string // 新建页选择的模型，未选择时由核心决定
 	newThinking    string // 新建页选择的思考深度
 	cwd            string // 定时任务表单的默认工作目录
@@ -151,6 +155,7 @@ func Run(
 		a.win.OnClosed(updater.OnChange(syncUpdate))
 		syncUpdate()
 		a.refresh()
+		a.refreshAgents()
 		a.start(a.current)
 		a.watchTasks()
 	})
@@ -192,9 +197,15 @@ func (a *App) toastSettingsUndo(title string, undo func()) {
 	})
 }
 
-// Receive 接收核心推来的更新，交给主线程应用到对应的会话。
+// Receive 接收后端推来的更新，交给主线程应用到对应的会话或全局 Agent 状态。
 func (a *App) Receive(n protocol.Notification) {
 	a.win.Update(func() {
+		if u, ok := n.Update.(protocol.AgentStateUpdate); ok {
+			a.applyAgentStateUpdate(u)
+		}
+		if n.SessionID == "" {
+			return
+		}
 		ch := a.chats[n.SessionID]
 		if ch == nil {
 			return
@@ -205,6 +216,34 @@ func (a *App) Receive(n protocol.Notification) {
 		}
 		a.applyNotification(ch, n)
 	})
+}
+
+func (a *App) applyAgentStateUpdate(u protocol.AgentStateUpdate) {
+	for i := range a.agents {
+		if a.agents[i].ID == u.AgentID {
+			a.agents[i].Status = u.Status
+			a.agents[i].Error = u.Error
+			a.agents[i].Stderr = u.Stderr
+			a.agents[i].Auth = u.Auth
+		}
+	}
+	for _, ch := range a.chats {
+		if ch.agentID == u.AgentID {
+			ch.agentStatus = u.Status
+			ch.agentError = u.Error
+			ch.agentStderr = u.Stderr
+			ch.auth = u.Auth
+		}
+	}
+	if a.current != nil && a.current.agentID == u.AgentID {
+		a.current.agentStatus = u.Status
+		a.current.agentError = u.Error
+		a.current.agentStderr = u.Stderr
+		a.current.auth = u.Auth
+	}
+	if a.settingsWin != nil {
+		a.settingsWin.Invalidate()
+	}
 }
 
 func (a *App) applyNotification(ch *chat, n protocol.Notification) {
@@ -272,7 +311,18 @@ func (a *App) newChatAt(cwd string) bool {
 	a.dialog.clearTransient()
 	a.showTasks, a.fromTasks = false, false
 	a.keys++
-	a.current = &chat{key: "chat-" + strconv.Itoa(a.keys), cwd: cwd, inspectorTab: changesPanel}
+	agentID := a.newAgent
+	if !a.newAgentPicked {
+		agentID = a.defaultAgentID()
+		a.newAgent = agentID
+	}
+	a.current = &chat{
+		key:          "chat-" + strconv.Itoa(a.keys),
+		cwd:          cwd,
+		agentID:      agentID,
+		agentName:    a.agentDisplayName(agentID),
+		inspectorTab: changesPanel,
+	}
 	a.touchChat(a.current)
 	a.evictIdleChats()
 	a.start(a.current)

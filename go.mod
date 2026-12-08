@@ -7,6 +7,7 @@ tool github.com/egoist/mygo/cmd/mygo
 require (
 	github.com/caelyreth/untie v0.5.1
 	github.com/caelyreth/untie/contrib/mygo v0.5.1
+	github.com/coder/acp-go-sdk v0.20.1-0.20261124145003-35272678141a
 	github.com/egoist/mygo v0.11.1
 	github.com/firede/limu v0.5.1
 	github.com/firede/limu/limumygo v0.5.1

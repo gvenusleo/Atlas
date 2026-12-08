@@ -2,12 +2,12 @@
 
 > 本文是 Atlas 顶层设计的权威说明，规定包职责、数据流转与跨包约束；桌面端的视觉系统、组件原语与交互细则见 [GUI 设计与交互规范](gui.md)。`protocol` 的线上格式尚未稳定；数据库格式自版本 1 起向后兼容，表结构变更通过迁移升级，不要求用户删库。
 
-Atlas 的会话核心只有一组对外接口 `protocol.Service`，桌面 GUI 与后续的 ACP、WebSocket 适配层都只是它的客户端。
+Atlas 的会话核心只有一组对外接口 `protocol.Service`。桌面 GUI 经 `hub` 路由层同时接入内置 `core` 与外部 ACP Agent；后续暴露 Atlas 自身的 ACP、WebSocket 服务端适配层同样复用这组接口。
 
 ## 核心前提
 
-- 多入口共享核心：桌面 GUI 位于进程内，ACP 与 WebSocket 适配层按同一组 `protocol` 接口预留。
-- 本地无权限审核：工具直接在工作目录执行，不依赖客户端提供权限确认、文件或终端能力。
+- 多入口与多后端共享协议：桌面 GUI 经 `hub` 统一访问内置 `core` 与外部 ACP Agent；向外暴露 Atlas 核心的 ACP 与 WebSocket 适配层按同一组 `protocol` 接口预留。
+- 本地无权限审核：内置工具直接在工作目录执行；接入外部 ACP Agent 时同样不引入权限审批，`session/request_permission` 一律自动批准，且不向外部 Agent 暴露客户端文件或终端能力。
 - 单会话单轮且归属会话：同一会话同一时刻最多运行一轮；一轮归会话所有，客户端断开或取消订阅不中止运行，只有 `CancelTurn` 与进程退出会中止。
 - 进程内多订阅、进程间冲突检测：同一进程内多个客户端可同时订阅同一会话并收到全部更新；不同进程可同时打开同一数据库，但不支持并发写入同一会话，后写入者得到 `ErrConflict` 且该会话在本进程内失效。
 - 消息不可变：消息值创建后任何人不得修改，不依赖深拷贝保证。
@@ -28,27 +28,31 @@ Atlas 的会话核心只有一组对外接口 `protocol.Service`，桌面 GUI �
 | 压缩（compaction） | 将较早上下文替换为结构化摘要，原始消息仍完整留在历史中 |
 | 增量摘要块 | 位于上下文前端的不可变历史摘要块，记录覆盖的原文序号区间，避免反复重写旧摘要，超块数或预算上限时再整体归并 |
 | 工具结果折叠（mask） | 批量将较早轮次的大体积工具输出在上下文中替换为短占位提示（含 `atlas history tool` 回查指引），原记录在历史中不变 |
-| 设置 / 偏好 | 设置指 `settings.json` 与 `auth.json`（由 `config` 读写）；偏好指 `gui.json`（仅 `gui` 读写） |
-| 配置项 | 会话对外暴露的可选参数（模型与思考深度），客户端据此绘制选择器 |
-| 定时任务 | 保存在 `schedule.json` 中的预设，由 `schedule` 读写、桌面端驱动，到点在指定目录新建任务会话并发送内容 |
+| 设置 / 偏好 | 设置指 `settings.json`、`auth.json` 与 `agents.json`（由 `config` 读写）；偏好指 `gui.json`（仅 `gui` 读写） |
+| 配置项 | 会话对外暴露的可选参数（如模型、思考深度、`mode`、`speed` 或布尔开关），客户端据此绘制选择器 |
+| 内置 Agent / 外部 Agent | 内置 Agent 是 Atlas 自有 `core`；外部 Agent 是经 ACP 协议（stdio）接入的第三方 Agent，在界面中统称「外部 Agent」 |
+| 计划（plan） | Agent 在会话中推送的结构化步骤清单或 Markdown 计划，支持按标识更新与移除 |
+| 定时任务 | 保存在 `schedule.json` 中的预设，由 `schedule` 读写、桌面端驱动，到点在指定目录新建内置任务会话并发送内容 |
 | 会话类型 | 创建后不变：`interactive` 为用户发起的交互会话，`scheduled` 为定时任务触发的任务会话（带属主 `ownerId`） |
 | 检查器 / 启动器 | 检查器是主区右侧承载更改、文件与终端的本地面板；启动器是全局搜索会话、操作与文件的面板 |
 
 ## 分层
 
 ```text
-cmd/atlas ───── 组装桌面入口：打开库，建核心，交给 gui
+cmd/atlas ───── 组装桌面入口：打开库，建核心与 hub，交给 gui
    │
-   ├─► gui ───┐
-   ├─► acp ───┼─► protocol（接口与数据类型，不依赖内部包）
-   └─► ws ────┘        ▲
-                       │ 实现              tools ─► protocol（rawOutput 形状）
-                     core ──► agent（不依赖内部包）
-                       ├────► llm ───► agent
-                       ├────► tools ─► agent
-                       ├────► store（不依赖内部包）
-                       ├────► config（不依赖内部包）
-                       └────► systemprompt ─► skills（不依赖内部包）
+   ├─► gui ──────────────────► protocol（接口与数据类型，不依赖内部包）
+   ├─► acp（预留服务端）───────┤        ▲
+   ├─► ws（预留服务端）────────┘        │ 实现              tools ─► protocol（rawOutput 形状）
+   └─► hub（多后端路由与索引）──────────┤
+         ├──► core ──► agent（不依赖内部包）
+         │     ├────► llm ───► agent
+         │     ├────► tools ─► agent
+         │     ├────► store（不依赖内部包）
+         │     ├────► config（不依赖内部包）
+         │     └────► systemprompt ─► skills（不依赖内部包）
+         ├──► acpclient（ACP 客户端）──► protocol、config、shellenv
+         └──► config
 
 cmd/atlas-cli ─ 独立只读 CLI（零 mygo/gui 依赖，产物 atlas）：history 回查（预留 acp、ws）
    └─► store、agent、config
@@ -58,21 +62,23 @@ cmd/icon ────── 生成应用图标与托盘图标的独立开发工�
 
 | 包 | 职责与依赖边界 |
 | --- | --- |
-| `cmd/atlas` | 桌面应用入口，初始化数据库、核心与 `gui` |
+| `cmd/atlas` | 桌面应用入口，初始化数据库、`core`、`hub` 与 `gui` |
 | `cmd/atlas-cli` | 独立轻量 CLI 入口（产物 `atlas`，禁止依赖 `mygo`/`gui`），提供 `history` 只读回查与 `version`，预留 `acp`、`ws` 扩展 |
 | `cmd/icon` | 独立开发工具，生成应用图标与托盘图标资源 |
-| `protocol` | 对外接口（`Service`、`Subscriber`）与请求、响应、更新、错误类型；只有数据定义，不依赖其他内部包 |
-| `core` | 实现 `protocol.Service`，会话运行时数据的唯一权威，负责会话生命周期、并发协调、持久化编排、事件到更新的转换与模型解析 |
+| `protocol` | 对外接口（`Service`、`Subscriber`）与请求、响应、更新、能力、错误类型；只有数据定义，不依赖其他内部包 |
+| `hub` | 实现 `protocol.Service`，按会话归属在 `core` 与外部 `acpclient` 实例间路由，聚合会话列表、维护本地 ACP 会话索引并支持外部 Agent 配置热更新 |
+| `acpclient` | 基于 `github.com/coder/acp-go-sdk` 的 ACP 客户端，托管单个外部 Agent 子进程、执行自动批准与本地 `next_turn` 队列，并将 ACP 协议与事件映射为 `protocol` |
+| `core` | 实现 `protocol.Service`，内置会话运行时数据的唯一权威，负责会话生命周期、并发协调、持久化编排、事件到更新的转换与模型解析；不感知外部 Agent |
 | `agent` | 消息与工具抽象、单轮执行循环、批处理工具结果折叠、增量压缩、`Fold` 规则与消息编解码；无状态，不做 IO，不感知具体工具 |
 | `llm` | `agent.StreamFn` 实现（OpenAI Responses）与按设置构造流函数的入口；`core` 只通过 `Supports` 与 `NewStream` 使用，不知道具体提供方 |
 | `tools` | 本地工具实现（`read`、`write`、`edit`、`shell`）与随包 `atlas` CLI 定位；为 `shell` 注入会话环境并前置 CLI 目录到 `PATH` |
 | `store` | SQLite 持久化（会话、消息、二进制）与只读查询入口；只存取不透明的记录正文与二进制，不解析消息 JSON |
-| `config` | 读写 `settings.json` 与 `auth.json`（含全局默认 `cache_ttl_seconds`）；核心只读，设置页负责保存 |
+| `config` | 读写 `settings.json`、`auth.json` 与 `agents.json`（含全局默认 `cache_ttl_seconds`）；核心只读模型配置，`hub` 读外部 Agent 配置，设置页负责保存 |
 | `systemprompt`、`skills` | 按工作目录组装系统提示词、发现并加载技能 |
-| `imaging`、`shellenv` | 图片校验缩放与 EXIF 转正；从登录 shell 读取子进程环境；供 `tools` 与 `gui` 复用 |
-| `schedule` | 定时任务类型、`schedule.json` 存取与触发判定；仅依赖标准库，由 `gui` 驱动，不碰核心 |
-| `gui` | 桌面客户端；会话功能只经 `protocol` 使用核心，禁止 import `core`、`agent`、`store`；文件树、编辑器、更改对比、终端与工作树管理为本地功能 |
-| `acp`、`ws` | 预留远程/协议适配包，负责在 `protocol` 与各自线上格式之间转换 |
+| `imaging`、`shellenv` | 图片校验缩放与 EXIF 转正；从登录 shell 读取子进程环境；供 `tools`、`acpclient` 与 `gui` 复用 |
+| `schedule` | 定时任务类型、`schedule.json` 存取与触发判定；仅依赖标准库，由 `gui` 驱动，当前仅面向内置 Agent |
+| `gui` | 桌面客户端；会话功能只经 `protocol` 使用后端，禁止 import `core`、`agent`、`store`、`hub`、`acpclient`；文件树、编辑器、更改对比、终端与工作树管理为本地功能 |
+| `acp`、`ws` | 预留服务端远程/协议适配包，负责在 `protocol` 与各自线上格式之间转换 |
 
 ## 核心数据流转
 
@@ -118,8 +124,18 @@ SendPrompt ───────────► 受理：独占会话，预检�
 `Service` 是单连接的请求入口，全部方法为请求加响应（无单向客户端通知），具体签名、字段与错误定义见 [internal/protocol](../internal/protocol)。操作会话自身的方法以 `Session` 为宾语，其余以操作对象为宾语并携带 `sessionId`；没有返回体的方法只返回 `error`。
 
 - **订阅边界**：`SendPrompt`、`CancelTurn`、队列操作、`SetConfigOption`、`CloseSession` 仅对当前连接已订阅的会话有效；`DeleteSession`、`RenameSession`、`ListHistory`、`ListUserMessages` 可直接按会话标识调用。
-- **实时与回放同源**：核心用同一套纯函数把 `agent` 事件和已保存消息转换成更新；打开会话在同一临界区订阅并记录历史末尾序号，客户端先按边界读历史再衔接实时更新。
-- **配置项与错误**：模型与思考深度由核心通过配置项下发（含图片支持与各模型可用档位），客户端不自备模型清单；`Subscriber.Receive` 由核心同步调用且必须快速返回，远程适配包需自行维护有界队列与断连恢复。
+- **实时与回放同源**：后端用同一套更新结构承载流式增量与历史回放；打开会话在同一临界区订阅并记录历史边界，客户端先读历史再衔接实时更新。
+- **多 Agent 与能力声明**：`Service` 提供 `ListAgents`、`ReconnectAgent`、`AuthenticateAgent`、`ReloadAgents` 与 `TestAgent`；`NewSessionRequest` 携带 `AgentID`（空表示内置 Atlas），`SessionInfo` 与 `SessionState` 携带 `AgentID`、`AgentName` 与 `Capabilities`（分页、重命名、删除、插队与下一轮排队、可重载、图片、压缩），客户端按能力降级而不硬编码判断后端种类。
+- **配置项、工具与计划**：`ConfigOption` 支持通用 `Category`（如 `mode`、`model`、`thought_level`、`speed`、`model_config`）与 `Type`（`select`、`boolean`）；`ToolCallUpdate` 支持增量更新标题、类型与 `Locations`，`ToolCallContent` 支持文本/图片、`diff` 与 `terminal`；新增 `PlanUpdate`（支持条目清单、Markdown 与移除）及鉴权状态字段。`Subscriber.Receive` 由后端同步调用且必须快速返回，远程适配包需自行维护有界队列与断连恢复。
+
+### `hub` 与 `acpclient`
+
+`hub` 面向 `gui` 暴露统一的 `protocol.Service`，将内置 `core`（默认后端，`AgentID = ""`）与各已启用的外部 ACP Agent 聚合在同一套会话空间中：
+
+- **标识与路由**：内置会话维持原 UUID；外部会话编码为 `acp:<agentId>:<remoteSessionId>`，`hub` 按前缀分发请求并将各后端通知汇聚到上层订阅者。内置会话的定时任务、工作目录检查与历史查询路径保持不变。
+- **懒启动与本地索引**：每个启用的外部 Agent 懒启动单个共享子进程（通过 `shellenv` 继承登录 shell 环境并叠加配置中的 `env`），应用启动时不拉起外部进程。`hub` 维护 `~/.atlas/acp-sessions.json` 本地会话索引，仅在外部会话实际发出首条消息或同步远端 `session/list` 后落盘；启动时直接合并内置会话与本地索引返回侧栏，待外部进程激活后再异步同步远端列表。
+- **ACP v1 协议映射**：`acpclient` 基于 `github.com/coder/acp-go-sdk` 对接 ACP v1 规范。初始化时不声明 `fs`、`terminal`、`elicitation` 客户端能力（对应回调统一返回 `-32601`）；收到 `session/request_permission` 按 `allow_always` > `allow_once` > 首个允许项自动批准。阻塞式的 `session/prompt` 由 `acpclient` 异步执行并按 `RunStateUpdate` 推送状态，取消时联动 `session/cancel`；本地维护 `next_turn` 待发队列（`InTurnQueue = false`）。按 Agent 能力对接 `session/list`、`session/load`（缓冲重放更新供 `ListHistory` 一次性返回）、`session/resume`、`session/close`、`session/delete`、`session/set_title`、`session/set_config_option`、`session/set_mode`、`auth/status`、`authenticate`，以及 `compaction_update`、`notice`、`usage_update`、`plan`/`plan_update`/`plan_removed` 等更新。
+- **鉴权、断连与热更新**：检测到 `auth/status` 需登录或 `-32000` 鉴权错误时，向上游报告鉴权方式（区分客户端直调 `authenticate` 与终端登录方式）；子进程异常退出时结束名下运行、保留 stderr 尾部诊断并允许按需重连。设置页保存 `agents.json` 后经 `ReloadAgents` 增量启停对应客户端，表单测试通过临时 `TestAgent` 执行带超时的 `initialize` 探测。
 
 ### `core`
 
@@ -171,15 +187,17 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 | --- | --- | --- |
 | `atlas.db` | `store`（`core` 读写，`atlas-cli` 只读） | 会话与历史数据库（WAL 模式） |
 | `settings.json`、`auth.json` | `config`（`core` 只读，`gui` 设置页保存） | 模型服务、默认模型与思考深度、全局 `cache_ttl_seconds`、API Key 凭据 |
-| `AGENTS.md` | `systemprompt` 读取，`gui` 全局指令页保存 | 对所有会话生效的全局系统提示词 |
+| `agents.json` | `config`（`hub` 只读，`gui` 设置页保存，权限 `0o600`） | 外部 ACP Agent 配置列表（标识、名称、命令、参数、环境变量、启停）与默认 Agent |
+| `acp-sessions.json` | `hub` | 已使用或已同步的外部 ACP 会话本地索引（标识、归属 Agent、目录、标题、更新时间与可重载标记） |
+| `AGENTS.md` | `systemprompt` 读取，`gui` 全局指令页保存 | 对内置 Atlas 会话生效的全局系统提示词 |
 | `gui.json` | 仅 `gui` | 界面主题、配色、字体、工作树目录、托盘与侧栏分组偏好 |
 | `schedule.json` | `schedule`（由 `gui` 驱动） | 定时任务配置；损坏时改名备份而不阻止启动 |
 
 ### `cmd/atlas-cli`、`schedule` 与 `gui`
 
 - **`cmd/atlas-cli`**：独立只读二进制（编译产物 `atlas`），按平台置于 `resources/<os>-<arch>/bin/` 随桌面应用打包签名。通过 `store.OpenReadOnly` 提供 `history list/search/show/tool`，输出受 10 KiB 上限保护并支持超长单行 `--byte-offset` 续读。
-- **`schedule`**：只负责任务规则存取与触发点计算（本机时区、5 分钟容忍窗口、不重复触发）；由桌面进程定时轮询驱动，到点创建 `scheduled` 会话并发出内容。
-- **`gui`**：仅在主线程读写界面状态，后台请求结果经 `Window.Update` 回到主线程并在界面切换后丢弃过期结果。除经 `protocol` 驱动会话外，本地实现检查器（只读 Git 更改对比、文件编辑器/预览、工作目录终端）、Git 分支与工作树隔离（分支切换与同工作树运行互斥）、后台空闲会话回收（LRU 释放监视器与核心订阅）、独立设置窗口（含 CLI 手动安装/卸载）与内置更新；详细交互与视觉标准见 [gui.md](gui.md)。
+- **`schedule`**：只负责任务规则存取与触发点计算（本机时区、5 分钟容忍窗口、不重复触发）；由桌面进程定时轮询驱动，到点创建内置 `scheduled` 会话并发出内容。
+- **`gui`**：仅在主线程读写界面状态，后台请求结果经 `Window.Update` 回到主线程并在界面切换后丢弃过期结果。除经 `protocol` 驱动内置与外部会话外，本地实现检查器（只读 Git 更改对比、文件编辑器/预览、工作目录终端）、Git 分支与工作树隔离（分支切换与同工作树运行互斥）、后台空闲会话回收（仅回收支持重载的会话，LRU 释放监视器与订阅）、独立设置窗口（含 CLI 手动安装/卸载与外部 Agent 管理）与内置更新；详细交互与视觉标准见 [gui.md](gui.md)。
 
 ## 需要自动测试保证的行为
 
@@ -189,7 +207,8 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 - **上下文折叠与压缩**：`Fold` 规则、冷缓存与软水位批处理遮蔽门槛、重复 `ToolCallID` 与图片结果保护、同轮将预压缩时跳过 `mask`、多块增量追加与达限归并、普通回复与摘要请求的超限重试上限及新用户消息/附件保留。
 - **独立 CLI 与工具**：`atlas history` 的 `list`/`search`/`show`/`tool` 在真实与 v1 数据库上的只读查询、续页参数、10 KiB 截断与 `--byte-offset` 拼接；`shell` 超时日志清理与 `PATH` 前置去重；CLI 软链安装/卸载的归属安全校验。
 - **单轮并发与队列**：写冲突使会话失效；一轮与连接解耦、`CancelTurn`、多订阅者分发、未订阅返回 `ErrNotFound`、忙碌立即发送返回 `ErrBusy`；待发队列按投递方式与版本串行处理及失败暂停；连续只读工具并发执行；单轮 `MaxRequests` 上限通知。
-- **渲染一致性与界面并发**：同一段对话由实时更新与 `ListHistory` 回放建出一致显示项；同工作树的分支切换与运行互斥、独立工作树互不阻塞；工作树移除与恢复记录校验；文件重读/未保存冲突；后台空闲会话串行回收与重开；`settings.json`/`auth.json` 并发冲突保存与回滚。
+- **渲染一致性与界面并发**：同一段对话由实时更新与 `ListHistory` 回放建出一致显示项；同工作树的分支切换与运行互斥、独立工作树互不阻塞；工作树移除与恢复记录校验；文件重读/未保存冲突；后台空闲会话串行回收与重开（含不可重载外部会话跳过回收）；`settings.json`/`auth.json`/`agents.json` 并发冲突保存与回滚。
+- **外部 ACP 客户端与路由**：`acpclient` 与测试假 Agent 间的初始化能力映射、`session/request_permission` 自动批准、`session/prompt` 异步运行与取消、`next_turn` 本地队列、`session/load` 重放缓冲、事件翻译（含通用工具 `diff`/位置、动态配置项、计划、压缩、通知、用量）、鉴权错误与子进程意外退出重连；`hub` 命名空间路由、会话聚合、本地索引持久化与配置热更新。
 - **定时任务**：`Latest`/`Next` 在跨日/跨周/跨月/夏令时与容忍窗口内的触发判定，以及 `schedule.json` 往返与损坏改名。
 
 ## 已知边界与预留扩展

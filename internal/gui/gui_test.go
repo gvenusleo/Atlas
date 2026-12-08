@@ -124,6 +124,8 @@ func TestEvictIdleChats(t *testing.T) {
 	add("draft", 0).input = "未发送"
 	add("term", 0).terms = []*shell{{id: 1}}
 	add("running", 0).run.Running = true
+	noReload := add("acp-no-reload", 0)
+	noReload.agentID = "ext"
 	taskChat := add("task-run", 1)
 	taskChat.unread = true
 	taskChat.err = "模型调用失败"
@@ -157,7 +159,8 @@ func TestEvictIdleChats(t *testing.T) {
 		!a.badges["task-run"].unread || a.badges["task-seen-err"].unread {
 		t.Fatalf("定时任务会话回收后的状态点不正确：%+v", a.badges)
 	}
-	for _, keep := range []string{"current", "idle-1", "draft", "term", "running"} {
+	keepIDs := []string{"current", "idle-1", "draft", "term", "running", "acp-no-reload"}
+	for _, keep := range keepIDs {
 		if a.chats[keep] == nil {
 			t.Fatalf("不应回收会话 %s", keep)
 		}
@@ -298,5 +301,42 @@ func TestEvictedChatGuardsRefreshAndWatch(t *testing.T) {
 	a.filesChanged(evicted, cwd, []mygo.FileEvent{{Path: "."}})
 	if evicted.changes.loading || evicted.branch.loading {
 		t.Fatal("已回收会话收到迟到文件事件后重启了更改或分支刷新")
+	}
+}
+
+func TestExternalChatCrossEpochAttachAndRetry(t *testing.T) {
+	ch := &chat{
+		id:      "acp:claude:s1",
+		agentID: "claude",
+		epoch:   1,
+		run:     protocol.RunStateUpdate{Version: 5},
+		queue: protocol.PromptQueue{
+			Version: 3,
+			Items: []protocol.QueuedPrompt{{
+				ID: 1, Prompt: []protocol.ContentBlock{protocol.Text("旧排队消息")},
+			}},
+		},
+	}
+	// 跨代 attach 应退回旧队列并重置版本基线，使新代从 1 起算的状态更新不被丢弃。
+	ch.attach(nil, protocol.SessionState{
+		Epoch:   2,
+		AgentID: "claude",
+		Cwd:     t.TempDir(),
+	})
+	if len(ch.queue.Items) != 0 || len(ch.failedDrafts) != 1 {
+		t.Fatalf("跨代 attach 未将旧队列退回草稿：queue=%d drafts=%d",
+			len(ch.queue.Items), len(ch.failedDrafts))
+	}
+	ch.apply(protocol.RunStateUpdate{Version: 1, Running: true, RunID: 1})
+	if !ch.run.Running || ch.run.Version != 1 {
+		t.Fatalf("跨代后新 RunStateUpdate 被旧版本号拦掉：%+v", ch.run)
+	}
+	ch.apply(protocol.UserMessageChunk{
+		MessageID: "u1", Content: protocol.Text("失败待重试的消息"),
+	})
+	ch.apply(protocol.RunStateUpdate{Version: 2, Running: false, RunID: 1, Error: "远端报错"})
+	if !ch.canRetryRun() || len(ch.lastPrompt) != 1 || ch.lastPrompt[0].Text != "失败待重试的消息" {
+		t.Fatalf("外部轮次失败后应保留重试入口与提示词：can=%v last=%+v",
+			ch.canRetryRun(), ch.lastPrompt)
 	}
 }

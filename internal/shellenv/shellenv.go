@@ -8,6 +8,9 @@ import (
 	"context"
 	"log"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -52,20 +55,128 @@ func Environ() []string {
 	return overlay(os.Environ(), extra)
 }
 
+// Merge 在登录 shell 环境基础上追加或覆盖 extra 中的变量。
+func Merge(extra map[string]string) []string {
+	base := Environ()
+	if len(extra) == 0 {
+		return base
+	}
+	pairs := make([]string, 0, len(extra))
+	for k, v := range extra {
+		pairs = append(pairs, k+"="+v)
+	}
+	return overlay(base, pairs)
+}
+
+// LookPath 在 env 指定的 PATH 中查找可执行文件，避免 GUI 启动时仅搜索进程默认 PATH。
+func LookPath(file string, env []string) (string, error) {
+	if file == "" {
+		return "", &exec.Error{Name: file, Err: exec.ErrNotFound}
+	}
+	if strings.ContainsAny(file, `/\`) {
+		return exec.LookPath(file)
+	}
+	pathVal := lookupEnv(env, "PATH")
+	if pathVal == "" {
+		return exec.LookPath(file)
+	}
+	exts := pathExts(env)
+	for _, dir := range filepath.SplitList(pathVal) {
+		if dir == "" {
+			dir = "."
+		}
+		if found, ok := findExecutable(dir, file, exts); ok {
+			return found, nil
+		}
+	}
+	return "", &exec.Error{Name: file, Err: exec.ErrNotFound}
+}
+
+func lookupEnv(env []string, name string) string {
+	for i := len(env) - 1; i >= 0; i-- {
+		k, v, ok := strings.Cut(env[i], "=")
+		if !ok {
+			continue
+		}
+		if runtime.GOOS == "windows" {
+			if strings.EqualFold(k, name) {
+				return v
+			}
+		} else if k == name {
+			return v
+		}
+	}
+	return ""
+}
+
+func pathExts(env []string) []string {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+	raw := lookupEnv(env, "PATHEXT")
+	if raw == "" {
+		return []string{".COM", ".EXE", ".BAT", ".CMD"}
+	}
+	var exts []string
+	for ext := range strings.SplitSeq(raw, ";") {
+		if ext == "" {
+			continue
+		}
+		if ext[0] != '.' {
+			ext = "." + ext
+		}
+		exts = append(exts, ext)
+	}
+	return exts
+}
+
+func findExecutable(dir, file string, exts []string) (string, bool) {
+	if runtime.GOOS != "windows" {
+		p := filepath.Join(dir, file)
+		info, err := os.Stat(p)
+		if err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return p, true
+		}
+		return "", false
+	}
+	candidates := make([]string, 0, len(exts)+1)
+	if filepath.Ext(file) != "" {
+		candidates = append(candidates, file)
+	}
+	for _, ext := range exts {
+		candidates = append(candidates, file+ext)
+	}
+	for _, name := range candidates {
+		p := filepath.Join(dir, name)
+		info, err := os.Stat(p)
+		if err == nil && !info.IsDir() {
+			return p, true
+		}
+	}
+	return "", false
+}
+
 // overlay 把 extra 叠在 base 上：同名的替换，没有的追加。
 func overlay(base, extra []string) []string {
 	env := slices.Clone(base)
 	index := make(map[string]int, len(env))
+	norm := func(k string) string {
+		if runtime.GOOS == "windows" {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
 	for i, kv := range env {
 		key, _, _ := strings.Cut(kv, "=")
-		index[key] = i
+		index[norm(key)] = i
 	}
 	for _, kv := range extra {
 		key, _, _ := strings.Cut(kv, "=")
-		if i, ok := index[key]; ok {
+		nk := norm(key)
+		if i, ok := index[nk]; ok {
 			env[i] = kv
 		} else {
-			index[key] = len(env)
+			index[nk] = len(env)
 			env = append(env, kv)
 		}
 	}

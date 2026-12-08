@@ -22,7 +22,16 @@ const (
 
 	// noImagesHint 在当前模型不支持图片输入时提示开启路径。
 	noImagesHint = "当前模型不支持图片输入，可在设置的「模型服务」中为此模型开启「图片输入」"
+	// noExternalImagesHint 在外部 Agent 未声明图片能力时给出准确提示。
+	noExternalImagesHint = "当前外部 Agent 不支持图片输入"
 )
+
+func (ch *chat) noImagesHint() string {
+	if ch.agentID != "" {
+		return noExternalImagesHint
+	}
+	return noImagesHint
+}
 
 // imageExts 是可以当作图片的文件的扩展名（小写，不带点）。
 var imageExts = []string{"png", "jpg", "jpeg", "webp", "gif"}
@@ -143,7 +152,7 @@ func (a *App) pasteImages(ch *chat, text string) bool {
 func (a *App) addImage(ch *chat, name string, open func() (io.ReadCloser, error)) {
 	switch {
 	case !ch.acceptsImages():
-		a.toast = noImagesHint
+		a.toast = ch.noImagesHint()
 		return
 	case len(ch.attachments)+ch.preparing >= maxImages:
 		a.toast = fmt.Sprintf("一条消息最多带 %d 张图片", maxImages)

@@ -61,6 +61,12 @@ const (
 	outlineDotSize   = 6       // 大纲圆点直径
 	outlineDotSlot   = 14      // 单个圆点触发槽高度，零间隙避免扫读死区
 	outlineCardWidth = 300     // 大纲预览卡片宽度
+
+	statusDotSize   = 6                   // 状态小圆点直径
+	agentBadgeW     = 26                  // 侧栏外部 Agent 定宽代号微标宽度
+	agentTitlePillH = controlHeightSM - 2 // 主区顶栏外部 Agent 胶囊高度
+	agentEnvKeyW    = 180                 // 外部 Agent 环境变量键输入框宽度
+	agentPopoverW   = 280                 // 外部 Agent 状态浮层宽度
 )
 
 // 界面的字号，单位为 DIP。

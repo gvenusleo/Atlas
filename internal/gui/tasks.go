@@ -145,11 +145,13 @@ func (a *App) taskModelChoices(modelRef, thinking string) []modelChoice {
 				})
 			}
 		}
-	} else if opt, ok := a.current.option(protocol.ConfigModel); ok {
-		for _, v := range opt.Options {
-			choices = append(choices, modelChoice{
-				value: v.Value, label: v.Name, thinking: protocolModelThinking(v.Thinking),
-			})
+	} else if a.current != nil && a.current.agentID == "" {
+		if opt, ok := a.current.option(protocol.ConfigModel); ok {
+			for _, v := range opt.Options {
+				choices = append(choices, modelChoice{
+					value: v.Value, label: v.Name, thinking: protocolModelThinking(v.Thinking),
+				})
+			}
 		}
 	}
 	if modelRef != "" && !slices.ContainsFunc(choices, func(m modelChoice) bool {

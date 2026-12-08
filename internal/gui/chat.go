@@ -47,13 +47,18 @@ type item struct {
 
 	callID     string // 工具卡片：调用 ID、名称、参数与结果
 	shown      bool   // 一组步骤是否展开，记在组的第一项上
+	external   bool   // 外部 ACP 工具，走通用渲染而不套用内置 4 工具私有参数结构
 	call       *callView
 	tool       string
+	titleText  string
+	toolKind   protocol.ToolKind
 	args       string
 	argsStream *strings.Builder
 	result     string
 	details    jsontext.Value // 工具随结果附带的结构化数据
-	pictures   []*picture     // 工具结果或用户消息里的图片
+	locations  []protocol.ToolLocation
+	toolDiffs  []protocol.ToolCallDiff
+	pictures   []*picture // 工具结果或用户消息里的图片
 	failed     bool
 }
 
@@ -68,6 +73,27 @@ type chat struct {
 	key string // 本地稳定标识，会话建好前后保持不变
 	id  string // 会话 ID；空表示新会话还没建好
 	cwd string // 会话的工作目录，建会话时定下
+
+	// 归属 Agent 与后端能力。
+	agentID         string
+	agentName       string
+	agentStatus     protocol.AgentStatus
+	agentError      string
+	agentStderr     string
+	agentStderrOpen bool
+	agentStatusOpen bool
+	auth            *protocol.AuthChallenge
+	authErr         string
+	authenticating  bool
+	reconnecting    bool
+	caps            protocol.SessionCapabilities
+	plans           []protocol.PlanState
+	planOpen        bool
+	planAnchor      string
+	planMermaid     mermaidLayouts
+	starting        bool // 正在启动或连接外部 Agent 会话
+	lastPrompt      []protocol.ContentBlock
+	lastPromptMsg   string
 
 	// 会话的视图。
 	used         uint64 // 最近一次被查看的序号，用于后台空闲会话回收
@@ -150,18 +176,42 @@ func (ch *chat) fresh() bool {
 		len(ch.submissions) == 0 && ch.oldest == 0 && len(ch.items) == 0
 }
 
-// canSend 报告输入是否就绪。新会话先等配置项就绪，再发首条消息。
+// isLazyExternal 报告该会话是否处于外部 Agent 懒启动等待态（首次发消息时再建会话）。
+func (ch *chat) isLazyExternal() bool {
+	return ch.id == "" && ch.agentID != "" && ch.job == nil && !ch.starting && ch.fresh()
+}
+
+// canSend 报告输入是否就绪。内置新会话先等配置项就绪，懒启动外部会话可直接发首条消息。
 func (ch *chat) canSend() bool {
-	return ch.id != "" && !ch.loading && ch.queueEditing == nil && ch.preparing == 0 &&
+	return (ch.id != "" || ch.isLazyExternal()) && !ch.loading && !ch.starting &&
+		ch.queueEditing == nil && ch.preparing == 0 &&
 		(ch.job == nil || ch.saved || ch.run.Running) &&
 		(!ch.choosing || !ch.fresh()) &&
 		(ch.run.Running || len(ch.submissions) == 0 && !ch.resuming)
 }
 
-// attach 记下核心打开会话时给的配置项与状态。
+// attach 记下后端打开会话时给的配置项与状态。
 func (ch *chat) attach(options []protocol.ConfigOption, state protocol.SessionState) {
+	newEpoch := state.Epoch != 0 && ch.epoch != 0 && state.Epoch != ch.epoch
+	if newEpoch {
+		// 后端跨代重建后版本号从零重新计数，先退回旧代待发队列再重置版本基线。
+		ch.recoverQueue()
+		ch.run = protocol.RunStateUpdate{}
+		ch.queue = protocol.PromptQueue{}
+		ch.runPromptSeq, ch.lastPrompt, ch.lastPromptMsg = 0, nil, ""
+	}
 	ch.options, ch.commands, ch.diagnostics = options, state.Commands, state.Diagnostics
 	ch.epoch = state.Epoch
+	ch.agentID = state.AgentID
+	if state.AgentName != "" {
+		ch.agentName = state.AgentName
+	}
+	ch.agentStatus = state.AgentStatus
+	ch.agentError = state.AgentError
+	ch.agentStderr = state.AgentStderr
+	ch.auth = state.Auth
+	ch.caps = state.Capabilities
+	ch.plans = slices.Clone(state.Plans)
 	ch.usage = state.Usage
 	joinedMidRun := state.Run.Running && state.Run.RunID != ch.run.RunID
 	ch.apply(state.Run)
@@ -169,7 +219,11 @@ func (ch *chat) attach(options []protocol.ConfigOption, state protocol.SessionSt
 		// 订阅之前可能已经发送了本轮首条消息，后续插入消息不能代替它。
 		ch.runPromptSeq = -1
 	}
-	ch.apply(protocol.PromptQueueUpdate{PromptQueue: state.Queue})
+	if newEpoch {
+		ch.queue = state.Queue
+	} else {
+		ch.apply(protocol.PromptQueueUpdate{PromptQueue: state.Queue})
+	}
 	ch.cwd, ch.title = state.Cwd, state.Title
 	ch.cwdGone, ch.needsReopen, ch.ready = false, ch.run.Invalidated, !ch.run.Invalidated
 }
@@ -191,7 +245,7 @@ func (ch *chat) tool(callID string) *item {
 	}
 	ch.endStream()
 	it := ch.add(itemTool, "")
-	it.callID, it.done, it.startedAt = callID, false, time.Now()
+	it.callID, it.external, it.done, it.startedAt = callID, ch.agentID != "", false, time.Now()
 	return it
 }
 
@@ -349,6 +403,14 @@ func (ch *chat) apply(u protocol.Update) {
 	switch u := u.(type) {
 	case protocol.UserMessageChunk:
 		ch.userChunk(u)
+		if ch.agentID != "" && ch.run.Running && u.Skill == "" {
+			if ch.lastPromptMsg == "" {
+				ch.lastPromptMsg = u.MessageID
+			}
+			if ch.lastPromptMsg == u.MessageID {
+				ch.lastPrompt = append(ch.lastPrompt, u.Content)
+			}
+		}
 	case protocol.AgentMessageChunk:
 		ch.retry = ""
 		it := ch.stream(itemAssistant, u.MessageID)
@@ -364,8 +426,37 @@ func (ch *chat) apply(u protocol.Update) {
 	case protocol.ToolCall:
 		it := ch.tool(u.ToolCallID)
 		it.msg, it.tool, it.args = u.MessageID, u.Name, string(u.RawInput)
+		if ch.agentID != "" {
+			it.external = true
+		}
+		if u.Title != "" {
+			it.titleText = u.Title
+		}
+		if u.Kind != "" {
+			it.toolKind = u.Kind
+		}
+		if len(u.Locations) > 0 {
+			it.locations = slices.Clone(u.Locations)
+		}
+		if len(u.Content) > 0 {
+			it.applyToolContent(u.Content)
+		}
+		if u.Status == protocol.ToolCompleted || u.Status == protocol.ToolFailed {
+			it.finishCall(u.Content, nil, u.Status == protocol.ToolFailed)
+		}
 	case protocol.ToolCallUpdate:
 		ch.toolUpdate(u)
+	case protocol.PlanUpdate:
+		ch.applyPlan(u)
+	case protocol.AvailableCommandsUpdate:
+		ch.commands = slices.Clone(u.Commands)
+	case protocol.AgentStateUpdate:
+		if u.AgentID == ch.agentID {
+			ch.agentStatus = u.Status
+			ch.agentError = u.Error
+			ch.agentStderr = u.Stderr
+			ch.auth = u.Auth
+		}
 	case protocol.CompactionUpdate:
 		ch.compaction(u)
 	case protocol.Notice:
@@ -387,6 +478,8 @@ func (ch *chat) apply(u protocol.Update) {
 		}
 		if u.Running && u.RunID != ch.run.RunID {
 			ch.runPromptSeq = 0
+			ch.lastPrompt = nil
+			ch.lastPromptMsg = ""
 		}
 		ch.run = u
 		if !u.Running || u.PreviousRunID != 0 {
@@ -419,7 +512,8 @@ func (ch *chat) finishAssistant(u protocol.AssistantMessageSaved) {
 	var streamed []*item
 	ch.items = slices.DeleteFunc(ch.items, func(it *item) bool {
 		// 中途订阅时，工具参数增量创建的占位卡可能缺少所属消息的 ID。
-		belongs := it.msg == u.MessageID || it.kind == itemTool && it.msg == "" && toolIDs[it.callID]
+		belongs := it.msg == u.MessageID ||
+			it.kind == itemTool && it.msg == "" && toolIDs[it.callID]
 		if !belongs || it.kind == itemUser || it.kind == itemSkill {
 			return false
 		}
@@ -481,9 +575,18 @@ func (ch *chat) userChunk(u protocol.UserMessageChunk) {
 	}
 }
 
-// toolUpdate 更新工具卡片：流出的参数、开始执行，或者结果。
+// toolUpdate 更新工具卡片：流出的参数、标题、位置、开始执行，或者结果。
 func (ch *chat) toolUpdate(u protocol.ToolCallUpdate) {
 	it := ch.tool(u.ToolCallID)
+	if u.Title != "" {
+		it.titleText = u.Title
+	}
+	if u.Kind != "" {
+		it.toolKind = u.Kind
+	}
+	if len(u.Locations) > 0 {
+		it.locations = slices.Clone(u.Locations)
+	}
 	if u.RawInput != nil {
 		it.args, it.argsStream = string(u.RawInput), nil
 	}
@@ -495,10 +598,29 @@ func (ch *chat) toolUpdate(u protocol.ToolCallUpdate) {
 		it.argsStream.WriteString(u.InputDelta)
 		it.args = it.argsStream.String()
 	}
+	if len(u.Content) > 0 && u.Status != protocol.ToolCompleted && u.Status != protocol.ToolFailed {
+		it.applyToolContent(u.Content)
+	}
 	switch u.Status {
 	case protocol.ToolCompleted, protocol.ToolFailed:
 		it.finishCall(u.Content, u.RawOutput, u.Status == protocol.ToolFailed)
 	}
+}
+
+func (ch *chat) applyPlan(u protocol.PlanUpdate) {
+	match := func(p protocol.PlanState) bool { return p.ID == u.Plan.ID }
+	if u.Removed {
+		ch.plans = slices.DeleteFunc(ch.plans, match)
+		if len(ch.plans) == 0 {
+			ch.planOpen = false
+		}
+		return
+	}
+	if i := slices.IndexFunc(ch.plans, match); i >= 0 {
+		ch.plans[i] = u.Plan
+		return
+	}
+	ch.plans = append(ch.plans, u.Plan)
 }
 
 // compaction 画压缩的进展：进行中是一行占位，结束时由摘要取代，失败时由通知取代，
@@ -518,21 +640,44 @@ func (ch *chat) compaction(u protocol.CompactionUpdate) {
 	}
 }
 
+// applyToolContent 提取工具内容块中的文本、图片与 diff。
+func (it *item) applyToolContent(content []protocol.ToolCallContent) {
+	var texts []string
+	it.pictures = nil
+	it.toolDiffs = nil
+	for _, c := range content {
+		switch c.Type {
+		case protocol.ToolContentDiff:
+			if c.Diff != nil {
+				it.toolDiffs = append(it.toolDiffs, *c.Diff)
+			}
+		case protocol.ToolContentTerminal:
+			if c.TerminalID != "" {
+				texts = append(texts, "[终端 "+c.TerminalID+"]")
+			}
+		default:
+			if c.Content.Type == protocol.ContentImage {
+				it.pictures = append(it.pictures, &picture{data: c.Content, edge: pictureEdge})
+				texts = append(texts, "[图片]")
+			} else if c.Content.Text != "" {
+				texts = append(texts, c.Content.Text)
+			}
+		}
+	}
+	if len(texts) > 0 {
+		it.result = strings.Join(texts, "\n")
+	}
+	it.call = nil
+}
+
 // finishCall 记录工具调用的结果；展示数据依赖结果，所以丢掉按进行中的状态算出的。
 func (it *item) finishCall(
 	content []protocol.ToolCallContent, details jsontext.Value, failed bool,
 ) {
-	var texts []string
-	it.pictures = nil
-	for _, c := range content {
-		if c.Content.Type == protocol.ContentImage {
-			it.pictures = append(it.pictures, &picture{data: c.Content, edge: pictureEdge})
-			texts = append(texts, "[图片]")
-		} else {
-			texts = append(texts, c.Content.Text)
-		}
+	if len(content) > 0 {
+		it.applyToolContent(content)
 	}
-	it.result, it.details, it.failed = strings.Join(texts, "\n"), details, failed
+	it.details, it.failed = details, failed
 	it.done = true
 	if it.endedAt.IsZero() {
 		it.endedAt = time.Now()
@@ -556,8 +701,11 @@ func (ch *chat) option(id string) (protocol.ConfigOption, bool) {
 	return ch.options[i], true
 }
 
-// acceptsImages 报告会话选定的模型是否接受图片输入。
+// acceptsImages 报告当前会话是否接受图片输入。
 func (ch *chat) acceptsImages() bool {
+	if ch.agentID != "" {
+		return ch.caps.Images
+	}
 	model, _ := ch.option(protocol.ConfigModel)
 	i := slices.IndexFunc(model.Options, func(v protocol.ConfigValue) bool {
 		return v.Value == model.CurrentValue

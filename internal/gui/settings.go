@@ -222,6 +222,7 @@ type settingsPage struct {
 	cli                cliInstallState
 	global             globalInstructions
 	models             modelsPage
+	agents             agentsPage
 	uiFont, codeFont   string
 	uiFonts, codeFonts []string
 
@@ -232,7 +233,7 @@ type settingsPage struct {
 
 func (a *App) settingsHasUnsaved() bool {
 	s := &a.settings
-	return s.models.hasDraft() || s.global.dirty || s.global.saving
+	return s.models.hasDraft() || s.agents.hasDraft() || s.global.dirty || s.global.saving
 }
 
 // openSettings 打开或聚焦非阻塞的独立设置窗口；窗口已打开时不覆盖未保存的表单状态。
@@ -264,7 +265,8 @@ func (a *App) openSettings() {
 	a.refreshCLIStatus(s.gen)
 	a.loadInstructions()
 	a.loadModels()
-	if s.models.cfg != nil && len(s.models.cfg.Providers) == 0 {
+	a.loadAgentSettings()
+	if s.models.cfg != nil && len(s.models.cfg.Providers) == 0 && !a.hasExternalAgents() {
 		s.category, s.navCategory = categoryModels, categoryModels
 	}
 	win := mygo.NewWindow(mygo.WindowOptions{

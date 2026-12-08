@@ -1,0 +1,873 @@
+package acpclient
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"testing"
+	"time"
+
+	acp "github.com/coder/acp-go-sdk"
+
+	"github.com/gvenusleo/atlas/internal/config"
+	"github.com/gvenusleo/atlas/internal/protocol"
+	"github.com/gvenusleo/atlas/internal/shellenv"
+)
+
+type fakeAgent struct {
+	mu           sync.Mutex
+	conn         *acp.AgentSideConnection
+	requireAuth  bool
+	authed       bool
+	permOutcome  acp.RequestPermissionOutcome
+	promptCalls  []string
+	promptGate   chan struct{}
+	promptSignal chan string
+	promptHook   func(ctx context.Context, text string) (acp.PromptResponse, error, bool)
+	cancelCh     chan struct{}
+	renamedTitle string
+	deletedID    string
+	boolConfig   bool
+	replayDone   bool
+}
+
+var (
+	_ acp.Agent                        = (*fakeAgent)(nil)
+	_ acp.AgentLoader                  = (*fakeAgent)(nil)
+	_ acp.AgentUnstableSetSessionTitle = (*fakeAgent)(nil)
+)
+
+func (a *fakeAgent) Initialize(
+	_ context.Context, _ acp.InitializeRequest,
+) (acp.InitializeResponse, error) {
+	return acp.InitializeResponse{
+		ProtocolVersion: acp.ProtocolVersionNumber,
+		AgentInfo:       &acp.Implementation{Name: "FakeACP", Version: "1.2.3"},
+		AuthMethods: []acp.AuthMethod{
+			{Agent: &acp.AuthMethodAgent{Id: "token", Name: "登录令牌"}},
+			{Terminal: &acp.AuthMethodTerminalInline{
+				Id: "term-login", Name: "终端登录",
+				Args: []string{"login"}, Env: map[string]string{"AUTH_MODE": "cli"},
+			}},
+		},
+		AgentCapabilities: acp.AgentCapabilities{
+			LoadSession:        true,
+			PromptCapabilities: acp.PromptCapabilities{Image: true},
+			SessionCapabilities: acp.SessionCapabilities{
+				List:   &acp.SessionListCapabilities{},
+				Delete: &acp.SessionDeleteCapabilities{},
+				Close:  &acp.SessionCloseCapabilities{},
+				Title:  &acp.SessionTitleCapabilities{},
+			},
+		},
+	}, nil
+}
+
+func (a *fakeAgent) Authenticate(
+	_ context.Context, _ acp.AuthenticateRequest,
+) (acp.AuthenticateResponse, error) {
+	a.mu.Lock()
+	a.authed = true
+	a.requireAuth = false
+	a.mu.Unlock()
+	return acp.AuthenticateResponse{}, nil
+}
+
+func (a *fakeAgent) Logout(_ context.Context, _ acp.LogoutRequest) (acp.LogoutResponse, error) {
+	return acp.LogoutResponse{}, nil
+}
+
+func (a *fakeAgent) ResumeSession(
+	_ context.Context, _ acp.ResumeSessionRequest,
+) (acp.ResumeSessionResponse, error) {
+	return acp.ResumeSessionResponse{}, nil
+}
+
+func (a *fakeAgent) NewSession(
+	_ context.Context, _ acp.NewSessionRequest,
+) (acp.NewSessionResponse, error) {
+	a.mu.Lock()
+	needAuth := a.requireAuth && !a.authed
+	bVal := a.boolConfig
+	a.mu.Unlock()
+	if needAuth {
+		return acp.NewSessionResponse{}, acp.NewAuthRequired(nil)
+	}
+	return acp.NewSessionResponse{
+		SessionId: "s-1",
+		Modes: &acp.SessionModeState{
+			CurrentModeId: "code",
+			AvailableModes: []acp.SessionMode{
+				{Id: "code", Name: "Code"},
+				{Id: "plan", Name: "Plan"},
+			},
+		},
+		ConfigOptions: []acp.SessionConfigOption{{
+			Boolean: &acp.SessionConfigOptionBoolean{
+				Id: "fast", Name: "快速模式", Type: "boolean", CurrentValue: bVal,
+				Category: new(acp.SessionConfigOptionCategory("speed")),
+			},
+		}},
+	}, nil
+}
+
+func (a *fakeAgent) LoadSession(
+	ctx context.Context, params acp.LoadSessionRequest,
+) (acp.LoadSessionResponse, error) {
+	a.mu.Lock()
+	conn := a.conn
+	a.mu.Unlock()
+	_ = conn.SessionUpdate(ctx, acp.SessionNotification{
+		SessionId: params.SessionId,
+		Update: acp.SessionUpdate{
+			UserMessageChunk: &acp.SessionUpdateUserMessageChunk{
+				SessionUpdate: "user_message_chunk",
+				Content:       acp.TextBlock("历史问题"),
+			},
+		},
+	})
+	_ = conn.SessionUpdate(ctx, acp.SessionNotification{
+		SessionId: params.SessionId,
+		Update: acp.SessionUpdate{
+			AgentMessageChunk: &acp.SessionUpdateAgentMessageChunk{
+				SessionUpdate: "agent_message_chunk",
+				Content:       acp.TextBlock("历史回答"),
+			},
+		},
+	})
+	a.mu.Lock()
+	a.replayDone = true
+	a.mu.Unlock()
+	return acp.LoadSessionResponse{}, nil
+}
+
+func (a *fakeAgent) ListSessions(
+	_ context.Context, _ acp.ListSessionsRequest,
+) (acp.ListSessionsResponse, error) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	return acp.ListSessionsResponse{
+		Sessions: []acp.SessionInfo{{
+			SessionId: "s-1", Cwd: "/tmp", Title: new("远端会话"), UpdatedAt: new(now),
+		}},
+	}, nil
+}
+
+func (a *fakeAgent) DeleteSession(
+	_ context.Context, params acp.DeleteSessionRequest,
+) (acp.DeleteSessionResponse, error) {
+	a.mu.Lock()
+	a.deletedID = string(params.SessionId)
+	a.mu.Unlock()
+	return acp.DeleteSessionResponse{}, nil
+}
+
+func (a *fakeAgent) CloseSession(
+	_ context.Context, _ acp.CloseSessionRequest,
+) (acp.CloseSessionResponse, error) {
+	return acp.CloseSessionResponse{}, nil
+}
+
+func (a *fakeAgent) UnstableSetSessionTitle(
+	_ context.Context, params acp.UnstableSetSessionTitleRequest,
+) (acp.UnstableSetSessionTitleResponse, error) {
+	a.mu.Lock()
+	a.renamedTitle = params.Title
+	a.mu.Unlock()
+	return acp.UnstableSetSessionTitleResponse{}, nil
+}
+
+func (a *fakeAgent) SetSessionMode(
+	_ context.Context, _ acp.SetSessionModeRequest,
+) (acp.SetSessionModeResponse, error) {
+	return acp.SetSessionModeResponse{}, nil
+}
+
+func (a *fakeAgent) SetSessionConfigOption(
+	_ context.Context, params acp.SetSessionConfigOptionRequest,
+) (acp.SetSessionConfigOptionResponse, error) {
+	a.mu.Lock()
+	if params.Boolean != nil {
+		a.boolConfig = params.Boolean.Value
+	}
+	val := a.boolConfig
+	a.mu.Unlock()
+	return acp.SetSessionConfigOptionResponse{
+		ConfigOptions: []acp.SessionConfigOption{{
+			Boolean: &acp.SessionConfigOptionBoolean{
+				Id: "fast", Name: "快速模式", Type: "boolean", CurrentValue: val,
+				Category: new(acp.SessionConfigOptionCategory("speed")),
+			},
+		}},
+	}, nil
+}
+
+func (a *fakeAgent) Cancel(_ context.Context, _ acp.CancelNotification) error {
+	a.mu.Lock()
+	ch := a.cancelCh
+	a.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	return nil
+}
+
+func (a *fakeAgent) Prompt(
+	ctx context.Context, params acp.PromptRequest,
+) (acp.PromptResponse, error) {
+	text := ""
+	if len(params.Prompt) > 0 && params.Prompt[0].Text != nil {
+		text = params.Prompt[0].Text.Text
+	}
+	a.mu.Lock()
+	a.promptCalls = append(a.promptCalls, text)
+	gate, sig, hook, conn := a.promptGate, a.promptSignal, a.promptHook, a.conn
+	a.mu.Unlock()
+	if sig != nil {
+		sig <- text
+	}
+	if hook != nil {
+		if resp, err, handled := hook(ctx, text); handled {
+			return resp, err
+		}
+	}
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, ctx.Err()
+		}
+	}
+
+	perm, err := conn.RequestPermission(ctx, acp.RequestPermissionRequest{
+		SessionId: params.SessionId,
+		ToolCall:  acp.ToolCallUpdate{ToolCallId: "tc-1"},
+		Options: []acp.PermissionOption{
+			{OptionId: "reject", Name: "拒绝", Kind: acp.PermissionOptionKindRejectOnce},
+			{OptionId: "once", Name: "允许一次", Kind: acp.PermissionOptionKindAllowOnce},
+			{OptionId: "always", Name: "始终允许", Kind: acp.PermissionOptionKindAllowAlways},
+		},
+	})
+	if err != nil {
+		return acp.PromptResponse{}, err
+	}
+	a.mu.Lock()
+	a.permOutcome = perm.Outcome
+	a.mu.Unlock()
+
+	oldText := "old\n"
+	line := uint32(3)
+	_ = conn.SessionUpdate(ctx, acp.SessionNotification{
+		SessionId: params.SessionId,
+		Update: acp.SessionUpdate{
+			ToolCall: &acp.SessionUpdateToolCall{
+				SessionUpdate: "tool_call",
+				ToolCallId:    "tc-1",
+				Name:          new("custom_edit"),
+				Title:         "编辑 foo.go",
+				Kind:          acp.ToolKindEdit,
+				Status:        acp.ToolCallStatusInProgress,
+				Locations:     []acp.ToolCallLocation{{Path: "/tmp/foo.go", Line: new(line)}},
+				RawInput:      json.RawMessage(`{"path":"/tmp/foo.go"}`),
+			},
+		},
+	})
+	_ = conn.SessionUpdate(ctx, acp.SessionNotification{
+		SessionId: params.SessionId,
+		Update: acp.SessionUpdate{
+			ToolCallUpdate: &acp.SessionToolCallUpdate{
+				SessionUpdate: "tool_call_update",
+				ToolCallId:    "tc-1",
+				Status:        acp.PatchSet(acp.ToolCallStatusCompleted),
+				Content: acp.PatchSet([]acp.ToolCallContent{
+					acp.ToolDiffContent("/tmp/foo.go", "new\n", oldText),
+				}),
+			},
+		},
+	})
+	_ = conn.SessionUpdate(ctx, acp.SessionNotification{
+		SessionId: params.SessionId,
+		Update: acp.SessionUpdate{
+			PlanUpdate: &acp.SessionPlanUpdate{
+				SessionUpdate: "plan_update",
+				Plan:          acp.NewPlanUpdateContentMarkdown("p-1", "# 计划\n- 第一步"),
+			},
+		},
+	})
+	_ = conn.SessionUpdate(ctx, acp.SessionNotification{
+		SessionId: params.SessionId,
+		Update: acp.SessionUpdate{
+			Notice: &acp.SessionUpdateNotice{
+				SessionUpdate: "notice",
+				Severity:      acp.NoticeSeverityInfo,
+				Title:         "已切换上下文",
+			},
+		},
+	})
+	_ = conn.SessionUpdate(ctx, acp.SessionNotification{
+		SessionId: params.SessionId,
+		Update: acp.SessionUpdate{
+			UsageUpdate: &acp.SessionUsageUpdate{
+				SessionUpdate: "usage_update", Used: 1200, Size: 100000,
+			},
+		},
+	})
+	_ = conn.SessionUpdate(ctx, acp.SessionNotification{
+		SessionId: params.SessionId,
+		Update: acp.SessionUpdate{
+			AgentMessageChunk: &acp.SessionUpdateAgentMessageChunk{
+				SessionUpdate: "agent_message_chunk",
+				Content:       acp.TextBlock("回复:" + text),
+			},
+		},
+	})
+	return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+}
+
+func pipeDial(agent *fakeAgent) (DialFunc, func()) {
+	var closeMu sync.Mutex
+	var closers []func()
+	dial := func(_ context.Context, _ config.AgentConfig) (*Transport, error) {
+		c2aR, c2aW := io.Pipe()
+		a2cR, a2cW := io.Pipe()
+		agentConn := acp.NewAgentSideConnection(agent, a2cW, c2aR)
+		agent.mu.Lock()
+		agent.conn = agentConn
+		agent.mu.Unlock()
+		kill := func() {
+			_ = c2aW.Close()
+			_ = a2cW.Close()
+			_ = c2aR.Close()
+			_ = a2cR.Close()
+		}
+		closeMu.Lock()
+		closers = append(closers, kill)
+		closeMu.Unlock()
+		return &Transport{
+			Stdin:  c2aW,
+			Stdout: a2cR,
+			Close: func() error {
+				kill()
+				return nil
+			},
+		}, nil
+	}
+	killLatest := func() {
+		closeMu.Lock()
+		if n := len(closers); n > 0 {
+			closers[n-1]()
+		}
+		closeMu.Unlock()
+	}
+	return dial, killLatest
+}
+
+func TestACPClientProtocolFlowAndAutoApprove(t *testing.T) {
+	fa := &fakeAgent{}
+	dial, _ := pipeDial(fa)
+
+	var mu sync.Mutex
+	var notes []protocol.Notification
+	done := make(chan protocol.RunStateUpdate, 4)
+	cli := New(config.AgentConfig{
+		ID: "fake", Name: "Fake", Command: "fake",
+		Args: []string{"--profile", "work"}, Enabled: true,
+	}, Options{
+		Dial: dial,
+		OnNotify: func(n protocol.Notification) {
+			mu.Lock()
+			notes = append(notes, n)
+			mu.Unlock()
+			if rs, ok := n.Update.(protocol.RunStateUpdate); ok && !rs.Running {
+				done <- rs
+			}
+		},
+	})
+	defer func() { _ = cli.Close(context.Background()) }()
+
+	ctx := t.Context()
+	cwd := t.TempDir()
+	created, err := cli.NewSession(ctx, protocol.NewSessionRequest{Cwd: cwd})
+	if err != nil {
+		t.Fatalf("NewSession 失败：%v", err)
+	}
+	if !created.State.Capabilities.CanReload || !created.State.Capabilities.Delete ||
+		!created.State.Capabilities.Rename || !created.State.Capabilities.Images ||
+		created.State.Capabilities.InTurnQueue {
+		t.Fatalf("能力映射不符合预期：%+v", created.State.Capabilities)
+	}
+	if len(created.ConfigOptions) != 2 {
+		t.Fatalf("期望 2 个配置项（虚拟模式 + 布尔开关），实际 %d", len(created.ConfigOptions))
+	}
+
+	// 切换布尔配置项。
+	updated, err := cli.SetConfigOption(ctx, protocol.SetConfigOptionRequest{
+		SessionID: created.SessionID, ConfigID: "fast", BoolValue: new(true),
+	})
+	if err != nil || len(updated.ConfigOptions) == 0 ||
+		!updated.ConfigOptions[len(updated.ConfigOptions)-1].BoolValue {
+		t.Fatalf("布尔配置项切换失败：%v %+v", err, updated.ConfigOptions)
+	}
+
+	// 发送消息并验证自动批准优先选择 allow_always，且收到工具 diff、plan、notice、usage、回复。
+	if _, err := cli.SendPrompt(ctx, protocol.SendPromptRequest{
+		SessionID: created.SessionID, Prompt: []protocol.ContentBlock{protocol.Text("你好")},
+	}); err != nil {
+		t.Fatalf("SendPrompt 失败：%v", err)
+	}
+	select {
+	case rs := <-done:
+		if rs.StopReason != protocol.StopEndTurn || rs.Error != "" {
+			t.Fatalf("运行结束状态异常：%+v", rs)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待运行结束超时")
+	}
+
+	fa.mu.Lock()
+	selected := fa.permOutcome.Selected
+	fa.mu.Unlock()
+	if selected == nil || selected.OptionId != "always" {
+		t.Fatalf("自动批准应优先选 allow_always，实际：%+v", fa.permOutcome)
+	}
+
+	mu.Lock()
+	var hasDiff, hasPlan, hasNotice, hasUsage, hasReply bool
+	for _, n := range notes {
+		switch u := n.Update.(type) {
+		case protocol.ToolCallUpdate:
+			for _, tc := range u.Content {
+				if tc.Type == protocol.ToolContentDiff && tc.Diff != nil &&
+					tc.Diff.NewText == "new\n" {
+					hasDiff = true
+				}
+			}
+		case protocol.PlanUpdate:
+			if u.Plan.ID == "p-1" && u.Plan.Markdown != "" {
+				hasPlan = true
+			}
+		case protocol.Notice:
+			if u.Title == "已切换上下文" {
+				hasNotice = true
+			}
+		case protocol.UsageUpdate:
+			if u.Used == 1200 && u.ContextWindow == 100000 {
+				hasUsage = true
+			}
+		case protocol.AgentMessageChunk:
+			if u.Content.Text == "回复:你好" {
+				hasReply = true
+			}
+		}
+	}
+	mu.Unlock()
+	if !hasDiff || !hasPlan || !hasNotice || !hasUsage || !hasReply {
+		t.Fatalf("缺少翻译事件：diff=%v plan=%v notice=%v usage=%v reply=%v",
+			hasDiff, hasPlan, hasNotice, hasUsage, hasReply)
+	}
+
+	// 关闭后通过 OpenSession 触发 session/load 重放，并用 LastSeq+1 取回历史。
+	if err := cli.CloseSession(ctx, created.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := cli.OpenSession(ctx, created.SessionID, cwd, "")
+	if err != nil {
+		t.Fatalf("OpenSession 重放失败：%v", err)
+	}
+	if opened.LastSeq != 2 {
+		t.Fatalf("重放后 LastSeq 应为 2，实际 %d", opened.LastSeq)
+	}
+	hist, err := cli.ListHistory(created.SessionID, opened.LastSeq+1)
+	if err != nil || len(hist.Updates) != 2 || hist.Oldest != 0 {
+		t.Fatalf("重放历史不符合预期：err=%v len=%d oldest=%d", err, len(hist.Updates), hist.Oldest)
+	}
+	// 更早的边界（before=1）不包含序号 >= 1 的记录。
+	older, err := cli.ListHistory(created.SessionID, 1)
+	if err != nil || len(older.Updates) != 0 {
+		t.Fatalf("边界前应无更早历史：err=%v len=%d", err, len(older.Updates))
+	}
+}
+
+func TestACPClientNextTurnQueueAndAuthAndReconnect(t *testing.T) {
+	fa := &fakeAgent{
+		requireAuth:  true,
+		promptGate:   make(chan struct{}),
+		promptSignal: make(chan string, 4),
+	}
+	dial, killLatest := pipeDial(fa)
+
+	disconnected := make(chan struct{}, 2)
+	done := make(chan protocol.RunStateUpdate, 4)
+	cli := New(config.AgentConfig{
+		ID: "fake", Name: "Fake", Command: "fake",
+		Args: []string{"--profile", "work"}, Enabled: true,
+	}, Options{
+		Dial: dial,
+		OnNotify: func(n protocol.Notification) {
+			switch u := n.Update.(type) {
+			case protocol.RunStateUpdate:
+				if !u.Running {
+					done <- u
+				}
+			case protocol.AgentStateUpdate:
+				if u.Status == protocol.AgentDisconnected {
+					select {
+					case disconnected <- struct{}{}:
+					default:
+					}
+				}
+			}
+		},
+	})
+	defer func() { _ = cli.Close(context.Background()) }()
+
+	ctx := t.Context()
+	cwd := t.TempDir()
+	// 未鉴权时 NewSession 触发 -32000，记录鉴权方式。
+	if _, err := cli.NewSession(ctx, protocol.NewSessionRequest{Cwd: cwd}); err == nil {
+		t.Fatal("未鉴权应当报错")
+	}
+	info := cli.Info(false)
+	if info.Status != protocol.AgentAuthRequired || info.Auth == nil ||
+		len(info.Auth.Methods) != 2 {
+		t.Fatalf("鉴权状态未更新：%+v", info)
+	}
+	termMethod := info.Auth.Methods[1]
+	wantArgs := []string{"--profile", "work", "login"}
+	if termMethod.Kind != protocol.AuthMethodTerminal || termMethod.Command != "fake" ||
+		len(termMethod.Args) != len(wantArgs) || termMethod.Args[0] != "--profile" ||
+		termMethod.Args[2] != "login" || termMethod.Env["AUTH_MODE"] != "cli" {
+		t.Fatalf("终端登录命令未继承配置参数或环境变量：%+v", termMethod)
+	}
+	if err := cli.Authenticate(ctx, "token"); err != nil {
+		t.Fatalf("Authenticate 失败：%v", err)
+	}
+
+	created, err := cli.NewSession(ctx, protocol.NewSessionRequest{Cwd: cwd})
+	if err != nil {
+		t.Fatalf("鉴权后 NewSession 失败：%v", err)
+	}
+
+	// 发送第一条并在运行中排入一条 next_turn；in_turn 必须返回 ErrUnsupported。
+	if _, err := cli.SendPrompt(ctx, protocol.SendPromptRequest{
+		SessionID: created.SessionID, Prompt: []protocol.ContentBlock{protocol.Text("第一轮")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-fa.promptSignal
+	if _, err := cli.SendPrompt(ctx, protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("插队")},
+		Delivery:  protocol.PromptInTurn,
+	}); !errors.Is(err, protocol.ErrUnsupported) {
+		t.Fatalf("in_turn 应返回 ErrUnsupported，实际：%v", err)
+	}
+	if _, err := cli.SendPrompt(ctx, protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("第二轮")},
+		Delivery:  protocol.PromptNextTurn,
+	}); err != nil {
+		t.Fatalf("next_turn 排队失败：%v", err)
+	}
+	close(fa.promptGate)
+
+	if got := <-fa.promptSignal; got != "第二轮" {
+		t.Fatalf("队列应自动交接第二轮，实际收到 %q", got)
+	}
+	<-done
+
+	// 模拟子进程意外断开，确认收到断开通知且 Reconnect 恢复就绪。
+	killLatest()
+	select {
+	case <-disconnected:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待断开通知超时")
+	}
+	if err := cli.Reconnect(ctx); err != nil {
+		t.Fatalf("Reconnect 失败：%v", err)
+	}
+	if info := cli.Info(false); info.Status != protocol.AgentReady {
+		t.Fatalf("重连后状态应为 ready，实际 %s", info.Status)
+	}
+	// 重连后旧会话必须已清空，OpenSession 需重新触发 LoadSession 而非命中陈旧内存。
+	fa.mu.Lock()
+	fa.replayDone = false
+	fa.mu.Unlock()
+	if _, err := cli.OpenSession(ctx, created.SessionID, cwd, ""); err != nil {
+		t.Fatalf("重连后 OpenSession 失败：%v", err)
+	}
+	fa.mu.Lock()
+	replayed := fa.replayDone
+	fa.mu.Unlock()
+	if !replayed {
+		t.Fatal("重连后 OpenSession 应重新执行 session/load")
+	}
+}
+
+func TestACPClientCloseWhileRunningAndDisconnectError(t *testing.T) {
+	fa := &fakeAgent{
+		promptGate:   make(chan struct{}),
+		promptSignal: make(chan string, 4),
+	}
+	dial, killLatest := pipeDial(fa)
+	done := make(chan protocol.RunStateUpdate, 4)
+	cli := New(config.AgentConfig{
+		ID: "fake", Name: "Fake", Command: "fake", Enabled: true,
+	}, Options{
+		Dial: dial,
+		OnNotify: func(n protocol.Notification) {
+			if rs, ok := n.Update.(protocol.RunStateUpdate); ok && !rs.Running {
+				done <- rs
+			}
+		},
+	})
+	defer func() { _ = cli.Close(context.Background()) }()
+
+	ctx := t.Context()
+	cwd := t.TempDir()
+	created, err := cli.NewSession(ctx, protocol.NewSessionRequest{Cwd: cwd})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 运行中调用 CloseSession 不得取消正在执行的轮次，等轮次自然完成后卸载。
+	if _, err := cli.SendPrompt(ctx, protocol.SendPromptRequest{
+		SessionID: created.SessionID, Prompt: []protocol.ContentBlock{protocol.Text("一")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-fa.promptSignal
+	if err := cli.CloseSession(ctx, created.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	close(fa.promptGate)
+	select {
+	case rs := <-done:
+		if rs.StopReason != protocol.StopEndTurn || rs.Error != "" {
+			t.Fatalf("CloseSession 不应打断运行中轮次：%+v", rs)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待运行完成超时")
+	}
+
+	// 运行中子进程断开时，轮次应以 StopError（而非 StopCancelled）结束。
+	fa.mu.Lock()
+	fa.promptGate = make(chan struct{})
+	fa.mu.Unlock()
+	if _, err := cli.OpenSession(ctx, created.SessionID, cwd, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli.SendPrompt(ctx, protocol.SendPromptRequest{
+		SessionID: created.SessionID, Prompt: []protocol.ContentBlock{protocol.Text("二")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-fa.promptSignal
+	killLatest()
+	select {
+	case rs := <-done:
+		if rs.StopReason == protocol.StopCancelled || rs.Error == "" {
+			t.Fatalf("子进程断开应报告错误而非用户取消，实际：%+v", rs)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待断线结束超时")
+	}
+}
+
+func TestACPClientQueuedTurnNotCancelledAndGracefulCancel(t *testing.T) {
+	gate1 := make(chan struct{})
+	gate2 := make(chan struct{})
+	cancelRelease := make(chan struct{})
+	fa := &fakeAgent{
+		promptSignal: make(chan string, 6),
+		cancelCh:     make(chan struct{}, 2),
+		promptHook: func(ctx context.Context, text string) (acp.PromptResponse, error, bool) {
+			switch text {
+			case "一":
+				<-gate1
+				return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil, true
+			case "二":
+				select {
+				case <-gate2:
+					return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil, true
+				case <-ctx.Done():
+					return acp.PromptResponse{}, ctx.Err(), true
+				}
+			case "三":
+				<-cancelRelease
+				return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil, true
+			}
+			return acp.PromptResponse{}, nil, false
+		},
+	}
+	dial, _ := pipeDial(fa)
+	done := make(chan protocol.RunStateUpdate, 6)
+	cli := New(config.AgentConfig{
+		ID: "fake", Name: "Fake", Command: "fake", Enabled: true,
+	}, Options{
+		Dial: dial,
+		OnNotify: func(n protocol.Notification) {
+			if rs, ok := n.Update.(protocol.RunStateUpdate); ok && !rs.Running {
+				done <- rs
+			}
+		},
+	})
+	defer func() { _ = cli.Close(context.Background()) }()
+
+	ctx, cwd := t.Context(), t.TempDir()
+	created, err := cli.NewSession(ctx, protocol.NewSessionRequest{Cwd: cwd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 第一轮结束后自动接续第二轮，第二轮在途不得被第一轮的 defer 误取消。
+	if _, err := cli.SendPrompt(ctx, protocol.SendPromptRequest{
+		SessionID: created.SessionID, Prompt: []protocol.ContentBlock{protocol.Text("一")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-fa.promptSignal
+	if _, err := cli.SendPrompt(ctx, protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("二")},
+		Delivery:  protocol.PromptNextTurn,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	close(gate1)
+	if got := <-fa.promptSignal; got != "二" {
+		t.Fatalf("应接续第二轮，实际收到 %q", got)
+	}
+	time.Sleep(30 * time.Millisecond)
+	close(gate2)
+	select {
+	case rs := <-done:
+		if rs.StopReason != protocol.StopEndTurn || rs.Error != "" {
+			t.Fatalf("排队接续的第二轮被意外中断：%+v", rs)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待第二轮结束超时")
+	}
+
+	// CancelTurn 先发送 session/cancel 并等待远端返回 cancelled，再释放运行槽位。
+	if _, err := cli.SendPrompt(ctx, protocol.SendPromptRequest{
+		SessionID: created.SessionID, Prompt: []protocol.ContentBlock{protocol.Text("三")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-fa.promptSignal
+	if err := cli.CancelTurn(protocol.CancelTurnRequest{SessionID: created.SessionID}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-fa.cancelCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("未收到 session/cancel 通知")
+	}
+	select {
+	case rs := <-done:
+		t.Fatalf("远端尚未收尾时不应提前释放运行槽位：%+v", rs)
+	case <-time.After(40 * time.Millisecond):
+	}
+	close(cancelRelease)
+	select {
+	case rs := <-done:
+		if rs.StopReason != protocol.StopCancelled {
+			t.Fatalf("取消后应返回 StopCancelled，实际：%+v", rs)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待取消收尾超时")
+	}
+}
+
+func TestACPClientPathLookupResumeCapsAndImmediateDisconnect(t *testing.T) {
+	// 1. 仅存在于配置 PATH 的可执行文件应能被 shellenv.LookPath 解析。
+	binDir := t.TempDir()
+	binName := "atlas-custom-acp-bin"
+	if runtime.GOOS == "windows" {
+		binName += ".cmd"
+	}
+	binPath := filepath.Join(binDir, binName)
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := shellenv.Merge(map[string]string{"PATH": binDir})
+	got, err := shellenv.LookPath(binName, env)
+	if err != nil || got != binPath {
+		t.Fatalf("LookPath 未从配置 PATH 解析到命令：got=%q err=%v", got, err)
+	}
+
+	// 2. 仅声明 resume 而无 loadSession 的 Agent 不得标为 CanReload。
+	caps := translateCapabilities(acp.AgentCapabilities{
+		LoadSession: false,
+		SessionCapabilities: acp.SessionCapabilities{
+			Resume: &acp.SessionResumeCapabilities{},
+		},
+	})
+	if caps.CanReload {
+		t.Fatal("仅支持 session/resume 不回放历史，CanReload 应为 false")
+	}
+
+	// 3. ACP 流关闭时，即使 Wait 仍在阻塞，也应立刻切为 disconnected。
+	fa := &fakeAgent{}
+	waitBlock := make(chan struct{})
+	var closePipes func()
+	disconnected := make(chan struct{}, 2)
+	cli := New(config.AgentConfig{
+		ID: "fake", Name: "Fake", Command: "fake", Enabled: true,
+	}, Options{
+		Dial: func(_ context.Context, _ config.AgentConfig) (*Transport, error) {
+			c2aR, c2aW := io.Pipe()
+			a2cR, a2cW := io.Pipe()
+			fa.mu.Lock()
+			fa.conn = acp.NewAgentSideConnection(fa, a2cW, c2aR)
+			fa.mu.Unlock()
+			closePipes = func() {
+				_ = c2aW.Close()
+				_ = a2cW.Close()
+			}
+			return &Transport{
+				Stdin:  c2aW,
+				Stdout: a2cR,
+				Wait:   func() error { <-waitBlock; return nil },
+				Close: func() error {
+					closePipes()
+					select {
+					case <-waitBlock:
+					default:
+						close(waitBlock)
+					}
+					return nil
+				},
+			}, nil
+		},
+		OnNotify: func(n protocol.Notification) {
+			if u, ok := n.Update.(protocol.AgentStateUpdate); ok &&
+				u.Status == protocol.AgentDisconnected {
+				select {
+				case disconnected <- struct{}{}:
+				default:
+				}
+			}
+		},
+	})
+	defer func() { _ = cli.Close(context.Background()) }()
+	if _, err := cli.EnsureConnected(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	closePipes()
+	select {
+	case <-disconnected:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("流断开后状态未立即切为 disconnected（被 Wait 阻塞）")
+	}
+	if st := cli.Info(false).Status; st != protocol.AgentDisconnected {
+		t.Fatalf("状态应立即为 disconnected，实际 %s", st)
+	}
+}

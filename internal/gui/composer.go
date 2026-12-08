@@ -23,11 +23,12 @@ const (
 	composerInset  = composerPad + (composerButton-iconMD)/2
 )
 
-// composer 把单一上下文提示栏、排队面板、输入框卡片和底部状态栏组织在一起。
+// composer 把单一上下文提示栏、计划卡片、排队面板、输入框卡片和底部状态栏组织在一起。
 func (a *App) composer(c *ui.Context, t *ui.Theme, ch *chat) {
 	ui.Column(c).Gap(space1 + 2).Children(func() {
 		ui.Column(c.Key("composer-stack")).Children(func() {
 			a.contextBanner(c, t, ch)
+			a.planPanel(c, t, ch)
 			a.promptQueuePanel(c, t, ch)
 			card, input := a.composerInput(c, t, ch)
 			a.completionMenu(c, t, ch, card, input)
@@ -38,6 +39,11 @@ func (a *App) composer(c *ui.Context, t *ui.Theme, ch *chat) {
 
 func (a *App) contextBanner(c *ui.Context, t *ui.Theme, ch *chat) {
 	switch {
+	case ch.agentID != "" && ch.auth != nil:
+		a.authBanner(c, t, ch)
+	case ch.agentID != "" && (ch.reconnecting ||
+		ch.agentStatus == protocol.AgentDisconnected || ch.agentStatus == protocol.AgentError):
+		a.disconnectedBanner(c, t, ch)
 	case ch.err != "" && !ch.needsReopen:
 		ui.Row(c.Key("error-banner")).AlignItems(ui.Center).Gap(space2).
 			Padding(space2, space3).Margin(0, 0, space2, 0).Radius(radiusMD).
@@ -61,6 +67,72 @@ func (a *App) contextBanner(c *ui.Context, t *ui.Theme, ch *chat) {
 				Grow(1).MinWidth(0)
 		})
 	}
+}
+
+func (a *App) authBanner(c *ui.Context, t *ui.Theme, ch *chat) {
+	msg := ch.auth.Message
+	if msg == "" {
+		msg = "该外部 Agent 需要完成登录后才能继续"
+	}
+	busy := ch.authenticating || ch.reconnecting
+	ui.Column(c.Key("auth-banner")).Gap(space2).
+		Padding(space2, space3).Margin(0, 0, space2, 0).Radius(radiusMD).
+		Background(bannerBg(t.Warning)).Border(1, t.Warning).Children(func() {
+		ui.Text(c, msg).FontSize(captionSize).TextColor(t.Text).Selectable()
+		if ch.authErr != "" {
+			ui.Text(c, ch.authErr).FontSize(captionSize).TextColor(t.Danger).Selectable()
+		}
+		ui.Row(c).Wrap().AlignItems(ui.Center).Gap(space2).Children(func() {
+			for i, m := range ch.auth.Methods {
+				method := m
+				if method.Kind == protocol.AuthMethodTerminal {
+					uiButton(c.Key(fmt.Sprintf("auth-term-%d", i)), t, btnSecondary,
+						terminalIcon, "打开终端登录", busy,
+						func() { a.openAuthTerminal(ch, method) })
+				} else {
+					uiButton(c.Key(fmt.Sprintf("auth-method-%d", i)), t, btnSecondary, nil,
+						method.Name, busy, func() { a.authenticateAgent(ch, method.ID) })
+				}
+			}
+			uiTextButton(c.Key("auth-retry"), t, "重试", "重新检查鉴权状态", busy, func() {
+				a.reconnectAgent(ch)
+			})
+		})
+	})
+}
+
+func (a *App) disconnectedBanner(c *ui.Context, t *ui.Theme, ch *chat) {
+	msg := ch.agentError
+	if ch.reconnecting {
+		msg = "正在重新连接外部 Agent…"
+	} else if msg == "" {
+		msg = "外部 Agent 进程已断开连接"
+	}
+	ui.Column(c.Key("disconnect-banner")).Gap(space2).
+		Padding(space2, space3).Margin(0, 0, space2, 0).Radius(radiusMD).
+		Background(bannerBg(t.Danger)).Border(1, t.Danger).Children(func() {
+		ui.Row(c).AlignItems(ui.Center).Gap(space2).Children(func() {
+			ui.Text(c, msg).FontSize(captionSize).TextColor(t.Danger).
+				Grow(1).MinWidth(0).Selectable()
+			if ch.agentStderr != "" {
+				label := "查看日志"
+				if ch.agentStderrOpen {
+					label = "收起日志"
+				}
+				uiTextButton(c.Key("toggle-stderr"), t, label, "查看进程错误输出", false, func() {
+					ch.agentStderrOpen = !ch.agentStderrOpen
+				})
+			}
+			uiButton(c.Key("reconnect-agent"), t, btnSecondary, rotateCCWIcon, "重新连接",
+				ch.reconnecting, func() { a.reconnectAgent(ch) })
+		})
+		if ch.agentStderrOpen && ch.agentStderr != "" {
+			ui.Scroll(c).MaxHeight(120).Children(func() {
+				ui.Text(c, ch.agentStderr).Font(codeFont.Family).FontSize(codeSize).
+					TextColor(t.TextMuted).Selectable()
+			})
+		}
+	})
 }
 
 func (a *App) composerInput(c *ui.Context, t *ui.Theme, ch *chat) (ui.Element, ui.Element) {
@@ -145,7 +217,8 @@ func (a *App) composerKey(ch *chat, k ui.TextKey) bool {
 	}
 	nextTurn := false
 	if ch.run.Running {
-		nextTurn = ch.run.Kind == protocol.RunCompaction || k.Mods != ui.Cmd
+		inTurnOK := ch.agentID == "" || ch.caps.InTurnQueue
+		nextTurn = ch.run.Kind == protocol.RunCompaction || !inTurnOK || k.Mods != ui.Cmd
 	}
 	if a.send(ch, k.Text(), nextTurn) {
 		k.SetText("")
@@ -159,7 +232,7 @@ func composerHint(ch *chat) string {
 		return "编辑待发消息"
 	case !ch.run.Running:
 		return "/ 调用技能 · @ 引用文件 · 拖入图片或文件"
-	case ch.run.Kind == protocol.RunCompaction:
+	case ch.run.Kind == protocol.RunCompaction || ch.agentID != "" && !ch.caps.InTurnQueue:
 		return "Enter 下一轮发送"
 	default:
 		return "Enter 下一轮发送 · ⌘Enter 插入本轮"
@@ -257,7 +330,11 @@ func (a *App) imageButton(c *ui.Context, t *ui.Theme, ch *chat, locked bool) {
 	can := ch.acceptsImages()
 	label := "添加图片"
 	if !can {
-		label = "当前模型不接受图片"
+		if ch.agentID != "" {
+			label = "当前外部 Agent 不接受图片"
+		} else {
+			label = "当前模型不接受图片"
+		}
 	}
 	btn := ui.ButtonBase(c).Size(composerButton, composerButton).Padding(0).
 		Radius(composerButton / 2).AlignSelf(ui.End).Justify(ui.Center).AlignItems(ui.Center).
@@ -273,7 +350,7 @@ func (a *App) imageButton(c *ui.Context, t *ui.Theme, ch *chat, locked bool) {
 		if can {
 			a.pickImages(ch)
 		} else {
-			a.toast = noImagesHint
+			a.toast = ch.noImagesHint()
 		}
 	})
 	btn.Children(func() {

@@ -121,12 +121,15 @@ func (a *App) handleSessionListShortcuts(list ui.Element, selected string) {
 		return
 	}
 	if list.Shortcut(ui.Cmd, ui.KeyBackspace) || list.Shortcut(ui.Cmd, ui.KeyDelete) {
-		a.dialog.deleteID, a.dialog.deleteOpen = selected, true
+		a.askDeleteSessionByID(selected)
 		return
 	}
 	if list.Shortcut(ui.Cmd, ui.KeyR) || list.Shortcut(0, ui.KeyF2) {
 		for _, info := range a.nav.infos {
 			if info.SessionID == selected {
+				if info.AgentID != "" && !info.Capabilities.Rename {
+					return
+				}
 				a.dialog.renameID, a.dialog.renameText, a.dialog.renameOpen =
 					info.SessionID, info.Title, true
 				return

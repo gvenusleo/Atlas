@@ -99,7 +99,8 @@ func (c *conn) ListSessions(
 	var resp protocol.ListSessionsResponse
 	for _, info := range infos {
 		resp.Sessions = append(resp.Sessions, protocol.SessionInfo{
-			SessionID: info.ID, Cwd: info.Cwd, Title: info.Title, UpdatedAt: info.UpdatedAt,
+			SessionID: info.ID, AgentName: "Atlas", Capabilities: protocol.BuiltinCapabilities(),
+			Cwd: info.Cwd, Title: info.Title, UpdatedAt: info.UpdatedAt,
 			Type: protocol.SessionType(info.Type), OwnerID: info.OwnerID,
 		})
 	}
@@ -312,6 +313,38 @@ func (c *conn) ListUserMessages(
 		resp.Messages = append(resp.Messages, summary)
 	}
 	return resp, nil
+}
+
+func (c *conn) ListAgents(
+	_ context.Context, _ protocol.ListAgentsRequest,
+) (protocol.ListAgentsResponse, error) {
+	return protocol.ListAgentsResponse{
+		Agents: []protocol.AgentInfo{{
+			Name:         "Atlas",
+			Kind:         protocol.AgentBuiltin,
+			Status:       protocol.AgentReady,
+			Default:      true,
+			Capabilities: protocol.BuiltinCapabilities(),
+		}},
+	}, nil
+}
+
+func (c *conn) ReconnectAgent(_ context.Context, _ protocol.ReconnectAgentRequest) error {
+	return protocol.ErrUnsupported
+}
+
+func (c *conn) AuthenticateAgent(_ context.Context, _ protocol.AuthenticateAgentRequest) error {
+	return protocol.ErrUnsupported
+}
+
+func (c *conn) ReloadAgents(_ context.Context, _ protocol.ReloadAgentsRequest) error {
+	return nil
+}
+
+func (c *conn) TestAgent(
+	_ context.Context, _ protocol.TestAgentRequest,
+) (protocol.TestAgentResponse, error) {
+	return protocol.TestAgentResponse{}, protocol.ErrUnsupported
 }
 
 // lastAssistantReply 从一轮的助手记录末尾倒序找出最后一条非空回复文本。

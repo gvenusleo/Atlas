@@ -31,6 +31,17 @@ var toolVerbs = map[string][2]string{
 	"edit":      {"已编辑", "正在编辑"},
 }
 
+var toolKindVerbs = map[protocol.ToolKind][2]string{
+	protocol.ToolRead:    {"已读取", "正在读取"},
+	protocol.ToolEdit:    {"已编辑", "正在编辑"},
+	protocol.ToolDelete:  {"已删除", "正在删除"},
+	protocol.ToolMove:    {"已移动", "正在移动"},
+	protocol.ToolSearch:  {"已搜索", "正在搜索"},
+	protocol.ToolExecute: {"已运行", "正在运行"},
+	protocol.ToolThink:   {"已思考", "正在思考"},
+	protocol.ToolFetch:   {"已获取", "正在获取"},
+}
+
 type toolArgs struct {
 	Command string `json:"command"`
 	Path    string `json:"path"`
@@ -56,6 +67,14 @@ type callView struct {
 	diffs          []*editor.DiffState
 }
 
+func (it *item) isBuiltinTool() bool {
+	if it.external {
+		return false
+	}
+	_, ok := toolVerbs[it.tool]
+	return ok
+}
+
 func (it *item) view() *callView {
 	if it.call != nil && it.call.src == it.args {
 		return it.call
@@ -64,25 +83,38 @@ func (it *item) view() *callView {
 	if json.Unmarshal([]byte(it.args), &v.args) != nil {
 		v.args = toolArgs{}
 	}
-	switch it.tool {
-	case "read":
-		v.window = it.decoded[protocol.ReadDetails]()
-	case "write":
-		v.added = lineCount(v.args.Content)
-		details := it.decoded[protocol.WriteDetails]()
-		v.overwrote, v.old = details.Overwrote, details.Old
-		if v.old != nil {
-			d := fileDiff(v.args.Path, *v.old, v.args.Content)
-			v.diffs = []*editor.DiffState{d}
-			v.added, v.removed = d.Stats()
+	if it.isBuiltinTool() {
+		switch it.tool {
+		case "read":
+			v.window = it.decoded[protocol.ReadDetails]()
+		case "write":
+			v.added = lineCount(v.args.Content)
+			details := it.decoded[protocol.WriteDetails]()
+			v.overwrote, v.old = details.Overwrote, details.Old
+			if v.old != nil {
+				d := fileDiff(v.args.Path, *v.old, v.args.Content)
+				v.diffs = []*editor.DiffState{d}
+				v.added, v.removed = d.Stats()
+			}
+		case "edit":
+			for _, e := range v.args.Edits {
+				d := diffEdit(e.OldText, e.NewText)
+				v.edits = append(v.edits, d)
+				v.added, v.removed = v.added+d.added, v.removed+d.removed
+			}
+			v.starts = it.decoded[protocol.EditDetails]().Starts
 		}
-	case "edit":
-		for _, e := range v.args.Edits {
-			d := diffEdit(e.OldText, e.NewText)
-			v.edits = append(v.edits, d)
-			v.added, v.removed = v.added+d.added, v.removed+d.removed
+	} else {
+		for _, td := range it.toolDiffs {
+			oldText := ""
+			if td.OldText != nil {
+				oldText = *td.OldText
+			}
+			d := fileDiff(td.Path, oldText, td.NewText)
+			v.diffs = append(v.diffs, d)
+			a, r := d.Stats()
+			v.added, v.removed = v.added+a, v.removed+r
 		}
-		v.starts = it.decoded[protocol.EditDetails]().Starts
 	}
 	it.call = v
 	return v
@@ -96,6 +128,9 @@ func (it *item) decoded[T any]() (v T) {
 }
 
 func (it *item) verbKey() string {
+	if !it.isBuiltinTool() {
+		return otherKey
+	}
 	if it.tool != "write" || len(it.details) == 0 {
 		return it.tool
 	}
@@ -123,11 +158,21 @@ func lineCount(s string) int {
 
 func (it *item) title() (verb, subject, tip string) {
 	v := it.view()
-	verbs, ok := toolVerbs[it.verbKey()]
-	if !ok {
-		verbs = [2]string{"已调用", "正在调用"}
-		subject, tip = it.tool, it.tool
+	if !it.isBuiltinTool() {
+		verbs, hasKind := toolKindVerbs[it.toolKind]
+		if !hasKind {
+			verbs = [2]string{"已调用", "正在调用"}
+		}
+		verb = verbs[0]
+		if !it.done {
+			verb = verbs[1]
+		}
+		if it.titleText != "" {
+			return verb, truncate(it.titleText, 64), it.titleText
+		}
+		return verb, it.tool, it.tool
 	}
+	verbs := toolVerbs[it.verbKey()]
 	verb = verbs[0]
 	if !it.done {
 		verb = verbs[1]
@@ -391,52 +436,97 @@ func location(cwd, tool string, v *callView) string {
 func (a *App) toolDetail(c *ui.Context, t *ui.Theme, it *item) {
 	v := it.view()
 	ui.Column(c).Gap(space2).Children(func() {
-		if v.args.Path != "" {
-			path := location(a.current.cwd, it.tool, v)
-			target := v.args.Path
-			if !filepath.IsAbs(target) && a.current.cwd != "" {
-				target = filepath.Join(a.current.cwd, target)
-			}
-			line := 0
-			if it.tool == "read" && v.window.Start >= 1 {
-				line = v.window.Start
-			}
-			btn := ui.ButtonBase(c.Key("open-path")).AlignSelf(ui.Start).
-				Padding(1, space1).Radius(radiusXS).Label(path).Tooltip("在文件面板中打开").
-				Cursor(ui.CursorPointer)
-			if btn.Hovered() {
-				btn.Background(fillHover(t))
-			}
-			btn.OnClick(func() { a.openLinkPath(target, line, "") })
-			btn.Children(func() {
-				ui.Text(c, path).FontSize(captionSize).TextColor(accentFg(t))
-			})
-		}
+		builtin := it.isBuiltinTool()
+		a.toolLocationHeader(c, t, it, v, builtin)
 		switch {
-		case it.failed && it.tool != "shell":
-		case it.tool == "shell":
+		case it.failed && (!builtin || it.tool != "shell"):
+		case builtin && it.tool == "shell":
 			shellCommand(c, t, v)
-		case it.tool == "read" && len(it.pictures) > 0:
+		case len(it.pictures) > 0 && (!builtin || it.tool == "read"):
 			a.picturePreview(c, t, it)
-		case it.tool == "read":
+		case builtin && it.tool == "read":
 			fileContent(c, t, it, v)
-		case it.verbKey() == "overwrite":
+		case builtin && it.verbKey() == "overwrite":
 			overwritten(c, t, v)
-		case it.tool == "write" || it.tool == "edit":
+		case builtin && (it.tool == "write" || it.tool == "edit"):
 			diffBody(c, t, it, v)
+		case len(v.diffs) > 0:
+			a.toolDiffsBody(c, t, it, v)
 		default:
 			if it.args != "" {
 				note(c, truncate(it.args, bodyRunes), captionSize, t.TextMuted)
 			}
 		}
-		_, known := toolVerbs[it.tool]
-		if it.result != "" && (it.failed || it.tool == "shell" || !known) {
+		if it.result != "" && (it.failed || (builtin && it.tool == "shell") || !builtin) {
 			color := t.Text
-			if it.failed && it.tool != "shell" {
+			if it.failed && (!builtin || it.tool != "shell") {
 				color = t.Danger
 			}
 			shellOutput(c, truncate(it.result, outputRunes), color)
 		}
+	})
+}
+
+func (a *App) toolLocationHeader(
+	c *ui.Context, t *ui.Theme, it *item, v *callView, builtin bool,
+) {
+	if builtin && v.args.Path != "" {
+		path := location(a.current.cwd, it.tool, v)
+		target := v.args.Path
+		if !filepath.IsAbs(target) && a.current.cwd != "" {
+			target = filepath.Join(a.current.cwd, target)
+		}
+		line := 0
+		if it.tool == "read" && v.window.Start >= 1 {
+			line = v.window.Start
+		}
+		a.toolPathButton(c.Key("open-path"), t, path, target, line)
+		return
+	}
+	if len(it.locations) == 0 {
+		return
+	}
+	ui.Row(c).Wrap().Gap(space1).Children(func() {
+		for i, loc := range it.locations {
+			label := relOrAbs(a.current.cwd, loc.Path)
+			if loc.Line > 0 {
+				label += fmt.Sprintf(":%d", loc.Line)
+			}
+			target := loc.Path
+			if !filepath.IsAbs(target) && a.current.cwd != "" {
+				target = filepath.Join(a.current.cwd, target)
+			}
+			a.toolPathButton(
+				c.Key(fmt.Sprintf("open-loc-%d", i)), t, label, target, loc.Line,
+			)
+		}
+	})
+}
+
+func (a *App) toolDiffsBody(c *ui.Context, t *ui.Theme, it *item, v *callView) {
+	for i, d := range v.diffs {
+		if i < len(it.toolDiffs) && it.toolDiffs[i].Path != "" {
+			target := it.toolDiffs[i].Path
+			if !filepath.IsAbs(target) && a.current.cwd != "" {
+				target = filepath.Join(a.current.cwd, target)
+			}
+			a.toolPathButton(c.Key(fmt.Sprintf("diff-path-%d", i)), t,
+				relOrAbs(a.current.cwd, it.toolDiffs[i].Path), target, 0)
+		}
+		diffBox(c, t, []*editor.DiffState{d})
+	}
+}
+
+func (a *App) toolPathButton(c *ui.Context, t *ui.Theme, label, target string, line int) {
+	btn := ui.ButtonBase(c).AlignSelf(ui.Start).
+		Padding(1, space1).Radius(radiusXS).Label(label).Tooltip("在文件面板中打开").
+		Cursor(ui.CursorPointer)
+	if btn.Hovered() {
+		btn.Background(fillHover(t))
+	}
+	btn.OnClick(func() { a.openLinkPath(target, line, "") })
+	btn.Children(func() {
+		ui.Text(c, label).FontSize(captionSize).TextColor(accentFg(t))
 	})
 }
 

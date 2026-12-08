@@ -25,6 +25,8 @@ var (
 	ErrTurnChanged = errors.New("该轮已结束或正在收尾")
 	// ErrQueuedPromptChanged 表示队列项已被发送、删除或修改。
 	ErrQueuedPromptChanged = errors.New("待发消息已变更或正在发送")
+	// ErrUnsupported 表示当前 Agent 不支持该操作。
+	ErrUnsupported = errors.New("当前 Agent 不支持该操作")
 )
 
 // Service 是 Atlas 对一个客户端连接开放的接口。
@@ -61,6 +63,16 @@ type Service interface {
 	ListUserMessages(
 		ctx context.Context, req ListUserMessagesRequest,
 	) (ListUserMessagesResponse, error)
+	// ListAgents 返回内置 Atlas 与已启用的外部 Agent 列表及状态。
+	ListAgents(ctx context.Context, req ListAgentsRequest) (ListAgentsResponse, error)
+	// ReconnectAgent 重新连接指定的外部 Agent。
+	ReconnectAgent(ctx context.Context, req ReconnectAgentRequest) error
+	// AuthenticateAgent 对指定的外部 Agent 执行鉴权方法。
+	AuthenticateAgent(ctx context.Context, req AuthenticateAgentRequest) error
+	// ReloadAgents 重新加载 ~/.atlas/agents.json 并增量更新外部 Agent 连接。
+	ReloadAgents(ctx context.Context, req ReloadAgentsRequest) error
+	// TestAgent 用给定命令临时执行一次 ACP initialize 探测，用于设置表单测试连接。
+	TestAgent(ctx context.Context, req TestAgentRequest) (TestAgentResponse, error)
 }
 
 // Subscriber 接收核心推送的更新，每个连接一个。核心在自己的 goroutine 里同步调用它，
@@ -81,6 +93,8 @@ const (
 
 type NewSessionRequest struct {
 	Cwd string `json:"cwd"` // 绝对路径
+	// AgentID 指定会话归属的外部 Agent；空字符串表示内置 Atlas。
+	AgentID string `json:"agentId,omitempty"`
 	// Type 缺省是 SessionInteractive。OwnerID 是会话的属主：SessionScheduled 的会话必须带，
 	// 是定时任务的标识；普通会话没有属主。
 	Type     SessionType `json:"type,omitempty"`
@@ -107,14 +121,22 @@ type OpenSessionResponse struct {
 
 // SessionState 是打开会话时它的当前状态，随响应给出，之后由更新推进。
 type SessionState struct {
-	Epoch       uint64         `json:"epoch,omitzero"`
-	Cwd         string         `json:"cwd"`
-	Title       string         `json:"title,omitempty"`
-	Commands    []Command      `json:"commands,omitempty"`
-	Diagnostics []string       `json:"diagnostics,omitempty"`
-	Usage       Usage          `json:"usage"`
-	Run         RunStateUpdate `json:"run"`
-	Queue       PromptQueue    `json:"queue"`
+	Epoch        uint64              `json:"epoch,omitzero"`
+	AgentID      string              `json:"agentId,omitempty"`
+	AgentName    string              `json:"agentName,omitempty"`
+	AgentStatus  AgentStatus         `json:"agentStatus,omitempty"`
+	AgentError   string              `json:"agentError,omitempty"`
+	AgentStderr  string              `json:"agentStderr,omitempty"`
+	Auth         *AuthChallenge      `json:"auth,omitempty"`
+	Capabilities SessionCapabilities `json:"capabilities"`
+	Cwd          string              `json:"cwd"`
+	Title        string              `json:"title,omitempty"`
+	Commands     []Command           `json:"commands,omitempty"`
+	Diagnostics  []string            `json:"diagnostics,omitempty"`
+	Usage        Usage               `json:"usage"`
+	Run          RunStateUpdate      `json:"run"`
+	Queue        PromptQueue         `json:"queue"`
+	Plans        []PlanState         `json:"plans,omitempty"`
 }
 
 type ListSessionsRequest struct {
@@ -132,10 +154,13 @@ type ListSessionsResponse struct {
 }
 
 type SessionInfo struct {
-	SessionID string    `json:"sessionId"`
-	Cwd       string    `json:"cwd"`
-	Title     string    `json:"title,omitempty"`
-	UpdatedAt time.Time `json:"updatedAt"`
+	SessionID    string              `json:"sessionId"`
+	AgentID      string              `json:"agentId,omitempty"`
+	AgentName    string              `json:"agentName,omitempty"`
+	Capabilities SessionCapabilities `json:"capabilities"`
+	Cwd          string              `json:"cwd"`
+	Title        string              `json:"title,omitempty"`
+	UpdatedAt    time.Time           `json:"updatedAt"`
 	// Type 与 OwnerID 见 NewSessionRequest。
 	Type    SessionType `json:"type"`
 	OwnerID string      `json:"ownerId,omitempty"`
@@ -143,6 +168,8 @@ type SessionInfo struct {
 
 type DeleteSessionRequest struct {
 	SessionID string `json:"sessionId"`
+	// LocalOnly 为真时仅从本地列表移除外部会话，不向远端发起删除请求。
+	LocalOnly bool `json:"localOnly,omitzero"`
 }
 
 type CloseSessionRequest struct {
@@ -232,31 +259,47 @@ type CancelTurnRequest struct {
 
 // ---- 配置项 ----
 
-// 配置项的 ID。
+// 配置项的 ID、分类与控件类型。
 const (
 	ConfigModel    = "model"
 	ConfigThinking = "thinking"
+
+	ConfigCategoryMode         = "mode"
+	ConfigCategoryModel        = "model"
+	ConfigCategoryThoughtLevel = "thought_level"
+	ConfigCategorySpeed        = "speed"
+	ConfigCategoryModelConfig  = "model_config"
+
+	ConfigTypeSelect  = "select"
+	ConfigTypeBoolean = "boolean"
 )
 
-// ConfigOption 是一个下拉式的配置项。
+// ConfigOption 是一个下拉或开关式的配置项。
 type ConfigOption struct {
 	ID           string        `json:"id"`
 	Name         string        `json:"name"`
+	Description  string        `json:"description,omitempty"`
+	Category     string        `json:"category,omitempty"`
+	Type         string        `json:"type,omitempty"` // 空或 select 表示下拉，boolean 表示开关
 	CurrentValue string        `json:"currentValue"`
-	Options      []ConfigValue `json:"options"`
+	BoolValue    bool          `json:"boolValue,omitzero"`
+	Options      []ConfigValue `json:"options,omitempty"`
 }
 
 type ConfigValue struct {
-	Value    string        `json:"value"`
-	Name     string        `json:"name"`
-	Images   bool          `json:"images,omitzero"`    // 模型接受图片输入
-	Thinking []ConfigValue `json:"thinking,omitempty"` // 模型支持的思考深度选项
+	Value       string        `json:"value"`
+	Name        string        `json:"name"`
+	Description string        `json:"description,omitempty"`
+	Group       string        `json:"group,omitempty"`
+	Images      bool          `json:"images,omitzero"`    // 模型接受图片输入
+	Thinking    []ConfigValue `json:"thinking,omitempty"` // 模型支持的思考深度选项
 }
 
 type SetConfigOptionRequest struct {
 	SessionID string `json:"sessionId"`
 	ConfigID  string `json:"configId"`
-	Value     string `json:"value"`
+	Value     string `json:"value,omitempty"`
+	BoolValue *bool  `json:"boolValue,omitempty"`
 	Thinking  string `json:"thinking,omitempty"` // ConfigID 为 model 时可选附带的思考深度
 }
 
