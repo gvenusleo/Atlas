@@ -151,7 +151,10 @@ func thinkingValues(levels []agent.ThinkingLevel) []protocol.ConfigValue {
 func configOptions(
 	settings *config.Settings, ref string, thinking agent.ThinkingLevel,
 ) []protocol.ConfigOption {
-	model := protocol.ConfigOption{ID: protocol.ConfigModel, Name: "模型", CurrentValue: ref}
+	model := protocol.ConfigOption{
+		ID: protocol.ConfigModel, Name: "模型", Category: protocol.ConfigCategoryModel,
+		Type: protocol.ConfigTypeSelect, CurrentValue: ref,
+	}
 	var levels []agent.ThinkingLevel
 	for _, m := range listModels(settings) {
 		if !m.Supported {
@@ -169,6 +172,7 @@ func configOptions(
 	if len(levels) > 0 {
 		options = append(options, protocol.ConfigOption{
 			ID: protocol.ConfigThinking, Name: "思考深度",
+			Category: protocol.ConfigCategoryThoughtLevel, Type: protocol.ConfigTypeSelect,
 			CurrentValue: string(thinking), Options: thinkingValues(levels),
 		})
 	}

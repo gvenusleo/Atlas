@@ -54,9 +54,20 @@ type ToolKind string
 const (
 	ToolRead    ToolKind = "read"
 	ToolEdit    ToolKind = "edit"
+	ToolDelete  ToolKind = "delete"
+	ToolMove    ToolKind = "move"
+	ToolSearch  ToolKind = "search"
 	ToolExecute ToolKind = "execute"
+	ToolThink   ToolKind = "think"
+	ToolFetch   ToolKind = "fetch"
 	ToolOther   ToolKind = "other"
 )
+
+// ToolLocation 是工具调用关联的文件位置（Line 为 1-based，0 表示未指定）。
+type ToolLocation struct {
+	Path string `json:"path"`
+	Line int    `json:"line,omitzero"`
+}
 
 // ToolStatus 是工具调用的状态。
 type ToolStatus string
@@ -70,12 +81,14 @@ const (
 
 // ToolCall 是模型发出的一个工具调用。RawInput 是参数原文，流式期间可能不完整。
 type ToolCall struct {
-	ToolCallID string         `json:"toolCallId"`
-	Name       string         `json:"name"`
-	Title      string         `json:"title"`
-	Kind       ToolKind       `json:"kind"`
-	Status     ToolStatus     `json:"status"`
-	RawInput   jsontext.Value `json:"rawInput,omitempty"`
+	ToolCallID string            `json:"toolCallId"`
+	Name       string            `json:"name"`
+	Title      string            `json:"title"`
+	Kind       ToolKind          `json:"kind"`
+	Status     ToolStatus        `json:"status"`
+	RawInput   jsontext.Value    `json:"rawInput,omitempty"`
+	Locations  []ToolLocation    `json:"locations,omitempty"`
+	Content    []ToolCallContent `json:"content,omitempty"`
 	// MessageID 是发出这个调用的助手消息；重试时调用随这条消息一起作废。
 	MessageID string `json:"messageId,omitempty"`
 }
@@ -83,18 +96,37 @@ type ToolCall struct {
 // ToolCallUpdate 更新一个工具调用，零值字段表示不变。
 type ToolCallUpdate struct {
 	ToolCallID string            `json:"toolCallId"`
+	Title      string            `json:"title,omitempty"`
+	Kind       ToolKind          `json:"kind,omitempty"`
 	Status     ToolStatus        `json:"status,omitempty"`
 	RawInput   jsontext.Value    `json:"rawInput,omitempty"`
 	InputDelta string            `json:"inputDelta,omitempty"` // 流式参数片段
+	Locations  []ToolLocation    `json:"locations,omitempty"`
 	Content    []ToolCallContent `json:"content,omitempty"`
 	// RawOutput 是工具附带的结构化数据，形状见 ReadDetails 等。
 	RawOutput jsontext.Value `json:"rawOutput,omitempty"`
 }
 
-// ToolCallContent 是工具结果的一块内容。
+// ToolCallContent 的种类。
+const (
+	ToolContentBlock    = "content"
+	ToolContentDiff     = "diff"
+	ToolContentTerminal = "terminal"
+)
+
+// ToolCallDiff 描述一次工具修改产生的文件文本对比。
+type ToolCallDiff struct {
+	Path    string  `json:"path"`
+	OldText *string `json:"oldText,omitempty"`
+	NewText string  `json:"newText"`
+}
+
+// ToolCallContent 是工具结果的一块内容：常规内容块、文件对比或终端输出引用。
 type ToolCallContent struct {
-	Type    string       `json:"type"` // 总是 content
-	Content ContentBlock `json:"content"`
+	Type       string        `json:"type"` // content、diff 或 terminal
+	Content    ContentBlock  `json:"content,omitzero"`
+	Diff       *ToolCallDiff `json:"diff,omitempty"`
+	TerminalID string        `json:"terminalId,omitempty"`
 }
 
 // UsageUpdate 是上下文的占用：Used 是当前上下文的 token 数，Size 是窗口（未知时为 0）。
@@ -169,16 +201,63 @@ type RequestRetryUpdate struct {
 	Error     string        `json:"error"`
 }
 
-func (UserMessageChunk) Type() string   { return "user_message_chunk" }
-func (AgentMessageChunk) Type() string  { return "agent_message_chunk" }
-func (AgentThoughtChunk) Type() string  { return "agent_thought_chunk" }
-func (ToolCall) Type() string           { return "tool_call" }
-func (ToolCallUpdate) Type() string     { return "tool_call_update" }
-func (UsageUpdate) Type() string        { return "usage_update" }
-func (CompactionUpdate) Type() string   { return "compaction_update" }
-func (Notice) Type() string             { return "notice" }
-func (SessionInfoUpdate) Type() string  { return "session_info_update" }
-func (ConfigOptionUpdate) Type() string { return "config_option_update" }
-func (RunStateUpdate) Type() string     { return "run_state" }
-func (PromptQueueUpdate) Type() string  { return "prompt_queue_update" }
-func (RequestRetryUpdate) Type() string { return "request_retry" }
+// PlanEntryStatus 是计划条目的状态。
+type PlanEntryStatus string
+
+const (
+	PlanPending    PlanEntryStatus = "pending"
+	PlanInProgress PlanEntryStatus = "in_progress"
+	PlanCompleted  PlanEntryStatus = "completed"
+)
+
+// PlanEntry 是计划清单中的一条任务。
+type PlanEntry struct {
+	Content  string          `json:"content"`
+	Priority string          `json:"priority,omitempty"`
+	Status   PlanEntryStatus `json:"status"`
+}
+
+// PlanState 描述一个活跃计划，内容可以是条目清单或 Markdown 文本。
+type PlanState struct {
+	ID       string      `json:"id,omitempty"` // 旧式无标识计划为空串
+	Title    string      `json:"title,omitempty"`
+	Entries  []PlanEntry `json:"entries,omitempty"`
+	Markdown string      `json:"markdown,omitempty"`
+}
+
+// PlanUpdate 报告计划的更新或移除。
+type PlanUpdate struct {
+	Plan    PlanState `json:"plan"`
+	Removed bool      `json:"removed,omitzero"`
+}
+
+// AvailableCommandsUpdate 报告会话可用斜杠命令的最新完整列表。
+type AvailableCommandsUpdate struct {
+	Commands []Command `json:"commands,omitempty"`
+}
+
+// AgentStateUpdate 报告外部 Agent 的连接状态、错误或鉴权要求变化。
+type AgentStateUpdate struct {
+	AgentID string         `json:"agentId"`
+	Status  AgentStatus    `json:"status"`
+	Error   string         `json:"error,omitempty"`
+	Stderr  string         `json:"stderr,omitempty"`
+	Auth    *AuthChallenge `json:"auth,omitempty"`
+}
+
+func (UserMessageChunk) Type() string        { return "user_message_chunk" }
+func (AgentMessageChunk) Type() string       { return "agent_message_chunk" }
+func (AgentThoughtChunk) Type() string       { return "agent_thought_chunk" }
+func (ToolCall) Type() string                { return "tool_call" }
+func (ToolCallUpdate) Type() string          { return "tool_call_update" }
+func (UsageUpdate) Type() string             { return "usage_update" }
+func (CompactionUpdate) Type() string        { return "compaction_update" }
+func (Notice) Type() string                  { return "notice" }
+func (SessionInfoUpdate) Type() string       { return "session_info_update" }
+func (ConfigOptionUpdate) Type() string      { return "config_option_update" }
+func (RunStateUpdate) Type() string          { return "run_state" }
+func (PromptQueueUpdate) Type() string       { return "prompt_queue_update" }
+func (RequestRetryUpdate) Type() string      { return "request_retry" }
+func (PlanUpdate) Type() string              { return "plan_update" }
+func (AvailableCommandsUpdate) Type() string { return "available_commands_update" }
+func (AgentStateUpdate) Type() string        { return "agent_state_update" }
