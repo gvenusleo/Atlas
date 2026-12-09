@@ -126,15 +126,19 @@ func (a *App) userMessage(c *ui.Context, t *ui.Theme, it *item, skills []*item) 
 				userBubble(c, t, it)
 			}
 			if len(skills) > 0 {
+				panels := make([]ui.CollapsibleParts, len(skills))
 				ui.Row(c).Wrap().Gap(space1).Justify(ui.End).MaxWidth(bubbleWidth).Children(func() {
-					for _, sk := range skills {
-						a.skillPill(c, t, sk)
+					for i, sk := range skills {
+						panels[i] = a.skillPill(c, t, sk)
 					}
 				})
-				for _, sk := range skills {
-					if sk.open {
+				for i, sk := range skills {
+					p := panels[i]
+					if sk.open || p.Progress() > 0 {
 						ui.Column(c.Key(sk.id)).MaxWidth(bubbleWidth).Children(func() {
-							scrolledPanelBody(c, t, false, func() { a.showItemMarkdown(c, sk) })
+							p.Panel(func() {
+								scrolledPanelBody(c, t, false, func() { a.showItemMarkdown(c, sk) })
+							})
 						})
 					}
 				}
@@ -144,26 +148,23 @@ func (a *App) userMessage(c *ui.Context, t *ui.Theme, it *item, skills []*item) 
 	})
 }
 
-func (a *App) skillPill(c *ui.Context, t *ui.Theme, sk *item) {
-	btn := ui.ButtonBase(c.Key(sk.id)).Height(controlHeightSM).
+func (a *App) skillPill(c *ui.Context, t *ui.Theme, sk *item) ui.CollapsibleParts {
+	p := ui.CollapsibleBase(c.Key(sk.id), &sk.open)
+	trigger := p.Trigger.Height(controlHeightSM).
 		Padding(0, space1+2).Radius(radiusSM).
-		AlignItems(ui.Center).Gap(space1).
+		Center().Gap(space1).
 		Label("已载入技能 /" + sk.skill).Tooltip("查看已载入的技能内容")
 	switch {
 	case sk.open:
-		btn.Background(fillSubtle(t))
-	case btn.Hovered():
-		btn.Background(fillHover(t))
+		trigger.Background(fillSubtle(t))
+	case trigger.Hovered():
+		trigger.Background(fillHover(t))
 	}
-	btn.OnClick(func() { sk.open = !sk.open })
-	turn := float32(0)
-	if sk.open {
-		turn = 90
-	}
-	btn.Children(func() {
+	trigger.Children(func() {
 		ui.Text(c, "已载入技能 /"+sk.skill).FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
-		ui.Icon(c, chevronIcon).FontSize(iconSM).TextColor(t.TextMuted).Rotate(turn)
+		ui.Icon(c, chevronIcon).FontSize(iconSM).TextColor(t.TextMuted).Rotate(90 * p.Progress())
 	})
+	return p
 }
 
 // userBubble 画用户消息的文字气泡：超过 userFolded 字或 userFoldLines 行时折叠并底部渐隐。
