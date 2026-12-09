@@ -16,7 +16,8 @@ func (a *App) worktreeMenu(c *ui.Context, t *ui.Theme, ch *chat, anchor ui.Eleme
 	}
 	fresh, busy := ch.fresh(), a.worktreeBusy()
 	ui.PopoverBase(c.Key("worktree-menu"), anchor, &d.open, func(panel ui.Element) {
-		popupPanel(panel, t).MinWidth(max(anchor.Bounds().W, 280)).MaxWidth(380).
+		const maxWidth = 380
+		popupPanel(panel, t).MinWidth(min(anchor.Bounds().W, maxWidth)).MaxWidth(maxWidth).
 			Margin(space1, 0, space1, 0).FocusGroup(ui.Vertical)
 		ui.Scroll(c.Key("worktrees")).MaxHeight(dropdownMaxHeight).Children(func() {
 			var curEntry *worktreeEntry
@@ -113,7 +114,12 @@ func (a *App) worktreeMenuEntry(
 				ui.Text(c, "在此新建会话").FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
 			}
 		})
-		if row.Hovered() || row.FocusWithin() {
+		// 为行内操作保留空间，避免浮层在悬停或聚焦时改变宽度。
+		actions := ui.Row(c.Key("actions")).Gap(space1).Shrink(0)
+		if !row.Hovered() && !row.FocusWithin() {
+			actions.Invisible()
+		}
+		actions.Children(func() {
 			iconButton(c.Key("reveal"), t, folderIcon, revealLabel(), barButton, func() {
 				mygo.Shell.ShowItemInFolder(entry.cwd)
 			})
@@ -121,7 +127,7 @@ func (a *App) worktreeMenuEntry(
 				uiIconButton(c.Key("remove"), t, trashIcon, "移除工作树…", barButton,
 					false, busy, func() { a.inspectWorktreeRemoval(d, entry) })
 			}
-		}
+		})
 	})
 	return row
 }
