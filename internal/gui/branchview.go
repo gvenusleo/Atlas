@@ -31,7 +31,8 @@ func (a *App) drawBranchPicker(c *ui.Context, t *ui.Theme, ch *chat) {
 		return
 	}
 	ui.PopoverBase(c.Key("branch-popover"), button, &state.open, func(panel ui.Element) {
-		popupPanel(panel, t).MinWidth(max(button.Bounds().W, 240)).MaxWidth(340).
+		const maxWidth = 340
+		popupPanel(panel, t).MinWidth(min(max(button.Bounds().W, 240), maxWidth)).MaxWidth(maxWidth).
 			Margin(space1, 0, space1, 0)
 		if state.query != state.lastQ {
 			state.nav.index, state.lastQ = 0, state.query
