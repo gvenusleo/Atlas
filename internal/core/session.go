@@ -39,10 +39,12 @@ type session struct {
 	runState     protocol.RunStateUpdate
 	queue        protocol.PromptQueue
 	runMu        sync.Mutex // 使运行状态按发布顺序送达，避免前一轮的收尾晚于新一轮开始
+	usageMu      sync.Mutex // 使上下文占用按发布顺序送达，避免并发配置刷新覆盖新消息用量
 	model        agent.Model
 	thinking     agent.ThinkingLevel
 	cacheTTL     time.Duration
 	systemPrompt string
+	skillsPrompt string
 	tools        []agent.Tool
 	skills       []skills.Skill
 	diagnostics  []string
@@ -81,7 +83,8 @@ func (c *Core) create(req protocol.NewSessionRequest) (*session, error) {
 	return &session{id: id, core: c, cwd: cwd, sessionType: sessionType,
 		ownerID: req.OwnerID, model: model, thinking: thinking,
 		cacheTTL:     settings.EffectiveCacheTTL(),
-		systemPrompt: resources.SystemPrompt, tools: toolset(cwd, id, c.db.Path()),
+		systemPrompt: resources.SystemPrompt, skillsPrompt: resources.SkillsPrompt,
+		tools:  toolset(cwd, id, c.db.Path()),
 		skills: resources.Skills, diagnostics: resources.Diagnostics}, nil
 }
 
@@ -149,7 +152,8 @@ func (c *Core) load(ctx context.Context, id string) (*session, error) {
 		}
 	}
 	s.model, s.thinking, s.cacheTTL = model, thinking, settings.EffectiveCacheTTL()
-	s.systemPrompt, s.skills = resources.SystemPrompt, resources.Skills
+	s.systemPrompt, s.skillsPrompt = resources.SystemPrompt, resources.SkillsPrompt
+	s.skills = resources.Skills
 	s.tools = toolset(info.Cwd, id, c.db.Path())
 	s.diagnostics = resources.Diagnostics
 	return s, nil
@@ -334,9 +338,37 @@ func (s *session) state(title string) protocol.SessionState {
 	}
 }
 
-// usage 是上下文的占用；调用方持有 mu。
+// usage 是上下文的占用与分类明细；调用方持有 mu。
 func (s *session) usage() protocol.Usage {
-	return protocol.Usage{Used: agent.Tokens(s.messages), ContextWindow: s.model.ContextWindow}
+	b := agent.Breakdown(agent.UsageInput{
+		ModelRef:     s.model.Ref,
+		Window:       s.model.ContextWindow,
+		SystemPrompt: s.systemPrompt,
+		SkillsPrompt: s.skillsPrompt,
+		Tools:        s.tools,
+		Messages:     s.messages,
+	})
+	return protocol.Usage{
+		Used:          b.Used,
+		ContextWindow: s.model.ContextWindow,
+		Reserved:      b.Reserved,
+		Segments: []protocol.ContextSegment{
+			{Kind: protocol.ContextSegmentSystem, Tokens: b.System},
+			{Kind: protocol.ContextSegmentSkills, Tokens: b.Skills},
+			{Kind: protocol.ContextSegmentTools, Tokens: b.Tools},
+			{Kind: protocol.ContextSegmentMessages, Tokens: b.Messages},
+		},
+	}
+}
+
+// publishUsage 串行读取最新上下文占用并推送给订阅者。调用方不得持有 mu。
+func (s *session) publishUsage() {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	s.mu.Lock()
+	usage := s.usage()
+	s.mu.Unlock()
+	s.broadcast(protocol.UsageUpdate{Usage: usage})
 }
 
 // commands 是可用的斜杠命令：/compact，加上会话的技能。

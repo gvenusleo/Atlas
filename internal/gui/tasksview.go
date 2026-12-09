@@ -78,9 +78,15 @@ func (a *App) runCrumbs(c *ui.Context, title string) {
 	path = append(path, cmp.Or(title, "任务会话"))
 	switch a.crumbs(c, path...) {
 	case 0:
+		if a.current != nil {
+			a.current.usageOpen = false
+		}
 		a.showTasks, a.fromTasks = true, false
 		a.closeTask()
 	case 1:
+		if a.current != nil {
+			a.current.usageOpen = false
+		}
 		a.showTasks, a.fromTasks = true, false
 		a.refreshHistory()
 	}

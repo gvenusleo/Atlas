@@ -94,6 +94,9 @@ func (a *App) saveTasks() {
 
 // openTasks 把主区换成定时任务视图，先看到列表。
 func (a *App) openTasks() {
+	if a.current != nil {
+		a.current.usageOpen = false
+	}
 	a.wt.picker = nil
 	a.dialog.clearTransient()
 	a.showTasks, a.tasks.form, a.tasks.detail = true, nil, ""

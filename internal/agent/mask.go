@@ -50,7 +50,8 @@ func maybeMask(r *run, keepMessages int, canCompact bool) {
 	for i, c := range candidates {
 		masked[i] = MaskedTool{ToolCallID: c.callID, Placeholder: c.placeholder}
 	}
-	if canCompact && window > 0 && Tokens(applyMask(r.Messages, masked)) > window-reserve {
+	if canCompact && window > 0 &&
+		runTokens(r, applyMask(r.Messages, masked)) > window-reserve {
 		return
 	}
 	r.add(SystemMessage{
@@ -79,7 +80,7 @@ func maskTriggerFlags(r *run) (cold, waterline bool) {
 	}
 	if window > 0 {
 		reserve, _ := limits(window)
-		waterline = Tokens(r.Messages) > min(window*7/10, window-reserve)
+		waterline = runTokens(r, r.Messages) > min(window*7/10, window-reserve)
 	}
 	return cold, waterline
 }

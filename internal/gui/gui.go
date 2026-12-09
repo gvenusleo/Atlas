@@ -52,9 +52,10 @@ type App struct {
 	newAgentPicked bool   // 用户在本次运行中是否手动切换过新建页 Agent
 	agents         []protocol.AgentInfo
 	agentsLoaded   bool
-	newModel       string // 新建页选择的模型，未选择时由核心决定
-	newThinking    string // 新建页选择的思考深度
-	cwd            string // 定时任务表单的默认工作目录
+	quotas         map[string]*agentQuotaState // 外部 Agent 账号级订阅额度缓存，按 agentID
+	newModel       string                      // 新建页选择的模型，未选择时由核心决定
+	newThinking    string                      // 新建页选择的思考深度
+	cwd            string                      // 定时任务表单的默认工作目录
 	keys           int
 	md             markdown.Options
 	mdNote         markdown.Options // 思考详情、压缩摘要与技能正文使用较小的字号
@@ -244,6 +245,9 @@ func (a *App) applyAgentStateUpdate(u protocol.AgentStateUpdate) {
 	if a.settingsWin != nil {
 		a.settingsWin.Invalidate()
 	}
+	if u.Status == protocol.AgentReady {
+		a.onAgentReadyForQuota(u.AgentID)
+	}
 }
 
 func (a *App) applyNotification(ch *chat, n protocol.Notification) {
@@ -276,6 +280,9 @@ func (a *App) applyNotification(ch *chat, n protocol.Notification) {
 		if u.Invalidated {
 			ch.recoverQueue()
 			a.askReopen(ch)
+		}
+		if ch.agentID != "" && (!u.Running || u.PreviousRunID != 0) {
+			a.markAgentQuotaDirty(ch.agentID)
 		}
 		if !u.Running {
 			// 普通会话出错时侧栏已经有红点。任务会话出错也标为未读。

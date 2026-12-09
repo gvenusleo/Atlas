@@ -412,6 +412,7 @@ func (s *session) finishTurn(runID uint64, reason protocol.StopReason, errText s
 		launch := s.beginTurnLocked(next.Prompt, runID)
 		s.mu.Unlock()
 
+		s.client.invalidateQuota()
 		s.client.emit(s, protocol.PromptQueueUpdate{PromptQueue: qSnap})
 		s.client.dispatchTurn(s, launch, next.Prompt)
 		return
@@ -438,6 +439,7 @@ func (s *session) finishTurn(runID uint64, reason protocol.StopReason, errText s
 	updates = append(updates, s.runState)
 	s.mu.Unlock()
 
+	s.client.invalidateQuota()
 	s.client.emit(s, updates...)
 	s.client.touchSession(s, false)
 	s.client.unloadIfClosed(s)

@@ -505,6 +505,7 @@ func (a *App) reloadAgentsBackend() {
 				a.toastSettingsError("重新加载外部 Agent 失败：" + err.Error())
 				return
 			}
+			clear(a.quotas)
 			a.refreshAgents()
 			a.refresh()
 		})
@@ -521,6 +522,18 @@ func (a *App) refreshAgents() {
 			}
 			a.agents = resp.Agents
 			a.agentsLoaded = true
+			maps.DeleteFunc(a.quotas, func(id string, _ *agentQuotaState) bool {
+				return !a.agentSupportsQuota(id)
+			})
+			for _, ag := range a.agents {
+				if ag.Status == protocol.AgentReady {
+					a.onAgentReadyForQuota(ag.ID)
+				}
+			}
+			if ch := a.current; ch != nil && ch.agentID != "" &&
+				a.isQuotaPopoverVisible(ch.agentID) && a.supportsQuota(ch) {
+				a.ensureAgentQuota(ch.agentID)
+			}
 			defID := a.defaultAgentID()
 			if !a.newAgentPicked || !a.hasEnabledAgent(a.newAgent) {
 				a.newAgent = defID
@@ -624,6 +637,7 @@ func (a *App) applyAgent(ch *chat, agentID string, userPicked bool) {
 	ch.agentName = a.agentDisplayName(agentID)
 	ch.agentStatus, ch.agentError, ch.agentStderr = "", "", ""
 	ch.auth, ch.authErr = nil, ""
+	ch.caps = protocol.SessionCapabilities{}
 	ch.plans = nil
 	a.restartWith(ch, !userPicked)
 }
@@ -652,6 +666,7 @@ func (a *App) reconnectAgent(ch *chat) {
 				a.toast = "重新连接失败：" + err.Error()
 				return
 			}
+			a.markAgentQuotaDirty(agentID)
 			a.refreshAgents()
 			if ch.saved {
 				a.openSaved(ch)
@@ -684,6 +699,7 @@ func (a *App) authenticateAgent(ch *chat, methodID string) {
 				return
 			}
 			ch.auth, ch.authErr, ch.err = nil, "", ""
+			a.markAgentQuotaDirty(agentID)
 			a.refreshAgents()
 			if ch.id == "" && ch.fresh() {
 				a.restartNow(ch)

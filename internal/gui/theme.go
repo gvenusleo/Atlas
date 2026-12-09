@@ -6,6 +6,8 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
+
+	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
 // 界面的尺寸约定，单位为 DIP。所有视觉常量集中在此定义，业务视图不直接写像素魔数。
@@ -63,11 +65,20 @@ const (
 	outlineDotSlot   = 14      // 单个圆点触发槽高度，零间隙避免扫读死区
 	outlineCardWidth = 300     // 大纲预览卡片宽度
 
-	statusDotSize   = 6                   // 状态小圆点直径
-	agentBadgeW     = 26                  // 侧栏外部 Agent 定宽代号微标宽度
-	agentTitlePillH = controlHeightSM - 2 // 主区顶栏外部 Agent 胶囊高度
-	agentEnvKeyW    = 180                 // 外部 Agent 环境变量键输入框宽度
-	agentPopoverW   = 280                 // 外部 Agent 状态浮层宽度
+	statusDotSize      = 6                   // 状态小圆点直径
+	agentBadgeW        = 26                  // 侧栏外部 Agent 定宽代号微标宽度
+	agentTitlePillH    = controlHeightSM - 2 // 主区顶栏外部 Agent 胶囊高度
+	agentEnvKeyW       = 180                 // 外部 Agent 环境变量键输入框宽度
+	agentPopoverW      = 280                 // 外部 Agent 状态浮层宽度
+	usagePopoverW      = 320                 // 上下文与订阅用量浮层宽度
+	quotaListMaxHeight = 240                 // 订阅额度多分组列表最大高度
+	usageBarHeight     = 8                   // 上下文分段进度条高度
+	usageBarRadius     = 3                   // 上下文分段圆角
+	quotaBarHeight     = 4                   // 订阅剩余额度进度条高度
+	usageSwatchSize    = 8                   // 上下文分类图例色块边长
+	usageSwatchRadius  = 2                   // 上下文分类图例色块圆角
+	usageSegmentGap    = 2                   // 分段进度条相邻段间隙
+	usageSegmentMinW   = 4                   // 非零分段最小可见宽度
 )
 
 // 界面的字号，单位为 DIP。
@@ -271,6 +282,34 @@ func usageColor(t *ui.Theme, used float32) ui.Color {
 		return t.Accent
 	}
 }
+
+func quotaColor(t *ui.Theme, remaining float32) ui.Color {
+	switch {
+	case remaining <= 0.05:
+		return t.Danger
+	case remaining <= 0.20:
+		return t.Warning
+	default:
+		return t.Success
+	}
+}
+
+func contextSegmentColor(t *ui.Theme, kind protocol.ContextSegmentKind) ui.Color {
+	tok := schemeTokens(activeScheme, t.Dark)
+	switch kind {
+	case protocol.ContextSegmentSystem:
+		return tok[3]
+	case protocol.ContextSegmentSkills:
+		return tok[4]
+	case protocol.ContextSegmentTools:
+		return tok[1]
+	default:
+		return t.Accent
+	}
+}
+
+func usageTrackColor(t *ui.Theme) ui.Color    { return fillHover(t) }
+func usageReservedColor(t *ui.Theme) ui.Color { return outlineDotColor(t) }
 
 func checkerLight(t *ui.Theme) ui.Color {
 	if t.Dark {

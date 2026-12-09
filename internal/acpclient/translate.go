@@ -46,6 +46,7 @@ func (h *acpHandler) UnstableAuthStatusUpdate(
 ) error {
 	c := h.client
 	c.mu.Lock()
+	authenticated := false
 	if params.State == acp.UnstableAuthStateUnauthenticated {
 		c.status = protocol.AgentAuthRequired
 		c.auth = &protocol.AuthChallenge{
@@ -53,12 +54,16 @@ func (h *acpHandler) UnstableAuthStatusUpdate(
 			Methods: translateAuthMethods(c.authMethods, c.cfg),
 		}
 	} else if params.State == acp.UnstableAuthStateAuthenticated {
+		authenticated = true
 		c.auth = nil
 		if c.status == protocol.AgentAuthRequired {
 			c.status = protocol.AgentReady
 		}
 	}
 	c.mu.Unlock()
+	if authenticated {
+		c.invalidateQuota()
+	}
 	c.broadcastAgentState()
 	return nil
 }

@@ -2,11 +2,9 @@ package gui
 
 import (
 	"cmp"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/egoist/mygo/plugins/loading"
@@ -31,7 +29,7 @@ func (a *App) statusRow(c *ui.Context, t *ui.Theme, ch *chat) {
 		})
 		a.agentPicker(c, t, ch)
 		a.configPickers(c, t, ch)
-		a.contextRing(c, t, ch)
+		a.contextUsageButton(c, t, ch)
 	})
 }
 
@@ -418,32 +416,4 @@ func (a *App) modelPicker(c *ui.Context, t *ui.Theme, ch *chat) {
 			}
 			a.choose(ch, protocol.ConfigModel, model, thinking)
 		})
-}
-
-func (a *App) contextRing(c *ui.Context, t *ui.Theme, ch *chat) {
-	if ch.usage.ContextWindow <= 0 {
-		return
-	}
-	used := min(float32(ch.usage.Used)/float32(ch.usage.ContextWindow), 1)
-	tip := fmt.Sprintf("上下文已用 %.0f%%（%s / %s）",
-		used*100, tokens(ch.usage.Used), tokens(ch.usage.ContextWindow))
-	color := usageColor(t, used)
-	ui.Box(c).Size(iconMD, iconMD).Margin(0, 0, 0, space1+2).Rotate(-90).Label(tip).Tooltip(tip).
-		Draw(func(p *ui.Painter, r ui.Rect) {
-			cx, cy, radius := r.X+r.W/2, r.Y+r.H/2, r.W/2-1.5
-			p.StrokePath((&ui.Path{}).Circle(cx, cy, radius), 2, fillHover(t))
-			if used > 0 {
-				p.StrokePath((&ui.Path{}).Circle(cx, cy, radius).Trim(0, used), 2, color)
-			}
-		})
-}
-
-func tokens(n int64) string {
-	switch {
-	case n >= 1_000_000:
-		return fmt.Sprintf("%.1fM", float64(n)/1e6)
-	case n >= 1000:
-		return fmt.Sprintf("%.0fk", float64(n)/1e3)
-	}
-	return strconv.FormatInt(n, 10)
 }

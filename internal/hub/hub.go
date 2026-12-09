@@ -665,3 +665,16 @@ func (c *conn) TestAgent(
 		Dial:          c.hub.opts.Dial,
 	})
 }
+
+func (c *conn) GetAgentQuota(
+	ctx context.Context, req protocol.GetAgentQuotaRequest,
+) (protocol.GetAgentQuotaResponse, error) {
+	if req.AgentID == "" {
+		return protocol.GetAgentQuotaResponse{}, protocol.ErrUnsupported
+	}
+	cli, err := c.hub.client(req.AgentID)
+	if err != nil {
+		return protocol.GetAgentQuotaResponse{}, err
+	}
+	return cli.GetQuota(ctx, req.Refresh)
+}

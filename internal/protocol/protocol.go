@@ -73,6 +73,8 @@ type Service interface {
 	ReloadAgents(ctx context.Context, req ReloadAgentsRequest) error
 	// TestAgent 用给定命令临时执行一次 ACP initialize 探测，用于设置表单测试连接。
 	TestAgent(ctx context.Context, req TestAgentRequest) (TestAgentResponse, error)
+	// GetAgentQuota 查询指定外部 Agent 的订阅剩余额度；不支持时返回 ErrUnsupported。
+	GetAgentQuota(ctx context.Context, req GetAgentQuotaRequest) (GetAgentQuotaResponse, error)
 }
 
 // Subscriber 接收核心推送的更新，每个连接一个。核心在自己的 goroutine 里同步调用它，

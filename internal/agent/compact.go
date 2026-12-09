@@ -118,7 +118,7 @@ func (c *compactor) prepareRequest(ctx context.Context, keepMessages int) {
 		return
 	}
 	reserve, keep := limits(window)
-	if Tokens(c.r.Messages) > window-reserve {
+	if runTokens(c.r, c.r.Messages) > window-reserve {
 		cut := min(cutPoint(c.r.Messages, keep), len(c.r.Messages)-keepMessages)
 		c.failed = compact(ctx, c.r, cut)
 	}
@@ -612,75 +612,4 @@ func isBoundary(m Message) bool {
 func isCompaction(m Message) bool {
 	s, ok := m.(SystemMessage)
 	return ok && s.Type == SystemMessageTypeCompaction
-}
-
-// Tokens 估算上下文的大小：最后一个摘要块之后最新一条带有效用量的助手响应的用量，
-// 加上它之后各消息的估算；没有这样的响应时整体估算（系统提示词与工具定义不计，预留量已经覆盖）。
-// 保留段里的响应是压缩之前的，它们的用量含有已被摘要掉的内容；折叠工具输出后的旧响应也会标为过时。
-func Tokens(messages []Message) int64 {
-	trusted := 0
-	if prefix := SummaryPrefixLen(messages); prefix > 0 {
-		trusted = prefix + messages[prefix-1].(SystemMessage).Kept
-	}
-	for i := len(messages) - 1; i >= trusted; i-- {
-		if m, ok := messages[i].(AssistantMessage); ok && !m.usageStale && m.Usage.TotalTokens > 0 {
-			return m.Usage.TotalTokens + estimateMessages(messages[i+1:])
-		}
-	}
-	return estimateMessages(messages)
-}
-
-// estimateMessages 估算一组消息的大小。
-func estimateMessages(messages []Message) int64 {
-	var n int64
-	for _, m := range messages {
-		n += estimateMessage(m)
-	}
-	return n
-}
-
-// estimateMessage 估算一条消息的大小。
-func estimateMessage(m Message) int64 {
-	switch m := m.(type) {
-	case SystemMessage:
-		return estimateText(m.Content)
-	case UserMessage:
-		return estimateContent(m.Content)
-	case AssistantMessage:
-		return estimateContent(m.Content)
-	case ToolResultMessage:
-		return estimateContent(m.Content)
-	}
-	return 0
-}
-
-// estimateContent 估算内容块的大小。
-func estimateContent(content []Content) int64 {
-	var n int64
-	for _, block := range content {
-		switch b := block.(type) {
-		case TextContent:
-			n += estimateText(b.Text)
-		case ThinkingContent:
-			n += estimateText(b.Thinking) + estimateText(b.Signature)
-		case ToolCall:
-			n += estimateText(b.Name) + estimateText(string(b.Arguments))
-		case ImageContent:
-			n += imageTokens
-		}
-	}
-	return n
-}
-
-// estimateText 估算文本的 token 数：ASCII 约四个字节一个，其余字符按一个字符一个计，偏保守。
-func estimateText(s string) int64 {
-	var ascii, other int64
-	for _, r := range s {
-		if r < utf8.RuneSelf {
-			ascii++
-		} else {
-			other++
-		}
-	}
-	return (ascii+3)/4 + other
 }

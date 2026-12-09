@@ -129,15 +129,33 @@ type ToolCallContent struct {
 	TerminalID string        `json:"terminalId,omitempty"`
 }
 
-// UsageUpdate 是上下文的占用：Used 是当前上下文的 token 数，Size 是窗口（未知时为 0）。
+// ContextSegmentKind 是上下文占用的分类标识。
+type ContextSegmentKind string
+
+const (
+	ContextSegmentSystem   ContextSegmentKind = "system"   // 系统提示词（含指令与工具定义）
+	ContextSegmentSkills   ContextSegmentKind = "skills"   // 技能目录与已展开的技能全文
+	ContextSegmentTools    ContextSegmentKind = "tools"    // 上下文中的工具调用与工具结果
+	ContextSegmentMessages ContextSegmentKind = "messages" // 用户消息与助手回复
+)
+
+// ContextSegment 记录单类内容在当前上下文中的 token 数。
+type ContextSegment struct {
+	Kind   ContextSegmentKind `json:"kind"`
+	Tokens int64              `json:"tokens"`
+}
+
+// UsageUpdate 是上下文的占用：Used 是当前上下文的 token 数，ContextWindow 是窗口（未知时为 0）。
 type UsageUpdate struct {
 	Usage
 }
 
-// Usage 是上下文的占用。
+// Usage 是上下文的占用。Segments 为空表示后端未提供分类明细。
 type Usage struct {
-	Used          int64 `json:"used"`
-	ContextWindow int64 `json:"contextWindow"` // 未知时为 0
+	Used          int64            `json:"used"`
+	ContextWindow int64            `json:"contextWindow"`      // 未知时为 0
+	Reserved      int64            `json:"reserved,omitzero"`  // 自动压缩预留量，未知时为 0
+	Segments      []ContextSegment `json:"segments,omitempty"` // 分类明细，总和与 Used 对齐
 }
 
 // CompactionStatus 是压缩的状态。
