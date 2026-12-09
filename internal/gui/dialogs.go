@@ -132,7 +132,6 @@ func (a *App) dialogs(c *ui.Context) {
 	a.fileDeleteDialog(c)
 	a.fileRenameDialog(c)
 	a.drawBranchCreateDialog(c)
-	a.drawCloseTerminalDialog(c)
 	a.groupDeleteDialog(c)
 	a.mermaid.showPreview(c)
 	a.showImageLightbox(c)

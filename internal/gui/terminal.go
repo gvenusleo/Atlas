@@ -17,12 +17,6 @@ type shell struct {
 	focus ui.Handle
 }
 
-type closeTermRequest struct {
-	ch    *chat
-	terms []*shell
-	label string
-}
-
 func (a *App) toggleTerminal() { a.togglePanel(termPanel) }
 
 func (a *App) newTerminal(ch *chat) { a.newTerminalWith(ch, nil, nil) }
@@ -123,31 +117,6 @@ func (ch *chat) moveTerm(from, gap int) {
 	ch.terms = slices.Delete(ch.terms, from, from+1)
 	ch.terms = slices.Insert(ch.terms, gap, sh)
 	ch.termTab = slices.Index(ch.terms, active)
-}
-
-func (a *App) requestCloseTerms(ch *chat, terms []*shell) {
-	if len(terms) == 0 {
-		return
-	}
-	if !slices.ContainsFunc(terms, (*shell).running) {
-		ch.closeSelectedTerms(terms)
-		return
-	}
-	label := fmt.Sprintf("%d 个终端", len(terms))
-	if len(terms) == 1 {
-		label = termTabLabel(max(0, slices.Index(ch.terms, terms[0])), terms[0])
-	}
-	a.closeTermConfirm = &closeTermRequest{ch: ch, terms: slices.Clone(terms), label: label}
-}
-
-// MyGo 不公开前台进程状态，终端仍运行时由用户确认是否关闭。
-func (sh *shell) running() bool {
-	select {
-	case <-sh.term.Done():
-		return false
-	default:
-		return true
-	}
 }
 
 func (ch *chat) closeSelectedTerms(terms []*shell) {

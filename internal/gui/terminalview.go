@@ -31,8 +31,8 @@ func (a *App) drawTerminalPanel(c *ui.Context, t *ui.Theme, ch *chat) {
 func (a *App) terminalShortcuts(c *ui.Context, ch *chat) {
 	c.OnShortcut(ui.Cmd, ui.KeyT, func() { a.newTerminal(ch) })
 	c.OnShortcut(ui.Cmd, ui.KeyW, func() {
-		if len(ch.terms) > 0 && a.closeTermConfirm == nil {
-			a.requestCloseTerms(ch, []*shell{ch.terms[ch.termTab]})
+		if len(ch.terms) > 0 {
+			ch.closeSelectedTerms([]*shell{ch.terms[ch.termTab]})
 		}
 	})
 	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyBracketLeft, func() { stepTermTab(ch, -1) })
@@ -69,7 +69,7 @@ func (a *App) drawTerminalTabs(c *ui.Context, t *ui.Theme, ch *chat) {
 				ch.termTab, ch.termBar.reveal = i, sh.id
 				ch.focusTerm()
 			},
-			close: func() { a.requestCloseTerms(ch, []*shell{sh}) },
+			close: func() { ch.closeSelectedTerms([]*shell{sh}) },
 			menu:  func(m *ui.Menu) func() { return a.buildTerminalTabMenu(m, ch, sh) },
 		}
 	}
@@ -92,31 +92,16 @@ func (a *App) buildTerminalTabMenu(m *ui.Menu, ch *chat, sh *shell) func() {
 			sh.term.ClearScrollback()
 		}
 	case m.Item("关闭").Shortcut(ui.Cmd, ui.KeyW).Chosen():
-		return func() { a.requestCloseTerms(ch, []*shell{sh}) }
+		return func() { ch.closeSelectedTerms([]*shell{sh}) }
 	case m.Item("关闭其他终端").Disabled(len(ch.terms) < 2).Chosen():
 		return func() {
 			others := slices.DeleteFunc(slices.Clone(ch.terms), func(other *shell) bool {
 				return other == sh
 			})
-			a.requestCloseTerms(ch, others)
+			ch.closeSelectedTerms(others)
 		}
 	case m.Item("关闭全部终端").Chosen():
-		return func() { a.requestCloseTerms(ch, ch.terms) }
+		return func() { ch.closeTerms() }
 	}
 	return nil
-}
-
-func (a *App) drawCloseTerminalDialog(c *ui.Context) {
-	req := a.closeTermConfirm
-	if req == nil {
-		return
-	}
-	open := true
-	if confirmDialog(c, "close-term-confirm", &open,
-		"关闭 "+req.label+"？", "关闭后会终止该终端内仍在运行的进程", "关闭终端", true) {
-		req.ch.closeSelectedTerms(req.terms)
-	}
-	if !open {
-		a.closeTermConfirm = nil
-	}
 }
