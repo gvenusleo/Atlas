@@ -125,7 +125,7 @@ SendPrompt ───────────► 受理：独占会话，预检�
 
 - **订阅边界**：`SendPrompt`、`CancelTurn`、队列操作、`SetConfigOption`、`CloseSession` 仅对当前连接已订阅的会话有效；`DeleteSession`、`RenameSession`、`ListHistory`、`ListUserMessages` 可直接按会话标识调用。
 - **实时与回放同源**：后端用同一套更新结构承载流式增量与历史回放；打开会话在同一临界区订阅并记录历史边界，客户端先读历史再衔接实时更新。
-- **多 Agent 与能力声明**：`Service` 提供 `ListAgents`、`ReconnectAgent`、`AuthenticateAgent`、`ReloadAgents` 与 `TestAgent`；`NewSessionRequest` 携带 `AgentID`（空表示内置 Atlas），`SessionInfo` 与 `SessionState` 携带 `AgentID`、`AgentName` 与 `Capabilities`（分页、重命名、删除、插队与下一轮排队、可重载、图片、压缩），客户端按能力降级而不硬编码判断后端种类。
+- **多 Agent 与能力声明**：`Service` 提供 `ListAgents`、`ReconnectAgent`、`AuthenticateAgent`、`ReloadAgents`、`TestAgent` 与按需查询订阅额度的 `GetAgentQuota`；`NewSessionRequest` 携带 `AgentID`（空表示内置 Atlas），`SessionInfo` 与 `SessionState` 携带 `AgentID`、`AgentName` 与 `Capabilities`（分页、重命名、删除、插队与下一轮排队、可重载、图片、压缩、订阅额度），客户端按能力降级而不硬编码判断后端种类。`Usage` 除已用与窗口总量外，可选携带自动压缩预留量与分类明细（系统提示词、技能、工具、消息），外部 Agent 未提供分类时留空。
 - **配置项、工具与计划**：`ConfigOption` 支持通用 `Category`（如 `mode`、`model`、`thought_level`、`speed`、`model_config`）与 `Type`（`select`、`boolean`）；`ToolCallUpdate` 支持增量更新标题、类型与 `Locations`，`ToolCallContent` 支持文本/图片、`diff` 与 `terminal`；新增 `PlanUpdate`（支持条目清单、Markdown 与移除）及鉴权状态字段。`Subscriber.Receive` 由后端同步调用且必须快速返回，远程适配包需自行维护有界队列与断连恢复。
 
 ### `hub` 与 `acpclient`
@@ -134,7 +134,7 @@ SendPrompt ───────────► 受理：独占会话，预检�
 
 - **标识与路由**：内置会话维持原 UUID；外部会话编码为 `acp:<agentId>:<remoteSessionId>`，`hub` 按前缀分发请求并将各后端通知汇聚到上层订阅者。内置会话的定时任务、工作目录检查与历史查询路径保持不变。
 - **懒启动与本地索引**：每个启用的外部 Agent 懒启动单个共享子进程（通过 `shellenv` 继承登录 shell 环境并叠加配置中的 `env`），应用启动时不拉起外部进程。`hub` 维护 `~/.atlas/acp-sessions.json` 本地会话索引，仅在外部会话实际发出首条消息或同步远端 `session/list` 后落盘；启动时直接合并内置会话与本地索引返回侧栏，待外部进程激活后再异步同步远端列表。
-- **ACP v1 协议映射**：`acpclient` 基于 `github.com/coder/acp-go-sdk` 对接 ACP v1 规范。初始化时不声明 `fs`、`terminal`、`elicitation` 客户端能力（对应回调统一返回 `-32601`）；收到 `session/request_permission` 按 `allow_always` > `allow_once` > 首个允许项自动批准。阻塞式的 `session/prompt` 由 `acpclient` 异步执行并按 `RunStateUpdate` 推送状态，取消时联动 `session/cancel`；本地维护 `next_turn` 待发队列（`InTurnQueue = false`）。按 Agent 能力对接 `session/list`、`session/load`（缓冲重放更新供 `ListHistory` 一次性返回）、`session/resume`、`session/close`、`session/delete`、`session/set_title`、`session/set_config_option`、`session/set_mode`、`auth/status`、`authenticate`，以及 `compaction_update`、`notice`、`usage_update`、`plan`/`plan_update`/`plan_removed` 等更新。
+- **ACP v1 协议映射**：`acpclient` 基于 `github.com/coder/acp-go-sdk` 对接 ACP v1 规范。初始化时不声明 `fs`、`terminal`、`elicitation` 客户端能力（对应回调统一返回 `-32601`）；收到 `session/request_permission` 按 `allow_always` > `allow_once` > 首个允许项自动批准。阻塞式的 `session/prompt` 由 `acpclient` 异步执行并按 `RunStateUpdate` 推送状态，取消时联动 `session/cancel`；本地维护 `next_turn` 待发队列（`InTurnQueue = false`）。按 Agent 能力对接 `session/list`、`session/load`（缓冲重放更新供 `ListHistory` 一次性返回）、`session/resume`、`session/close`、`session/delete`、`session/set_title`、`session/set_config_option`、`session/set_mode`、`auth/status`、`authenticate`，以及 `compaction_update`、`notice`、`usage_update`、`plan`/`plan_update`/`plan_removed` 等更新；对支持订阅额度查询的 Agent（当前通过 Antigravity CLI 的 `usage --json`），在客户端内做账号级短期缓存、并发合并并在轮次结束后标脏。
 - **鉴权、断连与热更新**：检测到 `auth/status` 需登录或 `-32000` 鉴权错误时，向上游报告鉴权方式（区分客户端直调 `authenticate` 与终端登录方式）；子进程异常退出时结束名下运行、保留 stderr 尾部诊断并允许按需重连。设置页保存 `agents.json` 后经 `ReloadAgents` 增量启停对应客户端，表单测试通过临时 `TestAgent` 执行带超时的 `initialize` 探测。
 
 ### `core`
