@@ -194,8 +194,7 @@ func userBubble(c *ui.Context, t *ui.Theme, it *item) {
 				}})
 			}
 		})
-		textButton(c, t, label, tip, func() { it.open = !it.open }).
-			AlignSelf(ui.Start).Padding(0, 0)
+		textButton(c, t, label, tip, func() { it.open = !it.open }).AlignSelf(ui.Start)
 	})
 }
 
