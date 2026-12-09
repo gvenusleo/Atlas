@@ -117,6 +117,7 @@ type chat struct {
 	// 界面自己的状态。
 	needsReopen     bool // 核心已使会话失效，错误只在恢复对话框中显示
 	diagnosticsOpen bool
+	usageOpen       bool
 
 	refreshingOptions int // 正在刷新的模型清单版本，零表示空闲
 

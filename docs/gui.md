@@ -43,7 +43,7 @@ Atlas 是面向 macOS 的本地异步 AI Agent 指挥台，核心闭环为「定
 
 - **图标规则**：所有 Lucide 描边图标经 `ui.Icon` 渲染并跟随文字色，不用 `ui.Image` 绘制单色功能图标；Material 文件类型图标保留自身配色。
 - **语义表面与填充**：`surfaceCanvas`（主画布）、`surfaceSidebar`（侧栏与次级底）、`surfaceElevated`（浮层与独立卡片）、`surfaceCode`（代码块与预览底）、`fillSubtle`、`fillHover`、`fillPressed`、`fillSelected`、`fillActive`、`fillActiveHover`、`fillDangerSubtle`、`fillDangerHover`、`fillDangerPressed`、`borderSubtle`、`borderDefault`、`borderFocus`。图片缩略图等媒体叠层按钮专用 `onMediaOverlayBg`（65% 不透明黑底）与 `onMediaOverlayFg`（纯白图标），不复用 `t.AccentText`。
-- **阴影与状态阈值**：卡片、浮层与遮罩阴影由 `cardShadowColor`、`popoverShadowColor`、`overlayBackdropColor` 统一提供，暗色模式提高阴影不透明度并保持 1px 描边以区分浮层边界。上下文占用环（`usageColor`）按比例着色：低于 80% 用强调色，80% 至 94% 用 `warning`，95% 及以上用 `danger`。
+- **阴影与状态阈值**：卡片、浮层与遮罩阴影由 `cardShadowColor`、`popoverShadowColor`、`overlayBackdropColor` 统一提供，暗色模式提高阴影不透明度并保持 1px 描边以区分浮层边界。上下文占用环（`usageColor`）按已用比例着色：低于 80% 用强调色，80% 至 94% 用 `warning`，95% 及以上用 `danger`；订阅剩余额度条（`quotaColor`）按剩余比例着色：高于 20% 用 `success`，6% 至 20% 用 `warning`，5% 及以下用 `danger`；上下文分类色由主题 Token 统一提供。
 
 ## 4. 标准 UI 原语
 
@@ -70,6 +70,7 @@ Atlas 是面向 macOS 的本地异步 AI Agent 指挥台，核心闭环为「定
 - **输入卡与运行控制**：输入卡平时为细边框，仅拖入文件悬停时高亮强调色；发送按钮为 `btnPrimary` 实心圆形，停止按钮为 `fillDangerSubtle` 浅危险底配 `danger` 图标。运行中 `Enter` 与点击发送提交「下一轮发送」，支持本轮插队的会话中 `⌘Enter` 提交「插入本轮」（不支持插队时隐藏插队提示并统一走下一轮发送），`⌘.` 停止当前轮，`⌘L` 在非引用上下文聚焦输入框。
 - **Agent 选择与动态配置项**：未启用任何外部 Agent 时隐藏 Agent 选择器，界面与纯内置模式一致；至少启用一个外部 Agent 且会话尚未发出首条消息时，在环境状态条右侧配置项之前显示无箭头 Agent 选择器，首条消息发出后绑定该 Agent 并隐藏选择器。未连接的外部 Agent 仅在应用启动被动落到默认 Agent 或删除会话回退新会话时保持懒启动并在配置区提供「连接」入口，用户主动新建或切换到外部 Agent 时立即连接并加载配置项。底栏右侧按分类顺序（`mode`、`model`、`thought_level`、`speed` 及其他）渲染配置项（含布尔开关），超出窄栏预算的次要项收进右侧溢出菜单。
 - **横幅（`contextBanner`）**：依次处理鉴权引导（支持客户端直调鉴权按钮，或针对终端登录方式提供打开右侧终端面板入口与「重试」）、外部进程断开重连（可展开 stderr 尾部日志并提供「重新连接」）、运行错误（含「重试」）与请求重试提示。
+- **上下文与订阅用量浮层**：当会话已知上下文窗口或所属 Agent 支持订阅额度查询时，底栏右端显示可点击的轻量圆环按钮（取消悬停提示，保持默认箭头光标），点击向上弹出用量浮层（不放压缩按钮，全部文案不加粗）。有上下文窗口时上方以次要标签配主色百分比展示已用比例、绝对值与进度条：带分类明细时绘制分段进度条与两列六项图例（系统提示词、技能、工具、消息、剩余、预留），无分类明细时降级为单色进度条并省略分类图例；支持订阅额度查询时下方展示多分组剩余额度（次要组名与周期标签、主色百分比、纤细剩余进度条与倒计时重置时间），Agent 首次就绪时静默预热，一轮结束后标脏并在再次打开时按需刷新，首次加载与首次失败仅在内容区展示加载或重试而不出现重复刷新控件，已有数据刷新时在固定刷新槽位原位切为加载环。
 - **补全与退回草稿**：空闲占位提示 `/`、`@` 与拖入附件；补全列表支持 `↑`/`↓`、`Ctrl+P`/`Ctrl+N`、`Tab`/`Enter`、`Esc`。发送校验失败时明确提示原因；退回草稿条目提供「复制文字」以及按当前草稿是否为空切换的「追加到输入框」或「替换到输入框」。
 
 ### 5.3 右侧检查器

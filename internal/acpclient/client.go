@@ -49,6 +49,7 @@ type Options struct {
 	ClientName    string
 	ClientVersion string
 	Dial          DialFunc
+	FetchQuota    QuotaFunc
 	OnNotify      func(protocol.Notification)
 	// OnSessionTouched 在外部会话发生创建、发消息或标题更新时通知路由层刷新本地索引。
 	OnSessionTouched func(info protocol.SessionInfo, titleExplicit bool)
@@ -65,9 +66,12 @@ type sessionGate struct {
 type Client struct {
 	opts       Options
 	dial       DialFunc
+	fetchQuota QuotaFunc
+	quota      quotaState
 	lifeCtx    context.Context
 	lifeCancel context.CancelFunc
 	turnWG     sync.WaitGroup
+	quotaWG    sync.WaitGroup
 
 	connectMu sync.Mutex // 串行化启动、重连与关闭
 
@@ -99,15 +103,21 @@ func New(cfg config.AgentConfig, opts Options) *Client {
 	if dial == nil {
 		dial = dialProcess
 	}
+	fetchQuota := opts.FetchQuota
+	if fetchQuota == nil {
+		fetchQuota = fetchAntigravityQuota
+	}
 	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	return &Client{
 		opts:         opts,
 		dial:         dial,
+		fetchQuota:   fetchQuota,
 		lifeCtx:      lifeCtx,
 		lifeCancel:   lifeCancel,
 		sessionLocks: make(map[string]*sessionGate),
 		cfg:          cloneConfig(cfg),
 		status:       protocol.AgentIdle,
+		protoCaps:    protocol.SessionCapabilities{Quota: supportsQuota(cfg)},
 		sessions:     make(map[string]*session),
 	}
 }
@@ -125,11 +135,20 @@ func (c *Client) Config() config.AgentConfig {
 	return cloneConfig(c.cfg)
 }
 
-// UpdateConfig 更新展示名或启用标志；启动参数变化时由调用方重建客户端。
+// UpdateConfig 更新配置；若启动命令、参数或环境变量变化，同步刷新额度能力并重置额度缓存。
 func (c *Client) UpdateConfig(cfg config.AgentConfig) {
 	c.mu.Lock()
+	launchChanged := c.cfg.Command != cfg.Command ||
+		!slices.Equal(c.cfg.Args, cfg.Args) ||
+		!maps.Equal(c.cfg.Env, cfg.Env)
 	c.cfg = cloneConfig(cfg)
+	if launchChanged {
+		c.protoCaps.Quota = supportsQuota(cfg)
+	}
 	c.mu.Unlock()
+	if launchChanged {
+		c.resetQuota()
+	}
 }
 
 // Info 返回当前 Agent 的元信息与运行状态快照。
@@ -220,6 +239,7 @@ func (c *Client) finishConnect(
 	tr *Transport, resp acp.InitializeResponse,
 ) (*acp.ClientSideConnection, error) {
 	protoCaps := translateCapabilities(resp.AgentCapabilities)
+	protoCaps.Quota = supportsQuota(cfg)
 	agentName, version := "", ""
 	if resp.AgentInfo != nil {
 		agentName, version = resp.AgentInfo.Name, resp.AgentInfo.Version
@@ -356,12 +376,14 @@ func (c *Client) reapTransport(gen uint64, tr *Transport) {
 	}
 	c.mu.Unlock()
 	if changed {
+		c.invalidateQuota()
 		c.broadcastAgentState()
 	}
 }
 
 // Reconnect 断开旧连接并重新启动子进程完成初始化。
 func (c *Client) Reconnect(ctx context.Context) error {
+	c.invalidateQuota()
 	c.disconnectCurrent("正在重新连接 Agent")
 	_, err := c.EnsureConnected(ctx)
 	return err
@@ -378,13 +400,15 @@ func (c *Client) Authenticate(ctx context.Context, methodID string) error {
 	}); err != nil {
 		return fmt.Errorf("鉴权失败：%w", err)
 	}
+	c.invalidateQuota()
 	c.clearAuthRequired()
 	return nil
 }
 
-// Close 永久关闭客户端、终止子进程并在 ctx 期限内等待在途轮次结束。
+// Close 永久关闭客户端、终止子进程并在 ctx 期限内等待在途轮次与额度拉取结束。
 func (c *Client) Close(ctx context.Context) error {
 	c.lifeCancel()
+	c.closeQuota()
 	c.connectMu.Lock()
 	c.mu.Lock()
 	c.closed = true
@@ -415,6 +439,7 @@ func (c *Client) Close(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
 		c.turnWG.Wait()
+		c.quotaWG.Wait()
 		close(done)
 	}()
 	select {
@@ -520,6 +545,7 @@ func (c *Client) clearAuthRequired() {
 	}
 	c.mu.Unlock()
 	if changed {
+		c.invalidateQuota()
 		c.broadcastAgentState()
 	}
 }

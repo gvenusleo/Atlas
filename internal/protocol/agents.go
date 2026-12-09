@@ -1,5 +1,7 @@
 package protocol
 
+import "time"
+
 // AgentKind 区分内置 Atlas 与外部 ACP Agent。
 type AgentKind string
 
@@ -30,6 +32,7 @@ type SessionCapabilities struct {
 	CanReload     bool `json:"canReload,omitzero"`
 	Images        bool `json:"images,omitzero"`
 	Compact       bool `json:"compact,omitzero"`
+	Quota         bool `json:"quota,omitzero"`
 }
 
 // BuiltinCapabilities 返回内置 Atlas 会话支持的全部能力。
@@ -113,4 +116,29 @@ type TestAgentResponse struct {
 	Version      string              `json:"version,omitempty"`
 	Capabilities SessionCapabilities `json:"capabilities"`
 	Auth         *AuthChallenge      `json:"auth,omitempty"`
+}
+
+// QuotaBucket 表示单个周期窗口的订阅剩余额度。
+type QuotaBucket struct {
+	ID                string    `json:"id"`
+	Label             string    `json:"label"`
+	Window            string    `json:"window,omitempty"`
+	RemainingFraction float64   `json:"remainingFraction"` // 0..1 剩余比例
+	ResetAt           time.Time `json:"resetAt,omitzero"`  // 零值表示未开始计窗或未知
+}
+
+// QuotaGroup 表示按模型家族归类的订阅额度分组。
+type QuotaGroup struct {
+	Name    string        `json:"name"`
+	Buckets []QuotaBucket `json:"buckets,omitempty"`
+}
+
+type GetAgentQuotaRequest struct {
+	AgentID string `json:"agentId"`
+	Refresh bool   `json:"refresh,omitzero"`
+}
+
+type GetAgentQuotaResponse struct {
+	Groups    []QuotaGroup `json:"groups,omitempty"`
+	FetchedAt time.Time    `json:"fetchedAt,omitzero"`
 }

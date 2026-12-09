@@ -282,24 +282,35 @@ func (s *session) setConfig(
 	}
 	s.mu.Lock()
 	s.model, s.thinking, s.cacheTTL = model, thinking, settings.EffectiveCacheTTL()
-	usage := s.usage()
 	s.mu.Unlock()
 	options := configOptions(settings, ref, thinking)
-	s.broadcast(protocol.ConfigOptionUpdate{ConfigOptions: options},
-		protocol.UsageUpdate{Usage: usage})
+	s.broadcast(protocol.ConfigOptionUpdate{ConfigOptions: options})
+	s.publishUsage()
 	return options, nil
 }
 
-// options 读设置，给出会话现在的配置项。
+// options 读设置，刷新缓存失效时间与当前模型的上下文窗口，并返回最新配置项。
 func (s *session) options() ([]protocol.ConfigOption, error) {
 	settings, err := config.Load()
 	if err != nil {
 		return nil, err
 	}
+	var usageChanged bool
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.cacheTTL = settings.EffectiveCacheTTL()
-	return configOptions(settings, s.model.Ref, s.thinking), nil
+	if s.model.Ref != "" {
+		if _, _, meta, err := settings.ModelRef(s.model.Ref); err == nil &&
+			s.model.ContextWindow != meta.ContextWindow {
+			s.model.ContextWindow = meta.ContextWindow
+			usageChanged = true
+		}
+	}
+	opts := configOptions(settings, s.model.Ref, s.thinking)
+	s.mu.Unlock()
+	if usageChanged {
+		s.publishUsage()
+	}
+	return opts, nil
 }
 
 // readModel 让一条请求拿到相互匹配的模型和思考深度。
@@ -339,5 +350,6 @@ func (s *session) ensureModel(ctx context.Context) error {
 	s.model, s.thinking, s.cacheTTL = model, thinking, settings.EffectiveCacheTTL()
 	s.mu.Unlock()
 	s.broadcast(protocol.ConfigOptionUpdate{ConfigOptions: configOptions(settings, ref, thinking)})
+	s.publishUsage()
 	return nil
 }

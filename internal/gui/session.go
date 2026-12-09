@@ -44,7 +44,11 @@ func (a *App) openRun(info protocol.SessionInfo) {
 // leave 释放无历史的会话。已保存的会话仍可在后台继续运行。
 func (a *App) leave() bool {
 	ch := a.current
-	if ch == nil || !ch.fresh() {
+	if ch == nil {
+		return true
+	}
+	ch.usageOpen = false
+	if !ch.fresh() {
 		return true
 	}
 	if ch.choosing {
@@ -174,6 +178,9 @@ func (a *App) finishOpen(
 			a.dialog.reopenOpen = false
 		}
 		ch.attach(resp.ConfigOptions, resp.State)
+		if ch.agentID != "" && ch.agentStatus == protocol.AgentReady {
+			a.onAgentReadyForQuota(ch.agentID)
+		}
 		ch.stopWatch()
 		a.restoreViewMemo(ch)
 		a.syncWatch(ch)
@@ -261,6 +268,9 @@ func (a *App) startSession(ch *chat, lazy bool) {
 			a.chats[id] = ch
 			ch.attach(resp.ConfigOptions, resp.State)
 			if ch.agentID != "" {
+				if ch.agentStatus == protocol.AgentReady {
+					a.onAgentReadyForQuota(ch.agentID)
+				}
 				a.refreshAgents()
 			}
 			if launchTask {
@@ -689,6 +699,7 @@ func (a *App) restartWith(ch *chat, lazy bool) {
 	ch.starting, ch.plans, ch.planOpen = false, nil, false
 	ch.cwdGone = false
 	ch.usage = protocol.Usage{}
+	ch.usageOpen = false
 	a.startSession(ch, lazy)
 }
 

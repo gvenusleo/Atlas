@@ -347,6 +347,12 @@ func (c *conn) TestAgent(
 	return protocol.TestAgentResponse{}, protocol.ErrUnsupported
 }
 
+func (c *conn) GetAgentQuota(
+	_ context.Context, _ protocol.GetAgentQuotaRequest,
+) (protocol.GetAgentQuotaResponse, error) {
+	return protocol.GetAgentQuotaResponse{}, protocol.ErrUnsupported
+}
+
 // lastAssistantReply 从一轮的助手记录末尾倒序找出最后一条非空回复文本。
 func lastAssistantReply(sessionID string, records []store.Record) (string, error) {
 	for i := len(records) - 1; i >= 0; i-- {

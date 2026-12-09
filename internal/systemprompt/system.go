@@ -41,6 +41,7 @@ const maxInstructionBytes = 10 << 20
 // Resources 是一次资源发现的结果，系统提示词和 skills 来自同一份快照。
 type Resources struct {
 	SystemPrompt string
+	SkillsPrompt string // SystemPrompt 中技能目录一段，供上下文占用分解单独计量
 	Skills       []skills.Skill
 	Diagnostics  []string
 }
@@ -92,8 +93,12 @@ func Build(cwd string) (Resources, error) {
 		return Resources{}, fmt.Errorf("运行环境生成失败: %w", err)
 	}
 	sections = append(sections, string(data))
-	return Resources{SystemPrompt: strings.Join(sections, "\n\n"), Skills: discoveredSkills,
-		Diagnostics: diagnostics}, nil
+	return Resources{
+		SystemPrompt: strings.Join(sections, "\n\n"),
+		SkillsPrompt: skillsPrompt,
+		Skills:       discoveredSkills,
+		Diagnostics:  diagnostics,
+	}, nil
 }
 
 // loadInstructions 先加载全局的 ~/.atlas/AGENTS.md，再按根目录到工作目录加载各级的 AGENTS.md。

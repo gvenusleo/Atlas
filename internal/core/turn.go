@@ -379,26 +379,24 @@ func (s *session) save(ctx context.Context, m agent.Message) (int64, error) {
 	s.mu.Lock()
 	s.saved, s.seq = true, seq
 	s.fold(m, seq)
-	var usage protocol.Usage
 	usageChanged := changesUsage(m)
-	if usageChanged {
-		usage = s.usage()
-	}
 	s.mu.Unlock()
 	if !saved {
 		s.broadcast(protocol.SessionInfoUpdate{Title: info.Title})
 	}
 	if usageChanged {
-		s.broadcast(protocol.UsageUpdate{Usage: usage})
+		s.publishUsage()
 	}
 	return seq, nil
 }
 
-// changesUsage 报告消息会不会改变上下文占用的读数：助手回复带来新的用量，压缩和折叠换掉了上下文。
+// changesUsage 报告消息会不会改变上下文占用的读数：进入上下文的消息、压缩和折叠都会影响占用。
 func changesUsage(m agent.Message) bool {
 	switch m := m.(type) {
-	case agent.AssistantMessage:
+	case agent.UserMessage, agent.ToolResultMessage:
 		return true
+	case agent.AssistantMessage:
+		return m.StopReason != agent.StopReasonError && m.StopReason != agent.StopReasonCanceled
 	case agent.SystemMessage:
 		return m.Type == agent.SystemMessageTypeCompaction || m.Type == agent.SystemMessageTypeMask
 	}
