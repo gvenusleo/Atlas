@@ -13,6 +13,8 @@ func outlineTree(
 	roots []string, children func(string) []string, item func(string),
 ) ui.Element {
 	tree.List.Selection = chosen
+	// 右键菜单直接作用于目标行，选中项变化会触发文件预览或更改对比。
+	tree.List.MenuKeepsSelection = true
 	tree.Indent = treeIndent
 	var el ui.Element
 	quietRows(c, t, func() {
