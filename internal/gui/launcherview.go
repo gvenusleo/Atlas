@@ -16,9 +16,9 @@ func (a *App) launcherDialog(c *ui.Context, t *ui.Theme) {
 	}
 	width, height := c.Size()
 	top := height * 0.12
-	ui.DialogBase(c.Key("launcher-dialog"), &l.open, func(backdrop, panel ui.Element) {
-		backdrop.Justify(ui.Start).Padding(top, 0, 0)
-		modalPanel(c, backdrop, panel).Width(min(launcherWidth, width-2*gutter))
+	modalDialog(c, "launcher-dialog", &l.open, func(backdrop, panel ui.Element) {
+		backdrop.Justify(ui.Start).Padding(top, 0, 0).TransformOrigin(0.5, 0.25)
+		panel.Width(min(launcherWidth, width-2*gutter))
 		if l.query != l.shownQuery {
 			l.index, l.shownQuery = 0, l.query
 		}

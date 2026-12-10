@@ -2,8 +2,59 @@ package gui
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/egoist/mygo/ui"
+)
+
+// 浮层与模态框过渡只动画化进退场与配色，不动画化运行期布局尺寸和位置，
+// 避免搜索过滤或列表内容变化时面板高度产生粘滞。
+var (
+	popoverTransition = ui.ElementTransition{
+		Duration:     130 * time.Millisecond,
+		Ease:         ui.EaseOut,
+		ExitDuration: 85 * time.Millisecond,
+		ExitEase:     ui.EaseIn,
+		Colors:       true,
+		Enter:        &ui.Motion{Y: -6, Scale: 0.97, Flip: true},
+		Exit:         &ui.Motion{Y: -4, Scale: 0.98, Flip: true},
+	}
+	upwardPopoverTransition = ui.ElementTransition{
+		Duration:     130 * time.Millisecond,
+		Ease:         ui.EaseOut,
+		ExitDuration: 85 * time.Millisecond,
+		ExitEase:     ui.EaseIn,
+		Colors:       true,
+		Enter:        &ui.Motion{Y: 6, Scale: 0.97, Flip: true},
+		Exit:         &ui.Motion{Y: 4, Scale: 0.98, Flip: true},
+	}
+	submenuTransition = ui.ElementTransition{
+		Duration:     110 * time.Millisecond,
+		Ease:         ui.EaseOut,
+		ExitDuration: 70 * time.Millisecond,
+		ExitEase:     ui.EaseIn,
+		Colors:       true,
+		Enter:        &ui.Motion{X: -6, Scale: 0.98, Flip: true},
+		Exit:         &ui.Motion{X: -4, Scale: 0.98, Flip: true},
+	}
+	backdropTransition = ui.ElementTransition{
+		Duration:     150 * time.Millisecond,
+		Ease:         ui.EaseOut,
+		ExitDuration: 100 * time.Millisecond,
+		ExitEase:     ui.EaseIn,
+		Colors:       true,
+		Enter:        &ui.Motion{Opacity: 0},
+		Exit:         &ui.Motion{Opacity: 0},
+	}
+	modalTransition = ui.ElementTransition{
+		Duration:     150 * time.Millisecond,
+		Ease:         ui.EaseOut,
+		ExitDuration: 100 * time.Millisecond,
+		ExitEase:     ui.EaseIn,
+		Colors:       true,
+		Enter:        &ui.Motion{Y: 8, Scale: 0.96},
+		Exit:         &ui.Motion{Y: 6, Scale: 0.97},
+	}
 )
 
 // overlayPanel 以单层阴影区分面板和底下的内容，暗色模式下辅以边框增强界限。
@@ -12,30 +63,72 @@ func overlayPanel(panel ui.Element, t *ui.Theme) ui.Element {
 		Border(1, borderDefault(t)), t)
 }
 
-// popupPanel 是下拉、日历和补全列表的面板。
+// popupPanel 是下拉、日历和浮出菜单的面板，默认按锚点方向纵向淡入缩放。
 func popupPanel(panel ui.Element, t *ui.Theme) ui.Element {
-	return overlayPanel(panel, t).Padding(space1)
+	return overlayPanel(panel, t).Padding(space1).Transition(popoverTransition)
 }
 
-// modalPanel 给模态对话框应用同一遮罩，并防止面板贴到窗口边缘。
+// upwardPopupPanel 供显式向上锚定的浮层（用量浮层、输入补全）使用。
+func upwardPopupPanel(panel ui.Element, t *ui.Theme) ui.Element {
+	return overlayPanel(panel, t).Padding(space1).Transition(upwardPopoverTransition)
+}
+
+// submenuPanel 供横向展开的级联子菜单使用。
+func submenuPanel(panel ui.Element, t *ui.Theme) ui.Element {
+	return overlayPanel(panel, t).Padding(space1).Transition(submenuTransition)
+}
+
+// modalBackdrop 在模态层之下绘制独立淡入淡出的纯视觉遮罩，避免随面板一起缩放露边。
+func modalBackdrop(c *ui.Context, key string) {
+	t := c.Theme()
+	ui.Overlay(c, func() {
+		ui.Box(c.Key(key + "-backdrop")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
+			Background(overlayBackdropColor(t)).IgnoreInput(true).
+			Transition(backdropTransition)
+	})
+}
+
+// modalPanel 给模态对话框应用入退场过渡，并防止面板贴到窗口边缘；仅由 modalDialog 与 modalAlert 调用。
 func modalPanel(c *ui.Context, backdrop, panel ui.Element) ui.Element {
 	t := c.Theme()
 	width, height := c.Size()
-	backdrop.Background(overlayBackdropColor(t))
+	backdrop.Transition(modalTransition)
 	return applyPopoverShadow(panel.Background(surfaceCanvas(t)).Radius(radiusLG).
 		Border(1, borderDefault(t)), t).
 		MaxWidth(width - t.Space(10)).MaxHeight(height - t.Space(10))
 }
 
-// showModal 供内容自行排版的对话框使用。
-func showModal(c *ui.Context, key string, open *bool, fn func()) ui.Element {
+// modalDialog 绘制支持点击外部或 Esc 关闭的模态层，将遮罩与面板过渡收口在同一入口。
+func modalDialog(
+	c *ui.Context, key string, open *bool, fn func(backdrop, panel ui.Element),
+) ui.Element {
 	if !*open {
 		return ui.Element{}
 	}
+	modalBackdrop(c, key)
 	return ui.DialogBase(c.Key(key), open, func(backdrop, panel ui.Element) {
 		modalPanel(c, backdrop, panel)
-		fn()
+		fn(backdrop, panel)
 	})
+}
+
+// modalAlert 绘制不可点击外部关闭的警告模态层，将遮罩与面板过渡收口在同一入口。
+func modalAlert(c *ui.Context, key string, fn func(backdrop, panel ui.Element)) {
+	modalBackdrop(c, key)
+	ui.Overlay(c, func() {
+		backdrop := ui.Box(c.Key(key)).Absolute().Left(0).Top(0).Right(0).Bottom(0).
+			Center().Modal().KeepFocus()
+		backdrop.Children(func() {
+			panel := ui.Column(c).Role(ui.RoleAlertDialog)
+			modalPanel(c, backdrop, panel)
+			fn(backdrop, panel)
+		})
+	})
+}
+
+// showModal 供内容自行排版的对话框使用。
+func showModal(c *ui.Context, key string, open *bool, fn func()) ui.Element {
+	return modalDialog(c, key, open, func(_, _ ui.Element) { fn() })
 }
 
 // compactModal 沿用小型对话框的内容间距。

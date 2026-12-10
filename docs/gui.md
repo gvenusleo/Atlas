@@ -44,6 +44,7 @@ Atlas 是面向 macOS 的本地异步 AI Agent 指挥台，核心闭环为「定
 - **图标规则**：所有 Lucide 描边图标经 `ui.Icon` 渲染并跟随文字色，不用 `ui.Image` 绘制单色功能图标；Material 文件类型图标保留自身配色。
 - **语义表面与填充**：`surfaceCanvas`（主画布）、`surfaceSidebar`（侧栏与次级底）、`surfaceElevated`（浮层与独立卡片）、`surfaceCode`（代码块与预览底）、`fillSubtle`、`fillHover`、`fillPressed`、`fillSelected`、`fillActive`、`fillActiveHover`、`fillDangerSubtle`、`fillDangerHover`、`fillDangerPressed`、`borderSubtle`、`borderDefault`、`borderFocus`。图片缩略图等媒体叠层按钮专用 `onMediaOverlayBg`（65% 不透明黑底）与 `onMediaOverlayFg`（纯白图标），不复用 `t.AccentText`。
 - **阴影与状态阈值**：卡片、浮层与遮罩阴影由 `cardShadowColor`、`popoverShadowColor`、`overlayBackdropColor` 统一提供，暗色模式提高阴影不透明度并保持 1px 描边以区分浮层边界。上下文占用环（`usageColor`）按已用比例着色：低于 80% 用强调色，80% 至 94% 用 `warning`，95% 及以上用 `danger`；订阅剩余额度条（`quotaColor`）按剩余比例着色：高于 20% 用 `success`，6% 至 20% 用 `warning`，5% 及以下用 `danger`；上下文分类色由主题 Token 统一提供。
+- **浮层与模态过渡**：所有弹出浮层、级联子菜单、预览卡片与模态对话框统一使用短促克制的「淡入 + 轻微位移 + 微缩放」入退场过渡，退场快于入场且不使用回弹；浮层按展开方向（垂直或横向）顺向位移并随布局翻转自动镜像，不对运行期尺寸或位置变化做过渡以免列表过滤产生粘滞；模态遮罩与面板分离过渡，遮罩原地淡入淡出，面板微缩轻浮。
 
 ## 4. 标准 UI 原语
 
