@@ -81,7 +81,7 @@ func (a *App) contextUsageButton(c *ui.Context, t *ui.Theme, ch *chat) {
 		return
 	}
 	ui.PopoverBase(c.Key("usage-popover"), btn, &ch.usageOpen, func(panel ui.Element) {
-		popupPanel(panel, t).AttachTo(btn, ui.AnchorTopEnd, ui.AnchorBottomEnd).
+		upwardPopupPanel(panel, t).AttachTo(btn, ui.AnchorTopEnd, ui.AnchorBottomEnd).
 			Width(usagePopoverW).Margin(space1, 0, space1, 0).Padding(space3).Gap(space3).
 			Children(func() {
 				a.drawUsagePopover(c, t, ch, hasContext, hasQuota)

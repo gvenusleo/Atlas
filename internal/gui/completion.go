@@ -151,9 +151,9 @@ func (a *App) menuPanel(
 	var rows []ui.Element
 	var visibleW float32
 	ui.Overlay(c, func() {
-		panel := ui.Column(c).Width(card.Bounds().W).
+		panel := ui.Column(c.Key("completion-menu")).Width(card.Bounds().W).
 			AttachTo(card, ui.AnchorTopStart, ui.AnchorBottomStart).KeepFocus()
-		popupPanel(panel, t).Margin(0, 0, space1+2, 0)
+		upwardPopupPanel(panel, t).Margin(0, 0, space1+2, 0)
 		panel.Children(func() {
 			ui.Scroll(c).MaxHeight(menuHeight).Children(func() {
 				for i, opt := range m.cur.options {

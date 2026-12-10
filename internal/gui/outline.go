@@ -394,7 +394,7 @@ func (a *App) outlinePreview(
 		panel := ui.Column(c.Key("outline-preview")).Bind(&o.panel).
 			AttachTo(anchor, ui.AnchorRight, ui.AnchorLeft)
 		overlayPanel(panel, t).Width(outlineCardWidth).Margin(0, 0, 0, space2).
-			Padding(space3, space4).Gap(space2)
+			Padding(space3, space4).Gap(space2).Transition(submenuTransition)
 		if !o.open {
 			panel.IgnoreInput(true)
 		} else {

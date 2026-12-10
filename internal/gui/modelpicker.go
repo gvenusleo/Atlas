@@ -246,7 +246,7 @@ func modelMenuChoice(
 	})
 	m.Submenu(row, func(sub ui.Element) {
 		// 抵消父面板单侧 padding(space1) 与 1px 边框，使左右展开时面板外缘间均留出 space1 缝隙。
-		popupPanel(sub, t).Margin(0, 0, 0, space2+1).MinWidth(cascadeSubmenuMinWidth).
+		submenuPanel(sub, t).Margin(0, 0, 0, space2+1).MinWidth(cascadeSubmenuMinWidth).
 			MaxHeight(dropdownMaxHeight)
 		modelMenuHeader(c, t, "思考深度")
 		for _, th := range ch.thinking {

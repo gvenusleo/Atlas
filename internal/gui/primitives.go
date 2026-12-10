@@ -468,39 +468,35 @@ func confirmDialog(
 	t := c.Theme()
 	width, _ := c.Size()
 	confirmed := false
-	ui.Overlay(c, func() {
-		backdrop := ui.Box(c.Key(key)).Absolute().Left(0).Top(0).Right(0).Bottom(0).
-			Center().Modal().KeepFocus()
+	modalAlert(c, key, func(backdrop, panel ui.Element) {
 		if backdrop.OverlayShortcut(0, ui.KeyEscape) && action != "" {
 			*open = false
 		}
-		backdrop.Children(func() {
-			panel := ui.Column(c).Role(ui.RoleAlertDialog).Label(title).Description(message)
-			modalPanel(c, backdrop, panel).Width(min(t.Space(100), width-t.Space(10))).
-				Padding(space5).Gap(space3).Children(func() {
-				ui.Text(c, title).FontSize(headingSize).Bold().Shrink(0)
-				if message != "" {
-					ui.Scroll(c).MinHeight(0).Shrink(1).Children(func() {
-						ui.Text(c, message).FontSize(uiSize).TextColor(t.TextMuted).Shrink(0)
-					})
-				}
-				if action == "" {
-					return
-				}
-				variant := btnPrimary
-				if danger {
-					variant = btnDanger
-				}
-				ui.Row(c).Wrap().Gap(space2).Justify(ui.End).Shrink(0).Children(func() {
-					if uiButton(c, t, btnSecondary, nil, "取消", false, nil).
-						AutoFocus().Clicked() {
-						*open = false
-					}
-					if uiButton(c, t, variant, nil, action, false, nil).Clicked() {
-						confirmed = true
-						*open = false
-					}
+		panel.Label(title).Description(message).
+			Width(min(t.Space(100), width-t.Space(10))).
+			Padding(space5).Gap(space3).Children(func() {
+			ui.Text(c, title).FontSize(headingSize).Bold().Shrink(0)
+			if message != "" {
+				ui.Scroll(c).MinHeight(0).Shrink(1).Children(func() {
+					ui.Text(c, message).FontSize(uiSize).TextColor(t.TextMuted).Shrink(0)
 				})
+			}
+			if action == "" {
+				return
+			}
+			variant := btnPrimary
+			if danger {
+				variant = btnDanger
+			}
+			ui.Row(c).Wrap().Gap(space2).Justify(ui.End).Shrink(0).Children(func() {
+				if uiButton(c, t, btnSecondary, nil, "取消", false, nil).
+					AutoFocus().Clicked() {
+					*open = false
+				}
+				if uiButton(c, t, variant, nil, action, false, nil).Clicked() {
+					confirmed = true
+					*open = false
+				}
 			})
 		})
 	})
