@@ -54,7 +54,7 @@ Atlas 是面向 macOS 的本地异步 AI Agent 指挥台，核心闭环为「定
 - **选择器（`fieldSelect`、`styleSelectTrigger`、`modelThinkingPicker`）**：分两类触发器外观，表单用带边框和右侧箭头的 `fieldSelect`（单级超过 12 项自动切换可搜索下拉，支持 `↑`/`↓`、`Ctrl+P`/`Ctrl+N`、`Enter`、`Esc`），底栏状态行用无框无箭头的紧凑触发器（超长截断并带完整 Tooltip）。模型与思考深度统一由 `modelThinkingPicker`（基于 `ui.MenuBase`）提供两级级联菜单，供底栏、定时任务表单与「默认模型」复用；默认只显示模型名与思考深度，跨服务重名时补充服务名消歧，多服务时按服务分组。
 - **输入框与表单行（`uiTextField`、`uiTextArea`、`uiFormRow`、`uiFormBlock`）**：统一细边框、`borderFocus` 聚焦边与 `danger` 错误态，单层模态表单首个可输入控件自动聚焦。单行字段左列定宽 `formLabelWidth`（96 DIP）配右侧控件，多行长输入顶部标签配全宽文本框，同一表单内不混排对齐方式。
 - **确认框与脏检查（`confirmDialog`）**：不可逆或批量删除统一弹窗确认，「取消」用 `btnSecondary` 并默认聚焦，危险主动作用 `btnDanger`。普通模型或退回草稿等轻量删除立即生效并通过 Toast 提供撤销；删除默认模型或定时任务引用的模型前先确认影响。长表单（定时任务、服务连接、模型配置）在按 `Esc`、关闭或切换分类前做脏检查。
-- **异步状态视图（`panelLoading`、`panelError`、`panelEmpty`）**：异步面板区分加载（居中 `loading.Ring`，避免先闪空态）、错误（明确原因与重试）、空态（图标、主副说明与可选动作）和内容四态。
+- **异步状态视图（`panelLoading`、`panelError`、`panelEmpty`）**：异步面板区分加载（通用面板用居中 `loading.Ring`，会话载入用居中 `loading.Gather`，避免先闪空态）、错误（明确原因与重试）、空态（图标、主副说明与可选动作）和内容四态。
 
 ## 5. 核心模块交互规范
 
