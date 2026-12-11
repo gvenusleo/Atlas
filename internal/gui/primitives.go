@@ -505,9 +505,16 @@ func confirmDialog(
 
 // panelLoading 渲染异步面板统一的加载中状态。
 func panelLoading(c *ui.Context, t *ui.Theme, label string) {
+	panelLoadingSpinner(c, t, label, loading.Ring)
+}
+
+func panelLoadingSpinner(
+	c *ui.Context, t *ui.Theme, label string,
+	spinner func(*ui.Context, ...loading.Options) ui.Element,
+) {
 	ui.Column(c).Grow(1).Justify(ui.Center).AlignItems(ui.Center).Gap(space2).Padding(space6).
 		Children(func() {
-			loading.Ring(c, loading.Options{Color: t.TextMuted})
+			spinner(c, loading.Options{Color: t.TextMuted})
 			if label != "" {
 				ui.Text(c, label).FontSize(captionSize).TextColor(t.TextMuted)
 			}

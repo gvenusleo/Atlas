@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/egoist/mygo/plugins/loading"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/protocol"
@@ -368,6 +369,10 @@ func (a *App) messages(c *ui.Context, t *ui.Theme, ch *chat, showRun bool, runAl
 	ch.seek(blocks)
 	a.loadOlder(ch)
 	ui.Column(c).Fill().ClipY().HandleInput(ch.handleMessageScroll).Children(func() {
+		if ch.loading {
+			panelLoadingSpinner(c, t, "正在载入会话", loading.Gather)
+			return
+		}
 		if ch.paging {
 			ui.Row(c).Justify(ui.Center).Padding(space2, 0).Children(func() {
 				ui.Text(c, "正在加载更早记录…").FontSize(captionSize).TextColor(t.TextMuted)
@@ -397,11 +402,7 @@ func (a *App) messages(c *ui.Context, t *ui.Theme, ch *chat, showRun bool, runAl
 			}
 			columnPad(c, space1+1, padBottom, func() { a.block(c, t, blocks[i], hideActions) }).
 				Margin(top, 0, bottom)
-		}).Grow(1).ScrollbarInsets(edgeHeight, 0, edgeHeight).Children(func() {
-			if ch.loading {
-				panelLoading(c, t, "正在载入会话…")
-			}
-		})
+		}).Grow(1).ScrollbarInsets(edgeHeight, 0, edgeHeight)
 		edges(c, t)
 		if count > 0 && !ch.list.AtEnd() {
 			a.jumpToLatest(c, t, ch)
