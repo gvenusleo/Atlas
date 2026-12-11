@@ -366,11 +366,51 @@ func (c *Client) unloadSession(ctx context.Context, s *session) {
 	}
 }
 
+// CloseIfIdle 在外部会话空闲且队列为空时按需卸载；若仍在运行或有待发项则返回 ErrBusy。
+func (c *Client) CloseIfIdle(ctx context.Context, remoteID string, unload bool) error {
+	unlock := c.lockSession(remoteID)
+	defer unlock()
+
+	c.mu.Lock()
+	s := c.sessions[remoteID]
+	if s == nil {
+		c.mu.Unlock()
+		return nil
+	}
+	s.mu.Lock()
+	if s.busyLocked() {
+		s.mu.Unlock()
+		c.mu.Unlock()
+		return protocol.ErrBusy
+	}
+	var conn *acp.ClientSideConnection
+	var canClose bool
+	if unload {
+		s.closed = true
+		delete(c.sessions, remoteID)
+		conn = c.conn
+		canClose = c.agentCaps.SessionCapabilities.Close != nil
+	}
+	s.mu.Unlock()
+	c.mu.Unlock()
+
+	if conn != nil && canClose {
+		_, _ = conn.CloseSession(ctx, acp.CloseSessionRequest{
+			SessionId: acp.SessionId(remoteID),
+		})
+	}
+	return nil
+}
+
 // DeleteSession 在 Agent 支持 session/delete 时删除空闲远端会话，否则返回 ErrUnsupported。
+// 会话仍在运行或有待发项时始终优先返回 ErrBusy。
 func (c *Client) DeleteSession(ctx context.Context, remoteID string) error {
 	unlock := c.lockSession(remoteID)
 	defer unlock()
 
+	if c.sessionBusy(remoteID) {
+		return protocol.ErrBusy
+	}
 	conn, err := c.EnsureConnected(ctx)
 	if err != nil {
 		return err
@@ -378,17 +418,13 @@ func (c *Client) DeleteSession(ctx context.Context, remoteID string) error {
 	c.mu.Lock()
 	canDelete := c.agentCaps.SessionCapabilities.Delete != nil
 	s := c.sessions[remoteID]
+	busy := s != nil && s.busy()
 	c.mu.Unlock()
+	if busy {
+		return protocol.ErrBusy
+	}
 	if !canDelete {
 		return protocol.ErrUnsupported
-	}
-	if s != nil {
-		s.mu.Lock()
-		busy := s.runState.Running || len(s.queue.Items) > 0
-		s.mu.Unlock()
-		if busy {
-			return protocol.ErrBusy
-		}
 	}
 	if _, err := conn.DeleteSession(ctx, acp.DeleteSessionRequest{
 		SessionId: acp.SessionId(remoteID),
@@ -406,6 +442,24 @@ func (c *Client) DeleteSession(ctx context.Context, remoteID string) error {
 		c.opts.OnSessionRemoved(remoteID)
 	}
 	return nil
+}
+
+func (c *Client) sessionBusy(remoteID string) bool {
+	c.mu.Lock()
+	s := c.sessions[remoteID]
+	busy := s != nil && s.busy()
+	c.mu.Unlock()
+	return busy
+}
+
+func (s *session) busy() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.busyLocked()
+}
+
+func (s *session) busyLocked() bool {
+	return s.runState.Running || len(s.queue.Items) > 0 || s.replaying
 }
 
 // RenameSession 在 Agent 支持 session/set_title 时修改远端标题，否则返回 ErrUnsupported。

@@ -421,35 +421,37 @@ func (c *conn) DeleteSession(ctx context.Context, req protocol.DeleteSessionRequ
 	if !isACP {
 		return c.builtin.DeleteSession(ctx, req)
 	}
-	c.markSubscribed(req.SessionID, false)
 	cli, err := c.hub.client(agentID)
-	if req.LocalOnly {
-		if err == nil && !c.hub.hasSubscriber(req.SessionID) {
-			_ = cli.CloseSession(ctx, remoteID)
-		}
-		c.hub.index.hide(agentID, remoteID)
-		return nil
-	}
 	if err != nil {
+		c.markSubscribed(req.SessionID, false)
 		c.hub.index.hide(agentID, remoteID)
 		return nil
 	}
-	// 未连接且未声明支持远端删除时仅在本地隐藏，避免因二进制不可用而无法移除侧栏项。
-	if !cli.Connected() && !cli.Info(false).Capabilities.Delete {
-		c.hub.index.hide(agentID, remoteID)
-		return nil
+	// LocalOnly，或未连接且未声明支持远端删除时仅在本地隐藏，避免因二进制不可用而无法移除侧栏项。
+	if req.LocalOnly || (!cli.Connected() && !cli.Info(false).Capabilities.Delete) {
+		return c.hideACPSession(ctx, cli, agentID, remoteID, req.SessionID)
 	}
 	if err := cli.DeleteSession(ctx, remoteID); err != nil {
 		if !errors.Is(err, protocol.ErrUnsupported) {
 			return err
 		}
-		if !c.hub.hasSubscriber(req.SessionID) {
-			_ = cli.CloseSession(ctx, remoteID)
-		}
-		c.hub.index.hide(agentID, remoteID)
-		return nil
+		return c.hideACPSession(ctx, cli, agentID, remoteID, req.SessionID)
 	}
+	c.markSubscribed(req.SessionID, false)
 	c.hub.index.remove(agentID, remoteID)
+	return nil
+}
+
+// hideACPSession 仅在远端会话空闲时执行本地隐藏与按需卸载，忙碌时保留订阅和索引。
+func (c *conn) hideACPSession(
+	ctx context.Context, cli *acpclient.Client, agentID, remoteID, fullID string,
+) error {
+	unload := !c.hub.hasOtherSubscriber(c, fullID)
+	if err := cli.CloseIfIdle(ctx, remoteID, unload); err != nil {
+		return err
+	}
+	c.markSubscribed(fullID, false)
+	c.hub.index.hide(agentID, remoteID)
 	return nil
 }
 
@@ -459,7 +461,7 @@ func (c *conn) CloseSession(ctx context.Context, req protocol.CloseSessionReques
 		return c.builtin.CloseSession(ctx, req)
 	}
 	c.markSubscribed(req.SessionID, false)
-	if c.hub.hasSubscriber(req.SessionID) {
+	if c.hub.hasOtherSubscriber(c, req.SessionID) {
 		return nil
 	}
 	cli, err := c.hub.client(agentID)
@@ -469,12 +471,12 @@ func (c *conn) CloseSession(ctx context.Context, req protocol.CloseSessionReques
 	return cli.CloseSession(ctx, remoteID)
 }
 
-func (h *Hub) hasSubscriber(sessionID string) bool {
+func (h *Hub) hasOtherSubscriber(exclude *conn, sessionID string) bool {
 	h.mu.RLock()
 	conns := slices.Clone(h.conns)
 	h.mu.RUnlock()
 	for _, c := range conns {
-		if c.isSubscribed(sessionID) {
+		if c != exclude && c.isSubscribed(sessionID) {
 			return true
 		}
 	}
