@@ -219,6 +219,10 @@ type settingsPage struct {
 	loginOn            bool
 	loginErr           string
 	menuBar            bool
+	diffLayout         int // 0: 合并, 1: 并排
+	diffBrowse         int // 0: 单文件, 1: 全部文件
+	diffList           int // 0: 目录树, 1: 平铺
+	diffWrap           bool
 	cli                cliInstallState
 	global             globalInstructions
 	models             modelsPage
@@ -251,15 +255,19 @@ func (a *App) openSettings() {
 		s.global.timer.Stop()
 	}
 	*s = settingsPage{
-		gen:       s.gen + 1,
-		theme:     themeIndex(a.prefs.Theme),
-		palette:   schemeChoices[schemeIndex(a.prefs.Palette)].id,
-		loginOn:   mygo.App.OpenAtLogin(),
-		menuBar:   !a.prefs.HideTray,
-		uiFont:    fontLabel(a.prefs.UIFont),
-		codeFont:  fontLabel(a.prefs.CodeFont),
-		uiFonts:   []string{defaultFont},
-		codeFonts: []string{defaultFont},
+		gen:        s.gen + 1,
+		theme:      themeIndex(a.prefs.Theme),
+		palette:    schemeChoices[schemeIndex(a.prefs.Palette)].id,
+		loginOn:    mygo.App.OpenAtLogin(),
+		menuBar:    !a.prefs.HideTray,
+		diffLayout: boolIndex(a.prefs.Diff.Split),
+		diffBrowse: boolIndex(a.prefs.Diff.AllFiles),
+		diffList:   boolIndex(a.prefs.Diff.FlatList),
+		diffWrap:   !a.prefs.Diff.NoWrap,
+		uiFont:     fontLabel(a.prefs.UIFont),
+		codeFont:   fontLabel(a.prefs.CodeFont),
+		uiFonts:    []string{defaultFont},
+		codeFonts:  []string{defaultFont},
 	}
 	a.loadFonts(s.gen)
 	a.refreshCLIStatus(s.gen)

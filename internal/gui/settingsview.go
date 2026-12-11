@@ -229,6 +229,9 @@ func (a *App) generalSettings(c *ui.Context, t *ui.Theme) {
 	settingSection(c, t, "工作区", func() {
 		settingCard(c, t, func() { a.worktreeDirectorySetting(c, t) })
 	})
+	settingSection(c, t, "更改面板", func() {
+		a.diffDefaultSettings(c, t)
+	})
 	settingSection(c, t, "系统", func() {
 		settingCard(c, t,
 			func() { a.cliSetting(c, t) },
@@ -263,6 +266,61 @@ func (a *App) generalSettings(c *ui.Context, t *ui.Theme) {
 			})
 		})
 	})
+}
+
+var diffBinaryOptionIndexes = []int{0, 1}
+
+func (a *App) diffDefaultSettings(c *ui.Context, t *ui.Theme) {
+	s := &a.settings
+	apply := func() {
+		p := a.prefs
+		p.Diff = diffPrefs{
+			Split:    s.diffLayout == 1,
+			AllFiles: s.diffBrowse == 1,
+			FlatList: s.diffList == 1,
+			NoWrap:   !s.diffWrap,
+		}
+		a.setPrefs(p)
+	}
+	layoutLabels := [2]string{"合并", "并排"}
+	browseLabels := [2]string{"单文件", "全部文件"}
+	listLabels := [2]string{"目录树", "平铺"}
+	settingCard(c, t,
+		func() {
+			settingItem(c, t, "对比布局", "", func() {
+				fieldSelect(c, t, "settings-diff-layout", "对比布局", &s.diffLayout,
+					diffBinaryOptionIndexes, func(i int) string { return layoutLabels[i] },
+					false, apply)
+			})
+		},
+		func() {
+			settingItem(c, t, "浏览方式", "", func() {
+				fieldSelect(c, t, "settings-diff-browse", "浏览方式", &s.diffBrowse,
+					diffBinaryOptionIndexes, func(i int) string { return browseLabels[i] },
+					false, apply)
+			})
+		},
+		func() {
+			settingItem(c, t, "文件列表", "", func() {
+				fieldSelect(c, t, "settings-diff-list", "文件列表", &s.diffList,
+					diffBinaryOptionIndexes, func(i int) string { return listLabels[i] },
+					false, apply)
+			})
+		},
+		func() {
+			settingItem(c, t, "自动换行", "", func() {
+				ui.Switch(c.Key("settings-diff-wrap"), &s.diffWrap).Label("自动换行").
+					OnChange(apply)
+			})
+		},
+	)
+}
+
+func boolIndex(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
 }
 
 func (a *App) cliSetting(c *ui.Context, t *ui.Theme) {

@@ -1,7 +1,6 @@
 package gui
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -12,51 +11,12 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/gvenusleo/atlas/internal/shellenv"
 )
 
-// 更改面板读 git 的参数：changeLimit 是最多列出的文件数，免得仓库里一次改了成千上万个文件时
-// 列太久；diffMaxBytes 是显示对比的单个文件大小上限；gitTimeout 限制一次读取的总耗时。
-const (
-	changeLimit  = 2000
-	diffMaxBytes = 10 << 20
-	gitTimeout   = 30 * time.Second
-)
-
-// changeKind 是一个文件相对 HEAD 的更改类型。
-type changeKind int
-
-const (
-	changeModified changeKind = iota
-	changeAdded               // 新增，包括还没跟踪的文件
-	changeDeleted
-	changeRenamed
-	changeConflict // 合并冲突
-)
-
-// letter 是更改类型在文件树里的标记。
-func (k changeKind) letter() string {
-	return [...]string{"M", "A", "D", "R", "!"}[k]
-}
-
-// fileChange 是工作区里一个文件相对 HEAD 的更改。
-type fileChange struct {
-	path           string // 相对工作目录，用 / 分隔
-	repo           string // 所在仓库相对工作目录的路径；工作目录自己所在的仓库是 "."
-	orig           string // 它在 HEAD 里相对仓库根的路径；新增的没有
-	kind           changeKind
-	added, removed int    // 增删的行数，还没跟踪或不是文本的文件为 0
-	head           string // 比较时的 HEAD，首次提交前为空
-}
-
-// changeSet 是一次读到的全部更改。
-type changeSet struct {
-	files     []fileChange
-	truncated bool   // 超过 changeLimit，只列了一部分
-	err       string // 读取失败的原因，多个仓库失败时每个一行
-}
+// gitTimeout 限制一次 git 读取或分支操作的总耗时。
+const gitTimeout = 30 * time.Second
 
 // findGitRoot 查找 cwd 所在的工作树。工作树和子模块的 .git 可以是文件。
 // 没有 .git 时避免调用 git，防止 macOS 弹出开发工具安装提示。
@@ -175,202 +135,6 @@ func gitError(err error) string {
 		}
 	}
 	return err.Error()
-}
-
-// loadChanges 读出工作目录下各仓库相对各自 HEAD 的全部更改：已暂存的、未暂存的与还没跟踪的。
-// 一个仓库读取失败时记下原因，其余照常列出。
-func loadChanges(cwd string) changeSet {
-	repos := findRepos(cwd)
-	if len(repos) == 0 {
-		return changeSet{err: "工作目录下没有 git 仓库"}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
-	defer cancel()
-	var set changeSet
-	var errs []string
-	for _, repo := range repos {
-		files, err := loadRepoChanges(ctx, filepath.Join(cwd, repo))
-		if err != nil {
-			if repo != "." {
-				err = errors.New(repo + "：" + err.Error())
-			}
-			errs = append(errs, err.Error())
-			continue
-		}
-		for i := range files {
-			files[i].repo = repo
-			files[i].path = path.Join(repo, files[i].path)
-		}
-		set.files = append(set.files, files...)
-	}
-	set.err = strings.Join(errs, "\n")
-	slices.SortFunc(set.files, func(a, b fileChange) int { return strings.Compare(a.path, b.path) })
-	if len(set.files) > changeLimit {
-		set.files, set.truncated = set.files[:changeLimit], true
-	}
-	return set
-}
-
-// loadRepoChanges 读出 dir 下相对它所在仓库 HEAD 的更改，路径相对 dir。
-func loadRepoChanges(ctx context.Context, dir string) ([]fileChange, error) {
-	files, err := readRepoStatus(ctx, dir)
-	if err != nil {
-		return nil, err
-	}
-	headID, err := readRepoHead(ctx, dir)
-	if err != nil {
-		return nil, err
-	}
-	if headID != "" {
-		for i := range files {
-			files[i].head = headID
-		}
-		// 重命名在这里拆成删除与新增，路径才与状态里的一一对应；统计只是参考，读不到就没有。
-		numstat, err := gitOut(ctx, dir, "diff", headID, "--numstat", "-z", "--no-renames",
-			"--relative", "--", ".")
-		if err == nil {
-			fillCounts(files, string(numstat))
-		}
-	}
-	for i := range files {
-		if files[i].kind == changeAdded && files[i].added == 0 && files[i].removed == 0 {
-			files[i].added = untrackedLineCount(filepath.Join(dir, files[i].path))
-		}
-	}
-	return files, nil
-}
-
-func readRepoHead(ctx context.Context, dir string) (string, error) {
-	out, err := gitOut(ctx, dir, "rev-parse", "--verify", "-q", "HEAD")
-	if err != nil {
-		if exit, ok := errors.AsType[*exec.ExitError](err); ok && exit.ExitCode() == 1 {
-			return "", nil
-		}
-		return "", errors.New(gitError(err))
-	}
-	return strings.TrimSpace(string(out)), nil
-}
-
-func readRepoStatus(ctx context.Context, cwd string) ([]fileChange, error) {
-	prefix, err := gitOut(ctx, cwd, "rev-parse", "--show-prefix")
-	if err != nil {
-		return nil, errors.New(gitError(err))
-	}
-	status, err := gitOut(ctx, cwd, "status", "--porcelain=v1", "-z", "--untracked-files=all",
-		"--", ".")
-	if err != nil {
-		return nil, errors.New(gitError(err))
-	}
-	return parseStatus(string(status), strings.TrimSuffix(string(prefix), "\n")), nil
-}
-
-// untrackedLineCount 统计新增 UTF-8 文本文件的行数，便于文件树与对比统计一致。
-func untrackedLineCount(p string) int {
-	info, err := os.Stat(p)
-	if err != nil || info.IsDir() || info.Size() > diffMaxBytes {
-		return 0
-	}
-	data, err := os.ReadFile(p)
-	if err != nil || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
-		return 0
-	}
-	n := 0
-	for range strings.Lines(string(data)) {
-		n++
-	}
-	return n
-}
-
-// parseStatus 解析 git status --porcelain=v1 -z 的输出：每项是“XY 路径”，重命名后面还跟着
-// 原路径。路径相对仓库根，prefix 是工作目录相对仓库根的路径，要去掉。
-func parseStatus(out, prefix string) []fileChange {
-	var files []fileChange
-	fields := strings.Split(out, "\x00")
-	for i := 0; i < len(fields); i++ {
-		f := fields[i]
-		if len(f) < 4 {
-			continue
-		}
-		xy, name := f[:2], f[3:]
-		c := fileChange{path: strings.TrimPrefix(name, prefix), orig: name}
-		switch {
-		case xy == "??":
-			c.kind = changeAdded
-		case strings.Contains(xy, "U") || xy == "AA" || xy == "DD":
-			c.kind = changeConflict
-		case xy[0] == 'R' || xy[1] == 'R':
-			c.kind = changeRenamed
-		case xy[0] == 'A' || xy[1] == 'A' || xy[0] == 'C':
-			c.kind = changeAdded
-		case xy[0] == 'D' || xy[1] == 'D':
-			c.kind = changeDeleted
-		}
-		if xy[0] == 'R' || xy[0] == 'C' || xy[1] == 'R' || xy[1] == 'C' {
-			i++ // 原路径
-			if c.kind == changeRenamed && i < len(fields) {
-				c.orig = fields[i]
-			}
-		}
-		if c.kind == changeAdded {
-			c.orig = ""
-		}
-		files = append(files, c)
-	}
-	return files
-}
-
-// fillCounts 把 git diff --numstat -z 的增删行数填进 files。每项是“增<tab>删<tab>路径”，
-// 不是文本的文件两个数都是 -。
-func fillCounts(files []fileChange, numstat string) {
-	byPath := make(map[string][2]int)
-	for rec := range strings.SplitSeq(numstat, "\x00") {
-		parts := strings.SplitN(rec, "\t", 3)
-		if len(parts) != 3 {
-			continue
-		}
-		added, err1 := strconv.Atoi(parts[0])
-		removed, err2 := strconv.Atoi(parts[1])
-		if err1 == nil && err2 == nil {
-			byPath[parts[2]] = [2]int{added, removed}
-		}
-	}
-	for i := range files {
-		if files[i].kind == changeRenamed {
-			continue // 拆成删除与新增后的数不是这次重命名的改动
-		}
-		n := byPath[files[i].path]
-		files[i].added, files[i].removed = n[0], n[1]
-	}
-}
-
-// readChange 读出一个更改前后的文本：前是 HEAD 里的，后是磁盘上的；新增的前为空，删除的后为空。
-// 不能显示（图片、太大、不是 UTF-8 文本）时 note 是原因。
-func readChange(cwd string, c fileChange) (before, after, note string) {
-	if isRaster(c.path) {
-		return "", "", "图片，不显示更改"
-	}
-	if c.kind != changeAdded && c.head != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
-		defer cancel()
-		out, err := gitOut(ctx, filepath.Join(cwd, c.repo), "show", c.head+":"+c.orig)
-		switch {
-		case err != nil:
-			return "", "", "无法读取 HEAD 里的文件：" + gitError(err)
-		case len(out) > diffMaxBytes:
-			return "", "", "文件太大，不显示更改"
-		case !utf8.Valid(out) || bytes.IndexByte(out, 0) >= 0:
-			return "", "", "不是 UTF-8 文本，不显示更改"
-		}
-		before = string(out)
-	}
-	if c.kind != changeDeleted {
-		content := readTab(filepath.Join(cwd, c.path))
-		if content.note != "" {
-			return "", "", content.note
-		}
-		after = content.text
-	}
-	return before, after, ""
 }
 
 type branchKind uint8

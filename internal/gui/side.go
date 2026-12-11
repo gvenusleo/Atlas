@@ -183,9 +183,13 @@ func (a *App) inspectorCard(c *ui.Context, t *ui.Theme, ch *chat, cardW float32)
 	).Children(func() {
 		switch ch.inspectorTab {
 		case changesPanel:
-			a.changesCard(c, t, ch, cardW)
+			if ch.changes != nil {
+				a.changesCard(c, t, ch, cardW)
+			}
 		case filesPanel:
-			a.filesCard(c, t, ch, cardW)
+			if ch.files != nil {
+				a.filesCard(c, t, ch, cardW)
+			}
 		case termPanel:
 			a.drawTerminalPanel(c, t, ch)
 		}

@@ -6,33 +6,77 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 )
 
-// changePanel 是会话的更改面板：工作目录下相对 HEAD 的更改文件树，以及选中文件的对比。
-type changePanel struct {
-	cwd     string
-	gen     int
-	set     changeSet
-	loaded  bool
-	loading bool
-	again   bool
+const (
+	changeDebounce       = 300 * time.Millisecond
+	changeViewCacheLimit = 20
+	allFilesAllOpenMax   = 20
+	allFilesAutoExpand   = 15
+	diffSplitMinWidth    = 640
+)
 
-	roots  []string
-	kids   map[string][]string
-	files  map[string]fileChange
-	seen   map[string]bool
-	tree   ui.OutlineState[string]
-	chosen ui.Selection[string]
+// diffReadSem 限制后台并发读取单个文件对比的数量，避免全部文件模式同时拉起过多 git 进程。
+var diffReadSem = make(chan struct{}, 4)
+
+// changeOptions 是单个会话的更改面板视图选项；首次打开时继承全局默认，后续调整仅影响本会话。
+type changeOptions struct {
+	split            bool
+	allFiles         bool
+	flatList         bool
+	noWrap           bool
+	ignoreWhitespace bool
+}
+
+func newChangeOptions(d diffPrefs) changeOptions {
+	return changeOptions{
+		split:    d.Split,
+		allFiles: d.AllFiles,
+		flatList: d.FlatList,
+		noWrap:   d.NoWrap,
+	}
+}
+
+// changePanel 是会话的只读差异查看工作台状态。
+type changePanel struct {
+	cwd         string
+	gen         int
+	scope       changeScope
+	opts        changeOptions
+	set         changeSet
+	loaded      bool
+	loading     bool
+	again       bool
+	debounce    *time.Timer
+	debounceGen uint64
+
+	filter    string
+	filterBox ui.Handle
+	roots     []string
+	kids      map[string][]string // 目录键统一以 "/" 结尾，避免与同名已删文件冲突
+	labels    map[string]string   // 压缩后的目录显示标签（如 "internal/gui"）
+	files     map[string]fileChange
+	seen      map[string]bool
+	tree      ui.OutlineState[string]
+	flatList  ui.ListState
+	chosen    ui.Selection[string]
 
 	selected   string
 	view       *changeView
 	views      map[string]*changeView
-	paths      []string
+	scrollY    map[string]float64 // 淘汰缓存后保留轻量滚动位置
+	expanded   map[string]bool    // 全部文件连续视图下各文件的展开态
+	expandInit map[string]bool    // 是否已初始化过该文件在全部文件视图的展开态
+	useClock   uint64
+	paths      []string // 当前过滤条件下的有序文件列表
 	reveal     bool
+	scrollTo   string // 全部文件视图下待滚动定位的文件路径
 	focus      ui.Handle
+	allScroll  ui.ScrollState
 	treeHidden bool
 	treeWidth  float32
 }
@@ -40,16 +84,45 @@ type changePanel struct {
 type changeView struct {
 	path             string
 	seq              int
-	note             string
+	used             uint64
+	loading          bool
+	loaded           bool
+	fingerprint      string
+	ignoreWS         bool
+	forceLoad        bool
+	kind             diffContentKind
+	title            string
+	detail           string
+	canForce         bool
+	wsNoDiff         bool
+	oldImg           *changeImage
+	newImg           *changeImage
 	diff             *editor.DiffState
+	isPatch          bool
+	oldLines         []int
+	newLines         []int
 	firstHunkPending bool
+	pendingScrollY   float64
+	hasPendingScroll bool
+}
+
+func isDirNode(item string) bool { return strings.HasSuffix(item, "/") }
+
+func dirNodeKey(dir string) string { return dir + "/" }
+
+func canOpenChangeFile(chg fileChange) bool {
+	return chg.worktreeExists && chg.kind != changeDeleted &&
+		chg.newMode != "160000" && chg.newMode != "120000"
 }
 
 func (a *App) toggleChanges() { a.togglePanel(changesPanel) }
 
 func (a *App) openChangesPanel(ch *chat) {
 	if ch.changes == nil {
-		ch.changes = &changePanel{treeWidth: treeDefault}
+		ch.changes = &changePanel{
+			treeWidth: treeDefault,
+			opts:      newChangeOptions(a.prefs.Diff),
+		}
 	}
 	cp := ch.changes
 	if cp.views == nil || cp.cwd != ch.cwd {
@@ -58,46 +131,190 @@ func (a *App) openChangesPanel(ch *chat) {
 	a.refreshChanges(ch)
 }
 
+func (cp *changePanel) stopDebounce() {
+	cp.debounceGen++
+	if cp.debounce != nil {
+		cp.debounce.Stop()
+		cp.debounce = nil
+	}
+}
+
 func (cp *changePanel) reset(cwd string) {
+	cp.stopDebounce()
 	cp.cwd = cwd
 	cp.gen++
+	cp.scope = changeScope{kind: scopeUncommitted}
 	cp.set, cp.loaded, cp.loading, cp.again = changeSet{}, false, false, false
-	cp.roots, cp.kids, cp.files, cp.seen = nil, nil, nil, map[string]bool{}
+	cp.filter = ""
+	cp.roots, cp.kids, cp.labels = nil, nil, map[string]string{}
+	cp.files, cp.seen = nil, map[string]bool{}
 	cp.tree.Open.Clear()
 	cp.chosen.Clear()
 	cp.selected, cp.view, cp.paths = "", nil, nil
 	cp.views = map[string]*changeView{}
-	cp.reveal = false
+	cp.scrollY = map[string]float64{}
+	cp.expanded = map[string]bool{}
+	cp.expandInit = map[string]bool{}
+	cp.allScroll = ui.ScrollState{}
+	cp.reveal, cp.scrollTo = false, ""
+}
+
+// scheduleRefreshChanges 以防抖方式合并来自文件监视与 Git 索引的连续刷新事件。
+func (a *App) scheduleRefreshChanges(ch *chat) {
+	if !a.chatActive(ch) || ch.changes == nil {
+		return
+	}
+	cp := ch.changes
+	cp.stopDebounce()
+	gen, dgen := cp.gen, cp.debounceGen
+	cp.debounce = time.AfterFunc(changeDebounce, func() {
+		a.win.Update(func() {
+			if cp.gen != gen || cp.debounceGen != dgen ||
+				!a.chatActive(ch) || ch.changes != cp {
+				return
+			}
+			cp.debounce = nil
+			if ch.panelOpen(changesPanel) {
+				a.refreshChanges(ch)
+			}
+		})
+	})
+}
+
+func (a *App) setChangeScope(ch *chat, scope changeScope) {
+	cp := ch.changes
+	if cp == nil || cp.scope == scope {
+		return
+	}
+	cp.stopDebounce()
+	cp.gen++
+	cp.scope = scope
+	cp.loading, cp.again, cp.loaded = false, false, false
+	// 保留范围菜单所需的仓库级摘要，清空旧范围文件列表，避免切范围期间闪现过期内容。
+	cp.set = changeSet{
+		multiRepo:   cp.set.multiRepo,
+		hasStaged:   cp.set.hasStaged,
+		hasUnstaged: cp.set.hasUnstaged,
+		defaultBase: cp.set.defaultBase,
+		commits:     cp.set.commits,
+	}
+	cp.roots, cp.kids, cp.labels = nil, nil, map[string]string{}
+	cp.files, cp.paths, cp.selected = nil, nil, ""
+	cp.chosen.Clear()
+	cp.views = map[string]*changeView{}
+	cp.scrollY = map[string]float64{}
+	cp.expanded = map[string]bool{}
+	cp.expandInit = map[string]bool{}
+	cp.allScroll = ui.ScrollState{}
+	cp.view, cp.scrollTo = nil, ""
+	a.refreshChanges(ch)
 }
 
 func (a *App) refreshChanges(ch *chat) {
-	if !a.chatActive(ch) {
+	if !a.chatActive(ch) || ch.changes == nil {
 		return
 	}
-	a.refreshBranch(ch, false)
 	cp := ch.changes
+	cp.stopDebounce()
+	a.refreshBranch(ch, false)
 	if cp.loading {
 		cp.again = true
 		return
 	}
 	cp.loading = true
-	cwd, gen := cp.cwd, cp.gen
+	cwd, gen, scope := cp.cwd, cp.gen, cp.scope
 	go func() {
-		set := loadChanges(cwd)
+		set := loadChanges(cwd, scope)
 		a.win.Update(func() {
-			if cp.gen != gen || !a.chatActive(ch) {
+			if cp.gen != gen || !a.chatActive(ch) || ch.changes != cp {
 				return
 			}
 			cp.loading = false
+			// 多子仓库汇总模式不支持切换基准或提交，同步回退为未提交范围。
+			if set.multiRepo && cp.scope.kind != scopeUncommitted {
+				cp.scope = changeScope{kind: scopeUncommitted}
+			}
+			// 暂存/未暂存细分在已无暂存改动时自动平滑回到「未提交的更改」。
+			if (cp.scope.kind == scopeStaged || cp.scope.kind == scopeUnstaged) &&
+				!set.hasStaged && set.err == "" {
+				cp.again = false
+				cp.scope = changeScope{kind: scopeUncommitted}
+				a.refreshChanges(ch)
+				return
+			}
 			cp.set, cp.loaded = set, true
 			cp.updateFiles()
-			a.loadDiff(ch)
+			a.loadActiveDiffs(ch)
 			if cp.again {
 				cp.again = false
 				a.refreshChanges(ch)
 			}
 		})
 	}()
+}
+
+func (a *App) onChangeFilterChanged(ch *chat) {
+	cp := ch.changes
+	if cp == nil || !cp.loaded {
+		return
+	}
+	cp.rebuildVisible()
+	a.loadActiveDiffs(ch)
+}
+
+func (a *App) loadActiveDiffs(ch *chat) {
+	cp := ch.changes
+	if cp == nil {
+		return
+	}
+	if cp.opts.allFiles {
+		a.loadAllExpandedDiffs(ch)
+		return
+	}
+	a.loadDiffFor(ch, cp.selected, false)
+}
+
+func (a *App) loadAllExpandedDiffs(ch *chat) {
+	cp := ch.changes
+	cp.syncExpandedDefaults()
+	for _, rel := range cp.paths {
+		if cp.expanded[rel] {
+			a.loadDiffFor(ch, rel, false)
+		}
+	}
+	if cp.selected != "" && cp.expanded[cp.selected] {
+		cp.view = cp.views[cp.selected]
+	} else {
+		cp.view = nil
+	}
+}
+
+func (cp *changePanel) syncExpandedDefaults() {
+	if cp.expanded == nil {
+		cp.expanded = map[string]bool{}
+	}
+	if cp.expandInit == nil {
+		cp.expandInit = map[string]bool{}
+	}
+	openCount := 0
+	for _, open := range cp.expanded {
+		if open {
+			openCount++
+		}
+	}
+	limit := allFilesAutoExpand
+	if len(cp.paths) <= allFilesAllOpenMax {
+		limit = len(cp.paths)
+	}
+	for _, rel := range cp.paths {
+		if !cp.expandInit[rel] {
+			cp.expandInit[rel] = true
+			if openCount < limit {
+				cp.expanded[rel] = true
+				openCount++
+			}
+		}
+	}
 }
 
 func (cp *changePanel) choose(rel string) {
@@ -107,12 +324,28 @@ func (cp *changePanel) choose(rel string) {
 	}
 }
 
+func (a *App) selectChangeFile(ch *chat, rel string, scrollTo bool) {
+	cp := ch.changes
+	if _, ok := cp.files[rel]; !ok {
+		return
+	}
+	cp.selected = rel
+	cp.choose(rel)
+	if cp.opts.allFiles {
+		cp.expanded[rel] = true
+		cp.expandInit[rel] = true
+		if scrollTo {
+			cp.scrollTo = rel
+		}
+	}
+	a.loadDiffFor(ch, rel, false)
+}
+
 func (a *App) showChosen(ch *chat) {
 	cp := ch.changes
 	for item := range cp.chosen.All() {
 		if _, ok := cp.files[item]; ok && item != cp.selected {
-			cp.selected = item
-			a.loadDiff(ch)
+			a.selectChangeFile(ch, item, true)
 			return
 		}
 	}
@@ -120,6 +353,9 @@ func (a *App) showChosen(ch *chat) {
 
 func (a *App) stepFile(ch *chat, delta int) {
 	cp := ch.changes
+	if len(cp.paths) == 0 {
+		return
+	}
 	index := slices.Index(cp.paths, cp.selected) + delta
 	if index < 0 || index >= len(cp.paths) {
 		return
@@ -127,28 +363,64 @@ func (a *App) stepFile(ch *chat, delta int) {
 	cp.selected = cp.paths[index]
 	cp.choose(cp.selected)
 	cp.revealFile()
-	a.loadDiff(ch)
+	if cp.opts.allFiles {
+		cp.expanded[cp.selected] = true
+		cp.expandInit[cp.selected] = true
+		cp.scrollTo = cp.selected
+	}
+	a.loadDiffFor(ch, cp.selected, false)
 }
 
 func (a *App) openChangeFile(ch *chat, rel string) {
 	cp := ch.changes
 	chg, ok := cp.files[rel]
-	if !ok || chg.kind == changeDeleted {
+	if !ok || !canOpenChangeFile(chg) {
 		return
 	}
 	a.showFile(ch, rel)
-	v := cp.view
-	if v != nil && v.path == rel && v.diff != nil && !v.firstHunkPending && !v.diff.Comparing() {
+	v := cp.views[rel]
+	if v != nil && v.diff != nil && !v.firstHunkPending && !v.diff.Comparing() {
 		tb := ch.files.tabs[ch.files.active]
 		tb.showPosition(v.findSourcePosition())
 	}
+}
+
+// activeChangeView 返回当前应响应快捷键（⌘L/⌘F/⌥↑/⌥↓）的对比视图：
+// 全部文件模式下优先定位有行选区的展开视图，避免快捷键错作用在已滚离或已折叠的旧视图上。
+func (cp *changePanel) activeChangeView() *changeView {
+	if !cp.opts.allFiles {
+		return cp.view
+	}
+	for _, rel := range cp.paths {
+		if !cp.expanded[rel] {
+			continue
+		}
+		if v := cp.views[rel]; v != nil && v.diff != nil {
+			if _, hasSel := v.diff.SelectedLines(); hasSel {
+				return v
+			}
+		}
+	}
+	if cp.view != nil && cp.expanded[cp.view.path] {
+		return cp.view
+	}
+	for _, rel := range cp.paths {
+		if cp.expanded[rel] {
+			if v := cp.views[rel]; v != nil && v.diff != nil {
+				return v
+			}
+		}
+	}
+	return nil
 }
 
 func (a *App) quoteDiffToComposer(ch *chat, v *changeView) {
 	if v == nil || v.diff == nil || ch.changes == nil {
 		return
 	}
-	if chg, ok := ch.changes.files[v.path]; !ok || chg.kind == changeDeleted {
+	cp := ch.changes
+	chg, ok := cp.files[v.path]
+	if !ok {
 		return
 	}
 	r, ok := v.diff.SelectedLines()
@@ -156,66 +428,172 @@ func (a *App) quoteDiffToComposer(ch *chat, v *changeView) {
 		a.toast = "请先点击或拖选代码行号，再引用到对话"
 		return
 	}
-	if r.Side != editor.DiffNew {
-		a.toast = "请选择工作区一侧的行号，再引用到对话"
+	start, end := v.mapLine(r.Side, r.Start)+1, v.mapLine(r.Side, r.End)+1
+	if end < start {
+		start, end = end, start
+	}
+	if r.Side == editor.DiffOld {
+		target := cmp.Or(chg.origRel, v.path)
+		if a.quoteOldLinesToComposer(ch, target, start, end) {
+			v.diff.SetSelectedLines(editor.DiffLineRange{}, false)
+		}
 		return
 	}
-	if a.quoteLinesToComposer(ch, v.path, r.Start+1, r.End+1) {
+	if chg.kind == changeDeleted {
+		a.toast = "该文件已删除，请选择旧版一侧的行号引用"
+		return
+	}
+	if cp.scope.kind == scopeCommit {
+		short := cp.scope.short
+		if short == "" && len(cp.scope.commit) >= 7 {
+			short = cp.scope.commit[:7]
+		}
+		if a.quoteCommitLinesToComposer(ch, v.path, short, start, end) {
+			v.diff.SetSelectedLines(editor.DiffLineRange{}, false)
+		}
+		return
+	}
+	if a.quoteLinesToComposer(ch, v.path, start, end) {
 		v.diff.SetSelectedLines(editor.DiffLineRange{}, false)
 	}
 }
 
-func (a *App) loadDiff(ch *chat) {
+func (a *App) loadDiffFor(ch *chat, rel string, force bool) {
 	cp := ch.changes
-	chg, ok := cp.files[cp.selected]
+	chg, ok := cp.files[rel]
 	if !ok {
-		cp.view = nil
+		if rel == cp.selected {
+			cp.view = nil
+		}
+		return
+	}
+	view := cp.views[rel]
+	if view == nil {
+		view = &changeView{path: rel}
+		cp.views[rel] = view
+	}
+	cp.useClock++
+	view.used = cp.useClock
+	if rel == cp.selected {
+		cp.view = view
+	}
+	ignoreWS := cp.opts.ignoreWhitespace
+	effectiveForce := force || view.forceLoad
+	// 文件内容、范围与选项均未变化时跳过重复读取，避免闪烁与无谓 IO。
+	if view.loaded && !view.loading && view.fingerprint == chg.fingerprint &&
+		view.ignoreWS == ignoreWS && view.forceLoad == effectiveForce {
 		return
 	}
 	cwd, gen := cp.cwd, cp.gen
-	if cp.view == nil || cp.view.path != chg.path {
-		cp.view = cp.views[chg.path]
-		if cp.view == nil {
-			cp.view = &changeView{path: chg.path}
-			cp.views[chg.path] = cp.view
-		}
-	}
-	view := cp.view
 	view.seq++
 	seq := view.seq
+	view.loading = true
 	go func() {
-		before, after, note := readChange(cwd, chg)
+		diffReadSem <- struct{}{}
+		data := readChange(cwd, chg, ignoreWS, effectiveForce)
+		<-diffReadSem
 		a.win.Update(func() {
-			if cp.gen != gen || cp.view != view || view.seq != seq || !a.chatActive(ch) ||
-				ch.changes != cp {
+			if cp.gen != gen || view.seq != seq || !a.chatActive(ch) || ch.changes != cp {
 				return
 			}
-			view.show(before, after, note)
+			view.loading = false
+			view.loaded = true
+			view.fingerprint = chg.fingerprint
+			view.ignoreWS = ignoreWS
+			view.forceLoad = effectiveForce
+			savedY, hasSaved := cp.scrollY[rel]
+			if hasSaved {
+				delete(cp.scrollY, rel)
+			}
+			view.apply(data, cp.opts, savedY, hasSaved)
+			cp.pruneViews(cp.opts.allFiles)
 		})
 	}()
 }
 
-func (v *changeView) show(before, after, note string) {
-	v.note = note
-	if note != "" {
+// pruneViews 按 LRU 上限裁剪缓存的 DiffState；全部文件模式下超限时一并折叠最久未使用的区块。
+func (cp *changePanel) pruneViews(allFiles bool) {
+	if len(cp.views) <= changeViewCacheLimit {
+		return
+	}
+	type entry struct {
+		path string
+		used uint64
+	}
+	var victims []entry
+	for p, v := range cp.views {
+		if p == cp.selected || v.loading {
+			continue
+		}
+		victims = append(victims, entry{path: p, used: v.used})
+	}
+	slices.SortFunc(victims, func(x, y entry) int { return cmp.Compare(x.used, y.used) })
+	over := len(cp.views) - changeViewCacheLimit
+	for i := range min(over, len(victims)) {
+		p := victims[i].path
+		if v := cp.views[p]; v != nil && v.diff != nil {
+			cp.scrollY[p] = v.diff.ScrollY()
+		}
+		delete(cp.views, p)
+		if allFiles {
+			cp.expanded[p] = false
+		}
+	}
+}
+
+func (v *changeView) apply(
+	data changeData, opts changeOptions, savedScroll float64, hasSaved bool,
+) {
+	wasPatch := v.isPatch
+	v.kind = data.kind
+	v.title, v.detail = data.title, data.detail
+	v.canForce, v.wsNoDiff = data.canForce, data.wsNoDiff
+	v.oldImg, v.newImg = data.oldImg, data.newImg
+	v.oldLines, v.newLines = data.oldLines, data.newLines
+	v.isPatch = data.patch != nil
+	if data.kind != diffViewText {
 		v.diff = nil
+		v.firstHunkPending = false
 		return
 	}
-	if v.diff != nil {
-		if v.diff.Old.String() != before {
-			v.diff.Old.Reset(before)
-		}
-		if v.diff.New.String() != after {
-			v.diff.New.Reset(after)
+	if data.patch != nil {
+		d := v.newDiffState(opts)
+		d.SetPatch(*data.patch)
+		v.diff = d
+		v.firstHunkPending = !hasSaved
+		if hasSaved {
+			v.pendingScrollY, v.hasPendingScroll = savedScroll, true
 		}
 		return
 	}
-	old, text := editor.NewBuffer(before), editor.NewBuffer(after)
+	if v.diff != nil && !wasPatch {
+		if v.diff.Old.String() != data.before {
+			v.diff.Old.Reset(data.before)
+		}
+		if v.diff.New.String() != data.after {
+			v.diff.New.Reset(data.after)
+		}
+		return
+	}
+	d := v.newDiffState(opts)
+	oldBuf, newBuf := editor.NewBuffer(data.before), editor.NewBuffer(data.after)
 	lang := editor.LanguageFor(v.path)
-	old.SetLanguage(lang)
-	text.SetLanguage(lang)
-	v.diff = &editor.DiffState{
-		Old: old, New: text, Wrap: true, Font: codeFont, ScrollPastEnd: true,
+	oldBuf.SetLanguage(lang)
+	newBuf.SetLanguage(lang)
+	d.Old, d.New = oldBuf, newBuf
+	v.diff = d
+	v.firstHunkPending = !hasSaved
+	if hasSaved {
+		v.pendingScrollY, v.hasPendingScroll = savedScroll, true
+	}
+}
+
+func (v *changeView) newDiffState(opts changeOptions) *editor.DiffState {
+	return &editor.DiffState{
+		Wrap:          !opts.noWrap,
+		Font:          codeFont,
+		ScrollPastEnd: !opts.allFiles,
+		FitContent:    opts.allFiles,
 		LineSelection: true,
 		// 释放 ⌘L 与 ⌘K，让光标在 diff 内时也能由外层快捷键引用选中行或打开启动器。
 		Bindings: []editor.Binding{
@@ -223,12 +601,22 @@ func (v *changeView) show(before, after, note string) {
 			{Mods: ui.Cmd, Key: ui.KeyK, Command: editor.NoCommand},
 		},
 	}
-	v.firstHunkPending = true
+}
+
+func (v *changeView) mapLine(side editor.DiffSide, line int) int {
+	lines := v.newLines
+	if side == editor.DiffOld {
+		lines = v.oldLines
+	}
+	if line >= 0 && line < len(lines) {
+		return lines[line]
+	}
+	return line
 }
 
 func (v *changeView) navigateDiff(command editor.Command) {
 	d := v.diff
-	if !v.firstHunkPending && !d.Comparing() && d.Run(command) {
+	if d != nil && !v.firstHunkPending && !d.Comparing() && d.Run(command) {
 		d.Focus()
 	}
 }
@@ -236,6 +624,10 @@ func (v *changeView) navigateDiff(command editor.Command) {
 func (v *changeView) findSourcePosition() editor.Pos {
 	d := v.diff
 	pos := d.CursorPos()
+	if len(v.oldLines) > 0 || len(v.newLines) > 0 {
+		pos.Line = v.mapLine(d.ActiveSide(), pos.Line)
+		return pos
+	}
 	if d.ActiveSide() != editor.DiffOld {
 		return pos
 	}
@@ -253,33 +645,152 @@ func (v *changeView) findSourcePosition() editor.Pos {
 	return pos
 }
 
-func (cp *changePanel) buildTree() {
-	cp.kids, cp.files = map[string][]string{}, map[string]fileChange{}
-	linked := map[string]bool{}
-	var top []string
+func (a *App) applyDiffOptionChange(ch *chat, reload bool) {
+	cp := ch.changes
+	if cp == nil {
+		return
+	}
+	if reload {
+		for _, v := range cp.views {
+			v.loaded = false
+		}
+		a.loadActiveDiffs(ch)
+		return
+	}
+	for _, v := range cp.views {
+		if v.diff == nil {
+			continue
+		}
+		v.diff.Wrap = !cp.opts.noWrap
+		v.diff.FitContent = cp.opts.allFiles
+		v.diff.ScrollPastEnd = !cp.opts.allFiles
+	}
+	if cp.opts.allFiles {
+		a.loadAllExpandedDiffs(ch)
+		return
+	}
+	cp.pruneViews(false)
+	a.loadDiffFor(ch, cp.selected, false)
+}
+
+func (cp *changePanel) updateFiles() {
+	cp.files = make(map[string]fileChange, len(cp.set.files))
 	for _, f := range cp.set.files {
 		cp.files[f.path] = f
+	}
+	maps.DeleteFunc(cp.views, func(rel string, _ *changeView) bool {
+		_, ok := cp.files[rel]
+		return !ok
+	})
+	maps.DeleteFunc(cp.scrollY, func(rel string, _ float64) bool {
+		_, ok := cp.files[rel]
+		return !ok
+	})
+	maps.DeleteFunc(cp.expanded, func(rel string, _ bool) bool {
+		_, ok := cp.files[rel]
+		return !ok
+	})
+	maps.DeleteFunc(cp.expandInit, func(rel string, _ bool) bool {
+		_, ok := cp.files[rel]
+		return !ok
+	})
+	cp.rebuildVisible()
+}
+
+// rebuildVisible 按当前筛选词重建压缩目录树与有序文件列表，并保持合理选中项。
+func (cp *changePanel) rebuildVisible() {
+	q := strings.ToLower(strings.TrimSpace(cp.filter))
+	var matched []fileChange
+	for _, f := range cp.set.files {
+		if q == "" || strings.Contains(strings.ToLower(f.path), q) ||
+			(f.origRel != "" && strings.Contains(strings.ToLower(f.origRel), q)) {
+			matched = append(matched, f)
+		}
+	}
+	cp.buildCompactTree(matched)
+	visible := make(map[string]bool, len(matched))
+	for _, f := range matched {
+		visible[f.path] = true
+	}
+	_, present := visible[cp.selected]
+	if !present {
+		cp.selected = cp.findRemainingIn(visible)
+	}
+	cp.paths = cp.paths[:0]
+	cp.appendFiles(cp.roots)
+	if !present {
+		if cp.selected == "" && len(cp.paths) > 0 {
+			cp.selected = cp.paths[0]
+		}
+		cp.revealFile()
+	}
+	cp.choose(cp.selected)
+	if cp.opts.allFiles {
+		cp.syncExpandedDefaults()
+	}
+}
+
+// buildCompactTree 构造单支目录压缩树：目录键统一以 "/" 结尾，避免与同名已删文件冲突。
+func (cp *changePanel) buildCompactTree(files []fileChange) {
+	rawKids, rawTop := buildRawTree(files)
+	cp.kids, cp.labels = map[string][]string{}, map[string]string{}
+	var compact func(node string) string
+	compact = func(node string) string {
+		if !isDirNode(node) {
+			return node
+		}
+		cur, label := node, path.Base(strings.TrimSuffix(node, "/"))
+		kids := rawKids[cur]
+		for len(kids) == 1 && isDirNode(kids[0]) {
+			cur = kids[0]
+			label += "/" + path.Base(strings.TrimSuffix(cur, "/"))
+			kids = rawKids[cur]
+		}
+		cp.labels[cur] = label
+		out := make([]string, 0, len(kids))
+		for _, k := range kids {
+			out = append(out, compact(k))
+		}
+		cp.kids[cur] = out
+		return cur
+	}
+	top := make([]string, 0, len(rawTop))
+	for _, item := range rawTop {
+		top = append(top, compact(item))
+	}
+	cp.sortTree(top)
+}
+
+func buildRawTree(files []fileChange) (rawKids map[string][]string, rawTop []string) {
+	rawKids = map[string][]string{}
+	linked := map[string]bool{}
+	for _, f := range files {
 		item := f.path
 		for !linked[item] {
 			linked[item] = true
-			dir := path.Dir(item)
+			dir := path.Dir(strings.TrimSuffix(item, "/"))
 			if dir == "." {
-				top = append(top, item)
+				rawTop = append(rawTop, item)
 				break
 			}
-			cp.kids[dir] = append(cp.kids[dir], item)
-			item = dir
+			dirKey := dirNodeKey(dir)
+			rawKids[dirKey] = append(rawKids[dirKey], item)
+			item = dirKey
 		}
 	}
+	return rawKids, rawTop
+}
+
+func (cp *changePanel) sortTree(top []string) {
 	byName := func(x, y string) int {
-		if dx, dy := cp.kids[x] != nil, cp.kids[y] != nil; dx != dy {
+		if dx, dy := isDirNode(x), isDirNode(y); dx != dy {
 			if dx {
 				return -1
 			}
 			return 1
 		}
-		return cmp.Or(cmp.Compare(strings.ToLower(path.Base(x)), strings.ToLower(path.Base(y))),
-			cmp.Compare(x, y))
+		lx, ly := cp.nodeLabel(x), cp.nodeLabel(y)
+		return cmp.Or(cmp.Compare(strings.ToLower(lx), strings.ToLower(ly)), cmp.Compare(x, y))
 	}
 	slices.SortFunc(top, byName)
 	cp.roots = top
@@ -292,38 +803,26 @@ func (cp *changePanel) buildTree() {
 	}
 }
 
-func (cp *changePanel) updateFiles() {
-	cp.buildTree()
-	_, present := cp.files[cp.selected]
-	if !present {
-		cp.selected = cp.findRemainingFile()
+func (cp *changePanel) nodeLabel(item string) string {
+	if label, ok := cp.labels[item]; ok {
+		return label
 	}
-	cp.paths = cp.paths[:0]
-	cp.appendFiles(cp.roots)
-	maps.DeleteFunc(cp.views, func(rel string, _ *changeView) bool {
-		_, ok := cp.files[rel]
-		return !ok
-	})
-	if !present {
-		if cp.selected == "" && len(cp.paths) > 0 {
-			cp.selected = cp.paths[0]
-		}
-		cp.revealFile()
-	}
-	cp.choose(cp.selected)
+	return path.Base(strings.TrimSuffix(item, "/"))
 }
 
-func (cp *changePanel) findRemainingFile() string {
+func (cp *changePanel) findRemainingIn(visible map[string]bool) string {
 	index := slices.Index(cp.paths, cp.selected)
-	for _, rel := range cp.paths[index+1:] {
-		if _, ok := cp.files[rel]; ok {
-			return rel
+	if index >= 0 {
+		for _, rel := range cp.paths[index+1:] {
+			if visible[rel] {
+				return rel
+			}
 		}
-	}
-	for i := index - 1; i >= 0; i-- {
-		rel := cp.paths[i]
-		if _, ok := cp.files[rel]; ok {
-			return rel
+		for i := index - 1; i >= 0; i-- {
+			rel := cp.paths[i]
+			if visible[rel] {
+				return rel
+			}
 		}
 	}
 	return ""
@@ -331,8 +830,8 @@ func (cp *changePanel) findRemainingFile() string {
 
 func (cp *changePanel) appendFiles(items []string) {
 	for _, item := range items {
-		if kids := cp.kids[item]; kids != nil {
-			cp.appendFiles(kids)
+		if isDirNode(item) {
+			cp.appendFiles(cp.kids[item])
 		} else {
 			cp.paths = append(cp.paths, item)
 		}
@@ -344,7 +843,10 @@ func (cp *changePanel) revealFile() {
 		return
 	}
 	for dir := path.Dir(cp.selected); dir != "."; dir = path.Dir(dir) {
-		cp.tree.Open.Add(dir)
+		key := dirNodeKey(dir)
+		if cp.kids[key] != nil {
+			cp.tree.Open.Add(key)
+		}
 	}
 	cp.reveal = true
 }

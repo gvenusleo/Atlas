@@ -64,7 +64,7 @@ func (a *App) watchHead(ch *chat) {
 				}
 				a.refreshBranch(ch, true)
 				if cp := ch.changes; cp != nil && ch.panelOpen(changesPanel) && cp.cwd == ch.cwd {
-					a.refreshChanges(ch)
+					a.scheduleRefreshChanges(ch)
 				}
 			})
 		}
@@ -98,6 +98,9 @@ func (ch *chat) stopWatch() {
 		ch.unwatch()
 		ch.unwatch = nil
 	}
+	if ch.changes != nil {
+		ch.changes.stopDebounce()
+	}
 }
 
 // watchSkips 是监视时不看的目录：.git 里的变化太碎，node_modules 太大。
@@ -114,7 +117,7 @@ func (a *App) filesChanged(ch *chat, cwd string, events []mygo.FileEvent) {
 		return
 	}
 	if cp := ch.changes; cp != nil && ch.panelOpen(changesPanel) && cp.cwd == cwd {
-		a.refreshChanges(ch)
+		a.scheduleRefreshChanges(ch)
 	}
 	fp := ch.files
 	if fp == nil || fp.cwd != cwd || (!ch.panelOpen(filesPanel) && len(fp.tabs) == 0) {
