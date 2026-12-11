@@ -70,7 +70,7 @@ cmd/icon ────── 生成应用图标与托盘图标的独立开发工�
 | `acpclient` | 基于 `github.com/coder/acp-go-sdk` 的 ACP 客户端，托管单个外部 Agent 子进程、执行自动批准与本地 `next_turn` 队列，并将 ACP 协议与事件映射为 `protocol` |
 | `core` | 实现 `protocol.Service`，内置会话运行时数据的唯一权威，负责会话生命周期、并发协调、持久化编排、事件到更新的转换与模型解析；不感知外部 Agent |
 | `agent` | 消息与工具抽象、单轮执行循环、批处理工具结果折叠、增量压缩、`Fold` 规则与消息编解码；无状态，不做 IO，不感知具体工具 |
-| `llm` | `agent.StreamFn` 实现（OpenAI Responses）与按设置构造流函数的入口；`core` 只通过 `Supports` 与 `NewStream` 使用，不知道具体提供方 |
+| `llm` | `agent.StreamFn` 实现（OpenAI Responses、OpenAI Chat Completions、Anthropic Messages）与按设置构造流函数的入口；`core` 只通过 `Supports` 与 `NewStream` 使用，不知道具体提供方 |
 | `tools` | 本地工具实现（`read`、`write`、`edit`、`shell`）与随包 `atlas` CLI 定位；为 `shell` 注入会话环境并前置 CLI 目录到 `PATH` |
 | `store` | SQLite 持久化（会话、消息、二进制）与只读查询入口；只存取不透明的记录正文与二进制，不解析消息 JSON |
 | `config` | 读写 `settings.json`、`auth.json` 与 `agents.json`（含全局默认 `cache_ttl_seconds`）；核心只读模型配置，`hub` 读外部 Agent 配置，设置页负责保存 |
@@ -168,7 +168,7 @@ type Input struct {
 
 - **批处理工具结果折叠**：请求前先评估折叠，只在冷缓存（空闲达到全局 `CacheTTL` 或切换模型）或上下文达到软水位（70% 窗口或接近预留上限）且净节省达标时成批触发。跳过含图片的结果与上下文内重复出现的 `ToolCallID`；若本轮允许预压缩且折叠后仍需立即压缩，则跳过折叠直接交给压缩以保留原文首尾细节。
 - **增量摘要与超限恢复**：手动压缩优先保留最近完整轮次，工具调用与其结果保持成对；当摘要块数达到上限（6 块）、估算总量超过预算，或发生上下文超限恢复时，将已有摘要块一并归并为单块。摘要请求自身超限时优先保留最近任务的用户原文并逐轮缩减输入；重发与摘要重试均有次数上限。
-- **流适配边界（`llm`）**：保留历史正文与工具调用对，仅向生成推理项的同一模型回传原始推理项；带序号区间的摘要块附带 `atlas history` 区间回查提示。
+- **流适配边界（`llm`）**：支持 OpenAI Responses、OpenAI Chat Completions 与 Anthropic Messages 三种协议；保留历史正文与工具调用对，仅向生成推理项的同一模型回传原始推理项或思考签名，按各协议真实口径归一化 token 用量（OpenAI 扣除缓存项，Anthropic `input_tokens` 已为净输入）；带序号区间的摘要块附带 `atlas history` 区间回查提示。
 
 ### `store` 与本地数据
 
@@ -209,6 +209,7 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 - **单轮并发与队列**：写冲突使会话失效；一轮与连接解耦、`CancelTurn`、多订阅者分发、未订阅返回 `ErrNotFound`、忙碌立即发送返回 `ErrBusy`；待发队列按投递方式与版本串行处理及失败暂停；连续只读工具并发执行；单轮 `MaxRequests` 上限通知。
 - **渲染一致性与界面并发**：同一段对话由实时更新与 `ListHistory` 回放建出一致显示项；同工作树的分支切换与运行互斥、独立工作树互不阻塞；工作树移除与恢复记录校验；文件重读/未保存冲突；后台空闲会话串行回收与重开（含不可重载外部会话跳过回收）；`settings.json`/`auth.json`/`agents.json` 并发冲突保存与回滚。
 - **外部 ACP 客户端与路由**：`acpclient` 与测试假 Agent 间的初始化能力映射、`session/request_permission` 自动批准、`session/prompt` 异步运行与取消、`next_turn` 本地队列、`session/load` 重放缓冲、事件翻译（含通用工具 `diff`/位置、动态配置项、计划、压缩、通知、用量）、鉴权错误与子进程意外退出重连；`hub` 命名空间路由、会话聚合、本地索引持久化与配置热更新。
+- **流式协议适配（`llm`）**：三种协议的流式工具参数分片拼接、推理块同模型回传与跨模型丢弃、Chat Completions 工具图片降级拆条、以及 Anthropic 角色交替归组与净输入用量口径。
 - **定时任务**：`Latest`/`Next` 在跨日/跨周/跨月/夏令时与容忍窗口内的触发判定，以及 `schedule.json` 往返与损坏改名。
 
 ## 已知边界与预留扩展

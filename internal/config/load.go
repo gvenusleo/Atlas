@@ -88,10 +88,11 @@ func (s *Settings) Validate() error {
 	}
 	for name, p := range s.Providers {
 		switch p.WireAPI {
-		case "", WireAPIOpenAIResponses, WireAPIOpenAICompletions:
+		case "", WireAPIOpenAIResponses, WireAPIOpenAICompletions, WireAPIAnthropicMessages:
 		default:
-			return fmt.Errorf("providers.%s.api = %q 无效，仅支持 %s / %s",
-				name, p.WireAPI, WireAPIOpenAIResponses, WireAPIOpenAICompletions)
+			return fmt.Errorf("providers.%s.api = %q 无效，仅支持 %s / %s / %s",
+				name, p.WireAPI, WireAPIOpenAIResponses, WireAPIOpenAICompletions,
+				WireAPIAnthropicMessages)
 		}
 	}
 	return nil

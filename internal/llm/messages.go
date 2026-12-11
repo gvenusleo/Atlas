@@ -2,7 +2,12 @@ package llm
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/gvenusleo/atlas/internal/agent"
@@ -95,4 +100,121 @@ func messagesForRequest(messages []agent.Message) []agent.Message {
 	}
 	closeCalls()
 	return result
+}
+
+// part 是内容块的中间表示，供多套协议在转换用户消息与工具结果时复用遍历与校验。
+type part struct {
+	kind  partKind
+	text  string
+	image agent.ImageContent
+}
+
+// partKind 区分用户消息与工具结果允许包含的文本、图片。
+type partKind int
+
+const (
+	partText partKind = iota
+	partImage
+)
+
+// parts 按原始顺序提取内容块；无法在 wire 上表达的形态一律报错，绝不静默丢弃。
+func parts(content []agent.Content) ([]part, error) {
+	out := make([]part, 0, len(content))
+	for _, c := range content {
+		switch v := c.(type) {
+		case agent.TextContent:
+			if v.Text != "" {
+				out = append(out, part{kind: partText, text: v.Text})
+			}
+		case agent.ImageContent:
+			if err := validateImage(v); err != nil {
+				return nil, err
+			}
+			out = append(out, part{kind: partImage, image: v})
+		case agent.ToolCall:
+			return nil, errors.New("只有 assistant 消息可以包含 ToolCall")
+		case agent.ThinkingContent:
+			return nil, errors.New("只有 assistant 消息可以包含思考内容")
+		default:
+			return nil, fmt.Errorf("未知内容块 %T", c)
+		}
+	}
+	return out, nil
+}
+
+// systemMessageText 校验历史中的 system 记录并构造压缩摘要文本；系统提示词快照、通知与
+// 内部折叠记录不属于上下文，出现即报错。
+func systemMessageText(v agent.SystemMessage) (string, error) {
+	switch v.Type {
+	case agent.SystemMessageTypeCompaction:
+		text := "此前的对话已压缩成下面的摘要：\n\n<summary>\n" + v.Content + "\n</summary>"
+		if v.FromSeq > 0 && v.ToSeq >= v.FromSeq {
+			text += fmt.Sprintf(
+				"\n\n[对应历史 seq %d..%d；核对原文："+
+					"atlas history list --from %d --to %d 或 "+
+					"atlas history search <关键词> --from %d --to %d]",
+				v.FromSeq, v.ToSeq, v.FromSeq, v.ToSeq, v.FromSeq, v.ToSeq,
+			)
+		}
+		return text, nil
+	case agent.SystemMessageTypeSystemPrompt, agent.SystemMessageTypeNotice,
+		agent.SystemMessageTypeMask:
+		return "", fmt.Errorf("消息历史不能包含 %s 记录：系统提示词请通过 SystemPrompt 传入，"+
+			"通知与内部折叠记录不属于上下文", v.Type)
+	default:
+		return "", fmt.Errorf("消息历史中的未知 system 消息类型 %q", v.Type)
+	}
+}
+
+// validateImage 检查图片 MIME 非空及 base64 可解码；不验证图像格式或模型能力。
+func validateImage(img agent.ImageContent) error {
+	if img.MIMEType == "" {
+		return errors.New("图像缺少 MIME 类型")
+	}
+	// 流式解码器可能接受跨块拼接的填充片段；只允许末尾出现至多两个填充符。
+	if padding := strings.IndexByte(img.Data, '='); padding >= 0 {
+		suffix := img.Data[padding:]
+		if strings.Trim(suffix, "=\r\n") != "" || strings.Count(suffix, "=") > 2 {
+			return errors.New("图像数据不是合法 base64: 填充符后仍有数据或填充过多")
+		}
+	}
+	decoder := base64.NewDecoder(base64.StdEncoding, strings.NewReader(img.Data))
+	if _, err := io.Copy(io.Discard, decoder); err != nil {
+		return fmt.Errorf("图像数据不是合法 base64: %w", err)
+	}
+	return nil
+}
+
+// dataURL 将已校验的图片包装为内嵌数据 URL。
+func dataURL(img agent.ImageContent) string {
+	return "data:" + img.MIMEType + ";base64," + img.Data
+}
+
+// joinText 按原顺序连接文本块，不插入额外分隔符。
+func joinText(ps []part) string {
+	var b strings.Builder
+	for _, p := range ps {
+		if p.kind == partText {
+			b.WriteString(p.text)
+		}
+	}
+	return b.String()
+}
+
+// hasImage 判断内容块切片中是否包含图片。
+func hasImage(ps []part) bool {
+	for _, p := range ps {
+		if p.kind == partImage {
+			return true
+		}
+	}
+	return false
+}
+
+// toolParameters 保证工具参数 schema 至少是一个合法的空对象。
+func toolParameters(params map[string]any) map[string]any {
+	if len(params) == 0 {
+		return map[string]any{"type": "object", "properties": map[string]any{}}
+	}
+	return params
 }
