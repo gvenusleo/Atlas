@@ -403,16 +403,16 @@ func TestACPClientProtocolFlowAndAutoApprove(t *testing.T) {
 		created.State.Capabilities.InTurnQueue {
 		t.Fatalf("能力映射不符合预期：%+v", created.State.Capabilities)
 	}
-	if len(created.ConfigOptions) != 2 {
-		t.Fatalf("期望 2 个配置项（虚拟模式 + 布尔开关），实际 %d", len(created.ConfigOptions))
+	if len(created.ConfigOptions) != 1 || created.ConfigOptions[0].ID != "fast" {
+		t.Fatalf("已返回 configOptions 时应忽略旧版 modes，仅保留布尔开关，实际：%+v",
+			created.ConfigOptions)
 	}
 
 	// 切换布尔配置项。
 	updated, err := cli.SetConfigOption(ctx, protocol.SetConfigOptionRequest{
 		SessionID: created.SessionID, ConfigID: "fast", BoolValue: new(true),
 	})
-	if err != nil || len(updated.ConfigOptions) == 0 ||
-		!updated.ConfigOptions[len(updated.ConfigOptions)-1].BoolValue {
+	if err != nil || len(updated.ConfigOptions) != 1 || !updated.ConfigOptions[0].BoolValue {
 		t.Fatalf("布尔配置项切换失败：%v %+v", err, updated.ConfigOptions)
 	}
 
@@ -869,5 +869,56 @@ func TestACPClientPathLookupResumeCapsAndImmediateDisconnect(t *testing.T) {
 	}
 	if st := cli.Info(false).Status; st != protocol.AgentDisconnected {
 		t.Fatalf("状态应立即为 disconnected，实际 %s", st)
+	}
+}
+
+func TestTranslateConfigOptionsPreferConfigOptionsOverLegacyModes(t *testing.T) {
+	legacyModes := &acp.SessionModeState{
+		CurrentModeId: "high",
+		AvailableModes: []acp.SessionMode{
+			{Id: "low", Name: "Thinking: low"},
+			{Id: "high", Name: "Thinking: high"},
+		},
+	}
+	raw := []acp.SessionConfigOption{
+		{
+			Select: &acp.SessionConfigOptionSelect{
+				Id: "model", Name: "Model", Type: "select",
+				Category:     new(acp.SessionConfigOptionCategory(protocol.ConfigCategoryModel)),
+				CurrentValue: "provider/m1",
+				Options: acp.SessionConfigSelectOptions{
+					Ungrouped: &acp.SessionConfigSelectOptionsUngrouped{
+						{Value: "provider/m1", Name: "provider/m1"},
+					},
+				},
+			},
+		},
+		{
+			Select: &acp.SessionConfigOptionSelect{
+				Id: "thought_level", Name: "Thinking", Type: "select",
+				Category:     new(acp.SessionConfigOptionCategory(protocol.ConfigCategoryThoughtLevel)),
+				CurrentValue: "high",
+				Options: acp.SessionConfigSelectOptions{
+					Ungrouped: &acp.SessionConfigSelectOptionsUngrouped{
+						{Value: "low", Name: "Thinking: low"},
+						{Value: "high", Name: "Thinking: high"},
+					},
+				},
+			},
+		},
+	}
+
+	// 提供 configOptions 时不再从旧版 modes 补出虚拟模式项，避免与 thought_level 等重复。
+	got := translateConfigOptions(raw, legacyModes)
+	if len(got) != 2 || got[0].ID != "model" || got[1].ID != "thought_level" {
+		t.Fatalf("已提供 configOptions 时不应补出虚拟模式项，实际：%+v", got)
+	}
+
+	// 仅提供旧版 modes、未提供 configOptions 时仍回退映射为虚拟模式项。
+	fallback := translateConfigOptions(nil, legacyModes)
+	if len(fallback) != 1 || fallback[0].ID != virtualModeConfigID ||
+		fallback[0].Category != protocol.ConfigCategoryMode ||
+		fallback[0].CurrentValue != "high" {
+		t.Fatalf("未提供 configOptions 时应回退为虚拟模式项，实际：%+v", fallback)
 	}
 }
