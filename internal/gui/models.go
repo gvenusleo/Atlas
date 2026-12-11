@@ -363,7 +363,7 @@ func (a *App) editProvider(name string) {
 	}
 	f := &providerSettingsForm{
 		api:  config.WireAPIOpenAIResponses,
-		apis: []config.WireAPI{config.WireAPIOpenAIResponses},
+		apis: slices.Clone(supportedWireAPIs),
 	}
 	if name != "" {
 		prov := p.cfg.Providers[name]
@@ -841,11 +841,24 @@ func parseTokens(text string) (int64, error) {
 	return n, nil
 }
 
+// supportedWireAPIs 是当前桌面端可选的内置模型协议列表。
+var supportedWireAPIs = []config.WireAPI{
+	config.WireAPIOpenAIResponses,
+	config.WireAPIOpenAICompletions,
+	config.WireAPIAnthropicMessages,
+}
+
 func wireAPIName(api config.WireAPI) string {
-	if api == config.WireAPIOpenAIResponses {
+	switch api {
+	case config.WireAPIOpenAIResponses:
 		return "OpenAI Responses"
+	case config.WireAPIOpenAICompletions:
+		return "OpenAI Chat Completions"
+	case config.WireAPIAnthropicMessages:
+		return "Anthropic Messages"
+	default:
+		return string(api) + "（当前版本不支持）"
 	}
-	return string(api) + "（当前版本不支持）"
 }
 
 func withImage(in []config.Modality, on bool) []config.Modality {

@@ -295,7 +295,7 @@ func (p *modelsPage) providerIssue(name string) string {
 	switch {
 	case provider.BaseURL == "":
 		return "缺少接口地址"
-	case provider.WireAPI != config.WireAPIOpenAIResponses:
+	case !slices.Contains(supportedWireAPIs, provider.WireAPI):
 		return "协议不可用"
 	case !p.keys[name]:
 		return "缺少 API Key"

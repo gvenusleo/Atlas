@@ -7,10 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 
 	"github.com/openai/openai-go/v3"
-	"github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/packages/ssestream"
 	"github.com/openai/openai-go/v3/responses"
 
@@ -29,25 +27,8 @@ type pendingCall struct {
 func OpenAIResponses(
 	baseURL, apiKey, modelID string, images bool, maxOutput int64, opts Options,
 ) agent.StreamFn {
-	httpClient := cmp.Or(opts.HTTPClient, http.DefaultClient)
-	userAgent := cmp.Or(opts.UserAgent, "Atlas/dev")
-	client := openai.NewClient(
-		option.WithAPIKey(apiKey),
-		option.WithBaseURL(baseURL),
-		option.WithHeader("User-Agent", userAgent),
-		option.WithHTTPClient(httpClient),
-		option.WithMaxRetries(0),
-	)
-	stream := responsesStream(client, modelID)
-	if !images {
-		stream = withoutImages(stream)
-	}
-	return func(
-		ctx context.Context, req agent.StreamRequest, emit func(agent.Delta),
-	) agent.AssistantMessage {
-		req.MaxOutput = maxOutput
-		return stream(ctx, req, emit)
-	}
+	client := openAIClient(baseURL, apiKey, opts)
+	return wrapStream(responsesStream(client, modelID), images, maxOutput)
 }
 
 // responsesStream 返回基于 OpenAI Responses API 的 StreamFn；
@@ -86,15 +67,6 @@ func responsesStream(client openai.Client, modelID string) agent.StreamFn {
 			return failure(modelID, agent.StopReasonError, text, codeKind(detail.code))
 		}
 		return messageOf(*final, modelID)
-	}
-}
-
-// failure 构造不含内容的失败消息。
-func failure(
-	model string, stop agent.StopReason, detail string, kind agent.ErrorKind,
-) agent.AssistantMessage {
-	return agent.AssistantMessage{
-		Model: model, StopReason: stop, ErrorMessage: detail, ErrorKind: kind,
 	}
 }
 

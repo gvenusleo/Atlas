@@ -19,6 +19,7 @@ type WireAPI string
 const (
 	WireAPIOpenAIResponses   WireAPI = "openai-responses"
 	WireAPIOpenAICompletions WireAPI = "openai-completions"
+	WireAPIAnthropicMessages WireAPI = "anthropic-messages"
 )
 
 // Settings 是 settings.json 的结构。

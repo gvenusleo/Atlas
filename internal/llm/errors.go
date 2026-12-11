@@ -1,11 +1,17 @@
 package llm
 
 import (
+	"cmp"
 	"crypto/tls"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
 	"regexp"
 
+	"github.com/anthropics/anthropic-sdk-go"
+	anthshared "github.com/anthropics/anthropic-sdk-go/shared"
 	"github.com/openai/openai-go/v3"
+	openaisse "github.com/openai/openai-go/v3/packages/ssestream"
 
 	"github.com/gvenusleo/atlas/internal/agent"
 )
@@ -14,31 +20,86 @@ import (
 var overflowText = regexp.MustCompile(`(?i)context[_ ]length|context window|maximum context|` +
 	`(prompt|input) is too long|request_too_large`)
 
-// errorKind 判断读取流时的错误属于哪一类。API 错误看状态码：请求超出上下文窗口要先压缩；
-// 请求超时、冲突、限流与服务端故障可以重试；配额用尽和其他客户端错误不行。
-// 其余是传输或解码错误（连接中断、被截断的流），重试通常能恢复；
-// 证书校验失败是配置问题，重试也一样会失败。
+// failure 构造不含内容的失败消息。
+func failure(
+	model string, stop agent.StopReason, detail string, kind agent.ErrorKind,
+) agent.AssistantMessage {
+	return agent.AssistantMessage{
+		Model: model, StopReason: stop, ErrorMessage: detail, ErrorKind: kind,
+	}
+}
+
+// transportErrorKind 对非 API 错误（传输或解码失败）分类：证书校验失败属于配置问题不可重试，
+// 其余连接中断或流截断通常可重试。
+func transportErrorKind(err error) agent.ErrorKind {
+	if _, bad := errors.AsType[*tls.CertificateVerificationError](err); bad {
+		return ""
+	}
+	return agent.ErrorKindRetryable
+}
+
+// retryableStatus 判断 HTTP 状态码是否属于可重试的暂时性故障（含 Anthropic 的 529）。
+func retryableStatus(code int) bool {
+	return code == 408 || code == 409 || code == 429 || code == 529 || code >= 500
+}
+
+// errorKind 判断读取 OpenAI 流时的错误属于哪一类。API 错误看状态码，流内 error 帧解析结构化错误：
+// 超出上下文窗口要先压缩；超时、冲突、限流与服务端故障可重试；配额用尽和其他客户端错误不重试。
 func errorKind(err error) agent.ErrorKind {
+	if se, ok := errors.AsType[*openaisse.StreamError](err); ok {
+		return streamErrorKind(se)
+	}
 	api, ok := errors.AsType[*openai.Error](err)
 	if !ok {
-		if _, bad := errors.AsType[*tls.CertificateVerificationError](err); bad {
-			return ""
-		}
-		return agent.ErrorKindRetryable
+		return transportErrorKind(err)
 	}
 	switch {
 	case isOverflow(api):
 		return agent.ErrorKindContextOverflow
 	case api.Code == "insufficient_quota" || api.Type == "insufficient_quota":
 		return ""
-	case api.StatusCode == 408 || api.StatusCode == 409 || api.StatusCode == 429 ||
-		api.StatusCode >= 500:
+	case retryableStatus(api.StatusCode):
 		return agent.ErrorKindRetryable
 	}
 	return ""
 }
 
-// isOverflow 报告 API 错误是否是请求超出了上下文窗口：只看客户端错误，免得把限流误判进来。
+// streamErrorKind 对 OpenAI SSE 流中的 {"error": ...} 帧分类，避免把超限或配额错误误判为可重试。
+func streamErrorKind(se *openaisse.StreamError) agent.ErrorKind {
+	var envelope struct {
+		Error *struct {
+			Code    jsontext.Value `json:"code"`
+			Type    string         `json:"type"`
+			Message string         `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(se.Event.Data, &envelope); err != nil || envelope.Error == nil {
+		if overflowText.MatchString(se.Message) {
+			return agent.ErrorKindContextOverflow
+		}
+		return agent.ErrorKindRetryable
+	}
+	e := envelope.Error
+	var codeStr string
+	var codeNum int
+	if len(e.Code) > 0 {
+		_ = json.Unmarshal(e.Code, &codeStr)
+		_ = json.Unmarshal(e.Code, &codeNum)
+	}
+	switch {
+	case codeStr == "context_length_exceeded" ||
+		overflowText.MatchString(codeStr+" "+e.Type+" "+e.Message):
+		return agent.ErrorKindContextOverflow
+	case codeStr == "insufficient_quota" || e.Type == "insufficient_quota":
+		return ""
+	case retryableStatus(codeNum):
+		return agent.ErrorKindRetryable
+	default:
+		return cmp.Or(codeKind(codeStr), codeKind(e.Type))
+	}
+}
+
+// isOverflow 报告 OpenAI API 错误是否是请求超出了上下文窗口：只看客户端错误，免得把限流误判进来。
 func isOverflow(api *openai.Error) bool {
 	if api.Code == "context_length_exceeded" {
 		return true
@@ -46,6 +107,40 @@ func isOverflow(api *openai.Error) bool {
 	switch api.StatusCode {
 	case 400, 413, 422:
 		return overflowText.MatchString(api.Code + " " + api.Message)
+	}
+	return false
+}
+
+// anthropicErrorKind 判断读取 Anthropic 流时的错误属于哪一类；流内 SSE error 事件会被 SDK
+// 包装成带 200 状态码的 *anthropic.Error，因此必须同时检查 Error.Type()。
+func anthropicErrorKind(err error) agent.ErrorKind {
+	api, ok := errors.AsType[*anthropic.Error](err)
+	if !ok {
+		return transportErrorKind(err)
+	}
+	typ := api.Type()
+	switch typ {
+	case anthshared.ErrorTypeRateLimitError, anthshared.ErrorTypeTimeoutError,
+		anthshared.ErrorTypeOverloadedError, anthshared.ErrorTypeAPIError:
+		return agent.ErrorKindRetryable
+	case anthshared.ErrorTypeBillingError, anthshared.ErrorTypeAuthenticationError,
+		anthshared.ErrorTypePermissionError, anthshared.ErrorTypeNotFoundError:
+		return ""
+	}
+	if isAnthropicOverflow(api, typ) {
+		return agent.ErrorKindContextOverflow
+	}
+	if retryableStatus(api.StatusCode) {
+		return agent.ErrorKindRetryable
+	}
+	return ""
+}
+
+// isAnthropicOverflow 判断 Anthropic API 错误是否由上下文长度超限引起。
+func isAnthropicOverflow(api *anthropic.Error, typ anthshared.ErrorType) bool {
+	if typ == anthshared.ErrorTypeInvalidRequestError ||
+		api.StatusCode == 400 || api.StatusCode == 413 || api.StatusCode == 422 {
+		return overflowText.MatchString(api.RawJSON() + " " + api.Error())
 	}
 	return false
 }
