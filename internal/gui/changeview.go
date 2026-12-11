@@ -599,9 +599,6 @@ func (a *App) changeFlatList(c *ui.Context, t *ui.Theme, ch *chat) {
 				})
 				changeStatusTag(c, t, chg)
 			})
-			if cp.opts.allFiles && row.Clicked() && rel == cp.selected {
-				a.selectChangeFile(ch, rel, true)
-			}
 		}).Grow(1).Padding(space1, space2, space2).
 			OnChange(func() { a.showChosen(ch) }).
 			OnSubmit(func() { a.activateChangeTreeSelection(ch) })
@@ -636,8 +633,6 @@ func (a *App) changeItem(c *ui.Context, t *ui.Theme, ch *chat, item string, clic
 	})
 	if !isFile && row.Clicked() {
 		*clicked = item
-	} else if isFile && cp.opts.allFiles && row.Clicked() && item == cp.selected {
-		a.selectChangeFile(ch, item, true)
 	}
 }
 
