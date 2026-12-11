@@ -1,6 +1,7 @@
 package gui
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -12,6 +13,11 @@ import (
 // copiedFor 是点复制后，按钮显示“已复制”的时长。
 const copiedFor = 1500 * time.Millisecond
 
+var (
+	actionFadeIn  = ui.Animation{Duration: 150 * time.Millisecond, NonMotion: true}
+	actionFadeOut = ui.Animation{Duration: 100 * time.Millisecond, NonMotion: true}
+)
+
 const (
 	userTop       = space3 + 2
 	userFolded    = 300
@@ -20,31 +26,34 @@ const (
 	userFade      = 28
 )
 
-// block 构建一组显示项：用户消息（含其触发的技能）为靠右气泡，其余是一次 run 的输出。
-func (a *App) block(c *ui.Context, t *ui.Theme, b block, final bool) {
+// block 构建一组显示项：用户消息（含其触发的技能）为靠右气泡，系统事件独立渲染，
+// 其余是一次 run 的输出。
+func (a *App) block(c *ui.Context, t *ui.Theme, b block, hideActions bool) {
 	if it := b.items[0]; it.kind == itemUser {
 		a.userMessage(c, t, it, b.items[1:])
 		return
 	}
-	a.reply(c, t, b.items, final)
+	if !b.isReply() {
+		a.part(c, t, b.items)
+		return
+	}
+	a.reply(c, t, b.items, hideActions)
 }
 
-// reply 构建一次 run 的全部输出，悬停在已完成回复上时在末尾显示时间与复制操作。
-func (a *App) reply(c *ui.Context, t *ui.Theme, items []*item, final bool) {
+// reply 构建一次 run 的全部输出；当运行态尾项接管槽位时暂不画操作栏，
+// 结束后悬停在回复上时淡入显示时间与复制操作。
+func (a *App) reply(c *ui.Context, t *ui.Theme, items []*item, hideActions bool) {
 	col := ui.Column(c)
-	shown := col.Hovered() && final
-	var text string
-	var at time.Time
-	if shown {
-		text, at = replyText(items)
-	}
+	hovered := !hideActions && col.Hovered()
 	col.Children(func() {
 		ui.Column(c).Gap(space2 + 2).Children(func() {
 			for _, p := range parts(items) {
 				ui.Column(c.Key(p[0].id)).Children(func() { a.part(c, t, p) })
 			}
 		})
-		a.assistantActions(c, t, items[0], at, text, shown)
+		if !hideActions {
+			a.assistantActions(c, t, items, hovered)
+		}
 	})
 }
 
@@ -78,12 +87,12 @@ func (a *App) showItemMarkdown(c *ui.Context, it *item) {
 	}
 }
 
-// compaction 画上下文压缩：进行中是转动的指示器，完成后是居中分割线（可展开摘要）。
+// compaction 画上下文压缩：进行中是滑动加载指示器，完成后是居中分割线（可展开摘要）。
 func (a *App) compaction(c *ui.Context, t *ui.Theme, it *item) {
 	if !it.done {
 		ui.Row(c).Justify(ui.Center).AlignItems(ui.Center).Gap(space2).Padding(space2, 0).
 			Children(func() {
-				loading.Ring(c, loading.Options{Size: iconSM, Color: t.TextMuted}).Shrink(0)
+				loading.Slide(c, loading.Options{Size: iconSM, Color: t.TextMuted}).Shrink(0)
 				ui.Text(c, "正在压缩上下文").FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
 			})
 		return
@@ -237,21 +246,79 @@ func (a *App) userActions(c *ui.Context, t *ui.Theme, it *item, shown bool) {
 	})
 }
 
-func (a *App) assistantActions(
-	c *ui.Context, t *ui.Theme, first *item, at time.Time, text string, shown bool,
-) {
-	ui.Row(c).Height(barButton).AlignItems(ui.Center).Gap(space1 / 2).Children(func() {
-		if !shown {
-			return
-		}
+func (a *App) assistantActions(c *ui.Context, t *ui.Theme, items []*item, shown bool) {
+	target, anim := float32(0), actionFadeOut
+	if shown {
+		target, anim = 1, actionFadeIn
+	}
+	row := ui.Row(c.Key("assistant-actions")).Height(barButton).
+		AlignItems(ui.Center).Gap(space1 / 2)
+	init := ui.Local(row, "init", func() bool { return false })
+	if !*init {
+		*init = true
+		row.Jump("shown", 0)
+	}
+	alpha := row.AnimateTo("shown", target, anim)
+	if alpha <= 0 {
+		return
+	}
+	if !shown {
+		row.IgnoreInput(true)
+	}
+	text, at := replyText(items)
+	row.Opacity(alpha).Children(func() {
 		if !at.IsZero() {
 			ui.Text(c, since(at)).FontSize(captionSize).TextColor(t.TextMuted).SingleLine().
 				Padding(0, space1, 0, 0).Tooltip(at.Local().Format("2006-01-02 15:04:05"))
 		}
 		if text != "" {
-			copyActionButton(c, t, first, text)
+			copyActionButton(c, t, items[0], text)
 		}
 	})
+}
+
+// runStatus 作为列表统一尾项渲染加载动画与运行时长，与回复操作栏同高以便淡出后无缝交接。
+// 运行中时间每秒变一次，所以在下一个整秒再画一帧；淡出期间保留最后一次时长文案。
+func (a *App) runStatus(c *ui.Context, t *ui.Theme, ch *chat, alpha float32) {
+	var text string
+	if ch.run.Running {
+		if !ch.run.Since.IsZero() {
+			d := max(time.Since(ch.run.Since), 0)
+			c.After(time.Second - d%time.Second)
+			ch.lastRunText = runTime(d)
+			text = ch.lastRunText
+		} else {
+			ch.lastRunText = ""
+		}
+	} else {
+		text = ch.lastRunText
+	}
+	row := ui.Row(c.Key("run-status")).Height(barButton).AlignItems(ui.Center).Gap(space2).
+		Opacity(alpha)
+	if !ch.run.Running {
+		row.IgnoreInput(true)
+	}
+	row.Children(func() {
+		dots := loading.Options{Size: iconXS, Color: t.TextMuted}
+		spinner := loading.Eclipse(c, dots)
+		if ch.run.Running {
+			spinner.Label("运行中")
+		}
+		if text != "" {
+			ui.Text(c, text).FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
+		}
+	})
+}
+
+func runTime(d time.Duration) string {
+	switch s := int(d.Seconds()); {
+	case s < 60:
+		return fmt.Sprintf("%d 秒", s)
+	case s < 3600:
+		return fmt.Sprintf("%d 分 %02d 秒", s/60, s%60)
+	default:
+		return fmt.Sprintf("%d 小时 %02d 分", s/3600, s%3600/60)
+	}
 }
 
 func copyActionButton(c *ui.Context, t *ui.Theme, it *item, text string) {

@@ -65,6 +65,12 @@ type item struct {
 // block 是对话中连续展示的一组显示项：一条用户消息，一次 run 的全部输出，或一个系统事件。
 type block struct{ items []*item }
 
+// isReply 报告这一组是否是助手输出（而非用户消息或独立系统事件）。
+func (b block) isReply() bool {
+	k := b.items[0].kind
+	return k != itemUser && !isSystem(k)
+}
+
 // chat 是一个会话的界面状态；每个会话各有一份，可以同时运行。
 //
 // 会话的视图（对话、配置项、命令、占用、标题、是否在运行）只由核心的响应与更新写入，
@@ -118,6 +124,7 @@ type chat struct {
 	needsReopen     bool // 核心已使会话失效，错误只在恢复对话框中显示
 	diagnosticsOpen bool
 	usageOpen       bool
+	lastRunText     string // 结束瞬间定格的运行时长，供运行态淡出期间保持文案不跳变
 
 	refreshingOptions int // 正在刷新的模型清单版本，零表示空闲
 
@@ -293,6 +300,15 @@ func (ch *chat) settle(reason string) {
 			it.finishCall([]protocol.ToolCallContent{{Content: protocol.Text(reason)}}, nil, true)
 		}
 	}
+}
+
+// isCompacting 报告当前末尾是否正在显示进行中的上下文压缩占位。
+func (ch *chat) isCompacting() bool {
+	if n := len(ch.items); n > 0 {
+		it := ch.items[n-1]
+		return it.kind == itemCompaction && !it.done
+	}
+	return false
 }
 
 // isStep 报告显示项是否是过程中的一步：思考或工具调用。
