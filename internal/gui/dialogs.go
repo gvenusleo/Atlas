@@ -254,7 +254,7 @@ func (a *App) groupDeleteDialog(c *ui.Context) {
 		title = fmt.Sprintf("从列表移除 %d 个外部会话？", len(p.ids))
 		action = "从列表移除"
 		message = fmt.Sprintf("「%s」组涉及 %d 个工作目录。\n", p.title, p.cwdCount) +
-			"仅从 Atlas 侧栏移除记录，不会删除外部 Agent 侧的历史"
+			"仅从 Atlas 侧栏移除记录，不会删除外部 Agent 侧的历史，运行中的会话将保留"
 	case p.removeOnlyCount > 0:
 		title = fmt.Sprintf("清理 %d 个会话？", len(p.ids))
 		message = fmt.Sprintf(
