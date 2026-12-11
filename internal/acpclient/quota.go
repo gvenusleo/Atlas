@@ -307,9 +307,9 @@ func parseAntigravityQuota(data []byte, now time.Time) (protocol.GetAgentQuotaRe
 func quotaWindowLabel(window, name, id string) string {
 	switch strings.ToLower(strings.TrimSpace(window)) {
 	case "5h":
-		return "5 小时额度"
+		return "5 小时"
 	case "weekly":
-		return "每周额度"
+		return "每周"
 	}
 	return cmp.Or(strings.TrimSpace(name), strings.TrimSpace(window), strings.TrimSpace(id))
 }
