@@ -70,7 +70,7 @@ const (
 	agentTitlePillH    = controlHeightSM - 2 // 主区顶栏外部 Agent 胶囊高度
 	agentEnvKeyW       = 180                 // 外部 Agent 环境变量键输入框宽度
 	agentPopoverW      = 280                 // 外部 Agent 状态浮层宽度
-	usagePopoverW      = 320                 // 上下文与订阅用量浮层宽度
+	usagePopoverW      = 240                 // 上下文与订阅用量浮层宽度
 	quotaListMaxHeight = 240                 // 订阅额度多分组列表最大高度
 	usageBarHeight     = 8                   // 上下文分段进度条高度
 	usageBarRadius     = 3                   // 上下文分段圆角

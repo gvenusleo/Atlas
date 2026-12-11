@@ -242,7 +242,7 @@ func drawContextLegend(c *ui.Context, t *ui.Theme, u protocol.Usage) {
 	}{
 		{
 			{
-				label:  "系统提示词",
+				label:  "系统",
 				tokens: segmentTokens(u.Segments, protocol.ContextSegmentSystem),
 				color:  contextSegmentColor(t, protocol.ContextSegmentSystem),
 			},
@@ -560,7 +560,7 @@ func formatQuotaReset(resetAt time.Time, remaining float32, now time.Time) strin
 		parts = append(parts, fmt.Sprintf("%d 天", days))
 	}
 	if hours > 0 {
-		parts = append(parts, fmt.Sprintf("%d 小时", hours))
+		parts = append(parts, fmt.Sprintf("%d 时", hours))
 	}
 	if mins > 0 {
 		parts = append(parts, fmt.Sprintf("%d 分", mins))
