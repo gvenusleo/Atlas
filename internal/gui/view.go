@@ -251,7 +251,11 @@ func (a *App) diagnosticsButton(c *ui.Context, t *ui.Theme, ch *chat) {
 }
 
 func column(c *ui.Context, vertical float32, fn func()) ui.Element {
-	return ui.Row(c).Justify(ui.Center).Padding(vertical, gutter).Children(func() {
+	return columnPad(c, vertical, vertical, fn)
+}
+
+func columnPad(c *ui.Context, top, bottom float32, fn func()) ui.Element {
+	return ui.Row(c).Justify(ui.Center).Padding(top, gutter, bottom, gutter).Children(func() {
 		ui.Column(c).Grow(1).MaxWidth(contentWidth).Children(fn)
 	})
 }
@@ -315,14 +319,21 @@ func (a *App) main(c *ui.Context, t *ui.Theme) {
 // conversation 构建当前会话：新会话居中欢迎，其余为标题栏、消息列表与底部输入区。
 func (a *App) conversation(c *ui.Context, t *ui.Theme, ch *chat) {
 	ui.Column(c.Key(ch.key)).Fill().Background(surfaceCanvas(t)).Children(func() {
-		if len(ch.items) == 0 && !ch.loading && !ch.run.Running {
+		// 探针放在会话顶层，使新会话从欢迎页切入首条消息时也能平滑淡入运行态。
+		runTarget, runAnim := float32(0), actionFadeOut
+		if ch.run.Running && ch.run.Kind != protocol.RunCompaction && !ch.isCompacting() {
+			runTarget, runAnim = 1, actionFadeIn
+		}
+		runAlpha := ui.Box(c.Key("run-fade")).Size(0, 0).AnimateTo("alpha", runTarget, runAnim)
+		showRun := runTarget > 0 || runAlpha > 0
+
+		if len(ch.items) == 0 && !ch.loading && !ch.run.Running && !showRun {
 			a.titleBar(c, t, "")
 			a.welcome(c, t, ch)
 			return
 		}
 		a.titleBar(c, t, cmp.Or(ch.title, "新会话"))
-		ui.Box(c).Grow(1).Children(func() { a.messages(c, t, ch) })
-		column(c, 0, func() { a.drawRunStatus(c, t, ch) })
+		ui.Box(c).Grow(1).Children(func() { a.messages(c, t, ch, showRun, runAlpha) })
 		column(c, 0, func() { a.composer(c, t, ch) })
 		ui.Column(c).Height(space3)
 	})
@@ -339,9 +350,19 @@ func (a *App) welcome(c *ui.Context, t *ui.Theme, ch *chat) {
 }
 
 // messages 构建消息列表，跟随末尾直到用户上滚。
-func (a *App) messages(c *ui.Context, t *ui.Theme, ch *chat) {
+func (a *App) messages(c *ui.Context, t *ui.Theme, ch *chat, showRun bool, runAlpha float32) {
 	blocks := ch.blocks()
-	ch.list.Key = func(i int) any { return blocks[i].items[0].id }
+	attachedRun := showRun && len(blocks) > 0 && blocks[len(blocks)-1].isReply()
+	count := len(blocks)
+	if showRun {
+		count++
+	}
+	ch.list.Key = func(i int) any {
+		if i == len(blocks) {
+			return "run-status"
+		}
+		return blocks[i].items[0].id
+	}
 	ch.list.FollowEnd = true
 	ch.list.FollowAnimation = &ui.Smooth
 	ch.seek(blocks)
@@ -352,23 +373,37 @@ func (a *App) messages(c *ui.Context, t *ui.Theme, ch *chat) {
 				ui.Text(c, "正在加载更早记录…").FontSize(captionSize).TextColor(t.TextMuted)
 			})
 		}
-		ui.List(c, &ch.list, len(blocks), func(i int) {
+		ui.List(c, &ch.list, count, func(i int) {
 			var top, bottom float32
 			if i == 0 {
 				top = edgePad
 			}
-			if i == len(blocks)-1 {
+			if i == count-1 {
 				bottom = edgePad
 			}
-			final := i < len(blocks)-1 || !ch.run.Running
-			column(c, space1+1, func() { a.block(c, t, blocks[i], final) }).Margin(top, 0, bottom)
+			if i == len(blocks) {
+				padTop := float32(space1 + 1)
+				if attachedRun {
+					padTop = 0
+				}
+				columnPad(c, padTop, space1+1, func() { a.runStatus(c, t, ch, runAlpha) }).
+					Margin(top, 0, bottom)
+				return
+			}
+			hideActions := attachedRun && i == len(blocks)-1
+			padBottom := float32(space1 + 1)
+			if hideActions {
+				padBottom = 0
+			}
+			columnPad(c, space1+1, padBottom, func() { a.block(c, t, blocks[i], hideActions) }).
+				Margin(top, 0, bottom)
 		}).Grow(1).ScrollbarInsets(edgeHeight, 0, edgeHeight).Children(func() {
 			if ch.loading {
 				panelLoading(c, t, "正在载入会话…")
 			}
 		})
 		edges(c, t)
-		if len(blocks) > 0 && !ch.list.AtEnd() {
+		if count > 0 && !ch.list.AtEnd() {
 			a.jumpToLatest(c, t, ch)
 		}
 		a.outlineRail(c, t, ch, blocks)

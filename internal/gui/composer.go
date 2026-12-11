@@ -3,7 +3,6 @@ package gui
 import (
 	"fmt"
 	"slices"
-	"time"
 
 	"github.com/egoist/mygo/plugins/loading"
 	"github.com/egoist/mygo/ui"
@@ -16,10 +15,6 @@ const (
 	composerButton = controlHeightMD + 2
 	thumbSize      = 56
 	removeSize     = space5
-	runBarHeight   = 18         // 运行状态一行的高度
-	runTopGap      = space1 / 2 // 运行状态上方的留白（2 DIP）
-	runBottomGap   = space1     // 运行状态下方的留白（4 DIP）
-	runDotsSize    = iconXS
 	composerInset  = composerPad + (composerButton-iconMD)/2
 )
 
@@ -236,35 +231,6 @@ func composerHint(ch *chat) string {
 		return "Enter 下一轮发送"
 	default:
 		return "Enter 下一轮发送 · ⌘Enter 插入本轮"
-	}
-}
-
-// drawRunStatus 在消息列表外保留固定高度，避免运行开始或结束时列表内容跳动。
-// 时间每秒变一次，所以在下一个整秒再画一帧。
-func (a *App) drawRunStatus(c *ui.Context, t *ui.Theme, ch *chat) {
-	row := ui.Row(c.Key("run-status")).Height(runBarHeight).
-		Margin(runTopGap, 0, runBottomGap, 0).
-		AlignItems(ui.Center).Gap(space2).Padding(0, 0, 0, composerInset)
-	if !ch.run.Running {
-		return
-	}
-	d := time.Since(ch.run.Since)
-	c.After(time.Second - d%time.Second)
-	row.Children(func() {
-		dots := loading.Options{Size: runDotsSize, Color: t.TextMuted}
-		loading.Eclipse(c, dots).Label("运行中")
-		ui.Text(c, runTime(d)).FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
-	})
-}
-
-func runTime(d time.Duration) string {
-	switch s := int(d.Seconds()); {
-	case s < 60:
-		return fmt.Sprintf("%d 秒", s)
-	case s < 3600:
-		return fmt.Sprintf("%d 分 %02d 秒", s/60, s%60)
-	default:
-		return fmt.Sprintf("%d 小时 %02d 分", s/3600, s%3600/60)
 	}
 }
 
