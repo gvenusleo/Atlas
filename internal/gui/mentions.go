@@ -208,6 +208,24 @@ func quoteLinesLabel(start, end int) string {
 	return fmt.Sprintf("引用 L%d", start)
 }
 
+func quoteOldLinesLabel(start, end int) string {
+	if end > start {
+		return fmt.Sprintf("引用旧版 L%d-L%d", start, end)
+	}
+	return fmt.Sprintf("引用旧版 L%d", start)
+}
+
+func (a *App) quotePathToComposer(ch *chat, targetPath string) bool {
+	if ch.loading || (ch.queueEditing != nil && ch.queueEditing.saving) {
+		a.toast = "当前无法插入引用，请稍后再试"
+		return false
+	}
+	if filepath.IsAbs(targetPath) {
+		targetPath = relOrAbs(ch.cwd, targetPath)
+	}
+	return a.appendComposerRef(ch, pathMention(filepath.ToSlash(targetPath)))
+}
+
 func (a *App) quoteLinesToComposer(ch *chat, targetPath string, start, end int) bool {
 	if ch.loading || (ch.queueEditing != nil && ch.queueEditing.saving) {
 		a.toast = "当前无法插入引用，请稍后再试"
@@ -220,6 +238,47 @@ func (a *App) quoteLinesToComposer(ch *chat, targetPath string, start, end int) 
 	if end > start {
 		ref = fmt.Sprintf("%s#L%d-L%d", pathMention(filepath.ToSlash(targetPath)), start, end)
 	}
+	return a.appendComposerRef(ch, ref)
+}
+
+func (a *App) quoteOldLinesToComposer(ch *chat, targetPath string, start, end int) bool {
+	if ch.loading || (ch.queueEditing != nil && ch.queueEditing.saving) {
+		a.toast = "当前无法插入引用，请稍后再试"
+		return false
+	}
+	if filepath.IsAbs(targetPath) {
+		targetPath = relOrAbs(ch.cwd, targetPath)
+	}
+	ref := fmt.Sprintf("%s（旧版 L%d）", pathMention(filepath.ToSlash(targetPath)), start)
+	if end > start {
+		ref = fmt.Sprintf("%s（旧版 L%d-L%d）", pathMention(filepath.ToSlash(targetPath)), start, end)
+	}
+	return a.appendComposerRef(ch, ref)
+}
+
+func (a *App) quoteCommitLinesToComposer(
+	ch *chat, targetPath, shortHash string, start, end int,
+) bool {
+	if ch.loading || (ch.queueEditing != nil && ch.queueEditing.saving) {
+		a.toast = "当前无法插入引用，请稍后再试"
+		return false
+	}
+	if filepath.IsAbs(targetPath) {
+		targetPath = relOrAbs(ch.cwd, targetPath)
+	}
+	tag := "提交"
+	if shortHash != "" {
+		tag = "提交 " + shortHash
+	}
+	ref := fmt.Sprintf("%s（%s L%d）", pathMention(filepath.ToSlash(targetPath)), tag, start)
+	if end > start {
+		ref = fmt.Sprintf("%s（%s L%d-L%d）",
+			pathMention(filepath.ToSlash(targetPath)), tag, start, end)
+	}
+	return a.appendComposerRef(ch, ref)
+}
+
+func (a *App) appendComposerRef(ch *chat, ref string) bool {
 	if ch.input != "" && !strings.HasSuffix(ch.input, " ") && !strings.HasSuffix(ch.input, "\n") {
 		ch.input += " "
 	}

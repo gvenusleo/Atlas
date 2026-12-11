@@ -386,12 +386,20 @@ func groupSummary(items []*item) (label string, added, removed int) {
 	return strings.Join(phrases, "，"), added, removed
 }
 
+const badgeHeight = controlHeightSM - space1
+
 func diffPill(c *ui.Context, t *ui.Theme, added, removed int) {
-	ui.Row(c).Shrink(0).Radius(radiusXS).Clip().Children(func() {
-		ui.Text(c, fmt.Sprintf("+%d", added)).FontSize(captionSize).TextColor(t.Success).
-			Background(pillBg(t.Success)).Padding(1, space1+2).SingleLine()
-		ui.Text(c, fmt.Sprintf("−%d", removed)).FontSize(captionSize).TextColor(t.Danger).
-			Background(pillBg(t.Danger)).Padding(1, space1+2).SingleLine()
+	ui.Row(c).Height(badgeHeight).Shrink(0).Radius(radiusXS).Clip().Children(func() {
+		ui.Row(c).Height(badgeHeight).AlignItems(ui.Center).Padding(0, space1+2).
+			Background(pillBg(t.Success)).Children(func() {
+			ui.Text(c, fmt.Sprintf("+%d", added)).FontSize(captionSize).TextColor(t.Success).
+				SingleLine()
+		})
+		ui.Row(c).Height(badgeHeight).AlignItems(ui.Center).Padding(0, space1+2).
+			Background(pillBg(t.Danger)).Children(func() {
+			ui.Text(c, fmt.Sprintf("−%d", removed)).FontSize(captionSize).TextColor(t.Danger).
+				SingleLine()
+		})
 	})
 }
 

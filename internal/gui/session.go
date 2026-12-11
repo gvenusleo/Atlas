@@ -681,6 +681,9 @@ func (a *App) setCwd(ch *chat, cwd string) {
 		return
 	}
 	ch.closePanels()
+	if ch.changes != nil {
+		ch.changes.stopDebounce()
+	}
 	ch.files, ch.changes = nil, nil
 	ch.inspectorOpen, ch.inspectorExpanded = false, false
 	if a.fileCreate != nil && a.fileCreate.ch == ch {

@@ -254,3 +254,30 @@ func TestSessionGroupPreferencesMigration(t *testing.T) {
 		})
 	}
 }
+
+func TestDiffPrefsPersistence(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, prefsFile)
+	want := prefs{
+		CodeFont: "Menlo",
+		Diff: diffPrefs{
+			Split:    true,
+			AllFiles: true,
+			FlatList: true,
+			NoWrap:   true,
+		},
+	}
+	if err := savePrefs(dir, want); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadPrefs(dir); !reflect.DeepEqual(got, want) {
+		t.Fatalf("读回偏好 = %+v，期望 %+v", got, want)
+	}
+	// diff 字段损坏时不应影响其余字段。
+	if err := os.WriteFile(path, []byte(`{"code_font":"Menlo","diff":"bad"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadPrefs(dir); got.CodeFont != "Menlo" || got.Diff != (diffPrefs{}) {
+		t.Fatalf("diff 损坏时读取到 %+v", got)
+	}
+}

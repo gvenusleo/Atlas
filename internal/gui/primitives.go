@@ -558,7 +558,8 @@ func panelEmptyActions(
 				ui.Text(c, hint).FontSize(captionSize).TextColor(t.TextMuted).TextAlign(ui.Center)
 			}
 			if actions != nil {
-				ui.Row(c).AlignItems(ui.Center).Gap(space2).Margin(space1, 0, 0).Children(actions)
+				ui.Row(c).AlignItems(ui.Center).Justify(ui.Center).Wrap().Gap(space2).
+					Margin(space1, 0, 0).Children(actions)
 			}
 		})
 }

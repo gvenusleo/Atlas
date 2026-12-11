@@ -18,8 +18,20 @@ import (
 // prefsFile 是界面偏好的文件名，在配置目录下。
 const prefsFile = "gui.json"
 
-const groupOrderKey = "session_group_order"
-const groupCollapsedKey = "session_group_collapsed"
+const (
+	groupOrderKey     = "session_group_order"
+	groupCollapsedKey = "session_group_collapsed"
+	diffPrefsKey      = "diff"
+)
+
+// diffPrefs 是设置页里更改面板的全局默认视图偏好；零值即默认行为（合并对比、
+// 单文件切换、目录树、自动换行），首次打开会话的更改面板时继承，会话内调整互不影响。
+type diffPrefs struct {
+	Split    bool `json:"split,omitzero"`
+	AllFiles bool `json:"all_files,omitzero"`
+	FlatList bool `json:"flat_list,omitzero"`
+	NoWrap   bool `json:"no_wrap,omitzero"`
+}
 
 // prefs 是界面偏好，只有 gui 读写；空串表示默认：主题跟随系统，配色用 Atlas，
 // 界面字体用系统的，代码字体用 monoFamily，菜单栏显示托盘图标。
@@ -32,6 +44,7 @@ type prefs struct {
 	WorktreeDir           string           `json:"worktree_dir,omitempty"`
 	SessionGroupOrder     []string         `json:"session_group_order,omitempty"`
 	SessionGroupCollapsed []string         `json:"session_group_collapsed,omitempty"`
+	Diff                  diffPrefs        `json:"diff,omitzero"`
 }
 
 // loadPrefs 读取 dir 下的偏好。文件缺失、损坏或值不认识时用默认值，不阻止启动。
@@ -51,6 +64,12 @@ func loadPrefs(dir string) prefs {
 			var paths []string
 			if value, ok := fields[key]; ok && json.Unmarshal(value, &paths) != nil {
 				delete(fields, key)
+			}
+		}
+		if value, ok := fields[diffPrefsKey]; ok {
+			var d diffPrefs
+			if json.Unmarshal(value, &d) != nil {
+				delete(fields, diffPrefsKey)
 			}
 		}
 		data, err = json.Marshal(fields)

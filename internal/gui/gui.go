@@ -94,7 +94,6 @@ type App struct {
 	fileRename   *fileRenameForm
 	fileWrites   map[string]int // 文件或目录尚在写入，标签或表单关闭后仍需保留
 	branchCreate *branchCreateForm
-	diffSplit    bool // 更改面板是否并排对比，本次运行内跨会话记忆
 
 	unsaved   unsavedAsk // 关闭有未保存修改的文件标签时的确认
 	quitDirty int        // 等待确认退出时，有未保存修改的文件标签数
