@@ -190,7 +190,7 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 | `agents.json` | `config`（`hub` 只读，`gui` 设置页保存，权限 `0o600`） | 外部 ACP Agent 配置列表（标识、名称、命令、参数、环境变量、启停）与默认 Agent |
 | `acp-sessions.json` | `hub` | 已使用或已同步的外部 ACP 会话本地索引（标识、归属 Agent、目录、标题、更新时间与可重载标记） |
 | `AGENTS.md` | `systemprompt` 读取，`gui` 全局指令页保存 | 对内置 Atlas 会话生效的全局系统提示词 |
-| `gui.json` | 仅 `gui` | 界面主题、配色、字体、工作树目录、托盘与侧栏分组偏好 |
+| `gui.json` | 仅 `gui` | 界面主题、配色、字体、工作树目录、托盘、侧栏分组与更改面板视图偏好 |
 | `schedule.json` | `schedule`（由 `gui` 驱动） | 定时任务配置；损坏时改名备份而不阻止启动 |
 
 ### `cmd/atlas-cli`、`schedule` 与 `gui`
