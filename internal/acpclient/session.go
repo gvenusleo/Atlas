@@ -31,7 +31,6 @@ type session struct {
 	closed         bool // 客户端已取消订阅；空闲且队列为空后自动卸载
 	invalidated    bool
 	options        []protocol.ConfigOption
-	modes          *acp.SessionModeState
 	commands       []protocol.Command
 	usage          protocol.Usage
 	plans          []protocol.PlanState
@@ -100,7 +99,6 @@ func (c *Client) NewSession(
 		epoch:       epoch,
 		cwd:         req.Cwd,
 		options:     options,
-		modes:       resp.Modes,
 		compactions: make(map[string]*compactionState),
 	}
 	c.sessions[remoteID] = s
@@ -197,7 +195,7 @@ func (c *Client) loadRemoteSession(
 	c.sessions[remoteID] = s
 	c.mu.Unlock()
 
-	options, modes, err := c.invokeLoadOrResume(ctx, conn, remoteID, cwd, canLoad)
+	options, err := c.invokeLoadOrResume(ctx, conn, remoteID, cwd, canLoad)
 	if err != nil {
 		c.forgetSession(remoteID, s)
 		return protocol.OpenSessionResponse{}, c.handleRPCError(err)
@@ -210,16 +208,13 @@ func (c *Client) loadRemoteSession(
 	if len(options) > 0 {
 		s.options = options
 	}
-	if modes != nil {
-		s.modes = modes
-	}
 	s.mu.Unlock()
 	return c.openResponse(s), nil
 }
 
 func (c *Client) invokeLoadOrResume(
 	ctx context.Context, conn *acp.ClientSideConnection, remoteID, cwd string, canLoad bool,
-) ([]protocol.ConfigOption, *acp.SessionModeState, error) {
+) ([]protocol.ConfigOption, error) {
 	if canLoad {
 		resp, err := conn.LoadSession(ctx, acp.LoadSessionRequest{
 			SessionId:  acp.SessionId(remoteID),
@@ -227,9 +222,9 @@ func (c *Client) invokeLoadOrResume(
 			McpServers: []acp.McpServer{},
 		})
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		return translateConfigOptions(resp.ConfigOptions, resp.Modes), resp.Modes, nil
+		return translateConfigOptions(resp.ConfigOptions, resp.Modes), nil
 	}
 	resp, err := conn.ResumeSession(ctx, acp.ResumeSessionRequest{
 		SessionId:  acp.SessionId(remoteID),
@@ -237,9 +232,9 @@ func (c *Client) invokeLoadOrResume(
 		McpServers: []acp.McpServer{},
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return translateConfigOptions(resp.ConfigOptions, resp.Modes), resp.Modes, nil
+	return translateConfigOptions(resp.ConfigOptions, resp.Modes), nil
 }
 
 func (c *Client) forgetSession(remoteID string, target *session) {
@@ -481,7 +476,7 @@ func (c *Client) SetConfigOption(
 	}
 	c.clearAuthRequired()
 	s.mu.Lock()
-	s.options = translateConfigOptions(resp.ConfigOptions, s.modes)
+	s.options = translateConfigOptions(resp.ConfigOptions, nil)
 	options := slices.Clone(s.options)
 	s.mu.Unlock()
 	c.emit(s, protocol.ConfigOptionUpdate{ConfigOptions: options})
@@ -614,9 +609,6 @@ func (c *Client) touchSession(s *session, titleExplicit bool) {
 func (s *session) applyModeChange(modeID string) []protocol.ConfigOption {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.modes != nil {
-		s.modes.CurrentModeId = acp.SessionModeId(modeID)
-	}
 	for i := range s.options {
 		if s.options[i].ID == virtualModeConfigID ||
 			s.options[i].Category == protocol.ConfigCategoryMode {
@@ -780,20 +772,22 @@ func (s *session) applyMetaUpdateLocked(u acp.SessionUpdate) ([]protocol.Update,
 		s.commands = cmds
 		return []protocol.Update{protocol.AvailableCommandsUpdate{Commands: cmds}}, false
 	case u.ConfigOptionUpdate != nil:
-		s.options = translateConfigOptions(u.ConfigOptionUpdate.ConfigOptions, s.modes)
+		s.options = translateConfigOptions(u.ConfigOptionUpdate.ConfigOptions, nil)
 		return []protocol.Update{protocol.ConfigOptionUpdate{
 			ConfigOptions: slices.Clone(s.options),
 		}}, false
 	case u.CurrentModeUpdate != nil:
 		modeID := string(u.CurrentModeUpdate.CurrentModeId)
-		if s.modes != nil {
-			s.modes.CurrentModeId = u.CurrentModeUpdate.CurrentModeId
-		}
+		changed := false
 		for i := range s.options {
 			if s.options[i].ID == virtualModeConfigID ||
 				s.options[i].Category == protocol.ConfigCategoryMode {
 				s.options[i].CurrentValue = modeID
+				changed = true
 			}
+		}
+		if !changed {
+			return nil, false
 		}
 		return []protocol.Update{protocol.ConfigOptionUpdate{
 			ConfigOptions: slices.Clone(s.options),

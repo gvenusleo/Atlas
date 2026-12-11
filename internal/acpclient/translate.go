@@ -202,23 +202,22 @@ func mergeAuthEnv(base, extra map[string]string) map[string]string {
 	return out
 }
 
+// translateConfigOptions 将 ACP 配置项转为内部协议类型。
+// 按 ACP 规范，configOptions 取代旧版 modes；仅在未提供 configOptions 时回退映射 modes。
 func translateConfigOptions(
 	raw []acp.SessionConfigOption, modes *acp.SessionModeState,
 ) []protocol.ConfigOption {
-	var out []protocol.ConfigOption
-	hasMode := false
-	for _, opt := range raw {
-		po, ok := translateSingleConfigOption(opt)
-		if !ok {
-			continue
+	if len(raw) == 0 {
+		if modes != nil && len(modes.AvailableModes) > 0 {
+			return []protocol.ConfigOption{translateModeOption(modes)}
 		}
-		if po.Category == protocol.ConfigCategoryMode {
-			hasMode = true
-		}
-		out = append(out, po)
+		return nil
 	}
-	if !hasMode && modes != nil && len(modes.AvailableModes) > 0 {
-		out = slices.Insert(out, 0, translateModeOption(modes))
+	out := make([]protocol.ConfigOption, 0, len(raw))
+	for _, opt := range raw {
+		if po, ok := translateSingleConfigOption(opt); ok {
+			out = append(out, po)
+		}
 	}
 	return out
 }
