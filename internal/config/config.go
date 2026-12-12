@@ -8,7 +8,7 @@ import (
 )
 
 // DefaultCacheTTL 是未配置 cache_ttl_seconds 时的默认前缀缓存失效时间。
-const DefaultCacheTTL = 5 * time.Minute
+const DefaultCacheTTL = 30 * time.Minute
 
 // maxCacheTTLSeconds 限制 cache_ttl_seconds 上限（365 天），避免换算为 time.Duration 时溢出。
 const maxCacheTTLSeconds = 365 * 24 * 3600
