@@ -15,27 +15,28 @@ import (
 
 func (a *App) drawAgentSettingsTitle(c *ui.Context) {
 	p := &a.settings.agents
-	if p.form == nil {
-		ui.Text(c, "外部 Agent").FontSize(headingSize).Bold()
-		return
+	path := []string{"外部 Agent"}
+	tip := ""
+	if p.form != nil {
+		raw := p.form.title()
+		fitted := fitBreadcrumb(c, raw, settingsBreadcrumbRoom(c))
+		if fitted != raw {
+			tip = raw
+		}
+		path = append(path, fitted)
 	}
-	width, _ := c.Size()
-	room := (width - settingsNavW - 2*settingsPad) / 2
-	path := []string{"外部 Agent", fitModelBreadcrumb(c, p.form.title(), room)}
-	ui.Breadcrumbs(c.Key("agents-title"), path, &p.crumb).MarginStart(-c.Theme().Space(1.5)).
-		Label("外部 Agent 路径").Tooltip(p.form.title()).FontSize(headingSize).Bold().
-		OnChange(func() {
-			if p.crumb == 0 {
-				a.goBackAgentSettings()
-			}
-		})
+	settingsSubTitle(c, "agents-title", "外部 Agent 路径", path, tip, &p.crumb, func() {
+		if p.crumb == 0 {
+			a.goBackAgentSettings()
+		}
+	})
 }
 
 func (a *App) drawAgentSettings(c *ui.Context, t *ui.Theme) {
 	p := &a.settings.agents
 	if p.form != nil {
-		c.OnShortcut(0, ui.KeyEscape, func() {
-			if !p.leaveOpen && !p.deleteOpen && !a.settings.closeConfirmOpen {
+		c.OnWindowShortcut(0, ui.KeyEscape, func() {
+			if !a.settingsDialogOpen() {
 				a.goBackAgentSettings()
 			}
 		})
@@ -59,40 +60,37 @@ func (a *App) drawAgentSettings(c *ui.Context, t *ui.Theme) {
 }
 
 func (a *App) drawAgentList(c *ui.Context, t *ui.Theme, p *agentsPage) {
-	modelSettingsScroll(c, &p.scroll, func() {
-		a.drawDefaultAgentCard(c, t, p)
-		if len(p.cfg.Agents) == 0 {
+	if len(p.cfg.Agents) == 0 {
+		ui.Column(c).Grow(1).MinHeight(0).Children(func() {
 			panelEmptyActions(c, t, plugIcon, "尚未添加外部 Agent",
 				"通过 ACP 协议接入其他 Agent，复用 Atlas 的工作区与检查器", func() {
-					a.drawPresetMenuButton(c, t)
-					uiButton(c.Key("add-agent"), t, btnSecondary, plusIcon, "添加 Agent…", false,
+					a.drawPresetMenuButton(c, t, p, btnPrimary)
+					uiButton(c.Key("add-agent"), t, btnSecondary, plusIcon, "自定义添加…", false,
 						func() { a.newAgentForm(nil) })
 				})
-		} else {
-			ui.Column(c.Key("agent-items")).Gap(space2).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(space2).Padding(0, space1).Children(func() {
-					ui.Text(c, "Agent 列表").FontSize(captionSize).TextColor(t.TextMuted).Grow(1)
-					a.drawPresetMenuButton(c, t)
-					uiButton(c.Key("add-agent"), t, btnSecondary, plusIcon, "添加 Agent…", false,
-						func() { a.newAgentForm(nil) })
-				})
-				settingCard(c, t, func() {
-					for i, ag := range p.cfg.Agents {
-						if i > 0 {
-							ui.Divider(c.Key([2]string{"before-agent", ag.ID}))
-						}
-						a.drawAgentRow(c, t, ag)
-					}
-				})
-			})
+		})
+		return
+	}
+	settingsScroll(c, &p.scroll, func() {
+		if p.hasEnabledExternal() {
+			a.drawDefaultAgentSection(c, t, p)
 		}
+		settingSectionWith(c.Key("agent-items"), t, "Agent 列表", func() {
+			a.drawPresetMenuButton(c, t, p, btnSecondary)
+			uiButton(c.Key("add-agent"), t, btnSecondary, plusIcon, "添加 Agent…", false,
+				func() { a.newAgentForm(nil) })
+		}, func() {
+			settingCardList(c, t, len(p.cfg.Agents),
+				func(i int) any { return p.cfg.Agents[i].ID },
+				func(i int) { a.drawAgentRow(c, t, p.cfg.Agents[i]) })
+		})
 		if p.saveErr != "" {
 			ui.Text(c, p.saveErr).FontSize(captionSize).TextColor(t.Danger).Selectable()
 		}
 	})
 }
 
-func (a *App) drawDefaultAgentCard(c *ui.Context, t *ui.Theme, p *agentsPage) {
+func (a *App) drawDefaultAgentSection(c *ui.Context, t *ui.Theme, p *agentsPage) {
 	options := []string{""}
 	names := map[string]string{"": "Atlas（内置）"}
 	for _, ag := range p.cfg.Agents {
@@ -101,49 +99,55 @@ func (a *App) drawDefaultAgentCard(c *ui.Context, t *ui.Theme, p *agentsPage) {
 			names[ag.ID] = ag.Name
 		}
 	}
-	settingCard(c.Key("default-agent-card"), t, func() {
-		settingItem(c, t, "默认 Agent", "新建会话时默认选用的 Agent", func() {
-			fieldSelect(c, t, "settings-default-agent", "默认 Agent", &p.pickDefault,
-				options, func(id string) string { return cmp.Or(names[id], id) }, false,
-				func() { a.chooseDefaultAgent(p.pickDefault) })
+	settingSection(c.Key("default-agent-section"), t, "默认引擎", func() {
+		settingCard(c.Key("default-agent-card"), t, func() {
+			settingItem(c, t, "默认 Agent", "", func() {
+				fieldSelect(c, t, "settings-default-agent", "默认 Agent", &p.pickDefault,
+					options, func(id string) string { return cmp.Or(names[id], id) }, false,
+					func() { a.chooseDefaultAgent(p.pickDefault) })
+			})
 		})
 	})
 }
 
-func (a *App) drawPresetMenuButton(c *ui.Context, t *ui.Theme) {
+func (a *App) drawPresetMenuButton(c *ui.Context, t *ui.Theme, p *agentsPage, variant btnVariant) {
 	host := ui.Box(c.Key("preset-menu-host"))
 	open := ui.Local(host, "open", func() bool { return false })
 	host.Children(func() {
 		m := ui.MenuBase(c, open)
 		tr := m.Trigger.Height(controlHeightMD).Padding(0, space3).Radius(radiusSM).
-			AlignItems(ui.Center).Gap(space1).Label("从预设添加").
-			Background(fillSubtle(t)).Border(1, borderDefault(t))
-		if tr.Pressed() {
-			tr.Background(fillPressed(t))
-		} else if tr.Hovered() {
-			tr.Background(fillHover(t))
+			AlignItems(ui.Center).Gap(space1).Label("从预设添加")
+		textColor := styleButton(tr, t, variant, false)
+		chevronColor := t.TextMuted
+		if variant == btnPrimary {
+			chevronColor = textColor
 		}
 		tr.Children(func() {
-			ui.Text(c, "从预设添加").FontSize(uiSize).SingleLine()
-			ui.Icon(c, chevronDownIcon).FontSize(iconSM).TextColor(t.TextMuted)
+			ui.Text(c, "从预设添加").FontSize(uiSize).TextColor(textColor).SingleLine()
+			ui.Icon(c, chevronDownIcon).FontSize(iconSM).TextColor(chevronColor)
 		})
 		m.Popup(func(panel ui.Element) {
 			popupPanel(panel, t).Margin(space1, 0, 0, 0).MinWidth(sidebarMin)
 			for _, preset := range agentPresets {
-				p := preset
-				c.Key(p.id)
-				item := popupItem(m.Item(), t).AlignItems(ui.Center).Gap(space2).Label(p.name)
+				c.Key(preset.id)
+				added := p.hasPreset(preset)
+				item := popupItem(m.Item(), t).AlignItems(ui.Center).Gap(space2).Label(preset.name)
 				item.OnClick(func() {
 					*open = false
-					a.newAgentForm(&p)
+					a.newAgentForm(&preset)
 				})
 				item.Children(func() {
 					ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-						ui.Text(c, p.name).FontSize(uiSize).SingleLine()
-						cmdLine := strings.TrimSpace(p.command + " " + strings.Join(p.args, " "))
+						ui.Text(c, preset.name).FontSize(uiSize).SingleLine()
+						cmdLine := strings.TrimSpace(preset.command + " " +
+							strings.Join(preset.args, " "))
 						ui.Text(c, cmdLine).FontSize(captionSize).
 							TextColor(t.TextMuted).SingleLine()
 					})
+					if added {
+						ui.Text(c, "已添加").FontSize(captionSize).TextColor(t.TextMuted).
+							SingleLine().Shrink(0)
+					}
 				})
 			}
 		})
@@ -152,19 +156,20 @@ func (a *App) drawPresetMenuButton(c *ui.Context, t *ui.Theme) {
 
 func (a *App) drawAgentRow(c *ui.Context, t *ui.Theme, ag config.AgentConfig) {
 	cmdSummary := strings.TrimSpace(ag.Command + " " + strings.Join(ag.Args, " "))
-	ui.Row(c.Key("agent-row-"+ag.ID)).AlignItems(ui.Center).Gap(space2).
-		Padding(0, space4, 0, 0).MinHeight(formRowMinHeight).Children(func() {
-		btn := quietButton(c.Key("open"), t, ag.Name, func() { a.editAgentForm(ag.ID) }).
-			Grow(1).MinWidth(0).Justify(ui.Start).
-			Padding(space2, space2, space2, space4).Gap(space2)
-		btn.Children(func() {
-			drawModelRowTitle(c, ag.Name, cmdSummary)
-			a.drawAgentStatusTag(c, t, ag.ID, ag.Enabled)
-			ui.Icon(c, chevronIcon).FontSize(iconSM).TextColor(t.TextMuted).Shrink(0)
-		})
+	tip := ag.Name
+	if cmdSummary != "" {
+		tip += " · " + cmdSummary
+	}
+	row := modelSettingsRow(c.Key("agent-row-"+ag.ID), t, ag.Name, func() {
+		a.editAgentForm(ag.ID)
+	}).Tooltip(tip)
+	row.Children(func() {
+		drawModelRowTitle(c, ag.Name, cmdSummary)
+		a.drawAgentStatusTag(c, t, ag.ID, ag.Enabled)
 		enabled := ag.Enabled
 		ui.Switch(c.Key("enable-"+ag.ID), &enabled).Label("启用 " + ag.Name).
 			OnChange(func() { a.toggleAgentEnabled(ag.ID, enabled) })
+		ui.Icon(c, chevronIcon).FontSize(iconSM).TextColor(t.TextMuted).Shrink(0)
 	})
 }
 
@@ -191,124 +196,147 @@ func (a *App) drawAgentStatusTag(c *ui.Context, t *ui.Theme, id string, enabled 
 		return
 	}
 	ui.Row(c).AlignItems(ui.Center).Gap(space1).Shrink(0).Children(func() {
-		ui.Row(c).Size(statusDotSize, statusDotSize).Radius(radiusXS).Background(color)
+		ui.Row(c).Size(statusDotSize, statusDotSize).Radius(statusDotSize / 2).Background(color)
 		ui.Text(c, text).FontSize(captionSize).TextColor(color).SingleLine()
 	})
 }
 
 func (a *App) drawAgentForm(c *ui.Context, t *ui.Theme, f *agentSettingsForm) {
+	saveDisabled := f.editing && !f.dirty()
+	if !a.settingsDialogOpen() && !saveDisabled {
+		c.OnWindowShortcut(ui.Cmd, ui.KeyS, a.saveAgentForm)
+		c.OnWindowShortcut(ui.Cmd, ui.KeyEnter, a.saveAgentForm)
+	}
 	ui.Column(c).Grow(1).MinHeight(0).Children(func() {
-		modelSettingsScroll(c, nil, func() {
-			settingCard(c, t, func() {
-				ui.Column(c).Padding(space3, space4).Gap(space3).Children(func() {
-					uiFormRow(c, "名称", func() {
-						uiTextField(c, t, "agent-name", &f.name, "例如：Claude Code", false).
-							Label("名称").AutoFocus().Grow(1).MinWidth(0).OnChange(func() {
-							f.err = ""
-							a.syncAgentFormID()
-						})
-					})
-					uiFormRow(c, "标识", func() {
-						field := uiTextField(c, t, "agent-id", &f.id,
-							"小写字母、数字、- 或 _", false).
-							Label("标识").Grow(1).MinWidth(0).Disabled(f.editing)
-						if !f.editing {
-							field.OnChange(func() {
-								f.idEdited = true
-								f.err = ""
-							})
-						}
-					})
-					uiFormRow(c, "命令", func() {
-						uiTextField(c, t, "agent-cmd", &f.command,
-							"例如：npx 或 agy", false).
-							Label("命令").Grow(1).MinWidth(0).OnChange(func() { f.err = "" })
-					})
-					uiFormBlock(c, "参数（每行一个）", func() {
-						uiTextArea(c, t, "agent-args", &f.argsText,
-							"-y\n@agentclientprotocol/claude-agent-acp", false).
-							Label("参数").Lines(2, 5).OnChange(func() { f.err = "" })
-					})
-				})
-			})
+		settingsScroll(c, &a.settings.agents.formScroll, func() {
+			a.drawAgentBasicFields(c, t, f)
 			a.drawAgentEnvSection(c, t, f)
 			a.drawAgentTestSection(c, t, f)
 		})
-		var extra func()
+		var remove func()
 		if f.editing {
-			extra = func() {
-				uiButton(c.Key("delete-agent"), t, btnGhost, trashIcon, "删除 Agent…", false,
-					func() { a.askDeleteAgent(f.originalID) })
-			}
+			remove = func() { a.askDeleteAgent(f.originalID) }
 		}
-		errMsg := cmp.Or(f.err, a.settings.agents.saveErr)
-		dialogActions(c, t, errMsg, "保存", extra, a.goBackAgentSettings, a.saveAgentForm)
+		saveLabel := "保存"
+		if !f.editing {
+			saveLabel = "添加 Agent"
+		}
+		settingsFormActions(c, t, saveLabel, "删除 Agent…",
+			cmp.Or(f.err, a.settings.agents.saveErr), saveDisabled,
+			remove, a.goBackAgentSettings, a.saveAgentForm)
+	})
+}
+
+func (a *App) drawAgentBasicFields(c *ui.Context, t *ui.Theme, f *agentSettingsForm) {
+	settingCard(c.Key("agent-fields"), t, func() {
+		ui.Column(c).Padding(space3, space4).Gap(space3).Children(func() {
+			settingFormField(c, t, "名称", f.nameErr, func() {
+				uiTextField(c, t, "agent-name", &f.name, "例如：Claude Code", f.nameErr != "").
+					Label("名称").AutoFocus().Grow(1).MinWidth(0).OnChange(func() {
+					f.nameErr, f.err = "", ""
+					a.syncAgentFormID()
+				})
+			})
+			settingFormField(c, t, "标识", f.idErr, func() {
+				field := uiTextField(c, t, "agent-id", &f.id,
+					"小写字母、数字、- 或 _", f.idErr != "").
+					Label("标识").Grow(1).MinWidth(0).Disabled(f.editing)
+				if !f.editing {
+					field.OnChange(func() {
+						f.idEdited = true
+						f.idErr, f.err = "", ""
+					})
+				}
+			})
+			settingFormField(c, t, "启动命令", f.cmdErr, func() {
+				uiTextField(c, t, "agent-cmd", &f.command, "例如：npx 或 agy", f.cmdErr != "").
+					Label("启动命令").Grow(1).MinWidth(0).OnChange(func() {
+					f.cmdErr, f.err = "", ""
+				})
+			})
+			settingFormFieldTop(c, t, "启动参数", f.argsErr, func() {
+				uiTextArea(c, t, "agent-args", &f.argsText,
+					"-y\n@agentclientprotocol/claude-agent-acp", f.argsErr != "").
+					Padding(space1+1, space2).Label("启动参数").Lines(2, 5).OnChange(func() {
+					f.argsErr, f.err = "", ""
+				})
+				ui.Text(c, "每行一个").FontSize(captionSize).TextColor(t.TextMuted)
+			})
+		})
 	})
 }
 
 func (a *App) drawAgentEnvSection(c *ui.Context, t *ui.Theme, f *agentSettingsForm) {
-	settingCard(c.Key("agent-env-card"), t, func() {
-		p := ui.CollapsibleBase(c.Key("agent-env-collapse"), &f.envOpen)
-		tr := p.Trigger.AlignItems(ui.Center).Gap(space2).Padding(space3, space4).Label("环境变量")
-		if tr.Hovered() {
-			tr.Background(fillHover(t))
-		}
-		tr.Children(func() {
-			ui.Text(c, "环境变量").FontSize(uiSize).Grow(1)
-			ui.Text(c, "在登录 shell 基础上追加或覆盖").FontSize(captionSize).TextColor(t.TextMuted)
-			ui.Icon(c, chevronIcon).FontSize(iconSM).TextColor(t.TextMuted).
-				Rotate(90 * p.Progress())
-		})
-		p.Panel(func() {
-			ui.Column(c).Padding(0, space4, space3).Gap(space2).Children(func() {
-				for i := range f.env {
-					row := &f.env[i]
-					rowID := row.id
-					ui.Row(c.Key(rowID)).AlignItems(ui.Center).Gap(space2).Children(func() {
-						uiTextField(c, t, "env-k", &row.key, "变量名", false).
-							Label("环境变量名").Width(agentEnvKeyW)
-						valField := uiTextField(c, t, "env-v", &row.value, "变量值", false).
-							Label("环境变量值").Grow(1).MinWidth(0)
-						if !row.visible {
-							valField.Password()
-						}
-						glyph, tip := eyeIcon, "显示变量值"
-						if row.visible {
-							glyph, tip = eyeOffIcon, "隐藏变量值"
-						}
-						iconButton(c.Key("toggle-vis"), t, glyph, tip, controlHeightMD, func() {
-							row.visible = !row.visible
-						})
-						iconButton(c.Key("del-env"), t, trashIcon, "删除环境变量",
-							controlHeightMD, func() { f.removeEnvRow(rowID) })
-					})
-				}
-				ui.Row(c).Children(func() {
-					uiButton(c.Key("add-env"), t, btnSecondary, plusIcon, "添加环境变量", false,
-						func() { f.addEnvRow("", "") })
+	settingCollapsibleCard(c, t, "agent-env", &f.envOpen, "环境变量", f.envSummary(), func() {
+		for i := range f.env {
+			row := &f.env[i]
+			rowID := row.id
+			k := strings.TrimSpace(row.key)
+			keyInvalid := f.envErr != "" &&
+				(k == "" && row.value != "" || strings.ContainsAny(k, "=\x00"))
+			valInvalid := f.envErr != "" && strings.ContainsRune(row.value, 0)
+			ui.Row(c.Key(rowID)).AlignItems(ui.Center).Gap(space2).Children(func() {
+				uiTextField(c, t, "env-k", &row.key, "变量名", keyInvalid).
+					Label("环境变量名").Width(agentEnvKeyW).OnChange(func() {
+					f.envErr, f.err = "", ""
 				})
+				valField := uiTextField(c, t, "env-v", &row.value, "变量值", valInvalid).
+					Label("环境变量值").Grow(1).MinWidth(0).OnChange(func() {
+					f.envErr, f.err = "", ""
+				})
+				if !row.visible {
+					valField.Password()
+				}
+				glyph, tip := eyeIcon, "显示变量值"
+				if row.visible {
+					glyph, tip = eyeOffIcon, "隐藏变量值"
+				}
+				uiIconButton(c.Key("toggle-vis"), t, glyph, tip, controlHeightMD,
+					row.visible, false, func() { row.visible = !row.visible })
+				iconButton(c.Key("del-env"), t, trashIcon, "删除环境变量",
+					controlHeightMD, func() {
+						f.removeEnvRow(rowID)
+						f.envErr, f.err = "", ""
+					})
 			})
+		}
+		if f.envErr != "" {
+			ui.Text(c, f.envErr).FontSize(captionSize).TextColor(t.Danger)
+		}
+		ui.Row(c).Children(func() {
+			uiButton(c.Key("add-env"), t, btnSecondary, plusIcon, "添加环境变量", false,
+				func() { f.addEnvRow("", "") })
 		})
 	})
 }
 
 func (a *App) drawAgentTestSection(c *ui.Context, t *ui.Theme, f *agentSettingsForm) {
-	ui.Row(c.Key("agent-test-row")).AlignItems(ui.Center).Gap(space3).Padding(0, space1).
-		Children(func() {
-			uiButton(c.Key("test-agent"), t, btnSecondary, plugIcon, "测试连接",
-				f.test.running, a.testAgentForm)
+	settingCard(c.Key("agent-test-card"), t, func() {
+		settingItemWith(c.Key("agent-test-row"), func() {
+			ui.Text(c, "连接状态").FontSize(uiSize)
 			switch {
 			case f.test.running:
-				loading.Ring(c, loading.Options{Size: iconSM, Color: t.TextMuted})
-				ui.Text(c, "正在探测 ACP 能力…").FontSize(captionSize).TextColor(t.TextMuted)
+				ui.Row(c).AlignItems(ui.Center).Gap(space1).Children(func() {
+					loading.Ring(c, loading.Options{Size: iconXS, Color: t.TextMuted})
+					ui.Text(c, "正在探测…").FontSize(captionSize).TextColor(t.TextMuted)
+				})
 			case f.test.ok && f.test.summary != "":
-				ui.Text(c, f.test.summary).FontSize(captionSize).TextColor(t.Success).
-					Grow(1).MinWidth(0).Selectable()
+				ui.Text(c, f.test.summary).FontSize(captionSize).TextColor(t.Success).Selectable()
 			case f.test.errText != "":
-				ui.Text(c, f.test.errText).FontSize(captionSize).TextColor(t.Danger).
-					Grow(1).MinWidth(0).Selectable()
+				ui.Text(c, f.test.errText).FontSize(captionSize).TextColor(t.Danger).Selectable()
 			}
+		}, func() {
+			label := "测试连接"
+			switch {
+			case f.test.running:
+				label = "测试中…"
+			case f.test.ok || f.test.errText != "":
+				label = "重新测试"
+			}
+			uiButton(c.Key("test-agent"), t, btnSecondary, nil, label,
+				f.test.running, a.testAgentForm).Shrink(0)
 		})
+	})
 }
 
 func (a *App) confirmAgentSettingsAction(c *ui.Context) {
@@ -330,8 +358,9 @@ func (a *App) confirmAgentSettingsAction(c *ui.Context) {
 		if p.cfg != nil && p.cfg.DefaultAgent == p.deleteID {
 			msg = "该 Agent 当前为默认 Agent，删除后默认 Agent 将回退为内置 Atlas"
 		}
+		title := "删除外部 Agent“" + p.agentName(p.deleteID) + "”？"
 		if confirmDialog(c, "agents-delete-confirm", &p.deleteOpen,
-			"删除这个外部 Agent？", msg, "删除 Agent", true) {
+			title, msg, "删除 Agent", true) {
 			a.deleteAgent(p.deleteID)
 		}
 	}

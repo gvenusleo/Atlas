@@ -18,7 +18,7 @@ Atlas 是面向 macOS 的本地异步 AI Agent 指挥台，核心闭环为「定
 - **对话主区（最小宽 360 DIP，居中阅读栏最大宽 720 DIP，用户气泡最大宽 680 DIP）**：顶部无边框顶栏高 `max(TitleBar.Height, 44)` DIP，左置会话标题（任务会话为面包屑，欢迎页为空白，外部 Agent 会话在标题右侧附只读 Agent 微胶囊，断开时带危险色圆点并可点击查看状态与重连），右置条件出现的诊断告警与固定槽位的检查器开关「终端」「更改」「文件」（「文件」带未保存圆点，非 Git 工作目录时「更改」置灰保留槽位，避免横向位移）；中区为对话执行流列表；底区依次为错误/重试/鉴权/断连横幅（`contextBanner`，互斥）、可折叠计划卡片（`plan`，条件出现）、待发队列与退回草稿区（`promptQueuePanel`，可与横幅并存）、静默输入卡（附件缩略图条、文本输入区、圆形发送/停止按钮），以及单行环境状态条（左置无下拉箭头的「工作目录 / 工作树」「分支」胶囊，右置条件出现的无箭头 Agent 选择器、按分类排列的配置项选择器与上下文占用环）。
 - **单一右侧检查器（默认宽 480 DIP，最小宽 340 DIP，扩展态占满主区）**：距窗口边缘 `6 DIP` 的圆角浮动卡片（`radiusMD`、1px 细边框与阴影，卡片顶栏高 `titleBarHeight - 2*edge - 2` 并可拖动窗口，与对话顶栏和交通灯中心对齐）。常规态顶部只放当前面板的无框单层功能栏，由对话顶栏按钮切换面板；扩展态在检查器顶栏右侧同排提供「终端」「更改」「文件」切换入口，与「扩展 / 还原」「收起检查器」并列。终端只在检查器内承载，不设底部抽屉。
 
-设置窗口为非阻塞独立原生窗口（默认 780×560 DIP，最小 680×460 DIP，`StateKey: "settings"`），不遮挡主窗口，顶部标题区无分割横线，调整主题、配色或字体时主窗口即时刷新。窗口已打开时再次触发 `⌘,` 或设置入口仅置顶聚焦，不重置编辑状态。左侧分类依次为「通用」「外观」「模型服务」「外部 Agent」「全局指令」，尚无模型服务且未启用外部 Agent 时默认定位「模型服务」。设置项以分节标题配圆角卡片组织；「模型服务」与「外部 Agent」的详情及编辑表单均在窗口内推入子视图，返回后保留列表位置。
+设置窗口为非阻塞独立原生窗口（默认 780×560 DIP，最小 680×460 DIP，`StateKey: "settings"`），不遮挡主窗口，调整主题、配色或字体时主窗口即时刷新。窗口已打开时再次触发 `⌘,` 或设置入口仅置顶聚焦，不重置编辑状态。左侧分类依次为「通用」「外观」「Git」「模型服务」「全局指令」「外部 Agent」，尚无模型服务且未启用外部 Agent 时默认定位「模型服务」。右侧标题区静止无横线、滚动离开顶部时显示 1px 细底边，内容区受最大阅读宽约束并以分节标题配圆角卡片组织；「模型服务」与「外部 Agent」的详情及编辑表单均在窗口内推入子视图，返回后保留列表位置。
 
 ## 3. 视觉 Token 体系
 
@@ -42,17 +42,17 @@ Atlas 是面向 macOS 的本地异步 AI Agent 指挥台，核心闭环为「定
 | 图标 | `iconXS = 12`、`iconSM = 14`、`iconMD = 16`、`iconLG = 28` | 紧凑行内图标、与小字并排图标、按钮与导航图标、空状态图标 |
 
 - **图标规则**：所有 Lucide 描边图标经 `ui.Icon` 渲染并跟随文字色，不用 `ui.Image` 绘制单色功能图标；Material 文件类型图标保留自身配色。
-- **语义表面与填充**：`surfaceCanvas`（主画布）、`surfaceSidebar`（侧栏与次级底）、`surfaceElevated`（浮层与独立卡片）、`surfaceCode`（代码块与预览底）、`fillSubtle`、`fillHover`、`fillPressed`、`fillSelected`、`fillActive`、`fillActiveHover`、`fillDangerSubtle`、`fillDangerHover`、`fillDangerPressed`、`borderSubtle`、`borderDefault`、`borderFocus`。图片缩略图等媒体叠层按钮专用 `onMediaOverlayBg`（65% 不透明黑底）与 `onMediaOverlayFg`（纯白图标），不复用 `t.AccentText`。
+- **语义表面与填充**：`surfaceCanvas`（主画布）、`surfaceSidebar`（侧栏与次级底）、`surfaceElevated`（浮层与独立卡片）、`surfaceCode`（代码块与预览底）、`segmentedThumbBg`（分段与切换组激活滑块底）、`fillSubtle`、`fillHover`、`fillPressed`、`fillSelected`、`fillActive`、`fillActiveHover`、`fillDangerSubtle`、`fillDangerHover`、`fillDangerPressed`、`borderSubtle`、`borderDefault`、`borderFocus`。图片缩略图等媒体叠层按钮专用 `onMediaOverlayBg`（65% 不透明黑底）与 `onMediaOverlayFg`（纯白图标），不复用 `t.AccentText`。
 - **阴影与状态阈值**：卡片、浮层与遮罩阴影由 `cardShadowColor`、`popoverShadowColor`、`overlayBackdropColor` 统一提供，暗色模式提高阴影不透明度并保持 1px 描边以区分浮层边界。上下文占用环（`usageColor`）按已用比例着色：低于 80% 用强调色，80% 至 94% 用 `warning`，95% 及以上用 `danger`；订阅剩余额度条（`quotaColor`）按剩余比例着色：高于 20% 用 `success`，6% 至 20% 用 `warning`，5% 及以下用 `danger`；上下文分类色由主题 Token 统一提供。
 - **浮层与模态过渡**：所有弹出浮层、级联子菜单、预览卡片与模态对话框统一使用短促克制的「淡入 + 轻微位移 + 微缩放」入退场过渡，退场快于入场且不使用回弹；浮层按展开方向（垂直或横向）顺向位移并随布局翻转自动镜像，不对运行期尺寸或位置变化做过渡以免列表过滤产生粘滞；模态遮罩与面板分离过渡，遮罩原地淡入淡出，面板微缩轻浮。
 
 ## 4. 标准 UI 原语
 
-标准原语集中在 [primitives.go](../internal/gui/primitives.go) 与 [modelpicker.go](../internal/gui/modelpicker.go) 实现。所有带禁用态的可交互控件内置 Default、Hover、Pressed、FocusVisible、Disabled 五态，禁用态统一降为 `disabledAlpha`（0.45）且不响应悬停背景；`quietButton` 仅用于无禁用态的轻量行按钮。
+标准原语集中在 [primitives.go](../internal/gui/primitives.go)、[segmented.go](../internal/gui/segmented.go) 与 [modelpicker.go](../internal/gui/modelpicker.go) 实现。所有带禁用态的可交互控件内置 Default、Hover、Pressed、FocusVisible、Disabled 五态，禁用态统一降为 `disabledAlpha`（0.45）且不响应悬停背景；`quietButton` 仅用于无禁用态的轻量行按钮。
 
-- **按钮（`uiButton`）**：四种变体为 `btnPrimary`（实心强调色）、`btnSecondary`（浅底细边框）、`btnGhost`（无底工具栏图标或文字按钮）、`btnDanger`（实心危险色，用于确认框的不可逆主动作）。
-- **选择器（`fieldSelect`、`styleSelectTrigger`、`modelThinkingPicker`）**：分两类触发器外观，表单用带边框和右侧箭头的 `fieldSelect`（单级超过 12 项自动切换可搜索下拉，支持 `↑`/`↓`、`Ctrl+P`/`Ctrl+N`、`Enter`、`Esc`），底栏状态行用无框无箭头的紧凑触发器（超长截断并带完整 Tooltip）。模型与思考深度统一由 `modelThinkingPicker`（基于 `ui.MenuBase`）提供两级级联菜单，供底栏、定时任务表单与「默认模型」复用；默认只显示模型名与思考深度，跨服务重名时补充服务名消歧，多服务时按服务分组。
-- **输入框与表单行（`uiTextField`、`uiTextArea`、`uiFormRow`、`uiFormBlock`）**：统一细边框、`borderFocus` 聚焦边与 `danger` 错误态，单层模态表单首个可输入控件自动聚焦。单行字段左列定宽 `formLabelWidth`（96 DIP）配右侧控件，多行长输入顶部标签配全宽文本框，同一表单内不混排对齐方式。
+- **按钮（`uiButton`）**：五种变体为 `btnPrimary`（实心强调色）、`btnSecondary`（浅底细边框）、`btnGhost`（无底工具栏图标或文字按钮）、`btnDanger`（实心危险色，用于确认框的不可逆主动作）与 `btnDangerGhost`（危险文字色配浅危险悬停底，用于表单内联删除入口）。
+- **选择器与分段控件（`fieldSelect`、`styleSelectTrigger`、`modelThinkingPicker`、`segmented`、`toggleGroup`）**：2 至 3 项简短互斥选项优先使用分段控件 `segmented`（细边框轨道配高对比滑块与共心内圆角），简短多选切换组使用基于 `ui.ToggleGroup` 的 `toggleGroup`，长文本、动态项或 4 项以上单选使用表单下拉 `fieldSelect`（单级超过 12 项自动切换可搜索下拉，支持 `↑`/`↓`、`Ctrl+P`/`Ctrl+N`、`Enter`、`Esc`），底栏状态行用无框无箭头的紧凑触发器（超长截断并带完整 Tooltip）。模型与思考深度统一由 `modelThinkingPicker`（基于 `ui.MenuBase`）提供两级级联菜单，供底栏、定时任务表单与「默认模型」复用；默认只显示模型名与思考深度，跨服务重名时补充服务名消歧，多服务时按服务分组。
+- **输入框与表单行（`uiTextField`、`uiTextArea`、`uiFormRow`、`uiFormRowTop`、`uiFormBlock`）**：统一细边框、`borderFocus` 聚焦边与 `danger` 错误态，单层模态表单首个可输入控件自动聚焦。单行字段左列定宽 `formLabelWidth`（96 DIP）配右侧控件，页内表单的多行字段以 `uiFormRowTop` 顶对齐左列标签，模态长输入以 `uiFormBlock` 顶部标签配全宽文本框，同一表单内不混排对齐方式。
 - **确认框与脏检查（`confirmDialog`）**：不可逆或批量删除统一弹窗确认，「取消」用 `btnSecondary` 并默认聚焦，危险主动作用 `btnDanger`。普通模型或退回草稿等轻量删除立即生效并通过 Toast 提供撤销；删除默认模型或定时任务引用的模型前先确认影响。长表单（定时任务、服务连接、模型配置）在按 `Esc`、关闭或切换分类前做脏检查。
 - **异步状态视图（`panelLoading`、`panelError`、`panelEmpty`）**：异步面板区分加载（通用面板用居中 `loading.Ring`，会话载入用居中 `loading.Gather`，避免先闪空态）、错误（明确原因与重试）、空态（图标、主副说明与可选动作）和内容四态。
 
@@ -92,7 +92,7 @@ Atlas 是面向 macOS 的本地异步 AI Agent 指挥台，核心闭环为「定
 - **侧栏**：首屏展示加载态，单次操作失败走 Toast，整表失败提供内联重试；键盘选中会话支持 `Enter`、`⌘R`/`F2`（支持重命名时）、`⌘⌫`；分组展开更多后支持收起。会话右键与行尾菜单按能力裁剪（不支持远端重命名时隐藏，不支持远端删除时改为仅清本地索引的「从列表移除…」）；外部会话悬停提示补充归属 Agent；「新建会话」与目录组右键在启用外部 Agent 时提供按指定 Agent 新建的快捷项。
 - **启动器（`⌘K`）**：同时搜索会话标题、归属 Agent、目录名、全局操作与工作区文件，支持 `Ctrl+N`/`Ctrl+P` 导航；空输入展示最近 5 条会话以露出操作组，外部会话副文本展示 Agent 与目录名，操作区提供按外部 Agent 新建会话入口。
 - **定时任务**：卡片直接提供启用开关、下次运行时间、状态点与「立即运行」（即时反馈并进入对应任务会话）；表单复用 `modelThinkingPicker`，当前仅面向内置 Atlas 会话。
-- **设置与系统集成**：「通用」提供工作树目录、更改面板默认视图（对比布局、浏览方式、文件列表与自动换行，仅作用于新打开的更改面板）、命令行工具安装/卸载、登录时打开、菜单栏图标与检查更新；「外观」提供主题、配色、字体与预览；「模型服务」总览顶部放默认模型与全局缓存失效时间，下方为服务列表，服务详情含连接设置与模型列表，新建模型时「模型能力」默认折叠、编辑已有模型时按已声明能力展开，删除入口在各自编辑页；「外部 Agent」总览顶部放默认 Agent 选择器，下方为已配置列表（含运行态指示、启用开关、「从预设添加」与「添加 Agent…」），推入表单含名称、标识、命令、多行参数、可折叠环境变量键值对、内联「测试连接」与删除确认，预设覆盖 Claude Code、Codex、Antigravity CLI、OpenCode、Pi；「全局指令」以 400ms 防抖异步保存 `~/.atlas/AGENTS.md` 并标明仅对内置 Atlas 会话生效，外部修改冲突时提供「重新载入」与「覆盖保存」；`settings.json` 或 `agents.json` 损坏时提供「在访达中显示」与「重新读取」。macOS 菜单栏镜像常用快捷键并同步禁用状态。
+- **设置与系统集成**：「通用」提供应用（登录时打开、菜单栏图标）、命令行工具安装/卸载与关于（版本、检查更新与配置目录定位）；「外观」提供分段式外观模式、带选中描边的配色方案、带恢复默认入口的字体选择与效果预览；「Git」提供工作树目录与更改面板默认视图（对比布局、浏览方式与文件列表用分段控件，配自动换行开关，仅作用于新打开的更改面板）；「模型服务」无服务时仅呈现引导空态，有服务后依次呈现默认模型、服务列表（含协议与地址摘要）及高级分节中的提示词缓存有效期（默认 30 分钟），服务详情含连接摘要与模型列表，编辑表单统一页内底栏、危险色删除（未保存变更时先确认）、字段级校验、协议联动地址占位与 `⌘S`/`⌘Enter` 保存，新建模型时「模型能力」默认折叠并在收起态展示摘要、编辑已有模型时按已声明能力展开，思考控制采用分段控件、思考档位采用 `toggleGroup`；「全局指令」以 400ms 防抖异步保存 `~/.atlas/AGENTS.md` 并支持 `⌘S` 立即保存与在访达中显示，标明仅对内置 Atlas 会话生效，外部修改冲突时提供「重新载入」与「覆盖保存」；「外部 Agent」仅在存在已启用外部 Agent 时显示默认引擎选择，列表行统一整行点击编辑并在行尾依次排布状态指示、启用开关与导航箭头，预设菜单标注已添加状态（覆盖 Claude Code、Codex、Antigravity CLI、OpenCode、Pi），推入表单与模型表单共用统一底栏与对齐规范，含名称、标识、启动命令、多行启动参数、可折叠环境变量键值对、「连接状态 / 测试连接」卡片与点名删除确认；`settings.json` 或 `agents.json` 损坏时提供「在访达中显示」与「重新读取」。macOS 菜单栏镜像常用快捷键并同步禁用状态。
 
 ## 6. 文案、术语与标点规范
 

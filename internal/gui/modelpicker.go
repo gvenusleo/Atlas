@@ -28,12 +28,16 @@ type modelChoice struct {
 	thinking []thinkingChoice
 }
 
-// thinkingDisplayName 统一将思考深度枚举值格式化为首字母大写文案。
+// thinkingDisplayName 统一将思考深度枚举值格式化为规范大小写文案。
 func thinkingDisplayName(v string) string {
-	if v == "" {
+	switch v {
+	case "":
 		return ""
+	case "xhigh":
+		return "XHigh"
+	default:
+		return strings.ToUpper(v[:1]) + v[1:]
 	}
-	return strings.ToUpper(v[:1]) + v[1:]
 }
 
 func configModelThinking(m config.Model) []thinkingChoice {

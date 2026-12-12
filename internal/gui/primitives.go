@@ -7,7 +7,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// btnVariant 区分标准按钮的四种语义外观。
+// btnVariant 区分标准按钮的五种语义外观。
 type btnVariant uint8
 
 const (
@@ -15,6 +15,7 @@ const (
 	btnSecondary
 	btnGhost
 	btnDanger
+	btnDangerGhost
 )
 
 const (
@@ -74,6 +75,14 @@ func styleButton(btn ui.Element, t *ui.Theme, variant btnVariant, disabled bool)
 			btn.Background(t.Danger)
 		}
 		return onMediaOverlayFg()
+	case btnDangerGhost:
+		switch {
+		case pressed:
+			btn.Background(fillDangerHover(t))
+		case hovered:
+			btn.Background(fillDangerSubtle(t))
+		}
+		return t.Danger
 	case btnSecondary:
 		btn.Border(1, borderDefault(t))
 		switch {
@@ -213,6 +222,14 @@ func uiFormRow(c *ui.Context, label string, control func()) {
 	ui.Row(c).MinHeight(formRowMinHeight).AlignItems(ui.Center).Gap(space3).Children(func() {
 		ui.Text(c, label).FontSize(uiSize).Width(formLabelWidth).Shrink(0)
 		control()
+	})
+}
+
+// uiFormRowTop 构建左定宽顶部对齐标签列、右多行控件列的表单项，保持表单内对齐方式一致。
+func uiFormRowTop(c *ui.Context, label string, control func()) {
+	ui.Row(c).MinHeight(formRowMinHeight).AlignItems(ui.Start).Gap(space3).Children(func() {
+		ui.Text(c, label).FontSize(uiSize).Width(formLabelWidth).Padding(space1, 0, 0).Shrink(0)
+		ui.Column(c).Grow(1).MinWidth(0).Gap(space1).Children(control)
 	})
 }
 

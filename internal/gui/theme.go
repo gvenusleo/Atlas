@@ -225,6 +225,12 @@ func fillDangerPressed(t *ui.Theme) ui.Color {
 func borderSubtle(t *ui.Theme) ui.Color  { return t.Border.Alpha(0.75) }
 func borderDefault(t *ui.Theme) ui.Color { return t.Border }
 func borderFocus(t *ui.Theme) ui.Color   { return t.Focus }
+func segmentedThumbBg(t *ui.Theme) ui.Color {
+	if t.Dark {
+		return t.Text.Alpha(0.14).Over(t.Surface)
+	}
+	return t.Background
+}
 func outlineDotColor(t *ui.Theme) ui.Color {
 	if t.Dark {
 		return t.TextMuted.Alpha(0.45)
@@ -266,6 +272,13 @@ func popoverShadowColor(t *ui.Theme) ui.Color {
 
 func applyCardShadow(el ui.Element, t *ui.Theme) ui.Element {
 	return el.Shadow(0, 1, 4, 0, cardShadowColor(t))
+}
+
+func applySegmentedShadow(el ui.Element, t *ui.Theme) ui.Element {
+	if t.Dark {
+		return el
+	}
+	return el.Shadow(0, 1, 2, 0, cardShadowColor(t))
 }
 
 func applyPopoverShadow(el ui.Element, t *ui.Theme) ui.Element {

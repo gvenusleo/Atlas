@@ -110,6 +110,11 @@ type agentSettingsForm struct {
 	envOpen    bool
 	enabled    bool
 	initial    config.AgentConfig
+	nameErr    string
+	idErr      string
+	cmdErr     string
+	argsErr    string
+	envErr     string
 	err        string
 	test       agentTestState
 }
@@ -128,6 +133,7 @@ type agentsPage struct {
 	deleteOpen   bool
 	deleteID     string
 	scroll       ui.ScrollState
+	formScroll   ui.ScrollState
 }
 
 func (p *agentsPage) hasDraft() bool {
@@ -230,6 +236,7 @@ func (a *App) newAgentForm(preset *agentPreset) {
 		f.argsText = strings.Join(preset.args, "\n")
 	}
 	f.initial = config.AgentConfig{Enabled: true}
+	p.formScroll = ui.ScrollState{}
 	p.form = f
 }
 
@@ -258,7 +265,48 @@ func (a *App) editAgentForm(id string) {
 	for _, k := range slices.Sorted(maps.Keys(ag.Env)) {
 		f.addEnvRow(k, ag.Env[k])
 	}
+	p.formScroll = ui.ScrollState{}
 	p.form = f
+}
+
+func (p *agentsPage) hasEnabledExternal() bool {
+	if p.cfg == nil {
+		return false
+	}
+	return slices.ContainsFunc(p.cfg.Agents, func(ag config.AgentConfig) bool {
+		return ag.Enabled
+	})
+}
+
+func (p *agentsPage) hasPreset(preset agentPreset) bool {
+	if p.cfg == nil {
+		return false
+	}
+	return slices.ContainsFunc(p.cfg.Agents, func(ag config.AgentConfig) bool {
+		return ag.ID == preset.id || strings.EqualFold(ag.Name, preset.name)
+	})
+}
+
+func (p *agentsPage) agentName(id string) string {
+	if p.cfg != nil {
+		if ag, ok := p.cfg.Find(id); ok && ag.Name != "" {
+			return ag.Name
+		}
+	}
+	return id
+}
+
+func (f *agentSettingsForm) envSummary() string {
+	count := 0
+	for _, row := range f.env {
+		if strings.TrimSpace(row.key) != "" || row.value != "" {
+			count++
+		}
+	}
+	if count > 0 {
+		return fmt.Sprintf("%d 项", count)
+	}
+	return ""
 }
 
 func (a *App) syncAgentFormID() {
@@ -267,6 +315,7 @@ func (a *App) syncAgentFormID() {
 		return
 	}
 	f.id = config.SlugifyAgentID(f.name, a.settings.agents.usedIDs(""))
+	f.idErr = ""
 }
 
 func (a *App) saveAgentForm() {
@@ -275,9 +324,8 @@ func (a *App) saveAgentForm() {
 	if p.cfg == nil || f == nil {
 		return
 	}
-	next := f.toConfig()
-	if err := validateAgentDraft(next, p.usedIDs(f.originalID)); err != nil {
-		f.err = err.Error()
+	next, ok := f.validate(p.usedIDs(f.originalID))
+	if !ok {
 		return
 	}
 	cfg := p.cfg.Clone()
@@ -300,33 +348,37 @@ func (a *App) saveAgentForm() {
 	p.form = nil
 }
 
-func validateAgentDraft(ag config.AgentConfig, used map[string]bool) error {
+func (f *agentSettingsForm) validate(used map[string]bool) (config.AgentConfig, bool) {
+	f.nameErr, f.idErr, f.cmdErr, f.argsErr, f.envErr, f.err = "", "", "", "", "", ""
+	ag := f.toConfig()
 	if ag.Name == "" {
-		return fmt.Errorf("请填写名称")
+		f.nameErr = "请填写名称"
 	}
 	if err := config.ValidateAgentID(ag.ID); err != nil {
-		return fmt.Errorf("标识无效：%w", err)
-	}
-	if used[ag.ID] {
-		return fmt.Errorf("标识 %q 已被占用", ag.ID)
+		f.idErr = "标识无效：" + err.Error()
+	} else if used[ag.ID] {
+		f.idErr = fmt.Sprintf("标识 %q 已被占用", ag.ID)
 	}
 	if ag.Command == "" {
-		return fmt.Errorf("请填写启动命令")
-	}
-	if strings.ContainsRune(ag.Command, 0) {
-		return fmt.Errorf("启动命令包含非法字符")
+		f.cmdErr = "请填写启动命令"
+	} else if strings.ContainsRune(ag.Command, 0) {
+		f.cmdErr = "启动命令包含非法字符"
 	}
 	for _, arg := range ag.Args {
 		if strings.ContainsRune(arg, 0) {
-			return fmt.Errorf("启动参数包含非法字符")
+			f.argsErr = "启动参数包含非法字符"
+			break
 		}
 	}
 	for k, v := range ag.Env {
 		if k == "" || strings.ContainsAny(k, "=\x00") || strings.ContainsRune(v, 0) {
-			return fmt.Errorf("环境变量 %q 无效", k)
+			f.envErr = fmt.Sprintf("环境变量 %q 无效", k)
+			f.envOpen = true
+			break
 		}
 	}
-	return nil
+	ok := f.nameErr == "" && f.idErr == "" && f.cmdErr == "" && f.argsErr == "" && f.envErr == ""
+	return ag, ok
 }
 
 func (a *App) toggleAgentEnabled(id string, enabled bool) {
@@ -405,10 +457,10 @@ func (a *App) testAgentForm() {
 	}
 	draft := f.toConfig()
 	if draft.Command == "" {
-		f.err = "请填写启动命令"
+		f.cmdErr = "请填写启动命令"
 		return
 	}
-	f.err = ""
+	f.cmdErr, f.err = "", ""
 	f.test.gen++
 	gen := f.test.gen
 	f.test = agentTestState{running: true, gen: gen}
