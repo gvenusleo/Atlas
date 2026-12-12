@@ -17,9 +17,8 @@ import (
 
 // 连接与模型各有独立草稿，写盘成功后才更新已显示的配置。
 
-// thinkingLevels 是档位方式可选的档位，由浅到深；开关型不用这些值。gui 不依赖 agent，
-// 所以这里再列一遍。
-var thinkingLevels = []string{"minimal", "low", "medium", "high", "xhigh", "max"}
+// thinkingLevels 是表单的显示顺序。配置中的首档是模型默认档，保存时须保留原顺序。
+var thinkingLevels = []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"}
 
 // thinkingKind 是模型的思考深度配置方式（底层用 int，方便直接绑定到分段控件）。
 type thinkingKind = int
@@ -679,7 +678,7 @@ func (f *modelSettingsForm) validate(prov config.Provider) (string, config.Model
 		out.Modalities.Input = withImage(out.Modalities.Input, f.images)
 	}
 	if reasoningChanged {
-		withThinking(&out, f.kind, f.levels)
+		f.applyThinking(&out)
 	}
 	return id, out, true
 }
@@ -932,26 +931,44 @@ func thinkingKindOf(m config.Model) thinkingKind {
 	return thinkingNone
 }
 
-func withThinking(m *config.Model, kind thinkingKind, levels []bool) {
-	isThinkingOption := func(o config.ReasoningOption) bool {
-		return o.Type == config.ReasoningTypeEffort || o.Type == config.ReasoningTypeToggle
-	}
-	options := slices.DeleteFunc(slices.Clone(m.ReasoningOptions), isThinkingOption)
-	switch kind {
-	case thinkingEffort:
-		var values []string
-		for i, on := range levels {
-			if on {
-				values = append(values, thinkingLevels[i])
+func (f *modelSettingsForm) applyThinking(m *config.Model) {
+	options := slices.Clone(m.ReasoningOptions)
+	var added []string
+	if f.kind == thinkingEffort {
+		for i, on := range f.levels {
+			if on && !f.levels0[i] {
+				added = append(added, thinkingLevels[i])
 			}
 		}
-		if len(values) > 0 {
-			options = append([]config.ReasoningOption{{
-				Type: config.ReasoningTypeEffort, Values: values,
-			}}, options...)
+	}
+	if f.kind != f.kind0 {
+		options = slices.DeleteFunc(options, func(o config.ReasoningOption) bool {
+			return o.Type == config.ReasoningTypeEffort || o.Type == config.ReasoningTypeToggle
+		})
+		switch f.kind {
+		case thinkingEffort:
+			option := config.ReasoningOption{Type: config.ReasoningTypeEffort, Values: added}
+			options = slices.Insert(options, 0, option)
+		case thinkingToggle:
+			option := config.ReasoningOption{Type: config.ReasoningTypeToggle}
+			options = slices.Insert(options, 0, option)
 		}
-	case thinkingToggle:
-		options = append([]config.ReasoningOption{{Type: config.ReasoningTypeToggle}}, options...)
+	} else {
+		// 新增档位只追加到最后一组，保留原有档位及其他控制方式的相对顺序。
+		for i, option := range slices.Backward(options) {
+			if option.Type != config.ReasoningTypeEffort {
+				continue
+			}
+			values := slices.DeleteFunc(slices.Clone(option.Values), func(v string) bool {
+				idx := slices.Index(thinkingLevels, v)
+				return idx >= 0 && !f.levels[idx]
+			})
+			options[i].Values = append(values, added...)
+			added = nil
+		}
+		options = slices.DeleteFunc(options, func(o config.ReasoningOption) bool {
+			return o.Type == config.ReasoningTypeEffort && len(o.Values) == 0
+		})
 	}
 	m.ReasoningOptions = options
 }
