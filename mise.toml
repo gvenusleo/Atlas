@@ -1,5 +1,5 @@
 [tools]
-go = "1.27.4"
+go = "1.27.5"
 
 [tasks.dev]
 description = "启动桌面应用（热重载）"
