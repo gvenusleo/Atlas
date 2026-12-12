@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo/plugins/loading"
@@ -157,18 +158,27 @@ func (a *App) titleBar(c *ui.Context, t *ui.Theme, title string) ui.Element {
 }
 
 func (a *App) titleAgentPill(c *ui.Context, t *ui.Theme, ch *chat) {
-	name := cmp.Or(ch.agentName, a.agentDisplayName(ch.agentID))
-	disconnected := ch.agentStatus == protocol.AgentDisconnected ||
-		ch.agentStatus == protocol.AgentError
+	ag, hasAgent := a.agentInfo(ch.agentID)
+	name := cmp.Or(ch.agentName, ag.Name, ch.agentID)
+	status := cmp.Or(ch.agentStatus, ag.Status)
+	disconnected := status == protocol.AgentDisconnected || status == protocol.AgentError
 	btn := ui.ButtonBase(c.Key("title-agent-pill")).Height(agentTitlePillH).Padding(0, space2).
 		Radius(radiusXS).AlignItems(ui.Center).Gap(space1).Shrink(0).
 		Background(fillSubtle(t)).Label("外部 Agent：" + name).Tooltip("查看外部 Agent 连接状态")
-	if btn.Pressed() {
+	switch {
+	case ch.agentStatusOpen:
+		btn.Background(fillSelected(t))
+	case btn.Pressed():
 		btn.Background(fillPressed(t))
-	} else if btn.Hovered() {
+	case btn.Hovered():
 		btn.Background(fillHover(t))
 	}
-	btn.OnClick(func() { ch.agentStatusOpen = !ch.agentStatusOpen })
+	btn.OnClick(func() {
+		ch.agentStatusOpen = !ch.agentStatusOpen
+		if ch.agentStatusOpen {
+			a.refreshAgents()
+		}
+	})
 	btn.Children(func() {
 		if disconnected {
 			ui.Row(c).Size(statusDotSize, statusDotSize).Radius(radiusXS).Background(t.Danger)
@@ -180,34 +190,135 @@ func (a *App) titleAgentPill(c *ui.Context, t *ui.Theme, ch *chat) {
 	}
 	ui.PopoverBase(c.Key("agent-status-popover"), btn, &ch.agentStatusOpen, func(panel ui.Element) {
 		popupPanel(panel, t).Width(agentPopoverW).Margin(space1, 0, space1, 0).
-			Padding(space3).Gap(space2).Children(func() {
-			ui.Text(c, name).FontSize(uiSize).Bold()
-			statusText, statusColor := agentStatusSummary(t, ch)
-			ui.Text(c, statusText).FontSize(captionSize).TextColor(statusColor).Selectable()
-			ui.Row(c).Justify(ui.End).Gap(space2).Children(func() {
-				uiButton(c.Key("popover-reconnect"), t, btnSecondary, rotateCCWIcon, "重新连接",
-					ch.reconnecting || ch.agentStatus == protocol.AgentStarting, func() {
-						ch.agentStatusOpen = false
-						a.reconnectAgent(ch)
-					})
-			})
+			Padding(space3).Gap(space3).Children(func() {
+			a.drawAgentStatusPopover(c, t, ch, ag, hasAgent, name, status)
 		})
 	})
 }
 
-func agentStatusSummary(t *ui.Theme, ch *chat) (string, ui.Color) {
-	switch ch.agentStatus {
+func (a *App) drawAgentStatusPopover(
+	c *ui.Context, t *ui.Theme, ch *chat, ag protocol.AgentInfo, hasAgent bool,
+	name string, status protocol.AgentStatus,
+) {
+	statusText, statusColor := agentStatusBadge(t, status)
+	version := formatAgentVersion(ag.Version)
+	errText, stderr := "", ""
+	if status == protocol.AgentDisconnected || status == protocol.AgentError {
+		errText = cmp.Or(ch.agentError, ag.Error)
+	}
+	if status != protocol.AgentStarting {
+		stderr = strings.TrimSpace(cmp.Or(ch.agentStderr, ag.Stderr))
+	}
+	caps := ch.caps
+	if hasAgent && (ag.Status == protocol.AgentReady || caps == (protocol.SessionCapabilities{})) {
+		caps = ag.Capabilities
+	}
+	capLabels := agentCapabilityLabels(caps)
+
+	ui.Row(c).AlignItems(ui.Center).Gap(space2).Children(func() {
+		ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(space1 + 2).Children(func() {
+			ui.Text(c, name).FontSize(uiSize).Bold().SingleLine().MinWidth(0).Shrink(1)
+			if version != "" {
+				ui.Text(c, version).FontSize(captionSize).TextColor(t.TextMuted).
+					SingleLine().Shrink(0)
+			}
+		})
+		ui.Row(c).AlignItems(ui.Center).Gap(space1).Shrink(0).Children(func() {
+			ui.Row(c).Size(statusDotSize, statusDotSize).Radius(radiusXS).Background(statusColor)
+			ui.Text(c, statusText).FontSize(captionSize).TextColor(statusColor).SingleLine()
+		})
+	})
+	if errText != "" || stderr != "" {
+		drawAgentStatusDiagnostics(c, t, errText, stderr)
+	}
+	if len(capLabels) > 0 {
+		drawAgentCapabilities(c, t, capLabels)
+	}
+	ui.Divider(c.Key("agent-status-sep"))
+	ui.Row(c).AlignItems(ui.Center).Gap(space2).Children(func() {
+		uiButton(c.Key("popover-agent-settings"), t, btnGhost, settingsIcon, "配置…", false,
+			func() {
+				ch.agentStatusOpen = false
+				a.openAgentConfig(ch.agentID)
+			}).Padding(0, space2)
+		ui.Box(c).Grow(1)
+		uiButton(c.Key("popover-reconnect"), t, btnSecondary, rotateCCWIcon, "重新连接",
+			ch.reconnecting || status == protocol.AgentStarting, func() {
+				ch.agentStatusOpen = false
+				a.reconnectAgent(ch)
+			})
+	})
+}
+
+func drawAgentStatusDiagnostics(c *ui.Context, t *ui.Theme, errText, stderr string) {
+	box := ui.Column(c.Key("agent-status-stderr")).Gap(space1)
+	stderrOpen := ui.Local(box, "open", func() bool { return false })
+	box.Children(func() {
+		if errText != "" {
+			ui.Text(c, errText).FontSize(captionSize).TextColor(t.Danger).Selectable()
+		}
+		if stderr == "" {
+			return
+		}
+		label := "查看日志"
+		if *stderrOpen {
+			label = "收起日志"
+		}
+		ui.Row(c).Children(func() {
+			uiTextButton(c.Key("popover-toggle-stderr"), t, label, "查看进程错误输出",
+				false, func() { *stderrOpen = !*stderrOpen })
+		})
+		if *stderrOpen {
+			ui.Box(c).Radius(radiusSM).Background(surfaceCode(t)).Border(1, borderSubtle(t)).
+				Padding(space2).Children(func() {
+				ui.Scroll(c).MaxHeight(120).Children(func() {
+					ui.Text(c, stderr).Font(codeFont.Family).FontSize(codeSize).
+						TextColor(t.TextMuted).Selectable()
+				})
+			})
+		}
+	})
+}
+
+func drawAgentCapabilities(c *ui.Context, t *ui.Theme, labels []string) {
+	ui.Column(c.Key("agent-status-caps")).Gap(space1 + 2).Children(func() {
+		ui.Text(c, "支持能力").FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
+		ui.Row(c).Wrap().Gap(space1).Children(func() {
+			for _, label := range labels {
+				ui.Row(c.Key("cap-"+label)).Height(agentTitlePillH).Padding(0, space2).
+					AlignItems(ui.Center).Radius(radiusXS).Background(fillSubtle(t)).
+					Children(func() {
+						ui.Text(c, label).FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
+					})
+			}
+		})
+	})
+}
+
+func agentStatusBadge(t *ui.Theme, status protocol.AgentStatus) (string, ui.Color) {
+	switch status {
 	case protocol.AgentReady:
 		return "已连接", t.Success
 	case protocol.AgentStarting:
 		return "正在连接…", t.TextMuted
 	case protocol.AgentAuthRequired:
-		return "需要登录鉴权", t.Warning
+		return "需要鉴权", t.Warning
 	case protocol.AgentDisconnected, protocol.AgentError:
-		return cmp.Or(ch.agentError, "进程已断开"), t.Danger
+		return "已断开", t.Danger
 	default:
 		return "未连接", t.TextMuted
 	}
+}
+
+func formatAgentVersion(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	if v[0] >= '0' && v[0] <= '9' {
+		return "v" + v
+	}
+	return v
 }
 
 func (a *App) diagnosticsButton(c *ui.Context, t *ui.Theme, ch *chat) {

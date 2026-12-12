@@ -493,23 +493,37 @@ func formatTestAgentSummary(resp protocol.TestAgentResponse) string {
 	if name := strings.TrimSpace(resp.Name + " " + resp.Version); name != "" {
 		parts = append(parts, name)
 	}
-	var caps []string
-	if resp.Capabilities.CanReload {
-		caps = append(caps, "历史恢复")
-	}
-	if resp.Capabilities.Images {
-		caps = append(caps, "图片输入")
-	}
-	if resp.Capabilities.Delete {
-		caps = append(caps, "远端删除")
-	}
-	if len(caps) > 0 {
+	if caps := agentCapabilityLabels(resp.Capabilities); len(caps) > 0 {
 		parts = append(parts, "支持"+strings.Join(caps, "、"))
 	}
 	if resp.Auth != nil {
 		parts = append(parts, "需要登录鉴权")
 	}
 	return strings.Join(parts, " · ")
+}
+
+// agentCapabilityLabels 返回外部 Agent 具有区分度的支持能力中文名称。
+func agentCapabilityLabels(caps protocol.SessionCapabilities) []string {
+	var out []string
+	if caps.CanReload {
+		out = append(out, "历史恢复")
+	}
+	if caps.Images {
+		out = append(out, "图片输入")
+	}
+	if caps.Rename {
+		out = append(out, "远端重命名")
+	}
+	if caps.Delete {
+		out = append(out, "远端删除")
+	}
+	if caps.Compact {
+		out = append(out, "上下文压缩")
+	}
+	if caps.Quota {
+		out = append(out, "订阅额度")
+	}
+	return out
 }
 
 func (a *App) goBackAgentSettings() {
@@ -541,6 +555,22 @@ func (a *App) openAgentSettings() {
 		return
 	}
 	a.settings.category, a.settings.navCategory = categoryAgents, categoryAgents
+	if a.settingsWin != nil {
+		a.settingsWin.Invalidate()
+	}
+}
+
+// openAgentConfig 打开「外部 Agent」设置，并在没有未保存表单或确认框时直接定位到指定 Agent 的配置页。
+func (a *App) openAgentConfig(id string) {
+	a.openAgentSettings()
+	p := &a.settings.agents
+	if id == "" || a.settings.category != categoryAgents || p.hasDraft() || a.settingsDialogOpen() {
+		return
+	}
+	if p.form != nil && p.form.editing && p.form.originalID == id {
+		return
+	}
+	a.editAgentForm(id)
 	if a.settingsWin != nil {
 		a.settingsWin.Invalidate()
 	}
@@ -701,7 +731,7 @@ func (a *App) reconnectAgent(ch *chat) {
 	agentID, starts := ch.agentID, ch.starts
 	ch.reconnecting = true
 	ch.agentStatus = protocol.AgentStarting
-	ch.agentError, ch.authErr = "", ""
+	ch.agentError, ch.agentStderr, ch.authErr = "", "", ""
 	svc := a.service
 	go func() {
 		err := svc.ReconnectAgent(context.Background(), protocol.ReconnectAgentRequest{

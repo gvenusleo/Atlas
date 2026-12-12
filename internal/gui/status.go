@@ -46,7 +46,7 @@ func (a *App) agentPicker(c *ui.Context, t *ui.Theme, ch *chat) {
 	name := cmp.Or(ch.agentName, a.agentDisplayName(ch.agentID))
 	host.Children(func() {
 		m := ui.MenuBase(c, open)
-		styleSelectTrigger(c, t, m.Trigger, "选择 Agent", plugIcon, name, false, disabled)
+		styleSelectTrigger(c, t, m.Trigger, "选择 Agent", nil, name, false, disabled)
 		if disabled {
 			return
 		}
