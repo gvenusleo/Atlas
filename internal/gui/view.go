@@ -568,16 +568,16 @@ func (a *App) jumpToLatest(c *ui.Context, t *ui.Theme, ch *chat) {
 	ui.Column(c.Key("jump-to-latest")).Absolute().Left(0).Right(0).Bottom(0).
 		Height(size + gap).MaxHeightPercent(100).AlignItems(ui.Center).Children(func() {
 		btn := applyPopoverShadow(
-			ui.ButtonBase(c).Size(size, size).MaxHeightPercent(100).Radius(radiusLG).
+			ui.ButtonBase(c).Size(size, size).MaxHeightPercent(100).Radius(size/2).
 				Background(surfaceElevated(t)).Border(1, borderDefault(t)).
 				Label("回到最新").Tooltip("回到最新"),
 			t,
 		)
 		switch {
 		case btn.Pressed():
-			btn.Background(fillPressed(t))
+			btn.Background(fillPressed(t).Over(surfaceElevated(t)))
 		case btn.Hovered():
-			btn.Background(fillHover(t))
+			btn.Background(fillHover(t).Over(surfaceElevated(t)))
 		}
 		btn.OnClick(func() {
 			ch.ignoreScrollMomentum = true
