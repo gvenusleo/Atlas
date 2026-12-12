@@ -48,13 +48,30 @@ func (a *App) reply(c *ui.Context, t *ui.Theme, items []*item, hideActions bool)
 	col.Children(func() {
 		ui.Column(c).Gap(space2 + 2).Children(func() {
 			for _, p := range parts(items) {
-				ui.Column(c.Key(p[0].id)).Children(func() { a.part(c, t, p) })
+				a.showReplyPart(c, t, p)
 			}
 		})
 		if !hideActions {
 			a.assistantActions(c, t, items, hovered)
 		}
 	})
+}
+
+func (a *App) showReplyPart(c *ui.Context, t *ui.Theme, items []*item) {
+	it := items[0]
+	row := ui.Column(c.Key(it.id))
+	if it.kind == itemAssistant && !it.done {
+		// MyGo 的逐字显示进度随视图销毁，重建时只跳过已有正文的动画。
+		resume := ui.Local(row, "resume", func() bool { return it.streamRendered })
+		it.streamRendered = true
+		if *resume {
+			*resume = false
+			reveal := a.md.Reveal
+			a.md.Reveal = &markdown.Reveal{Unit: markdown.AtOnce}
+			defer func() { a.md.Reveal = reveal }()
+		}
+	}
+	row.Children(func() { a.part(c, t, items) })
 }
 
 func (a *App) part(c *ui.Context, t *ui.Theme, items []*item) {

@@ -37,7 +37,8 @@ type item struct {
 	skill  string // 技能的名称
 	anchor string // 正文的 Markdown 里点过、还没滚过去的 #标题 链接
 
-	mermaid mermaidLayouts
+	streamRendered bool // 这段助手正文是否已在流式输出时显示过
+	mermaid        mermaidLayouts
 
 	at        time.Time // 用户与助手消息的时间，未知时为零
 	startedAt time.Time // 思考开始时刻
