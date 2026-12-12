@@ -24,20 +24,19 @@ const (
 	instructionsSaveGap = 400 * time.Millisecond
 )
 
-// themeChoice 是外观模式下拉选项的一项，跟随系统对应空主题源。
+// themeChoice 是外观模式分段控件的一项，跟随系统对应空主题源。
 type themeChoice struct {
 	label  string
+	icon   *ui.SVG
 	source mygo.ThemeSource
 }
 
 // 空主题源由 MyGo 解析为系统当前的外观。
 var themeChoices = []themeChoice{
-	{"跟随系统", ""},
-	{"浅色", mygo.ThemeLight},
-	{"深色", mygo.ThemeDark},
+	{"跟随系统", monitorIcon, ""},
+	{"浅色", sunIcon, mygo.ThemeLight},
+	{"深色", moonIcon, mygo.ThemeDark},
 }
-
-var themeOptionIndexes = []int{0, 1, 2}
 
 // themeIndex 是主题 source 在 themeChoices 里的位置，找不到时退回首项。
 func themeIndex(source mygo.ThemeSource) int {
@@ -220,7 +219,7 @@ type settingsPage struct {
 	loginErr           string
 	menuBar            bool
 	diffLayout         int // 0: 合并, 1: 并排
-	diffBrowse         int // 0: 单文件, 1: 全部文件
+	diffBrowse         int // 0: 单文件, 1: 连续滚动
 	diffList           int // 0: 目录树, 1: 平铺
 	diffWrap           bool
 	cli                cliInstallState
@@ -229,6 +228,9 @@ type settingsPage struct {
 	agents             agentsPage
 	uiFont, codeFont   string
 	uiFonts, codeFonts []string
+	generalScroll      ui.ScrollState
+	appearanceScroll   ui.ScrollState
+	gitScroll          ui.ScrollState
 
 	closeConfirmOpen bool
 	confirmQuit      bool
@@ -388,7 +390,7 @@ func (a *App) flushInstructions(force bool) {
 		g.conflict && !force {
 		return
 	}
-	if force && g.timer != nil {
+	if g.timer != nil {
 		g.timer.Stop()
 		g.timer = nil
 	}
@@ -514,11 +516,41 @@ func (a *App) chooseFonts() {
 	a.setPrefs(p)
 }
 
+func (a *App) resetFonts() {
+	a.settings.uiFont = defaultFont
+	a.settings.codeFont = defaultFont
+	a.chooseFonts()
+}
+
+func (a *App) revealConfigDir() {
+	if dir, err := config.Dir(); err == nil {
+		mygo.Shell.ShowItemInFolder(dir)
+	}
+}
+
+func (a *App) revealInstructions() {
+	path, err := instructionsPath()
+	if err != nil {
+		return
+	}
+	go func() {
+		target := path
+		if _, statErr := os.Stat(path); statErr != nil {
+			dir, dirErr := config.Dir()
+			if dirErr != nil {
+				return
+			}
+			target = dir
+		}
+		mygo.Shell.ShowItemInFolder(target)
+	}()
+}
+
 func (a *App) setOpenAtLogin(on bool) {
 	s := &a.settings
 	s.loginErr = ""
 	if err := mygo.App.SetOpenAtLogin(on); err != nil {
-		s.loginErr = "设置开机启动失败：" + err.Error()
+		s.loginErr = "设置登录时打开失败：" + err.Error()
 	}
 	s.loginOn = mygo.App.OpenAtLogin()
 }

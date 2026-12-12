@@ -41,7 +41,7 @@ func (a *App) paletteCards(c *ui.Context, t *ui.Theme) {
 	}).Gap(space1).Label("配色")
 }
 
-// paletteCard 画单个无边框配色项：左侧为同心圆形色标，右侧为配色名称。
+// paletteCard 画单个配色项：左侧为同心圆形色标，中间为配色名称，选中时显示描边与勾标。
 func (a *App) paletteCard(c *ui.Context, t *ui.Theme, it schemeChoice) {
 	s := &a.settings
 	on := s.palette == it.id
@@ -51,14 +51,16 @@ func (a *App) paletteCard(c *ui.Context, t *ui.Theme, it schemeChoice) {
 	txtColor := t.TextMuted
 	switch {
 	case on:
-		card.Background(fillSelected(t))
+		card.Background(surfaceElevated(t)).Border(1, borderFocus(t))
 		txtColor = t.Text
 	case card.Pressed():
-		card.Background(fillPressed(t))
+		card.Background(fillPressed(t)).Border(1, ui.Transparent)
 		txtColor = t.Text
 	case card.Hovered():
-		card.Background(fillHover(t))
+		card.Background(fillHover(t)).Border(1, ui.Transparent)
 		txtColor = t.Text
+	default:
+		card.Border(1, ui.Transparent)
 	}
 	card.OnChange(func() { a.choosePalette(s.palette) })
 	card.Children(func() {
@@ -66,6 +68,9 @@ func (a *App) paletteCard(c *ui.Context, t *ui.Theme, it schemeChoice) {
 			paletteRingSwatch(c, t, schemePalette(it.scheme, t.Dark))
 			ui.Text(c, it.name).FontSize(uiSize).TextColor(txtColor).
 				SingleLine().Grow(1).MinWidth(0)
+			if on {
+				ui.Icon(c, checkIcon).FontSize(iconXS).TextColor(accentFg(t)).Shrink(0)
+			}
 		})
 	})
 }

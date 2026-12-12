@@ -39,7 +39,7 @@ func thinkingKindName(kind thinkingKind) string {
 	case thinkingEffort:
 		return "档位"
 	}
-	return "不可配置"
+	return "不支持"
 }
 
 // modelsPage 是“模型服务”一类的状态。
@@ -63,6 +63,7 @@ type modelsPage struct {
 	deleteOpen    bool
 	serviceScroll ui.ScrollState
 	modelScroll   ui.ScrollState
+	formScroll    ui.ScrollState
 	focusService  string
 	focusModel    string
 	focusAddModel bool
@@ -291,8 +292,8 @@ func formatCacheTTL(seconds int) string {
 	switch seconds {
 	case 0:
 		return "停用"
-	case 300:
-		return "5 分钟（默认）"
+	case int(config.DefaultCacheTTL.Seconds()):
+		return "30 分钟（默认）"
 	}
 	if seconds%3600 == 0 {
 		return fmt.Sprintf("%d 小时", seconds/3600)
@@ -385,6 +386,7 @@ func (a *App) editProvider(name string) {
 	}
 	f.initial = f.snapshot()
 	p.saveErr = ""
+	p.formScroll = ui.ScrollState{}
 	p.providerForm = f
 }
 
@@ -487,6 +489,7 @@ func (a *App) saveProvider() {
 		f.err = "保存失败：" + err.Error()
 		return
 	}
+	p.saveErr = ""
 	if p.provider != name {
 		p.openProvider(name)
 	}
@@ -497,7 +500,7 @@ func (a *App) saveProvider() {
 func (a *App) requestProviderDeletion() {
 	p := &a.settings.models
 	f := p.providerForm
-	if f == nil || f.orig == "" || f.dirty() {
+	if f == nil || f.orig == "" {
 		return
 	}
 	if f.keysErr != nil {
@@ -594,7 +597,28 @@ func (a *App) editModel(id string) {
 	}
 	f.initial = f.snapshot()
 	p.saveErr = ""
+	p.formScroll = ui.ScrollState{}
 	p.modelForm = f
+}
+
+func (f *modelSettingsForm) capabilitiesSummary() string {
+	var parts []string
+	if f.images {
+		parts = append(parts, "图片输入")
+	}
+	switch f.kind {
+	case thinkingToggle:
+		parts = append(parts, "思考开关")
+	case thinkingEffort:
+		parts = append(parts, "思考档位")
+	}
+	if strings.TrimSpace(f.context) != "" {
+		parts = append(parts, "上下文窗口")
+	}
+	if strings.TrimSpace(f.output) != "" {
+		parts = append(parts, "输出上限")
+	}
+	return strings.Join(parts, " · ")
 }
 
 func (f *modelSettingsForm) populate(id string, m config.Model) {
@@ -689,6 +713,7 @@ func (a *App) saveModel() {
 		f.err = "保存失败：" + err.Error()
 		return
 	}
+	p.saveErr = ""
 	p.modelForm = nil
 	p.focusModel = id
 }
@@ -720,10 +745,10 @@ func updateDefaultForModel(
 func (a *App) requestModelDeletion() {
 	p := &a.settings.models
 	f := p.modelForm
-	if f == nil || f.origID == "" || f.dirty() {
+	if f == nil || f.origID == "" {
 		return
 	}
-	needsConfirm := a.modelDeletionImpact(f.provider, f.origID) != ""
+	needsConfirm := a.modelDeletionImpact(f.provider, f.origID) != "" || f.dirty()
 	if needsConfirm {
 		p.deleteOpen = true
 		return
@@ -859,6 +884,25 @@ func wireAPIName(api config.WireAPI) string {
 	default:
 		return string(api) + "（当前版本不支持）"
 	}
+}
+
+func wireAPIDefaultURL(api config.WireAPI) string {
+	if api == config.WireAPIAnthropicMessages {
+		return "https://api.anthropic.com"
+	}
+	return "https://api.openai.com/v1"
+}
+
+func modelCapabilitySummary(m config.Model) string {
+	var parts []string
+	if m.Modalities.AcceptsImages() {
+		parts = append(parts, "图片")
+	}
+	switch thinkingKindOf(m) {
+	case thinkingToggle, thinkingEffort:
+		parts = append(parts, "思考")
+	}
+	return strings.Join(parts, " · ")
 }
 
 func withImage(in []config.Modality, on bool) []config.Modality {
