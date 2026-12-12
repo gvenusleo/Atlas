@@ -175,8 +175,10 @@ func (a *App) openFilesPanel(ch *chat) {
 	fp := ch.files
 	if fp.kids == nil || fp.cwd != ch.cwd {
 		fp.reset(ch.cwd)
-		a.readDir(ch, "")
 	}
+	// 面板隐藏时文件树不更新，重新显示时需重读根目录和已展开的目录。
+	a.readDir(ch, "")
+	clear(fp.opened)
 	for _, tb := range fp.tabs {
 		a.syncTab(tb)
 	}
