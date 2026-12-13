@@ -9,6 +9,9 @@
     "minimumSystemVersion": "13.0",
     "signingIdentity": "FA69ED0C1AE020718C546994B3AB48450341180F"
   },
+  "windows": {
+    "installerInclude": "cmd/atlas/installer.nsh"
+  },
   "linux": {
     "maintainer": "liuyuxin <gvenusleo@gmail.com>",
     "comment": "AI Agent",
