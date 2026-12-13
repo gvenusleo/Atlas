@@ -42,6 +42,7 @@ Atlas 的会话核心只有一组对外接口 `protocol.Service`。桌面 GUI �
 cmd/atlas ───── 组装桌面入口：打开库，建核心与 hub，交给 gui
    │
    ├─► gui ──────────────────► protocol（接口与数据类型，不依赖内部包）
+   │    └─► limuui（Mermaid 绘制与高亮适配，含 limuui/mermaid）
    ├─► acp（预留服务端）───────┤        ▲
    ├─► ws（预留服务端）────────┘        │ 实现              tools ─► protocol（rawOutput 形状）
    └─► hub（多后端路由与索引）──────────┤
@@ -77,7 +78,8 @@ cmd/icon ────── 生成应用图标与托盘图标的独立开发工�
 | `systemprompt`、`skills` | 按工作目录组装系统提示词、发现并加载技能 |
 | `imaging`、`shellenv` | 图片校验缩放与 EXIF 转正；从登录 shell 读取子进程环境；供 `tools`、`acpclient` 与 `gui` 复用 |
 | `schedule` | 定时任务类型、`schedule.json` 存取与触发判定；仅依赖标准库，由 `gui` 驱动，当前仅面向内置 Agent |
-| `gui` | 桌面客户端；会话功能只经 `protocol` 使用后端，禁止 import `core`、`agent`、`store`、`hub`、`acpclient`；文件树、编辑器、更改对比、终端与工作树管理为本地功能 |
+| `limuui` | 将 `limu` Mermaid 图表场景（线条、描边、文字、字体度量）与 `limuui/mermaid` 源码高亮适配到 MyGo 1.0 绘制接口的本地薄适配层；仅依赖 `limu` 与 `mygo`，供 `gui` 复用 |
+| `gui` | 桌面客户端；会话功能只经 `protocol` 使用后端，禁止 import `core`、`agent`、`store`、`hub`、`acpclient`；文件树、编辑器、更改对比、终端、工作树管理、数学公式（直调 `untie`）与 Mermaid 图表（经 `limuui`）为本地功能 |
 | `acp`、`ws` | 预留服务端远程/协议适配包，负责在 `protocol` 与各自线上格式之间转换 |
 
 ## 核心数据流转
