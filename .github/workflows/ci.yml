@@ -49,7 +49,7 @@ jobs:
           codesign --verify --deep --strict build/darwin-arm64/Atlas.app
           hdiutil verify "build/darwin-arm64/atlas-${version}-arm64.dmg"
   tools-windows:
-    name: Windows shell 回归
+    name: Windows 回归
     runs-on: windows-latest
     environment: ci
     steps:
@@ -57,5 +57,9 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - name: 静态检查
+        run: go vet ./...
       - name: 测试命令超时与日志清理
         run: go test ./internal/tools -count=1
+      - name: 测试命令行工具的用户 PATH 安装与卸载
+        run: go test ./internal/gui -run '^TestCLIUserPath' -count=1

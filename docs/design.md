@@ -198,6 +198,7 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 - **`cmd/atlas-cli`**：独立只读二进制（编译产物 `atlas`），按平台置于 `resources/<os>-<arch>/bin/` 随桌面应用打包签名。通过 `store.OpenReadOnly` 提供 `history list/search/show/tool`，输出受 10 KiB 上限保护并支持超长单行 `--byte-offset` 续读。
 - **`schedule`**：只负责任务规则存取与触发点计算（本机时区、5 分钟容忍窗口、不重复触发）；由桌面进程定时轮询驱动，到点创建内置 `scheduled` 会话并发出内容。
 - **`gui`**：仅在主线程读写界面状态，后台请求结果经 `Window.Update` 回到主线程并在界面切换后丢弃过期结果。除经 `protocol` 驱动内置与外部会话外，本地实现检查器（只读 Git 更改对比、文件编辑器/预览、工作目录终端）、Git 分支与工作树隔离（分支切换与同工作树运行互斥）、后台空闲会话回收（仅回收支持重载的会话，LRU 释放监视器与订阅）、独立设置窗口（含 CLI 手动安装/卸载与外部 Agent 管理）与内置更新；详细交互与视觉标准见 [gui.md](gui.md)。
+- **系统终端中的 CLI**：由用户在设置中安装或卸载。macOS 和 Linux 使用指向随包 CLI 的符号链接。Windows 将随包 CLI 所在目录加入用户 `PATH`，排在旧版副本目录之前。卸载命令行工具时只移除 Atlas 添加的条目，Windows 安装包的卸载程序复用同一清理逻辑。各平台的 CLI 均随桌面应用原地更新。
 
 ## 需要自动测试保证的行为
 
@@ -205,7 +206,7 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 
 - **持久化与迁移**：消息（含 `mask` 与带 `Prior`/序号区间的增量压缩）JSON 无损往返与旧记录兼容；`store` 的建库/迁移结构一致性、v1/v2 只读打开与分页扫描、追加冲突、`context_from` 与 blob 去重；压缩与遮蔽后重开会话的上下文一致性。
 - **上下文折叠与压缩**：`Fold` 规则、冷缓存与软水位批处理遮蔽门槛、重复 `ToolCallID` 与图片结果保护、同轮将预压缩时跳过 `mask`、多块增量追加与达限归并、普通回复与摘要请求的超限重试上限及新用户消息/附件保留。
-- **独立 CLI 与工具**：`atlas history` 的 `list`/`search`/`show`/`tool` 在真实与 v1 数据库上的只读查询、续页参数、10 KiB 截断与 `--byte-offset` 拼接；`shell` 超时日志清理与 `PATH` 前置去重；CLI 软链安装/卸载的归属安全校验。
+- **独立 CLI 与工具**：`atlas history` 的 `list`/`search`/`show`/`tool` 在真实与 v1 数据库上的只读查询、续页参数、10 KiB 截断与 `--byte-offset` 拼接；`shell` 超时日志清理与 `PATH` 前置去重；CLI 安装与卸载时的符号链接归属校验、Windows 用户 `PATH` 中原有条目的保留。
 - **单轮并发与队列**：写冲突使会话失效；一轮与连接解耦、`CancelTurn`、多订阅者分发、未订阅返回 `ErrNotFound`、忙碌立即发送返回 `ErrBusy`；待发队列按投递方式与版本串行处理及失败暂停；连续只读工具并发执行；单轮 `MaxRequests` 上限通知。
 - **渲染一致性与界面并发**：同一段对话由实时更新与 `ListHistory` 回放建出一致显示项；同工作树的分支切换与运行互斥、独立工作树互不阻塞；工作树移除与恢复记录校验；文件重读/未保存冲突；后台空闲会话串行回收与重开（含不可重载外部会话跳过回收）；`settings.json`/`auth.json`/`agents.json` 并发冲突保存与回滚。
 - **外部 ACP 客户端与路由**：`acpclient` 与测试假 Agent 间的初始化能力映射、`session/request_permission` 自动批准、`session/prompt` 异步运行与取消、`next_turn` 本地队列、`session/load` 重放缓冲、事件翻译（含通用工具 `diff`/位置、动态配置项、计划、压缩、通知、用量）、鉴权错误与子进程意外退出重连；`hub` 命名空间路由、会话聚合、本地索引持久化与配置热更新。

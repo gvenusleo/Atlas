@@ -1,17 +1,15 @@
+//go:build !windows
+
 package gui
 
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 )
 
 // 验证 CLI 卸载拒绝删除第三方软链，以及悬空/过期软链可被识别并原子替换。
 func TestCLIInstallSafetyAndDanglingRepair(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("符号链接安全测试针对 Unix")
-	}
 	dir := t.TempDir()
 	binDir := filepath.Join(dir, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {

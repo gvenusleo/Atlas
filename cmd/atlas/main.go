@@ -7,7 +7,9 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -22,6 +24,12 @@ import (
 )
 
 func main() {
+	if runtime.GOOS == "windows" && len(os.Args) == 2 && os.Args[1] == "--uninstall-cli" {
+		if err := gui.UninstallCLI(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	dir, err := config.Dir()
 	if err != nil {
 		log.Fatal(err)

@@ -558,6 +558,14 @@ func (a *App) cliSetting(c *ui.Context, t *ui.Theme) {
 	switch {
 	case !cli.loaded:
 		desc = "正在检查命令行工具状态"
+	case cli.external:
+		desc = "用户 PATH 已包含 " + targetDir + "，由用户自行管理"
+	case cli.userPath && cli.target == "" && cli.source != "":
+		desc = "无法检查用户 PATH"
+	case cli.userPath && cli.installed:
+		desc = "已将 " + targetDir + " 加入用户 PATH，重启终端后生效"
+	case cli.userPath && cli.source != "":
+		desc = "将 " + targetDir + " 加入用户 PATH，供系统终端使用"
 	case cli.installed && !cli.inPath:
 		desc = "已安装到 " + shortPath(cli.target) + "，请将 " + targetDir + " 加入 PATH 后在终端使用"
 	case cli.installed:
@@ -574,12 +582,15 @@ func (a *App) cliSetting(c *ui.Context, t *ui.Theme) {
 			el.Tooltip(cli.target)
 		}
 	}, func() {
-		if cli.installed {
-			uiButton(c, t, btnSecondary, nil, "卸载", cli.busy, a.uninstallCLI)
+		if cli.external {
 			return
 		}
-		disabled := !cli.loaded || cli.busy || cli.source == "" || cli.conflict
-		uiButton(c, t, btnSecondary, nil, "安装", disabled, a.installCLI)
+		if cli.installed {
+			uiButton(c, t, btnSecondary, nil, "卸载", cli.busy, a.toggleCLI)
+			return
+		}
+		disabled := !cli.loaded || cli.busy || cli.source == "" || cli.conflict || cli.target == ""
+		uiButton(c, t, btnSecondary, nil, "安装", disabled, a.toggleCLI)
 	})
 }
 
