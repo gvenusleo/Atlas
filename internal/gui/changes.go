@@ -54,32 +54,47 @@ type changePanel struct {
 	debounce    *time.Timer
 	debounceGen uint64
 
-	filter    string
-	filterBox ui.Handle
+	filterSig *ui.Signal[string]
+	filterBox *ui.TextInputElement
 	roots     []string
 	kids      map[string][]string // 目录键统一以 "/" 结尾，避免与同名已删文件冲突
 	labels    map[string]string   // 压缩后的目录显示标签（如 "internal/gui"）
 	files     map[string]fileChange
 	seen      map[string]bool
-	tree      ui.OutlineState[string]
-	flatList  ui.ListState
-	chosen    ui.Selection[string]
+	openDirs  *ui.Set[string]
+	chosenSig *ui.Signal[string]
 
-	selected   string
-	view       *changeView
-	views      map[string]*changeView
-	scrollY    map[string]float64 // 淘汰缓存后保留轻量滚动位置
-	expanded   map[string]bool    // 全部文件连续视图下各文件的展开态
-	expandInit map[string]bool    // 是否已初始化过该文件在全部文件视图的展开态
-	useClock   uint64
-	paths      []string // 当前过滤条件下的有序文件列表
-	reveal     bool
-	scrollTo   string // 全部文件视图下待滚动定位的文件路径
-	focus      ui.Handle
-	allScroll  ui.ScrollState
-	treeHidden bool
-	treeWidth  float32
+	selected      string
+	view          *changeView
+	views         map[string]*changeView
+	scrollY       map[string]float64 // 淘汰缓存后保留轻量滚动位置
+	expanded      map[string]bool    // 全部文件连续视图下各文件的展开态
+	expandInit    map[string]bool    // 是否已初始化过该文件在全部文件视图的展开态
+	useClock      uint64
+	paths         []string // 当前过滤条件下的有序文件列表
+	reveal        bool
+	scrollTo      string // 全部文件视图下待滚动定位的文件路径
+	focus         ui.Element
+	allScroll     *ui.ScrollState
+	treeHiddenSig *ui.Signal[bool]
+	treeWidthSig  *ui.Signal[float32]
+	rev           *ui.Signal[int]
 }
+
+func newChangePanel(opts changeOptions) *changePanel {
+	return &changePanel{
+		opts:          opts,
+		filterSig:     ui.NewSignal(""),
+		openDirs:      ui.NewSet[string](),
+		chosenSig:     ui.NewSignal(""),
+		allScroll:     ui.NewScrollState(),
+		treeHiddenSig: ui.NewSignal(false),
+		treeWidthSig:  ui.NewSignal[float32](treeDefault),
+		rev:           ui.NewSignal(0),
+	}
+}
+
+func (cp *changePanel) bump() { bump(cp.rev) }
 
 type changeView struct {
 	path             string
@@ -104,7 +119,12 @@ type changeView struct {
 	firstHunkPending bool
 	pendingScrollY   float64
 	hasPendingScroll bool
+	rev              *ui.Signal[int]
+	hunkRev          *ui.Signal[int]
 }
+
+func (v *changeView) bump()     { bump(v.rev) }
+func (v *changeView) bumpHunk() { bump(v.hunkRev) }
 
 func isDirNode(item string) bool { return strings.HasSuffix(item, "/") }
 
@@ -119,15 +139,13 @@ func (a *App) toggleChanges() { a.togglePanel(changesPanel) }
 
 func (a *App) openChangesPanel(ch *chat) {
 	if ch.changes == nil {
-		ch.changes = &changePanel{
-			treeWidth: treeDefault,
-			opts:      newChangeOptions(a.prefs.Diff),
-		}
+		ch.changes = newChangePanel(newChangeOptions(a.prefs.Diff))
 	}
 	cp := ch.changes
 	if cp.views == nil || cp.cwd != ch.cwd {
 		cp.reset(ch.cwd)
 	}
+	ch.bump()
 	a.refreshChanges(ch)
 }
 
@@ -145,18 +163,19 @@ func (cp *changePanel) reset(cwd string) {
 	cp.gen++
 	cp.scope = changeScope{kind: scopeUncommitted}
 	cp.set, cp.loaded, cp.loading, cp.again = changeSet{}, false, false, false
-	cp.filter = ""
+	setSig(cp.filterSig, "")
 	cp.roots, cp.kids, cp.labels = nil, nil, map[string]string{}
 	cp.files, cp.seen = nil, map[string]bool{}
-	cp.tree.Open.Clear()
-	cp.chosen.Clear()
+	cp.openDirs.Clear()
+	cp.chosenSig.Set("")
 	cp.selected, cp.view, cp.paths = "", nil, nil
 	cp.views = map[string]*changeView{}
 	cp.scrollY = map[string]float64{}
 	cp.expanded = map[string]bool{}
 	cp.expandInit = map[string]bool{}
-	cp.allScroll = ui.ScrollState{}
+	cp.allScroll = ui.NewScrollState()
 	cp.reveal, cp.scrollTo = false, ""
+	cp.bump()
 }
 
 // scheduleRefreshChanges 以防抖方式合并来自文件监视与 Git 索引的连续刷新事件。
@@ -200,13 +219,14 @@ func (a *App) setChangeScope(ch *chat, scope changeScope) {
 	}
 	cp.roots, cp.kids, cp.labels = nil, nil, map[string]string{}
 	cp.files, cp.paths, cp.selected = nil, nil, ""
-	cp.chosen.Clear()
+	cp.chosenSig.Set("")
 	cp.views = map[string]*changeView{}
 	cp.scrollY = map[string]float64{}
 	cp.expanded = map[string]bool{}
 	cp.expandInit = map[string]bool{}
-	cp.allScroll = ui.ScrollState{}
+	cp.allScroll = ui.NewScrollState()
 	cp.view, cp.scrollTo = nil, ""
+	cp.bump()
 	a.refreshChanges(ch)
 }
 
@@ -222,6 +242,7 @@ func (a *App) refreshChanges(ch *chat) {
 		return
 	}
 	cp.loading = true
+	cp.bump()
 	cwd, gen, scope := cp.cwd, cp.gen, cp.scope
 	go func() {
 		set := loadChanges(cwd, scope)
@@ -245,6 +266,7 @@ func (a *App) refreshChanges(ch *chat) {
 			cp.set, cp.loaded = set, true
 			cp.updateFiles()
 			a.loadActiveDiffs(ch)
+			cp.bump()
 			if cp.again {
 				cp.again = false
 				a.refreshChanges(ch)
@@ -258,8 +280,12 @@ func (a *App) onChangeFilterChanged(ch *chat) {
 	if cp == nil || !cp.loaded {
 		return
 	}
+	if cp.filterSig == nil {
+		return
+	}
 	cp.rebuildVisible()
 	a.loadActiveDiffs(ch)
+	cp.bump()
 }
 
 func (a *App) loadActiveDiffs(ch *chat) {
@@ -318,9 +344,8 @@ func (cp *changePanel) syncExpandedDefaults() {
 }
 
 func (cp *changePanel) choose(rel string) {
-	cp.chosen.Clear()
-	if rel != "" {
-		cp.chosen.Add(rel)
+	if cp.chosenSig != nil {
+		cp.chosenSig.Set(rel)
 	}
 }
 
@@ -339,15 +364,14 @@ func (a *App) selectChangeFile(ch *chat, rel string, scrollTo bool) {
 		}
 	}
 	a.loadDiffFor(ch, rel, false)
+	cp.bump()
 }
 
 func (a *App) showChosen(ch *chat) {
 	cp := ch.changes
-	for item := range cp.chosen.All() {
-		if _, ok := cp.files[item]; ok && item != cp.selected {
-			a.selectChangeFile(ch, item, true)
-			return
-		}
+	item := cp.chosenSig.Peek()
+	if _, ok := cp.files[item]; ok && item != cp.selected {
+		a.selectChangeFile(ch, item, true)
 	}
 }
 
@@ -369,6 +393,7 @@ func (a *App) stepFile(ch *chat, delta int) {
 		cp.scrollTo = cp.selected
 	}
 	a.loadDiffFor(ch, cp.selected, false)
+	cp.bump()
 }
 
 func (a *App) openChangeFile(ch *chat, rel string) {
@@ -425,7 +450,7 @@ func (a *App) quoteDiffToComposer(ch *chat, v *changeView) {
 	}
 	r, ok := v.diff.SelectedLines()
 	if !ok {
-		a.toast = "请先点击或拖选代码行号，再引用到对话"
+		a.showToast("请先点击或拖选代码行号，再引用到对话")
 		return
 	}
 	start, end := v.mapLine(r.Side, r.Start)+1, v.mapLine(r.Side, r.End)+1
@@ -436,11 +461,12 @@ func (a *App) quoteDiffToComposer(ch *chat, v *changeView) {
 		target := cmp.Or(chg.origRel, v.path)
 		if a.quoteOldLinesToComposer(ch, target, start, end) {
 			v.diff.SetSelectedLines(editor.DiffLineRange{}, false)
+			v.bump()
 		}
 		return
 	}
 	if chg.kind == changeDeleted {
-		a.toast = "该文件已删除，请选择旧版一侧的行号引用"
+		a.showToast("该文件已删除，请选择旧版一侧的行号引用")
 		return
 	}
 	if cp.scope.kind == scopeCommit {
@@ -450,11 +476,13 @@ func (a *App) quoteDiffToComposer(ch *chat, v *changeView) {
 		}
 		if a.quoteCommitLinesToComposer(ch, v.path, short, start, end) {
 			v.diff.SetSelectedLines(editor.DiffLineRange{}, false)
+			v.bump()
 		}
 		return
 	}
 	if a.quoteLinesToComposer(ch, v.path, start, end) {
 		v.diff.SetSelectedLines(editor.DiffLineRange{}, false)
+		v.bump()
 	}
 }
 
@@ -469,7 +497,7 @@ func (a *App) loadDiffFor(ch *chat, rel string, force bool) {
 	}
 	view := cp.views[rel]
 	if view == nil {
-		view = &changeView{path: rel}
+		view = &changeView{path: rel, rev: ui.NewSignal(0), hunkRev: ui.NewSignal(0)}
 		cp.views[rel] = view
 	}
 	cp.useClock++
@@ -488,6 +516,7 @@ func (a *App) loadDiffFor(ch *chat, rel string, force bool) {
 	view.seq++
 	seq := view.seq
 	view.loading = true
+	view.bump()
 	go func() {
 		diffReadSem <- struct{}{}
 		data := readChange(cwd, chg, ignoreWS, effectiveForce)
@@ -507,6 +536,8 @@ func (a *App) loadDiffFor(ch *chat, rel string, force bool) {
 			}
 			view.apply(data, cp.opts, savedY, hasSaved)
 			cp.pruneViews(cp.opts.allFiles)
+			view.bump()
+			cp.bump()
 		})
 	}()
 }
@@ -590,11 +621,12 @@ func (v *changeView) apply(
 
 func (v *changeView) newDiffState(opts changeOptions) *editor.DiffState {
 	return &editor.DiffState{
-		Wrap:          !opts.noWrap,
-		Font:          codeFont,
-		ScrollPastEnd: !opts.allFiles,
-		FitContent:    opts.allFiles,
-		LineSelection: true,
+		Wrap:            !opts.noWrap,
+		Font:            codeFont,
+		ScrollPastEnd:   !opts.allFiles,
+		FitContent:      opts.allFiles,
+		LineSelection:   true,
+		OnLineSelection: func(editor.DiffLineRange) { v.bump() },
 		// 释放 ⌘L 与 ⌘K，让光标在 diff 内时也能由外层快捷键引用选中行或打开启动器。
 		Bindings: []editor.Binding{
 			{Mods: ui.Cmd, Key: ui.KeyL, Command: editor.NoCommand},
@@ -618,6 +650,7 @@ func (v *changeView) navigateDiff(command editor.Command) {
 	d := v.diff
 	if d != nil && !v.firstHunkPending && !d.Comparing() && d.Run(command) {
 		d.Focus()
+		v.bumpHunk()
 	}
 }
 
@@ -655,6 +688,7 @@ func (a *App) applyDiffOptionChange(ch *chat, reload bool) {
 			v.loaded = false
 		}
 		a.loadActiveDiffs(ch)
+		cp.bump()
 		return
 	}
 	for _, v := range cp.views {
@@ -664,13 +698,16 @@ func (a *App) applyDiffOptionChange(ch *chat, reload bool) {
 		v.diff.Wrap = !cp.opts.noWrap
 		v.diff.FitContent = cp.opts.allFiles
 		v.diff.ScrollPastEnd = !cp.opts.allFiles
+		v.diff.Refresh()
 	}
 	if cp.opts.allFiles {
 		a.loadAllExpandedDiffs(ch)
+		cp.bump()
 		return
 	}
 	cp.pruneViews(false)
 	a.loadDiffFor(ch, cp.selected, false)
+	cp.bump()
 }
 
 func (cp *changePanel) updateFiles() {
@@ -699,7 +736,7 @@ func (cp *changePanel) updateFiles() {
 
 // rebuildVisible 按当前筛选词重建压缩目录树与有序文件列表，并保持合理选中项。
 func (cp *changePanel) rebuildVisible() {
-	q := strings.ToLower(strings.TrimSpace(cp.filter))
+	q := strings.ToLower(strings.TrimSpace(peekSig(cp.filterSig)))
 	var matched []fileChange
 	for _, f := range cp.set.files {
 		if q == "" || strings.Contains(strings.ToLower(f.path), q) ||
@@ -798,7 +835,9 @@ func (cp *changePanel) sortTree(top []string) {
 		slices.SortFunc(items, byName)
 		if !cp.seen[dir] {
 			cp.seen[dir] = true
-			cp.tree.Open.Add(dir)
+			if cp.openDirs != nil {
+				cp.openDirs.Add(dir)
+			}
 		}
 	}
 }
@@ -844,8 +883,8 @@ func (cp *changePanel) revealFile() {
 	}
 	for dir := path.Dir(cp.selected); dir != "."; dir = path.Dir(dir) {
 		key := dirNodeKey(dir)
-		if cp.kids[key] != nil {
-			cp.tree.Open.Add(key)
+		if cp.kids[key] != nil && cp.openDirs != nil {
+			cp.openDirs.Add(key)
 		}
 	}
 	cp.reveal = true

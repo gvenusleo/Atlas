@@ -1,31 +1,35 @@
 package gui
 
 import (
+	"github.com/egoist/mygo/ui"
 	"github.com/firede/limu"
 	"github.com/firede/limu/layout"
-	"github.com/firede/limu/limumygo"
 	"github.com/firede/limu/scene"
+
+	"github.com/gvenusleo/atlas/internal/limuui"
 )
 
 type mermaidRenderer struct {
-	update  func(func())
-	busy    bool
-	font    string
-	mono    string
-	fonts   *limumygo.Fonts
-	preview *mermaidPreview
+	update   func(func())
+	busy     bool
+	font     string
+	mono     string
+	fonts    *limuui.Fonts
+	preview  *ui.Signal[*mermaidPreview]
+	queueRev *ui.Signal[int]
 }
 
-// mermaidLayouts 按代码块在文档中的位置缓存布局，供视图重新挂载时复用。
+// mermaidLayouts 按代码块起始行号缓存布局，供视图重新挂载时复用。
 type mermaidLayouts map[int]*mermaidLayout
 
 type mermaidLayout struct {
 	source string
-	fonts  *limumygo.Fonts
+	fonts  *limuui.Fonts
 	size   float64
 	scene  *scene.Scene
 	err    string
 	shown  bool // 文件预览已用图表替换源码
+	rev    *ui.Signal[int]
 }
 
 func (m *mermaidRenderer) layoutDiagram(
@@ -33,7 +37,7 @@ func (m *mermaidRenderer) layoutDiagram(
 ) *mermaidLayout {
 	if m.fonts == nil || m.font != font || m.mono != mono {
 		m.font, m.mono = font, mono
-		m.fonts = limumygo.NewFonts(font, mono)
+		m.fonts = limuui.NewFonts(font, mono)
 	}
 	fonts := m.fonts
 	if job := (*layouts)[index]; job != nil && job.source == src && job.fonts == fonts &&
@@ -49,7 +53,9 @@ func (m *mermaidRenderer) layoutDiagram(
 	if *layouts == nil {
 		*layouts = make(mermaidLayouts)
 	}
-	job := &mermaidLayout{source: src, fonts: fonts, size: size}
+	job := &mermaidLayout{
+		source: src, fonts: fonts, size: size, rev: ui.NewSignal(0),
+	}
 	(*layouts)[index], m.busy = job, true
 	update := m.update
 	go func() {
@@ -59,17 +65,18 @@ func (m *mermaidRenderer) layoutDiagram(
 		update(func() {
 			m.busy = false
 			// 同一位置的源码变化后，旧任务的结果不再适用。
-			if (*layouts)[index] != job {
-				return
+			if (*layouts)[index] == job {
+				switch {
+				case err != nil:
+					job.err = err.Error()
+				case sc == nil || sc.Width <= 0 || sc.Height <= 0:
+					job.err = "图表为空或无法排版"
+				default:
+					job.scene = sc
+				}
+				bump(job.rev)
 			}
-			switch {
-			case err != nil:
-				job.err = err.Error()
-			case sc == nil || sc.Width <= 0 || sc.Height <= 0:
-				job.err = "图表为空或无法排版"
-			default:
-				job.scene = sc
-			}
+			bump(m.queueRev)
 		})
 	}()
 	return job

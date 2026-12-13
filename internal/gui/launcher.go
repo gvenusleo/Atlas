@@ -22,15 +22,15 @@ const (
 
 // launcher 是启动器的状态：⌘K 打开的搜索面板，同时搜索会话、操作与当前工作目录下的文件。
 type launcher struct {
-	listNav
-	open       bool
-	query      string
-	shownQuery string // 上一帧的 query，变了就让高亮回到第一行
-	gen        int    // 打开的次数，先前请求的会话列表据此作废
+	open       *ui.Signal[bool]
+	query      *ui.Signal[string]
+	selIdx     *ui.Signal[int]
+	rev        *ui.Signal[int]
+	moved      bool // 键盘移动高亮时置位，供 Effect 将高亮行滚入视口
+	gen        int  // 打开的次数，先前请求的会话列表据此作废
 	infos      []protocol.SessionInfo
 	sessionErr string
 	fileRanks  memo[rankKey, []string]
-	results    []result // 上一帧列出的结果，按键作用于它
 }
 
 // result 是启动器里的一项结果。
@@ -44,25 +44,55 @@ type result struct {
 	run        func()
 }
 
+func newLauncher() launcher {
+	return launcher{
+		open:   ui.NewSignal(false),
+		query:  ui.NewSignal(""),
+		selIdx: ui.NewSignal(0),
+		rev:    ui.NewSignal(0),
+	}
+}
+
+func (l *launcher) isOpen() bool {
+	return peekSig(l.open)
+}
+
+func (l *launcher) bump() {
+	bump(l.rev)
+}
+
 // openLauncher 打开启动器：输入清空，并在后台取全会话。
 func (a *App) openLauncher() {
 	l := &a.launch
-	*l = launcher{open: true, gen: l.gen + 1, pointer: noPointer}
+	l.gen++
+	l.infos = nil
+	l.sessionErr = ""
+	l.fileRanks = memo[rankKey, []string]{}
+	l.moved = false
+	l.query.Set("")
+	l.selIdx.Set(0)
+	l.open.Set(true)
+	l.bump()
 	a.loadAllSessions(l.gen)
+	if ch := a.current; ch != nil && ch.cwd != "" && ch.index.stale(ch.cwd) {
+		a.loadPaths(ch)
+	}
 }
 
 // chooseResult 关掉启动器，执行选中的一项。
 func (a *App) chooseResult(r result) {
-	a.launch.open = false
+	if a.launch.open != nil {
+		a.launch.open.Set(false)
+	}
 	r.run()
 }
 
 // launcherResults 列出当前输入的结果：会话、操作、文件，各为一组。
-func (a *App) launcherResults() []result {
-	terms := strings.Fields(strings.ToLower(a.launch.query))
+func (a *App) launcherResults(query string) []result {
+	terms := strings.Fields(strings.ToLower(query))
 	results := a.sessionResults(terms)
 	results = append(results, a.actionResults(terms)...)
-	return append(results, a.fileResults()...)
+	return append(results, a.fileResults(query)...)
 }
 
 // matchAll 报告 s（已转小写）是否包含每一个词。
@@ -139,13 +169,13 @@ func (a *App) actionResults(terms []string) []result {
 			run: func() { a.newChatWithAgent(a.newCwd, id) },
 		})
 	}
-	if !a.showTasks && a.current.hasOutline() {
+	if !a.showTasks && a.current != nil && a.current.hasOutline() {
 		actions = slices.Insert(actions, 6, result{
 			name: "会话大纲", icon: listIcon, trail: "⌘⇧O",
 			run: func() { a.current.toggleOutline() },
 		})
 	}
-	if !a.showTasks && a.current.run.Running {
+	if !a.showTasks && a.current != nil && a.current.run.Running {
 		actions = slices.Insert(actions, 1, result{
 			name: "停止当前轮", icon: stopIcon, trail: "⌘.",
 			run: func() { a.cancelTurn(a.current) },
@@ -165,13 +195,10 @@ func (a *App) actionResults(terms []string) []result {
 }
 
 // fileResults 列出当前会话的工作目录下路径包含输入的文件。
-func (a *App) fileResults() []result {
-	ch, query := a.current, strings.TrimSpace(a.launch.query)
-	if query == "" || ch.cwd == "" {
+func (a *App) fileResults(rawQuery string) []result {
+	ch, query := a.current, strings.TrimSpace(rawQuery)
+	if ch == nil || query == "" || ch.cwd == "" {
 		return nil
-	}
-	if ch.index.stale(ch.cwd) {
-		a.loadPaths(ch)
 	}
 	files := a.launch.fileRanks.get(rankKey{query, ch.index.version}, func() []string {
 		var files []string

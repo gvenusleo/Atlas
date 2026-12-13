@@ -3,10 +3,12 @@ package gui
 import (
 	"cmp"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/egoist/mygo/plugins/loading"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 
@@ -18,74 +20,128 @@ const (
 	planIconSlotH    = 18
 )
 
+var planTriggerStyle = s.Of(
+	s.Align(s.Center), s.Gap(space2), s.Padding(space2, space3),
+	s.Hover(s.Background(tokenFillHover)),
+)
+
 // planPanel 在输入卡上方以可折叠卡片展示 Agent 推送的活跃计划（支持清单与 Markdown）。
-func (a *App) planPanel(c *ui.Context, t *ui.Theme, ch *chat) {
-	if len(ch.plans) == 0 {
-		return
+func (a *App) planPanel(ch *chat) {
+	plansMemo := ui.NewMemoFunc(func() []protocol.PlanState {
+		ch.stateRev.Get()
+		return ch.plans
+	}, equalPlans)
+	hasPlans := func() bool {
+		return len(plansMemo.Get()) > 0
 	}
-	summary := summarizePlans(ch.plans)
-	ui.Column(c.Key("plan-panel")).Margin(0, 0, space2, 0).Radius(radiusMD).
-		Background(fillSubtle(t)).Border(1, borderSubtle(t)).Clip().Children(func() {
-		p := ui.CollapsibleBase(c.Key("plan-collapse"), &ch.planOpen)
-		tr := p.Trigger.AlignItems(ui.Center).Gap(space2).Padding(space2, space3).Label(summary)
-		if tr.Hovered() {
-			tr.Background(fillHover(t))
+	ui.Show(hasPlans, func() {
+		summary := func() string {
+			return summarizePlans(plansMemo.Get())
 		}
-		tr.Children(func() {
-			ui.Icon(c, listIcon).FontSize(iconSM).TextColor(t.TextMuted).Shrink(0)
-			ui.Text(c, summary).FontSize(captionSize).TextColor(t.Text).
-				SingleLine().Grow(1).MinWidth(0)
-			ui.Icon(c, chevronIcon).FontSize(iconSM).TextColor(t.TextMuted).
-				Rotate(90 * p.Progress()).Shrink(0)
-		})
-		p.Panel(func() {
-			ui.Scroll(c).MaxHeight(planScrollHeight).Children(func() {
-				ui.Column(c).Padding(0, space3, space2+2).Gap(space2).Children(func() {
-					for i, pl := range ch.plans {
-						key := cmp.Or(pl.ID, "plan-"+strconv.Itoa(i))
-						if i > 0 {
-							ui.Divider(c.Key("div-" + key))
+
+		ui.Column().Key("plan-panel").Style(
+			s.Margin(0, 0, space2, 0), s.Radius(radiusMD),
+			s.Background(tokenFillSubtle), s.BorderWidth(1),
+			s.BorderColor(tokenBorderSubtle), s.Overflow(s.Clip),
+		).Children(func() {
+			p := ui.CollapsibleBase(ch.planOpen)
+			p.Trigger.Style(planTriggerStyle).Label(summary).Children(func() {
+				ui.Icon(listIcon).Style(
+					s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+				)
+				ui.Text(summary).Style(
+					s.FontSize(captionSize), s.TextColor(s.Palette.Text),
+					s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+				)
+				ui.Icon(chevronIcon).Style(
+					s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted),
+					s.NoShrink(true), chevronAnimAttr,
+					s.Rotate(func() float32 {
+						if ch.planOpen.Get() {
+							return 90
 						}
-						ui.Column(c.Key(key)).Gap(space1).Children(func() {
-							a.drawPlanState(c, t, ch, pl)
+						return 0
+					}),
+				)
+			})
+			p.Panel(func(panel ui.Element) {
+				panel.Style(collapsiblePanelAttr)
+				ui.ScrollView().Style(s.MaxHeight(planScrollHeight)).Children(func() {
+					ui.Column().Style(
+						s.Padding(0, space3, space2+2, space3), s.Gap(space2),
+					).Children(func() {
+						ui.Dynamic(func() {
+							for i, pl := range plansMemo.Get() {
+								key := cmp.Or(pl.ID, "plan-"+strconv.Itoa(i))
+								if i > 0 {
+									ui.Divider().Key("div-" + key)
+								}
+								ui.Column().Key(key).Style(s.Gap(space1)).Children(func() {
+									a.drawPlanState(ch, pl)
+								})
+							}
 						})
-					}
+					})
 				})
 			})
 		})
 	})
 }
 
-func (a *App) drawPlanState(c *ui.Context, t *ui.Theme, ch *chat, pl protocol.PlanState) {
+func equalPlans(a, b []protocol.PlanState) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID || a[i].Title != b[i].Title ||
+			a[i].Markdown != b[i].Markdown || !slices.Equal(a[i].Entries, b[i].Entries) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *App) drawPlanState(ch *chat, pl protocol.PlanState) {
 	if pl.Title != "" {
-		ui.Text(c, pl.Title).FontSize(captionSize).Bold().TextColor(t.TextMuted)
+		ui.Text(pl.Title).Style(
+			s.FontSize(captionSize), s.FontWeight(s.Bold), s.TextColor(s.Palette.TextMuted),
+		)
 	}
 	if pl.Markdown != "" {
-		o := &a.mdNote
-		a.useMarkdown(o, &ch.mdImages, &ch.planAnchor, ch.cwd, &ch.planMermaid, nil)
-		markdown.View(c, pl.Markdown, o)
+		var view *markdown.ViewElement
+		opts := a.makeMarkdownOptions(&a.mdNote, &ch.mdImages, ch.planAnchorSig, ch.cwd,
+			&ch.planMermaid, nil, nil, func() *markdown.ViewElement { return view })
+		view = markdown.View(pl.Markdown, opts)
 		return
 	}
-	ui.Column(c).Gap(space1).Children(func() {
+	ui.Column().Style(s.Gap(space1)).Children(func() {
 		for i, e := range pl.Entries {
-			ui.Row(c.Key(i)).AlignItems(ui.Start).Gap(space2).Children(func() {
-				slot := ui.Row(c).Size(iconSM, planIconSlotH).
-					Justify(ui.Center).AlignItems(ui.Center).Shrink(0)
-				slot.Children(func() {
+			ui.Row().Key(i).Style(s.Align(s.Start), s.Gap(space2)).Children(func() {
+				ui.Row().Style(
+					s.Width(iconSM), s.Height(planIconSlotH),
+					s.Justify(s.Center), s.Align(s.Center), s.NoShrink(true),
+				).Children(func() {
 					switch e.Status {
 					case protocol.PlanCompleted:
-						ui.Icon(c, checkIcon).FontSize(iconXS).TextColor(t.Success)
+						ui.Icon(checkIcon).Style(s.FontSize(iconXS), s.TextColor(s.Palette.Success))
 					case protocol.PlanInProgress:
-						loading.Ring(c, loading.Options{Size: iconXS, Color: accentFg(t)})
+						ui.DynamicOn(a.themeCfg.Get, func(themeConfig) {
+							loading.Ring(loading.Options{
+								Size:  iconXS,
+								Color: s.LightDark(activeScheme.light.accentFg, activeScheme.dark.accentFg),
+							})
+						})
 					default:
-						ui.Icon(c, circleIcon).FontSize(iconXS).TextColor(t.TextMuted)
+						ui.Icon(circleIcon).Style(s.FontSize(iconXS), s.TextColor(s.Palette.TextMuted))
 					}
 				})
-				color := t.Text
+				color := s.Palette.Text
 				if e.Status == protocol.PlanCompleted {
-					color = t.TextMuted
+					color = s.Palette.TextMuted
 				}
-				ui.Text(c, e.Content).FontSize(captionSize).TextColor(color).Grow(1).MinWidth(0)
+				ui.Text(e.Content).Style(
+					s.FontSize(captionSize), s.TextColor(color), s.Grow(1), s.MinWidth(0),
+				)
 			})
 		}
 	})

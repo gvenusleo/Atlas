@@ -84,9 +84,9 @@ func agentShortCode(id, name string) string {
 
 type envEntry struct {
 	id      int // 稳定 UI Key，防止删行后输入框焦点与选区错位
-	key     string
-	value   string
-	visible bool
+	key     *ui.Signal[string]
+	value   *ui.Signal[string]
+	visible *ui.Signal[bool]
 }
 
 type agentTestState struct {
@@ -100,14 +100,14 @@ type agentTestState struct {
 type agentSettingsForm struct {
 	editing    bool
 	originalID string
-	id         string
+	id         *ui.Signal[string]
 	idEdited   bool
-	name       string
-	command    string
-	argsText   string
-	env        []envEntry
+	name       *ui.Signal[string]
+	command    *ui.Signal[string]
+	argsText   *ui.Signal[string]
+	env        *ui.Signal[[]*envEntry]
 	nextEnvID  int
-	envOpen    bool
+	envOpen    *ui.Signal[bool]
 	enabled    bool
 	initial    config.AgentConfig
 	nameErr    string
@@ -117,23 +117,33 @@ type agentSettingsForm struct {
 	envErr     string
 	err        string
 	test       agentTestState
+	rev        *ui.Signal[int]
 }
 
 // agentsPage 是设置窗口「外部 Agent」分类的界面状态。
 type agentsPage struct {
 	cfg          *config.AgentsConfig
 	snapshot     []byte
-	pickDefault  string
+	pickDefault  *ui.Signal[string]
 	loadErr      string
 	saveErr      string
-	crumb        int
 	form         *agentSettingsForm
-	leaveOpen    bool
+	leaveOpen    *ui.Signal[bool]
 	nextCategory int
-	deleteOpen   bool
+	deleteOpen   *ui.Signal[bool]
 	deleteID     string
-	scroll       ui.ScrollState
-	formScroll   ui.ScrollState
+	scroll       *ui.ScrollState
+	formScroll   *ui.ScrollState
+}
+
+func newAgentsPage() agentsPage {
+	return agentsPage{
+		pickDefault: ui.NewSignal(""),
+		leaveOpen:   ui.NewSignal(false),
+		deleteOpen:  ui.NewSignal(false),
+		scroll:      ui.NewScrollState(),
+		formScroll:  ui.NewScrollState(),
+	}
 }
 
 func (p *agentsPage) hasDraft() bool {
@@ -142,42 +152,53 @@ func (p *agentsPage) hasDraft() bool {
 
 func (f *agentSettingsForm) title() string {
 	if f.editing {
-		return cmp.Or(strings.TrimSpace(f.name), f.originalID)
+		return cmp.Or(strings.TrimSpace(f.name.Get()), f.originalID)
 	}
 	return "添加 Agent"
 }
 
 func (f *agentSettingsForm) addEnvRow(k, v string) {
 	f.nextEnvID++
-	f.env = append(f.env, envEntry{id: f.nextEnvID, key: k, value: v})
+	entry := &envEntry{
+		id:      f.nextEnvID,
+		key:     ui.NewSignal(k),
+		value:   ui.NewSignal(v),
+		visible: ui.NewSignal(false),
+	}
+	rows := slices.Clone(f.env.Peek())
+	f.env.Set(append(rows, entry))
 }
 
 func (f *agentSettingsForm) removeEnvRow(id int) {
-	f.env = slices.DeleteFunc(f.env, func(e envEntry) bool { return e.id == id })
+	rows := slices.DeleteFunc(slices.Clone(f.env.Peek()), func(e *envEntry) bool {
+		return e.id == id
+	})
+	f.env.Set(rows)
 }
 
 func (f *agentSettingsForm) toConfig() config.AgentConfig {
 	var args []string
-	for line := range strings.SplitSeq(f.argsText, "\n") {
+	for line := range strings.SplitSeq(f.argsText.Get(), "\n") {
 		if s := strings.TrimSpace(line); s != "" {
 			args = append(args, s)
 		}
 	}
 	var env map[string]string
-	for _, row := range f.env {
-		k := strings.TrimSpace(row.key)
-		if k == "" && row.value == "" {
+	for _, row := range f.env.Get() {
+		k := strings.TrimSpace(row.key.Get())
+		v := row.value.Get()
+		if k == "" && v == "" {
 			continue
 		}
 		if env == nil {
 			env = make(map[string]string)
 		}
-		env[k] = row.value
+		env[k] = v
 	}
 	return config.AgentConfig{
-		ID:      strings.TrimSpace(f.id),
-		Name:    strings.TrimSpace(f.name),
-		Command: strings.TrimSpace(f.command),
+		ID:      strings.TrimSpace(f.id.Get()),
+		Name:    strings.TrimSpace(f.name.Get()),
+		Command: strings.TrimSpace(f.command.Get()),
 		Args:    args,
 		Env:     env,
 		Enabled: f.enabled,
@@ -200,15 +221,18 @@ func (a *App) loadAgentSettings() {
 	dir, err := config.Dir()
 	if err != nil {
 		p.loadErr = err.Error()
+		a.bumpSettings()
 		return
 	}
 	cfg, snap, err := config.LoadAgentsSnapshot(dir)
 	if err != nil {
 		p.loadErr = err.Error()
+		a.bumpSettings()
 		return
 	}
 	p.cfg, p.snapshot = cfg, snap
-	p.pickDefault = cfg.EffectiveDefaultAgent()
+	p.pickDefault.Set(cfg.EffectiveDefaultAgent())
+	a.bumpSettings()
 }
 
 func (p *agentsPage) usedIDs(exclude string) map[string]bool {
@@ -227,17 +251,27 @@ func (p *agentsPage) usedIDs(exclude string) map[string]bool {
 func (a *App) newAgentForm(preset *agentPreset) {
 	p := &a.settings.agents
 	p.saveErr = ""
-	f := &agentSettingsForm{enabled: true}
+	f := &agentSettingsForm{
+		id:       ui.NewSignal(""),
+		name:     ui.NewSignal(""),
+		command:  ui.NewSignal(""),
+		argsText: ui.NewSignal(""),
+		env:      ui.NewSignalFunc([]*envEntry(nil), nil),
+		envOpen:  ui.NewSignal(false),
+		enabled:  true,
+		rev:      ui.NewSignal(0),
+	}
 	if preset != nil {
 		used := p.usedIDs("")
-		f.name = preset.name
-		f.id = config.SlugifyAgentID(preset.id, used)
-		f.command = preset.command
-		f.argsText = strings.Join(preset.args, "\n")
+		f.name.Set(preset.name)
+		f.id.Set(config.SlugifyAgentID(preset.id, used))
+		f.command.Set(preset.command)
+		f.argsText.Set(strings.Join(preset.args, "\n"))
 	}
 	f.initial = config.AgentConfig{Enabled: true}
-	p.formScroll = ui.ScrollState{}
+	p.formScroll = ui.NewScrollState()
 	p.form = f
+	a.bumpSettings()
 }
 
 func (a *App) editAgentForm(id string) {
@@ -253,20 +287,23 @@ func (a *App) editAgentForm(id string) {
 	f := &agentSettingsForm{
 		editing:    true,
 		originalID: ag.ID,
-		id:         ag.ID,
+		id:         ui.NewSignal(ag.ID),
 		idEdited:   true,
-		name:       ag.Name,
-		command:    ag.Command,
-		argsText:   strings.Join(ag.Args, "\n"),
-		envOpen:    len(ag.Env) > 0,
+		name:       ui.NewSignal(ag.Name),
+		command:    ui.NewSignal(ag.Command),
+		argsText:   ui.NewSignal(strings.Join(ag.Args, "\n")),
+		env:        ui.NewSignalFunc([]*envEntry(nil), nil),
+		envOpen:    ui.NewSignal(len(ag.Env) > 0),
 		enabled:    ag.Enabled,
 		initial:    ag,
+		rev:        ui.NewSignal(0),
 	}
 	for _, k := range slices.Sorted(maps.Keys(ag.Env)) {
 		f.addEnvRow(k, ag.Env[k])
 	}
-	p.formScroll = ui.ScrollState{}
+	p.formScroll = ui.NewScrollState()
 	p.form = f
+	a.bumpSettings()
 }
 
 func (p *agentsPage) hasEnabledExternal() bool {
@@ -298,8 +335,8 @@ func (p *agentsPage) agentName(id string) string {
 
 func (f *agentSettingsForm) envSummary() string {
 	count := 0
-	for _, row := range f.env {
-		if strings.TrimSpace(row.key) != "" || row.value != "" {
+	for _, row := range f.env.Get() {
+		if strings.TrimSpace(row.key.Get()) != "" || row.value.Get() != "" {
 			count++
 		}
 	}
@@ -314,8 +351,9 @@ func (a *App) syncAgentFormID() {
 	if f == nil || f.editing || f.idEdited {
 		return
 	}
-	f.id = config.SlugifyAgentID(f.name, a.settings.agents.usedIDs(""))
+	f.id.Set(config.SlugifyAgentID(f.name.Peek(), a.settings.agents.usedIDs("")))
 	f.idErr = ""
+	bump(f.rev)
 }
 
 func (a *App) saveAgentForm() {
@@ -326,6 +364,7 @@ func (a *App) saveAgentForm() {
 	}
 	next, ok := f.validate(p.usedIDs(f.originalID))
 	if !ok {
+		bump(f.rev)
 		return
 	}
 	cfg := p.cfg.Clone()
@@ -335,6 +374,7 @@ func (a *App) saveAgentForm() {
 		})
 		if i < 0 {
 			f.err = "要编辑的外部 Agent 已不存在"
+			bump(f.rev)
 			return
 		}
 		cfg.Agents[i] = next
@@ -343,9 +383,11 @@ func (a *App) saveAgentForm() {
 	}
 	if err := a.persistAgentsConfig(cfg); err != nil {
 		f.err = err.Error()
+		bump(f.rev)
 		return
 	}
 	p.form = nil
+	a.bumpSettings()
 }
 
 func (f *agentSettingsForm) validate(used map[string]bool) (config.AgentConfig, bool) {
@@ -373,7 +415,7 @@ func (f *agentSettingsForm) validate(used map[string]bool) (config.AgentConfig, 
 	for k, v := range ag.Env {
 		if k == "" || strings.ContainsAny(k, "=\x00") || strings.ContainsRune(v, 0) {
 			f.envErr = fmt.Sprintf("环境变量 %q 无效", k)
-			f.envOpen = true
+			f.envOpen.Set(true)
 			break
 		}
 	}
@@ -394,6 +436,7 @@ func (a *App) toggleAgentEnabled(id string, enabled bool) {
 	cfg.Agents[i].Enabled = enabled
 	if err := a.persistAgentsConfig(cfg); err != nil {
 		p.saveErr = err.Error()
+		a.bumpSettings()
 	}
 }
 
@@ -406,13 +449,16 @@ func (a *App) chooseDefaultAgent(id string) {
 	cfg.DefaultAgent = id
 	if err := a.persistAgentsConfig(cfg); err != nil {
 		p.saveErr = err.Error()
-		p.pickDefault = p.cfg.EffectiveDefaultAgent()
+		p.pickDefault.Set(p.cfg.EffectiveDefaultAgent())
+		a.bumpSettings()
 	}
 }
 
 func (a *App) askDeleteAgent(id string) {
 	p := &a.settings.agents
-	p.deleteID, p.deleteOpen = id, true
+	p.deleteID = id
+	p.deleteOpen.Set(true)
+	a.bumpSettings()
 }
 
 func (a *App) deleteAgent(id string) {
@@ -429,9 +475,14 @@ func (a *App) deleteAgent(id string) {
 	}
 	if err := a.persistAgentsConfig(cfg); err != nil {
 		p.saveErr = err.Error()
+		if p.form != nil {
+			bump(p.form.rev)
+		}
+		a.bumpSettings()
 		return
 	}
 	p.form = nil
+	a.bumpSettings()
 }
 
 func (a *App) persistAgentsConfig(cfg *config.AgentsConfig) error {
@@ -445,8 +496,9 @@ func (a *App) persistAgentsConfig(cfg *config.AgentsConfig) error {
 		return err
 	}
 	p.cfg, p.snapshot, p.saveErr = cfg, snap, ""
-	p.pickDefault = cfg.EffectiveDefaultAgent()
+	p.pickDefault.Set(cfg.EffectiveDefaultAgent())
 	a.reloadAgentsBackend()
+	a.bumpSettings()
 	return nil
 }
 
@@ -458,12 +510,14 @@ func (a *App) testAgentForm() {
 	draft := f.toConfig()
 	if draft.Command == "" {
 		f.cmdErr = "请填写启动命令"
+		bump(f.rev)
 		return
 	}
 	f.cmdErr, f.err = "", ""
 	f.test.gen++
 	gen := f.test.gen
 	f.test = agentTestState{running: true, gen: gen}
+	bump(f.rev)
 	req := protocol.TestAgentRequest{Command: draft.Command, Args: draft.Args, Env: draft.Env}
 	svc := a.service
 	go func() {
@@ -481,9 +535,7 @@ func (a *App) testAgentForm() {
 				cur.test.ok = true
 				cur.test.summary = formatTestAgentSummary(resp)
 			}
-			if a.settingsWin != nil {
-				a.settingsWin.Invalidate()
-			}
+			bump(cur.rev)
 		})
 	}()
 }
@@ -533,11 +585,14 @@ func (a *App) goBackAgentSettings() {
 func (a *App) leaveAgentSettings(nextCategory int) {
 	p := &a.settings.agents
 	if p.hasDraft() {
-		p.nextCategory, p.leaveOpen = nextCategory, true
+		p.nextCategory = nextCategory
+		p.leaveOpen.Set(true)
+		a.bumpSettings()
 		return
 	}
 	p.form = nil
-	a.settings.category, a.settings.navCategory = nextCategory, nextCategory
+	a.settings.setCategory(nextCategory)
+	a.bumpSettings()
 }
 
 // openAgentSettings 打开或聚焦设置窗口并切到「外部 Agent」分类，保留已有未保存表单的脏检查。
@@ -545,35 +600,29 @@ func (a *App) openAgentSettings() {
 	wasOpen := a.settingsWin != nil
 	a.openSettings()
 	if wasOpen {
-		if a.settings.category != categoryAgents {
-			a.settings.navCategory = categoryAgents
+		if a.settings.currentCategory() != categoryAgents {
+			a.settings.navCategory.Set(categoryAgents)
 			a.chooseSettingsCategory()
 		}
-		if a.settingsWin != nil {
-			a.settingsWin.Invalidate()
-		}
+		a.bumpSettings()
 		return
 	}
-	a.settings.category, a.settings.navCategory = categoryAgents, categoryAgents
-	if a.settingsWin != nil {
-		a.settingsWin.Invalidate()
-	}
+	a.settings.setCategory(categoryAgents)
+	a.bumpSettings()
 }
 
 // openAgentConfig 打开「外部 Agent」设置，并在没有未保存表单或确认框时直接定位到指定 Agent 的配置页。
 func (a *App) openAgentConfig(id string) {
 	a.openAgentSettings()
 	p := &a.settings.agents
-	if id == "" || a.settings.category != categoryAgents || p.hasDraft() || a.settingsDialogOpen() {
+	if id == "" || a.settings.currentCategory() != categoryAgents ||
+		p.hasDraft() || a.settingsDialogOpen() {
 		return
 	}
 	if p.form != nil && p.form.editing && p.form.originalID == id {
 		return
 	}
 	a.editAgentForm(id)
-	if a.settingsWin != nil {
-		a.settingsWin.Invalidate()
-	}
 }
 
 // ---- 主窗口外部 Agent 状态与操作 ----
@@ -632,9 +681,8 @@ func (a *App) refreshAgents() {
 					a.applyAgent(ch, a.newAgent, false)
 				}
 			}
-			if a.settingsWin != nil {
-				a.settingsWin.Invalidate()
-			}
+			a.bumpAgents()
+			a.bumpSettings()
 		})
 	}()
 }
@@ -721,6 +769,7 @@ func (a *App) applyAgent(ch *chat, agentID string, userPicked bool) {
 	ch.auth, ch.authErr = nil, ""
 	ch.caps = protocol.SessionCapabilities{}
 	ch.plans = nil
+	ch.bump()
 	a.restartWith(ch, !userPicked)
 }
 
@@ -732,6 +781,7 @@ func (a *App) reconnectAgent(ch *chat) {
 	ch.reconnecting = true
 	ch.agentStatus = protocol.AgentStarting
 	ch.agentError, ch.agentStderr, ch.authErr = "", "", ""
+	ch.bump()
 	svc := a.service
 	go func() {
 		err := svc.ReconnectAgent(context.Background(), protocol.ReconnectAgentRequest{
@@ -745,9 +795,11 @@ func (a *App) reconnectAgent(ch *chat) {
 			if err != nil {
 				ch.agentStatus = protocol.AgentDisconnected
 				ch.agentError = err.Error()
-				a.toast = "重新连接失败：" + err.Error()
+				ch.bump()
+				a.showToast("重新连接失败：" + err.Error())
 				return
 			}
+			ch.bump()
 			a.markAgentQuotaDirty(agentID)
 			a.refreshAgents()
 			if ch.saved {
@@ -766,6 +818,7 @@ func (a *App) authenticateAgent(ch *chat, methodID string) {
 	agentID, starts := ch.agentID, ch.starts
 	ch.authenticating = true
 	ch.authErr = ""
+	ch.bump()
 	svc := a.service
 	go func() {
 		err := svc.AuthenticateAgent(context.Background(), protocol.AuthenticateAgentRequest{
@@ -778,9 +831,11 @@ func (a *App) authenticateAgent(ch *chat, methodID string) {
 			}
 			if err != nil {
 				ch.authErr = err.Error()
+				ch.bump()
 				return
 			}
 			ch.auth, ch.authErr, ch.err = nil, "", ""
+			ch.bump()
 			a.markAgentQuotaDirty(agentID)
 			a.refreshAgents()
 			if ch.id == "" && ch.fresh() {
@@ -796,21 +851,23 @@ func (a *App) openAuthTerminal(ch *chat, m protocol.AuthMethod) {
 	if ch == nil {
 		return
 	}
-	ch.inspectorOpen, ch.inspectorTab = true, termPanel
+	ch.setInspectorOpen(true)
+	ch.setInspectorTab(termPanel)
 	a.syncWatch(ch)
 	if m.Command != "" {
 		cmd := append([]string{m.Command}, m.Args...)
 		a.newTerminalWith(ch, cmd, m.Env)
-		if ch.termErr != "" {
-			ch.authErr = ch.termErr
+		if msg := peekSig(ch.termErrSig); msg != "" {
+			ch.authErr = msg
+			ch.bump()
 			return
 		}
-		a.toast = "已在右侧终端启动登录命令，完成后点击重试"
+		a.showToast("已在右侧终端启动登录命令，完成后点击重试")
 		return
 	}
 	if len(ch.terms) == 0 {
 		a.newTerminal(ch)
 	}
 	ch.focusTerm()
-	a.toast = "请在右侧终端中完成登录后点击重试"
+	a.showToast("请在右侧终端中完成登录后点击重试")
 }

@@ -28,6 +28,7 @@ func (a *App) toggleCLI() {
 		return
 	}
 	a.settings.cli.busy, a.settings.cli.err = true, ""
+	a.bumpSettings()
 	go func() {
 		err := cli.setInstalled(!cli.installed)
 		next := detectCLIInstall()
@@ -47,7 +48,5 @@ func (a *App) finishCLIAction(gen int, next cliInstallState) {
 		return
 	}
 	a.settings.cli = next
-	if a.settingsWin != nil {
-		a.settingsWin.Invalidate()
-	}
+	a.bumpSettings()
 }

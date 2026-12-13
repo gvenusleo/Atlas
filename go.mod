@@ -7,11 +7,9 @@ tool github.com/egoist/mygo/cmd/mygo
 require (
 	github.com/anthropics/anthropic-sdk-go v1.84.0
 	github.com/caelyreth/untie v0.5.1
-	github.com/caelyreth/untie/contrib/mygo v0.5.1
 	github.com/coder/acp-go-sdk v0.20.1-0.20261124145003-35272678141a
-	github.com/egoist/mygo v0.11.1
+	github.com/egoist/mygo v1.0.0-beta.12
 	github.com/firede/limu v0.5.1
-	github.com/firede/limu/limumygo v0.5.1
 	github.com/openai/openai-go/v3 v3.102.0
 	go.yaml.in/yaml/v4 v4.0.0
 	golang.org/x/image v0.48.0

@@ -5,6 +5,8 @@ import (
 	"context"
 	"strings"
 	"time"
+
+	"github.com/egoist/mygo/ui"
 )
 
 const branchAge = 3 * time.Second
@@ -22,9 +24,19 @@ type branchState struct {
 type branchCreateForm struct {
 	ch     *chat
 	starts int
-	name   string
-	err    string
-	busy   bool
+	name   *ui.Signal[string]
+	err    *ui.Signal[string]
+	busy   *ui.Signal[bool]
+}
+
+func newBranchCreateForm(ch *chat) *branchCreateForm {
+	return &branchCreateForm{
+		ch:     ch,
+		starts: ch.starts,
+		name:   ui.NewSignal(""),
+		err:    ui.NewSignal(""),
+		busy:   ui.NewSignal(false),
+	}
 }
 
 func (a *App) refreshBranch(ch *chat, force bool) {
@@ -33,6 +45,7 @@ func (a *App) refreshBranch(ch *chat, force bool) {
 	}
 	if a.wt.recoveries[ch.id].Root != "" || !ch.inRepo() {
 		ch.branch = branchState{}
+		ch.bump()
 		return
 	}
 	b := &ch.branch
@@ -58,9 +71,11 @@ func (a *App) refreshBranch(ch *chat, force bool) {
 			again := b.again
 			if err != nil {
 				*b = branchState{at: time.Now()}
+				ch.bump()
 				return
 			}
 			*b = branchState{dir: dir, list: list, at: time.Now()}
+			ch.bump()
 			a.watchHead(ch)
 			if again {
 				a.refreshBranch(ch, true)
@@ -103,11 +118,6 @@ func (a *App) branchHasWrites(cwd string) bool {
 	return false
 }
 
-func (a *App) branchBusy(ch *chat) bool {
-	_, ok := a.branchBusySession(ch)
-	return ok
-}
-
 func (a *App) branchBusySession(ch *chat) (string, bool) {
 	busy := func(other *chat) bool {
 		if !other.run.Running && len(other.submissions) == 0 && !other.resuming &&
@@ -144,27 +154,29 @@ func (a *App) branchBusySession(ch *chat) (string, bool) {
 
 func (a *App) chooseBranch(ch *chat, name string, remote bool) {
 	if title, busy := a.branchBusySession(ch); busy {
-		a.toast = "会话“" + title + "”进行中，不可切换分支"
+		a.showToast("会话“" + title + "”进行中，不可切换分支")
 		return
 	}
 	cwd, starts, dir := ch.cwd, ch.starts, ch.branch.dir
 	if dir == "" || a.wt.switching[dir] != "" || a.worktreeBlocked(cwd) || a.branchHasWrites(cwd) {
-		a.toast = "工作树暂不可切换分支"
+		a.showToast("工作树暂不可切换分支")
 		return
 	}
 	if a.wt.switching == nil {
 		a.wt.switching = make(map[string]string)
 	}
 	a.wt.switching[dir] = cwd
+	a.bumpBranch()
 	go func() {
 		err := switchBranch(cwd, name, remote)
 		a.win.Update(func() {
 			delete(a.wt.switching, dir)
+			a.bumpBranch()
 			if ch.starts != starts {
 				return
 			}
 			if err != nil {
-				a.toast = "切换分支失败：" + err.Error()
+				a.showToast("切换分支失败：" + err.Error())
 				return
 			}
 			a.refreshBranch(ch, true)
@@ -189,29 +201,31 @@ func (a *App) branchChanged(ch *chat) {
 }
 
 func (a *App) createBranch(f *branchCreateForm) {
-	if a.branchCreate != f || f.busy {
+	if a.branchCreate != f || f.busy.Peek() {
 		return
 	}
-	name := strings.TrimSpace(f.name)
+	name := strings.TrimSpace(f.name.Peek())
 	if name == "" || strings.ContainsAny(name, " \t\n\\") {
-		f.err = "请输入合法的分支名称"
+		f.err.Set("请输入合法的分支名称")
 		return
 	}
 	ch := f.ch
 	if title, busy := a.branchBusySession(ch); busy {
-		f.err = "会话“" + title + "”进行中，不可切换分支"
+		f.err.Set("会话“" + title + "”进行中，不可切换分支")
 		return
 	}
 	cwd, starts, dir := ch.cwd, ch.starts, ch.branch.dir
 	if dir == "" || a.wt.switching[dir] != "" || a.worktreeBlocked(cwd) || a.branchHasWrites(cwd) {
-		f.err = "工作树暂不可切换分支"
+		f.err.Set("工作树暂不可切换分支")
 		return
 	}
 	if a.wt.switching == nil {
 		a.wt.switching = make(map[string]string)
 	}
 	a.wt.switching[dir] = cwd
-	f.busy, f.err = true, ""
+	f.busy.Set(true)
+	f.err.Set("")
+	a.bumpBranch()
 	win := a.win
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
@@ -219,14 +233,16 @@ func (a *App) createBranch(f *branchCreateForm) {
 		_, err := gitOut(ctx, cwd, "switch", "-c", name)
 		win.Update(func() {
 			delete(a.wt.switching, dir)
-			f.busy = false
+			f.busy.Set(false)
 			if err != nil {
-				f.err = "创建分支失败：" + gitError(err)
+				f.err.Set("创建分支失败：" + gitError(err))
+				a.bumpBranch()
 				return
 			}
 			if a.branchCreate == f {
 				a.branchCreate = nil
 			}
+			a.bumpBranch()
 			if ch.starts != starts {
 				return
 			}
@@ -235,7 +251,7 @@ func (a *App) createBranch(f *branchCreateForm) {
 				a.refreshChanges(ch)
 			}
 			a.branchChanged(ch)
-			a.toast = "已切换到新分支 " + name
+			a.showToast("已切换到新分支 " + name)
 		})
 	}()
 }

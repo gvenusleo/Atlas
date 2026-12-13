@@ -7,36 +7,87 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo/plugins/terminal"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-func (a *App) drawTerminalPanel(c *ui.Context, t *ui.Theme, ch *chat) {
-	ui.Column(c.Key("term-card")).Grow(1).MinHeight(0).Focusable().Children(func() {
-		a.terminalShortcuts(c, ch)
-		a.drawTerminalTabs(c, t, ch)
-		switch {
-		case len(ch.terms) > 0:
-			sh := ch.terms[ch.termTab]
-			terminal.View(c.Key(sh.id), sh.term).Bind(&sh.focus).
-				Grow(1).Padding(space2, space3, space3)
-		case ch.termErr != "":
-			panelError(c, t, "无法启动终端", ch.termErr, "重试", func() {
-				ch.termErr = ""
-				a.newTerminal(ch)
-			})
+func (a *App) drawTerminalPanel(ch *chat) {
+	card := ui.Column().Key("term-card").Style(s.Grow(1), s.MinHeight(0)).Focusable()
+	card.OnShortcut(ui.Cmd, ui.KeyT, func() { a.newTerminal(ch) }).
+		OnShortcut(ui.Cmd, ui.KeyF, func() {
+			if len(ch.terms) > 0 && ch.termTab >= 0 && ch.termTab < len(ch.terms) {
+				ch.terms[ch.termTab].findOpen.Set(true)
+			}
+		}).
+		OnShortcut(ui.Cmd, ui.KeyW, func() {
+			if len(ch.terms) > 0 && ch.termTab >= 0 && ch.termTab < len(ch.terms) {
+				ch.closeSelectedTerms([]*shell{ch.terms[ch.termTab]})
+			}
+		}).
+		OnShortcut(ui.Cmd|ui.Shift, ui.KeyBracketLeft, func() { stepTermTab(ch, -1) }).
+		OnShortcut(ui.Cmd|ui.Shift, ui.KeyBracketRight, func() { stepTermTab(ch, 1) })
+
+	card.Children(func() {
+		a.drawTerminalTabs(ch)
+		activeShell := func() *shell {
+			list := ch.termTabsSig.Get()
+			idx := ch.termActiveSig.Get()
+			if idx >= 0 && idx < len(list) {
+				return list[idx]
+			}
+			return nil
 		}
+		ui.DynamicOn(activeShell, func(sh *shell) {
+			if sh != nil {
+				drawTerminalPane(sh)
+				return
+			}
+			ui.Show(func() bool { return ch.termErrSig.Get() != "" }, func() {
+				panelError("无法启动终端", ch.termErrSig, "重试", func() {
+					setSig(ch.termErrSig, "")
+					a.newTerminal(ch)
+				})
+			})
+		})
 	})
 }
 
-func (a *App) terminalShortcuts(c *ui.Context, ch *chat) {
-	c.OnShortcut(ui.Cmd, ui.KeyT, func() { a.newTerminal(ch) })
-	c.OnShortcut(ui.Cmd, ui.KeyW, func() {
-		if len(ch.terms) > 0 {
-			ch.closeSelectedTerms([]*shell{ch.terms[ch.termTab]})
+func drawTerminalPane(sh *shell) {
+	ui.Watch(sh.findOpen.Get, func(open, _ bool) {
+		if !open {
+			sh.term.EndSearch()
+			if sh.el != (ui.Element{}) {
+				sh.el.Focus()
+			}
+		} else if q := sh.findQuery.Peek(); q != "" {
+			sh.term.Search(q)
 		}
 	})
-	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyBracketLeft, func() { stepTermTab(ch, -1) })
-	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyBracketRight, func() { stepTermTab(ch, 1) })
+	ui.Watch(sh.findQuery.Get, func(q, _ string) {
+		if sh.findOpen.Peek() {
+			sh.term.Search(q)
+		}
+	})
+	ui.Watch(sh.findCurrent.Get, func(cur, prev int) {
+		if cur == sh.findSynced || !sh.findOpen.Peek() {
+			return
+		}
+		n := sh.findTotal.Peek()
+		if n <= 1 {
+			return
+		}
+		sh.findSynced = cur
+		if (prev+1)%n == cur {
+			sh.term.SearchNext()
+		} else {
+			sh.term.SearchPrevious()
+		}
+	})
+	ui.Column().Key(sh.id).Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+		atlasFindBar(sh.findOpen, sh.findQuery, sh.findTotal.Get, sh.findCurrent)
+		terminal.View(sh.term).Ref(&sh.el).
+			Style(s.Grow(1), s.MinHeight(0), s.Padding(space2, space3, space3, space3))
+	})
 }
 
 func stepTermTab(ch *chat, delta int) {
@@ -45,63 +96,73 @@ func stepTermTab(ch *chat, delta int) {
 	}
 	n := len(ch.terms)
 	ch.termTab = (ch.termTab + delta%n + n) % n
-	ch.termBar.reveal = ch.terms[ch.termTab].id
+	ch.syncTerms()
+	ui.Flush()
 	ch.focusTerm()
 }
 
-func termTabLabel(i int, sh *shell) string {
-	if title := strings.TrimSpace(sh.term.Title()); title != "" {
+func termTabLabel(ch *chat, sh *shell) string {
+	if title := strings.TrimSpace(sh.titleSig.Get()); title != "" {
 		return truncate(title, 20)
 	}
-	if base := filepath.Base(sh.term.Dir()); base != "" && base != "." {
+	dir := sh.dirSig.Get()
+	if dir == "" {
+		dir = sh.term.Dir()
+	}
+	if base := filepath.Base(dir); base != "" && base != "." {
 		return base
 	}
-	return "终端 " + strconv.Itoa(i+1)
+	idx := slices.Index(ch.termTabsSig.Get(), sh)
+	return "终端 " + strconv.Itoa(max(idx, 0)+1)
 }
 
-func (a *App) drawTerminalTabs(c *ui.Context, t *ui.Theme, ch *chat) {
-	items := make([]tabItem, len(ch.terms))
-	for i, sh := range ch.terms {
-		items[i] = tabItem{
-			id: sh.id, label: termTabLabel(i, sh),
+func (a *App) drawTerminalTabs(ch *chat) {
+	ui.Row().Style(
+		tabBarHeightAttr(), s.NoShrink(true), s.Align(s.Center),
+		s.Gap(space1/2), s.Padding(0, tabInset),
+	).DragWindow().Children(func() {
+		tabStrip("term", ch.termTabsSig, ch.termActiveSig, tabSpec[*shell]{
+			id:         func(sh *shell) int { return sh.id },
+			label:      func(sh *shell) string { return termTabLabel(ch, sh) },
 			closeLabel: "关闭终端",
-			pick: func() {
-				ch.termTab, ch.termBar.reveal = i, sh.id
+			onPick: func(idx int) {
+				ch.termTab = idx
+				ui.Flush()
 				ch.focusTerm()
 			},
-			close: func() { ch.closeSelectedTerms([]*shell{sh}) },
-			menu:  func(m *ui.Menu) func() { return a.buildTerminalTabMenu(m, ch, sh) },
-		}
-	}
-	ui.Row(c).Height(tabBarHeight(c)).Shrink(0).AlignItems(ui.Center).Gap(space1/2).
-		Padding(0, tabInset).DragWindow().
-		Children(func() {
-			a.tabStrip(c, t, "term", items, ch.termTab, &ch.termBar, ch.moveTerm)
-			iconButton(c.Key("new-terminal"), t, plusIcon, "新建终端 (⌘T)", barButton,
-				func() { a.newTerminal(ch) })
-			ui.Box(c).Grow(1).MinWidth(0)
-			a.inspectorActions(c, t, ch)
+			onClose: func(idx int) {
+				if idx >= 0 && idx < len(ch.terms) {
+					ch.closeSelectedTerms([]*shell{ch.terms[idx]})
+				}
+			},
+			onReorder: ch.moveTerm,
+			menu: func(sh *shell) func(*ui.Menu) {
+				return func(m *ui.Menu) { a.buildTerminalTabMenu(m, ch, sh) }
+			},
 		})
+		iconButton(plusIcon, "新建终端 (⌘T)", barButton, func() {
+			a.newTerminal(ch)
+		}).Key("new-term")
+		ui.Box().Style(s.Grow(1), s.MinWidth(0))
+		a.inspectorActions(ch)
+	})
 }
 
-func (a *App) buildTerminalTabMenu(m *ui.Menu, ch *chat, sh *shell) func() {
-	switch {
-	case m.Item("清屏").Shortcut(ui.Cmd, ui.KeyK).Chosen():
-		return func() {
-			sh.term.ClearScreen()
-			sh.term.ClearScrollback()
-		}
-	case m.Item("关闭").Shortcut(ui.Cmd, ui.KeyW).Chosen():
-		return func() { ch.closeSelectedTerms([]*shell{sh}) }
-	case m.Item("关闭其他终端").Disabled(len(ch.terms) < 2).Chosen():
-		return func() {
-			others := slices.DeleteFunc(slices.Clone(ch.terms), func(other *shell) bool {
-				return other == sh
-			})
-			ch.closeSelectedTerms(others)
-		}
-	case m.Item("关闭全部终端").Chosen():
-		return func() { ch.closeTerms() }
-	}
-	return nil
+func (a *App) buildTerminalTabMenu(m *ui.Menu, ch *chat, sh *shell) {
+	m.Item("清屏").Shortcut(ui.Cmd, ui.KeyK).OnClick(func() {
+		sh.term.ClearScreen()
+		sh.term.ClearScrollback()
+	})
+	m.Item("关闭").Shortcut(ui.Cmd, ui.KeyW).OnClick(func() {
+		ch.closeSelectedTerms([]*shell{sh})
+	})
+	m.Item("关闭其他终端").Disabled(len(ch.terms) < 2).OnClick(func() {
+		others := slices.DeleteFunc(slices.Clone(ch.terms), func(other *shell) bool {
+			return other == sh
+		})
+		ch.closeSelectedTerms(others)
+	})
+	m.Item("关闭全部终端").OnClick(func() {
+		ch.closeTerms()
+	})
 }

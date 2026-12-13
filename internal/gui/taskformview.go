@@ -1,6 +1,9 @@
 package gui
 
 import (
+	"time"
+
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/schedule"
@@ -8,88 +11,120 @@ import (
 
 const taskFormWidth = 560
 
-func (a *App) taskFormDialog(c *ui.Context, t *ui.Theme) {
+var taskFieldBtnStyle = s.Of(
+	s.Align(s.Center), s.Height(controlHeightMD), s.Padding(0, space3), s.Radius(radiusSM),
+	s.Background(tokenFillSubtle), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+	s.Hover(s.Background(tokenFillHover)),
+	s.Pressed(s.Background(tokenFillPressed)),
+)
+
+func (a *App) taskFormDialog() {
+	c := ui.Current()
+	size := c.Size()
 	p := &a.tasks
-	f := p.form
-	open := f != nil
-	if !open {
-		return
-	}
-	width, height := c.Size()
-	closeReq := func() {
-		if f.dirty() {
-			f.discardOpen = true
+	ui.DynamicOn(func() *taskForm {
+		_ = a.tasksRev.Get()
+		return p.form
+	}, func(f *taskForm) {
+		if f == nil {
 			return
 		}
-		p.form = nil
-	}
-	modalOpen := true
-	showModal(c, "task-form", &modalOpen, func() {
-		ui.Column(c).Grow(1).MinHeight(0).Padding(space3, 0, 0).Children(func() {
-			title := "新建定时任务"
-			if f.id != "" {
-				title = "编辑定时任务"
+		modalOpen := ui.NewSignal(true)
+		closeReq := func() {
+			if f.dirty() {
+				f.discardOpen.Set(true)
+				return
 			}
-			dialogHeader(c, t, title, closeReq)
-			ui.Scroll(c).Grow(1).MinHeight(0).Children(func() { a.taskFormFields(c, t) })
-			dialogButtons(c, t, f.err, nil, closeReq, a.saveForm)
-		})
-	}).Width(min(taskFormWidth, width-2*gutter)).MaxHeight(height - 2*gutter).Clip()
-	if !modalOpen {
-		if f.dirty() {
-			f.discardOpen = true
-		} else {
 			p.form = nil
+			a.bumpTasks()
 		}
-	}
-	if confirmDialog(c, "task-discard-confirm", &f.discardOpen,
-		"放弃未保存的任务更改？", "关闭后会丢弃当前尚未保存的任务内容", "放弃修改", true) {
-		p.form = nil
-	}
+		ui.Watch(modalOpen.Get, func(open, prev bool) {
+			if !prev || open {
+				return
+			}
+			if f.dirty() {
+				modalOpen.Set(true)
+				f.discardOpen.Set(true)
+				return
+			}
+			p.form = nil
+			a.bumpTasks()
+		})
+		title := "新建定时任务"
+		if f.id != "" {
+			title = "编辑定时任务"
+		}
+		showModal("task-form", modalOpen, func(panel ui.Element) {
+			panel.Style(
+				s.Width(func() s.Length { return s.Px(min(taskFormWidth, size.Get().Width-2*gutter)) }),
+				s.MaxHeight(func() s.Length { return s.Px(size.Get().Height - 2*gutter) }),
+				s.Overflow(s.Clip),
+			).Children(func() {
+				ui.Column().Style(s.Grow(1), s.MinHeight(0), s.Padding(space3, 0, 0)).Children(func() {
+					dialogHeader(title, closeReq)
+					ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+						a.taskFormFields(f)
+					})
+					dialogButtons(f.err, nil, closeReq, a.saveForm)
+				})
+			})
+		})
+		confirmDialog("task-discard-confirm", f.discardOpen,
+			"放弃未保存的任务更改？", "关闭后会丢弃当前尚未保存的任务内容", "放弃修改", true,
+			func() {
+				p.form = nil
+				a.bumpTasks()
+			},
+		)
+	})
 }
 
-func (a *App) taskFormFields(c *ui.Context, t *ui.Theme) {
-	f := a.tasks.form
-	ui.Column(c).Gap(space3).Padding(space4, settingsPad, settingsPad).Children(func() {
-		uiFormRow(c, "名称", func() {
-			uiTextField(c, t, "task-name", &f.name, "例如：每日整理待办", false).
-				AutoFocus().Grow(1).MinWidth(0)
+func (a *App) taskFormFields(f *taskForm) {
+	ui.Column().Style(s.Gap(space3), s.Padding(space4, settingsPad, settingsPad)).Children(func() {
+		uiFormRow("名称", func() {
+			uiTextField("task-name", f.name, "例如：每日整理待办", false).
+				AutoFocus().Style(s.Grow(1), s.MinWidth(0))
 		})
-		uiFormBlock(c, "发送内容", func() {
-			uiTextArea(c, t, "task-prompt", &f.prompt, "到点发送给 Agent 的内容", false).
+		uiFormBlock("发送内容", func() {
+			uiTextArea("task-prompt", f.prompt, "到点发送给 Agent 的内容", false).
 				Lines(4, 10)
 		})
-		uiFormRow(c, "工作目录", func() { a.taskDirButton(c, t, f) })
-		a.triggerRows(c, t, f)
-		a.drawTaskModelField(c, t, f)
+		uiFormRow("工作目录", func() { a.taskDirButton(f) })
+		a.triggerRows(f)
+		a.drawTaskModelField(f)
 	})
 }
 
-func (a *App) triggerRows(c *ui.Context, t *ui.Theme, f *taskForm) {
-	uiFormRow(c, "触发方式", func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(space2).Children(func() {
-			fieldSelect(c, t, "task-kind", "触发方式", &f.kind, kindChoices, kindName, false, nil)
-			switch ruleKinds[f.kind].kind {
-			case schedule.Interval:
-				uiTextField(c, t, "task-every", &f.every, "分钟", false).Width(72)
-				ui.Text(c, "分钟").FontSize(uiSize).TextColor(t.TextMuted)
-			case schedule.Daily:
-				timeField(c, t, f)
-			case schedule.Weekly:
-				fieldSelect(c, t, "task-weekday", "星期", &f.weekday, weekOrder,
-					weekdayName, false, nil)
-				timeField(c, t, f)
-			case schedule.Once:
-				dateField(c, t, f)
-				timeField(c, t, f)
-			}
+func (a *App) triggerRows(f *taskForm) {
+	uiFormRow("触发方式", func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(space2)).Children(func() {
+			fieldSelect("task-kind", "触发方式", f.kind, func() []int { return kindChoices },
+				kindName, false, nil)
+			ui.DynamicOn(f.kind.Get, func(idx int) {
+				switch ruleKinds[idx].kind {
+				case schedule.Interval:
+					uiTextField("task-every", f.every, "分钟", false).Style(s.Width(72))
+					ui.Text("分钟").Style(s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted))
+				case schedule.Daily:
+					timeField(f)
+				case schedule.Weekly:
+					fieldSelect("task-weekday", "星期", f.weekday,
+						func() []time.Weekday { return weekOrder },
+						weekdayName, false, nil)
+					timeField(f)
+				case schedule.Once:
+					dateField(f)
+					timeField(f)
+				}
+			})
 		})
 	})
 }
 
-func timeField(c *ui.Context, t *ui.Theme, f *taskForm) {
-	ui.TimeInput(c.Key("task-at"), &f.at).Label("时刻").Height(controlHeightMD).
-		Background(ui.Transparent).Border(1, borderDefault(t))
+func timeField(f *taskForm) {
+	ui.TimeInput(f.at).Key("task-at").Label("时刻").Style(
+		s.Height(controlHeightMD), s.Background(s.Transparent),
+	)
 }
 
 var kindChoices = func() []int {
@@ -102,60 +137,57 @@ var kindChoices = func() []int {
 
 func kindName(i int) string { return ruleKinds[i].label }
 
-func dateField(c *ui.Context, t *ui.Theme, f *taskForm) {
-	trigger := ui.ButtonBase(c.Key("task-date")).AlignItems(ui.Center).
-		Height(controlHeightMD).Padding(0, space3).Radius(radiusSM).
-		Background(fillSubtle(t)).Border(1, borderDefault(t)).Label("日期")
-	switch {
-	case trigger.Pressed():
-		trigger.Background(fillPressed(t))
-	case trigger.Hovered():
-		trigger.Background(fillHover(t))
-	}
-	trigger.OnClick(func() { f.dateOpen = !f.dateOpen })
+func dateField(f *taskForm) {
+	c := ui.Current()
+	trigger := ui.ButtonBase().Key("task-date").Style(taskFieldBtnStyle).Label("日期")
+	trigger.OnClick(func() { f.dateOpen.Set(!f.dateOpen.Peek()) })
 	trigger.Children(func() {
-		ui.Text(c, f.at.Format("2006/01/02")).FontSize(uiSize).SingleLine()
+		ui.Text(func() string { return f.at.Get().Format("2006/01/02") }).
+			Style(s.FontSize(uiSize), s.SingleLine(true))
 	})
-	ui.PopoverBase(c, trigger, &f.dateOpen, func(panel ui.Element) {
-		popupPanel(panel, t).Margin(space1+2, 0, 0, 0)
-		local := *t
-		local.FontSize = uiSize
-		ui.Themed(c.Key("calendar-theme"), &local).Background(ui.Transparent).Children(func() {
-			if ui.Calendar(c.Key("calendar"), &f.at).Changed() {
-				f.dateOpen = false
-			}
+	ui.PopoverBase(trigger, f.dateOpen, func(panel ui.Element) {
+		popupPanel(panel)
+		ui.Themed(func() *ui.Theme {
+			local := *c.Theme()
+			local.FontSize = uiSize
+			return &local
+		}).Key("calendar-theme").Style(s.Background(s.Transparent)).Children(func() {
+			ui.Calendar(f.at).Key("calendar").OnChange(func() {
+				f.dateOpen.Set(false)
+			})
 		})
-	})
+	}, ui.Placement{Offset: space1 + 2})
 }
 
-func (a *App) taskDirButton(c *ui.Context, t *ui.Theme, f *taskForm) {
-	btn := ui.ButtonBase(c).AlignItems(ui.Center).Gap(space1+2).Height(controlHeightMD).
-		Padding(0, space3).Radius(radiusSM).Background(fillSubtle(t)).
-		Border(1, borderDefault(t)).Label("选择工作目录")
-	switch {
-	case btn.Pressed():
-		btn.Background(fillPressed(t))
-	case btn.Hovered():
-		btn.Background(fillHover(t))
-	}
-	btn.OnClick(func() { a.pickTaskDirectory(f) })
+func (a *App) taskDirButton(f *taskForm) {
+	btn := ui.ButtonBase().Style(
+		taskFieldBtnStyle, s.Gap(space1+2), s.NoShrink(false), s.Shrink(1), s.MinWidth(0),
+	).Label("选择工作目录").OnClick(func() { a.pickTaskDirectory(f) })
 	btn.Children(func() {
-		ui.Icon(c, folderIcon).FontSize(iconSM).TextColor(t.TextMuted)
-		text := "选择…"
-		if f.cwd != "" {
-			text = shortPath(f.cwd)
-		}
-		ui.Text(c, text).FontSize(uiSize).SingleLine()
+		ui.Icon(folderIcon).Style(s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+		ui.Text(func() string {
+			if cwd := f.cwd.Get(); cwd != "" {
+				return shortPath(cwd)
+			}
+			return "选择…"
+		}).Style(s.FontSize(uiSize), s.SingleLine(true), s.MinWidth(0), s.Shrink(1))
 	})
 }
 
-func (a *App) drawTaskModelField(c *ui.Context, t *ui.Theme, f *taskForm) {
-	choices := a.taskModelChoices(f.model, f.thinking)
-	summary := summarizeModelChoice(choices, f.model, "默认", f.thinking)
-	uiFormRow(c, "模型", func() {
-		modelThinkingPicker(c, t, "task-model", "模型", summary,
-			true, false, choices, f.model, f.thinking, func(model, thinking string) {
-				f.model, f.thinking = model, thinking
+func (a *App) drawTaskModelField(f *taskForm) {
+	uiFormRow("模型", func() {
+		choices := func() []modelChoice {
+			_ = a.tasksRev.Get()
+			return a.taskModelChoices(f.model.Get(), f.thinking.Get())
+		}
+		summary := func() string {
+			return summarizeModelChoice(choices(), f.model.Get(), "默认", f.thinking.Get())
+		}
+		modelThinkingPicker("task-model", "模型", summary,
+			true, false, choices, f.model.Get, f.thinking.Get,
+			func(model, thinking string) {
+				f.model.Set(model)
+				f.thinking.Set(thinking)
 			})
 	})
 }

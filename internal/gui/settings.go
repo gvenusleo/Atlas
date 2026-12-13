@@ -56,25 +56,21 @@ func loadAppPrefs() prefs {
 
 // setPrefs 换上新的偏好并立即生效，随后保存；保存失败只提示，偏好在本次运行里仍有效。
 func (a *App) setPrefs(p prefs) {
-	if source := p.Theme; source != a.prefs.Theme {
+	if source := p.Theme; source != a.prefs.Theme && a.win != nil {
 		a.win.Update(func() { mygo.Theme.SetSource(source) })
 	}
 	if p.Palette != a.prefs.Palette {
 		useScheme(p.Palette)
 		a.rethemeTerminals()
 	}
-	if p.HideTray != a.prefs.HideTray {
+	if p.HideTray != a.prefs.HideTray && a.win != nil {
 		a.win.Update(a.syncTray)
 	}
 	a.prefs = p
 	a.applyFonts()
+	a.syncThemeConfig()
 	a.savePrefs()
-	if a.win != nil {
-		a.win.Invalidate()
-	}
-	if a.settingsWin != nil {
-		a.settingsWin.Invalidate()
-	}
+	a.bumpSettings()
 }
 
 // cycleTheme 在浅色、深色、跟随系统之间循环切换主题。
@@ -84,8 +80,8 @@ func (a *App) cycleTheme() {
 	p := a.prefs
 	p.Theme = next
 	a.setPrefs(p)
-	if a.settingsWin != nil {
-		a.settings.theme = themeIndex(next)
+	if a.settingsWin != nil && a.settings.theme != nil {
+		a.settings.theme.Set(themeIndex(next))
 	}
 }
 
@@ -95,7 +91,7 @@ func (a *App) savePrefs() {
 		err = savePrefs(dir, a.prefs)
 	}
 	if err != nil {
-		a.toast = "保存偏好失败：" + err.Error()
+		a.showToast("保存偏好失败：" + err.Error())
 	}
 }
 
@@ -120,7 +116,7 @@ func (a *App) saveSessionGroupPaths(paths map[string][]string) bool {
 		err = saveSessionGroupPaths(dir, paths)
 	}
 	if err != nil {
-		a.toast = "保存侧栏分组偏好失败：" + err.Error()
+		a.showToast("保存侧栏分组偏好失败：" + err.Error())
 	}
 	return err == nil
 }
@@ -169,14 +165,13 @@ func (a *App) pickWorktreeDirectory() {
 }
 
 func (a *App) toastSettingsError(title string) {
-	if a.settingsWin != nil {
-		a.settingsToasts = append(a.settingsToasts, ui.Toast{
+	if a.settingsCtx != nil {
+		a.settingsCtx.AddToast(ui.Toast{
 			ID: title, Title: title, Timeout: 5 * time.Second,
 		})
-		a.settingsWin.Invalidate()
 		return
 	}
-	a.toast = title
+	a.showToast(title)
 }
 
 func (a *App) setWorktreeDirectory(cwd string) {
@@ -196,7 +191,7 @@ func (a *App) applyFonts() {
 
 // globalInstructions 是“全局指令”文本框的状态。
 type globalInstructions struct {
-	text        string
+	text        *ui.Signal[string]
 	stat        fileStat
 	ready       bool
 	err         string
@@ -211,30 +206,42 @@ type globalInstructions struct {
 // settingsPage 是独立设置窗口的界面状态。
 type settingsPage struct {
 	gen                int // 打开的次数，后台取系统字体的结果据此作废
-	category           int // 当前显示的分类
-	navCategory        int // 左侧导航请求的分类，切换前可能需要确认
-	theme              int // 外观模式在 themeChoices 中的索引
-	palette            string
-	loginOn            bool
+	category           *ui.Signal[int]
+	navCategory        *ui.Signal[int] // 左侧导航请求的分类，切换前可能需要确认
+	theme              *ui.Signal[int] // 外观模式在 themeChoices 中的索引
+	palette            *ui.Signal[string]
+	loginOn            *ui.Signal[bool]
 	loginErr           string
-	menuBar            bool
-	diffLayout         int // 0: 合并, 1: 并排
-	diffBrowse         int // 0: 单文件, 1: 连续滚动
-	diffList           int // 0: 目录树, 1: 平铺
-	diffWrap           bool
+	menuBar            *ui.Signal[bool]
+	diffLayout         *ui.Signal[int] // 0: 合并, 1: 并排
+	diffBrowse         *ui.Signal[int] // 0: 单文件, 1: 连续滚动
+	diffList           *ui.Signal[int] // 0: 目录树, 1: 平铺
+	diffWrap           *ui.Signal[bool]
 	cli                cliInstallState
 	global             globalInstructions
 	models             modelsPage
 	agents             agentsPage
-	uiFont, codeFont   string
+	uiFont, codeFont   *ui.Signal[string]
 	uiFonts, codeFonts []string
-	generalScroll      ui.ScrollState
-	appearanceScroll   ui.ScrollState
-	gitScroll          ui.ScrollState
+	generalScroll      *ui.ScrollState
+	appearanceScroll   *ui.ScrollState
+	gitScroll          *ui.ScrollState
 
-	closeConfirmOpen bool
+	closeConfirmOpen *ui.Signal[bool]
 	confirmQuit      bool
 	forceClose       bool
+}
+
+func (s *settingsPage) currentCategory() int { return peekSig(s.category) }
+
+func (s *settingsPage) setCategory(cat int) {
+	if s.category == nil {
+		s.category = ui.NewSignal(cat)
+		s.navCategory = ui.NewSignal(cat)
+		return
+	}
+	s.category.Set(cat)
+	setSig(s.navCategory, cat)
 }
 
 func (a *App) settingsHasUnsaved() bool {
@@ -257,19 +264,28 @@ func (a *App) openSettings() {
 		s.global.timer.Stop()
 	}
 	*s = settingsPage{
-		gen:        s.gen + 1,
-		theme:      themeIndex(a.prefs.Theme),
-		palette:    schemeChoices[schemeIndex(a.prefs.Palette)].id,
-		loginOn:    mygo.App.OpenAtLogin(),
-		menuBar:    !a.prefs.HideTray,
-		diffLayout: boolIndex(a.prefs.Diff.Split),
-		diffBrowse: boolIndex(a.prefs.Diff.AllFiles),
-		diffList:   boolIndex(a.prefs.Diff.FlatList),
-		diffWrap:   !a.prefs.Diff.NoWrap,
-		uiFont:     fontLabel(a.prefs.UIFont),
-		codeFont:   fontLabel(a.prefs.CodeFont),
-		uiFonts:    []string{defaultFont},
-		codeFonts:  []string{defaultFont},
+		gen:              s.gen + 1,
+		category:         ui.NewSignal(categoryGeneral),
+		navCategory:      ui.NewSignal(categoryGeneral),
+		theme:            ui.NewSignal(themeIndex(a.prefs.Theme)),
+		palette:          ui.NewSignal(schemeChoices[schemeIndex(a.prefs.Palette)].id),
+		loginOn:          ui.NewSignal(mygo.App.OpenAtLogin()),
+		menuBar:          ui.NewSignal(!a.prefs.HideTray),
+		diffLayout:       ui.NewSignal(boolIndex(a.prefs.Diff.Split)),
+		diffBrowse:       ui.NewSignal(boolIndex(a.prefs.Diff.AllFiles)),
+		diffList:         ui.NewSignal(boolIndex(a.prefs.Diff.FlatList)),
+		diffWrap:         ui.NewSignal(!a.prefs.Diff.NoWrap),
+		global:           globalInstructions{text: ui.NewSignal("")},
+		models:           newModelsPage(),
+		agents:           newAgentsPage(),
+		uiFont:           ui.NewSignal(fontLabel(a.prefs.UIFont)),
+		codeFont:         ui.NewSignal(fontLabel(a.prefs.CodeFont)),
+		uiFonts:          []string{defaultFont},
+		codeFonts:        []string{defaultFont},
+		generalScroll:    ui.NewScrollState(),
+		appearanceScroll: ui.NewScrollState(),
+		gitScroll:        ui.NewScrollState(),
+		closeConfirmOpen: ui.NewSignal(false),
 	}
 	a.loadFonts(s.gen)
 	a.refreshCLIStatus(s.gen)
@@ -277,7 +293,7 @@ func (a *App) openSettings() {
 	a.loadModels()
 	a.loadAgentSettings()
 	if s.models.cfg != nil && len(s.models.cfg.Providers) == 0 && !a.hasExternalAgents() {
-		s.category, s.navCategory = categoryModels, categoryModels
+		s.setCategory(categoryModels)
 	}
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title:                "设置",
@@ -309,19 +325,33 @@ func (a *App) confirmSettingsClose(e *mygo.CloseEvent) {
 		a.toastSettingsError("正在保存全局指令，请稍候")
 		return
 	}
-	s.closeConfirmOpen = true
-	a.settingsWin.Invalidate()
+	for _, dlg := range []*ui.Signal[bool]{
+		s.models.leaveOpen, s.models.deleteOpen,
+		s.agents.leaveOpen, s.agents.deleteOpen,
+	} {
+		if dlg != nil {
+			dlg.Set(false)
+		}
+	}
+	if s.closeConfirmOpen != nil {
+		s.closeConfirmOpen.Set(true)
+	}
+	a.bumpSettings()
 }
 
 func (a *App) clearSettingsWindow() {
 	s := &a.settings
 	if s.global.timer != nil {
 		s.global.timer.Stop()
+		s.global.timer = nil
+	}
+	if s.closeConfirmOpen != nil {
+		s.closeConfirmOpen.Set(false)
 	}
 	s.forceClose = false
-	s.closeConfirmOpen = false
 	s.confirmQuit = false
 	a.settingsWin = nil
+	a.settingsCtx = nil
 }
 
 // instructionsPath 是全局指令的文件 ~/.atlas/AGENTS.md。
@@ -336,6 +366,9 @@ func instructionsPath() (string, error) {
 // loadInstructions 读入全局指令，文件不存在时为空。
 func (a *App) loadInstructions() {
 	g := &a.settings.global
+	if g.text == nil {
+		g.text = ui.NewSignal("")
+	}
 	if g.saving {
 		return
 	}
@@ -349,18 +382,22 @@ func (a *App) loadInstructions() {
 	if err != nil {
 		g.ready = false
 		g.err = "读取全局指令失败：" + err.Error()
+		a.bumpSettings()
 		return
 	}
 	text, info, err := tools.ReadText(context.Background(), path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		g.text, g.stat, g.ready = "", fileStat{}, true
+		g.text.Set("")
+		g.stat, g.ready = fileStat{}, true
 	case err != nil:
 		g.ready = false
 		g.err = "读取全局指令失败：" + err.Error()
 	default:
-		g.text, g.stat, g.ready = text, fileStat{info.ModTime(), info.Size()}, true
+		g.text.Set(text)
+		g.stat, g.ready = fileStat{info.ModTime(), info.Size()}, true
 	}
+	a.bumpSettings()
 }
 
 func (a *App) scheduleSaveInstructions() {
@@ -373,6 +410,7 @@ func (a *App) scheduleSaveInstructions() {
 	if g.timer != nil {
 		g.timer.Stop()
 	}
+	a.bumpSettings()
 	g.timer = time.AfterFunc(instructionsSaveGap, func() {
 		a.win.Update(func() {
 			if a.settingsWin != nil && a.settings.gen == windowGen &&
@@ -386,7 +424,8 @@ func (a *App) scheduleSaveInstructions() {
 
 func (a *App) flushInstructions(force bool) {
 	g := &a.settings.global
-	if g.saving || !g.dirty || a.settings.forceClose || a.settings.closeConfirmOpen ||
+	confirmOpen := a.settings.closeConfirmOpen != nil && a.settings.closeConfirmOpen.Peek()
+	if g.saving || !g.dirty || a.settings.forceClose || confirmOpen ||
 		g.conflict && !force {
 		return
 	}
@@ -394,11 +433,16 @@ func (a *App) flushInstructions(force bool) {
 		g.timer.Stop()
 		g.timer = nil
 	}
-	text, expected := g.text, g.stat
+	text := ""
+	if g.text != nil {
+		text = g.text.Peek()
+	}
+	expected := g.stat
 	gen, windowGen := g.debounceGen, a.settings.gen
 	g.saving = true
 	g.savedNotice = false
 	g.err = ""
+	a.bumpSettings()
 	go func() {
 		st, err := saveInstructions(text, expected, force)
 		a.win.Update(func() { a.finishInstructionSave(windowGen, gen, st, err) })
@@ -450,7 +494,7 @@ func (a *App) finishInstructionSave(windowGen, gen int, stat fileStat, err error
 	if g.debounceGen != gen && g.timer == nil {
 		a.flushInstructions(false)
 	}
-	a.settingsWin.Invalidate()
+	a.bumpSettings()
 }
 
 func (a *App) reloadInstructions() {
@@ -475,9 +519,7 @@ func (a *App) loadFonts(gen int) {
 			if s := &a.settings; s.gen == gen {
 				s.uiFonts = slices.Concat([]string{defaultFont}, all)
 				s.codeFonts = slices.Concat([]string{defaultFont}, mono)
-				if a.settingsWin != nil {
-					a.settingsWin.Invalidate()
-				}
+				a.bumpSettings()
 			}
 		})
 	}()
@@ -511,14 +553,22 @@ func (a *App) choosePalette(id string) {
 
 func (a *App) chooseFonts() {
 	p := a.prefs
-	p.UIFont = fontPref(a.settings.uiFont)
-	p.CodeFont = fontPref(a.settings.codeFont)
+	if a.settings.uiFont != nil {
+		p.UIFont = fontPref(a.settings.uiFont.Peek())
+	}
+	if a.settings.codeFont != nil {
+		p.CodeFont = fontPref(a.settings.codeFont.Peek())
+	}
 	a.setPrefs(p)
 }
 
 func (a *App) resetFonts() {
-	a.settings.uiFont = defaultFont
-	a.settings.codeFont = defaultFont
+	if a.settings.uiFont != nil {
+		a.settings.uiFont.Set(defaultFont)
+	}
+	if a.settings.codeFont != nil {
+		a.settings.codeFont.Set(defaultFont)
+	}
 	a.chooseFonts()
 }
 
@@ -552,5 +602,8 @@ func (a *App) setOpenAtLogin(on bool) {
 	if err := mygo.App.SetOpenAtLogin(on); err != nil {
 		s.loginErr = "设置登录时打开失败：" + err.Error()
 	}
-	s.loginOn = mygo.App.OpenAtLogin()
+	if s.loginOn != nil {
+		s.loginOn.Set(mygo.App.OpenAtLogin())
+	}
+	a.bumpSettings()
 }

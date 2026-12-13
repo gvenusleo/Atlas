@@ -64,7 +64,7 @@ func (a *App) installAppMenu() {
 			a.menuOutline = &mygo.MenuItem{
 				Label: "会话大纲", Accelerator: "Cmd+Shift+O",
 				Click: onMain(func() {
-					if !a.showTasks {
+					if !a.showTasks && a.current != nil {
 						a.current.toggleOutline()
 					}
 				}),
@@ -119,7 +119,7 @@ func (a *App) handleMenuClose(_ *mygo.MenuItem, win *mygo.Window) {
 }
 
 func (a *App) closeActiveOrWindow() {
-	if !a.showTasks && a.sideFocused && a.closeActiveInspectorTab(a.current) {
+	if !a.showTasks && a.inspectorFocused() && a.closeActiveInspectorTab(a.current) {
 		return
 	}
 	a.win.Close()
@@ -133,7 +133,7 @@ func (a *App) closeActiveInspectorTab(ch *chat) bool {
 	case ch.panelOpen(filesPanel) && ch.files != nil && len(ch.files.tabs) > 0:
 		if a.unsaved.ch == nil {
 			a.closeFileTab(ch, ch.files.tabs[ch.files.active])
-			if !a.unsaved.open {
+			if a.unsaved.open == nil || !a.unsaved.open.Peek() {
 				ch.files.focus.Focus()
 			}
 		}

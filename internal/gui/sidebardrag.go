@@ -3,6 +3,7 @@ package gui
 import (
 	"slices"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -10,73 +11,80 @@ type groupDragValue struct{ key string }
 
 type groupDragState struct {
 	key     string
-	drop    *int // 松手时的插入位置，拖动结束前目录顺序固定
 	emptied map[string]bool
 }
 
-// sessionGroups 保留侧栏的会话导航，拖动时只调整目录组的显示位置。
-func (a *App) sessionGroups(c *ui.Context, t *ui.Theme, selected string) bool {
-	canDrag := len(a.nav.groups) > 1 && !a.nav.hidden
-	var rows []ui.Element
-	if canDrag {
-		rows = make([]ui.Element, 0, len(a.nav.groups))
-	}
-	from, active, folding := -1, false, false
-	list := ui.Sidebar(c.Key("session-groups"), &selected, func() {
+// sessionGroups 保留侧栏的会话导航，支持目录分组拖拽排序。
+func (a *App) sessionGroups() {
+	selectedSel := ui.NewSelector(a.nav.selectedSig)
+	groupKeys := ui.NewMemoFunc(func() []string {
+		a.nav.rev.Get()
+		out := make([]string, len(a.nav.groups))
 		for i, g := range a.nav.groups {
-			row, dragging, closing := a.group(c, t, g, selected, i == 0, canDrag)
-			if g.key == a.nav.drag.key {
-				from, active, folding = i, dragging, closing
-			}
-			if canDrag {
-				rows = append(rows, row)
-			}
+			out[i] = g.key
 		}
-	}).Grow(1).Padding(space1, space2, space1).TrackScroll(&a.nav.scroll)
-	a.nav.keyNav = list.FocusVisible()
-	if list.Changed() {
-		a.open(selected)
-	}
-	a.handleSessionListShortcuts(list, selected)
-	if !canDrag {
-		return false
-	}
-	source, drag := trackOrderDrag(c, list, dragDown, &a.nav.scroll,
-		func(value groupDragValue) bool { return value.key != "" && value.key == a.nav.drag.key })
-	if from < 0 {
-		return false
-	}
-	return a.finishGroupDrag(c, rows, from, t.Space(2), drag, source.key != "", active, folding)
+		return out
+	}, nil)
+	list := ui.Sidebar(a.nav.selectedSig, func() {
+		ui.For(groupKeys, func(k string) string { return k }, func(k string) {
+			a.groupView(k, selectedSel)
+		})
+	}).Key("session-groups").Ref(&a.nav.listEl).
+		Style(s.Grow(1), s.MinHeight(0), s.NoShrink(false), s.Shrink(1),
+			s.Padding(space1, space2, space1, space2)).
+		TrackScroll(a.nav.scroll).
+		OnChange(func() {
+			if id := a.nav.selectedSig.Peek(); id != "" {
+				a.open(id)
+			}
+		})
+	a.bindSessionListShortcuts(list)
 }
 
-func (a *App) finishGroupDrag(
-	c *ui.Context, rows []ui.Element, from int, spacing float32,
-	drag orderDrag, over, active, folding bool,
-) bool {
-	if drag.dropped && a.nav.drag.drop == nil {
-		a.nav.drag.drop = new(drag.gap(rows))
-	}
-	if folding && (active || a.nav.drag.drop != nil) {
-		return false
-	}
-	changed := false
-	if drop := a.nav.drag.drop; drop != nil {
-		changed = a.moveGroup(from, *drop)
-	} else if active {
-		if over {
-			drag.preview(rows, from, spacing)
+func (a *App) bindGroupDrop(section ui.Element, targetKey string) {
+	section.OnDragOver(func(v groupDragValue, over bool) {
+		if v.key == "" || v.key == targetKey {
+			return
 		}
-		return false
-	}
-	added := a.endGroupDrag()
-	c.Services().Invalidate()
-	return changed || added
+		if over {
+			a.nav.dragOverKey.Set(targetKey)
+			from := slices.IndexFunc(a.nav.groups, func(g group) bool { return g.key == v.key })
+			to := slices.IndexFunc(a.nav.groups, func(g group) bool { return g.key == targetKey })
+			a.nav.dragOverAfter.Set(from >= 0 && to > from)
+		} else if a.nav.dragOverKey.Peek() == targetKey {
+			a.nav.dragOverKey.Set("")
+		}
+	}).OnDrop(func(v groupDragValue, _ ui.Point) {
+		if v.key == "" || v.key == targetKey {
+			return
+		}
+		from := slices.IndexFunc(a.nav.groups, func(g group) bool { return g.key == v.key })
+		to := slices.IndexFunc(a.nav.groups, func(g group) bool { return g.key == targetKey })
+		if from < 0 || to < 0 {
+			return
+		}
+		gap := to
+		if to > from {
+			gap = to + 1
+		}
+		changed := a.moveGroup(from, gap)
+		added := a.endGroupDrag()
+		if changed || added {
+			a.saveSessionGroups()
+		}
+	})
 }
 
 // endGroupDrag 结束临时收起，再应用拖动期间收到的列表。
 func (a *App) endGroupDrag() bool {
 	emptied := a.nav.drag.emptied
 	a.nav.drag = groupDragState{}
+	if a.nav.dragKey != nil {
+		a.nav.dragKey.Set("")
+	}
+	if a.nav.dragOverKey != nil {
+		a.nav.dragOverKey.Set("")
+	}
 	if pending := a.nav.duringDrag; pending != nil {
 		a.nav.duringDrag = nil
 		return a.applySessionList(*pending, emptied)
@@ -108,32 +116,41 @@ func (a *App) moveGroup(from, gap int) bool {
 		}
 	}
 	a.prefs.SessionGroupOrder = order
+	a.bumpNav()
 	return true
 }
 
-func (a *App) handleSessionListShortcuts(list ui.Element, selected string) {
-	if selected == "" {
-		return
-	}
-	if list.Shortcut(0, ui.KeyEnter) {
-		a.open(selected)
-		a.focusComposer()
-		return
-	}
-	if list.Shortcut(ui.Cmd, ui.KeyBackspace) || list.Shortcut(ui.Cmd, ui.KeyDelete) {
-		a.askDeleteSessionByID(selected)
-		return
-	}
-	if list.Shortcut(ui.Cmd, ui.KeyR) || list.Shortcut(0, ui.KeyF2) {
+func (a *App) bindSessionListShortcuts(list ui.Element) {
+	list.OnShortcut(0, ui.KeyEnter, func() {
+		if selected := a.nav.selectedSig.Peek(); selected != "" {
+			a.open(selected)
+			a.focusComposer()
+		}
+	}).OnShortcut(ui.Cmd, ui.KeyBackspace, func() {
+		if selected := a.nav.selectedSig.Peek(); selected != "" {
+			a.askDeleteSessionByID(selected)
+		}
+	}).OnShortcut(ui.Cmd, ui.KeyDelete, func() {
+		if selected := a.nav.selectedSig.Peek(); selected != "" {
+			a.askDeleteSessionByID(selected)
+		}
+	})
+	rename := func() {
+		selected := a.nav.selectedSig.Peek()
+		if selected == "" {
+			return
+		}
 		for _, info := range a.nav.infos {
 			if info.SessionID == selected {
 				if info.AgentID != "" && !info.Capabilities.Rename {
 					return
 				}
-				a.dialog.renameID, a.dialog.renameText, a.dialog.renameOpen =
-					info.SessionID, info.Title, true
+				a.dialog.renameID = info.SessionID
+				a.dialog.renameText.Set(info.Title)
+				a.dialog.renameOpen.Set(true)
 				return
 			}
 		}
 	}
+	list.OnShortcut(ui.Cmd, ui.KeyR, rename).OnShortcut(0, ui.KeyF2, rename)
 }

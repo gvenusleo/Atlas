@@ -4,8 +4,6 @@ import (
 	"cmp"
 	"slices"
 	"sync"
-
-	"github.com/egoist/mygo/ui"
 )
 
 // maxIdleChats 是内存里最多保留的后台空闲会话数；超出后按最近使用顺序回收，
@@ -35,17 +33,6 @@ func badgeOf(ch *chat) (sessionBadge, bool) {
 	return sessionBadge{err: ch.err, unread: ch.unread, scheduled: ch.job != nil}, true
 }
 
-func (b sessionBadge) dotColor(t *ui.Theme) (ui.Color, bool) {
-	switch {
-	case b.err != "":
-		return t.Danger, true
-	case b.unread:
-		return accentFg(t), true
-	default:
-		return ui.Color{}, false
-	}
-}
-
 func (a *App) touchChat(ch *chat) {
 	if ch == nil {
 		return
@@ -62,16 +49,6 @@ func (a *App) takeBadge(id string) sessionBadge {
 
 func (a *App) clearBadge(id string) {
 	delete(a.badges, id)
-}
-
-func (a *App) sessionDot(t *ui.Theme, id string, ch *chat) (ui.Color, bool) {
-	if ch != nil {
-		if b, ok := badgeOf(ch); ok {
-			return b.dotColor(t)
-		}
-		return ui.Color{}, false
-	}
-	return a.badges[id].dotColor(t)
 }
 
 // evictIdleChats 按最近使用顺序回收超过 maxIdleChats 的后台空闲会话（普通与已结束任务会话共用配额）。
@@ -126,8 +103,8 @@ func (a *App) chatReferenced(ch *chat) bool {
 	if a.wt.picker != nil && a.wt.picker.ch == ch {
 		return true
 	}
-	if a.dialog.reopenOpen && a.dialog.reopenChat == ch ||
-		a.dialog.cwdGoneOpen && a.dialog.cwdGoneChat == ch {
+	if a.dialog.reopenOpen != nil && a.dialog.reopenOpen.Peek() && a.dialog.reopenChat == ch ||
+		a.dialog.cwdGoneOpen != nil && a.dialog.cwdGoneOpen.Peek() && a.dialog.cwdGoneChat == ch {
 		return true
 	}
 	return false
@@ -229,7 +206,7 @@ func (a *App) restoreViewMemo(ch *chat) {
 	delete(a.viewCache, ch.id)
 	if len(memo.openFiles) > 0 {
 		if ch.files == nil {
-			ch.files = &filePanel{treeWidth: treeDefault}
+			ch.files = newFilePanel()
 		}
 		for _, p := range memo.openFiles {
 			a.openFile(ch, p)
@@ -238,7 +215,7 @@ func (a *App) restoreViewMemo(ch *chat) {
 			if i := slices.IndexFunc(ch.files.tabs, func(tb *fileTab) bool {
 				return tb.path == memo.activeFile
 			}); i >= 0 {
-				ch.files.active = i
+				ch.files.setActive(i)
 			}
 		}
 	}

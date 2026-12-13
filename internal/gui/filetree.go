@@ -6,10 +6,17 @@ import (
 	"slices"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 var noKids = []string{}
+
+var filterRowStyle = s.Of(
+	s.Justify(s.Start), s.Align(s.Center), s.Gap(space2),
+	s.Padding(space1, space1+2), s.Radius(radiusSM),
+	s.Hover(s.Background(tokenFillHover)),
+)
 
 func (fp *filePanel) children(item string) []string {
 	if kids, read := fp.kids[item]; read {
@@ -33,179 +40,201 @@ func (fp *filePanel) activeRel(cwd string) string {
 	return filepath.ToSlash(rel)
 }
 
-func (a *App) fileTree(c *ui.Context, t *ui.Theme, ch *chat) {
+func (a *App) fileTree(ch *chat) {
 	fp := ch.files
-	container := ui.Column(c).Fill()
-	container.ContextMenu(func(m *ui.Menu) { a.createItems(m, ch, "") })
+	container := ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).
+		ContextMenu(func(m *ui.Menu) { a.createItems(m, ch, "") })
 	container.Children(func() {
-		ui.SearchField(c, &fp.filter).Placeholder("筛选文件…").Label("筛选文件").
-			FontSize(captionSize).Background(ui.Transparent).
-			Padding(space1, space2).Margin(space2, space2, space1)
-		if fp.filter != "" {
-			a.filterResults(c, t, ch)
-			return
-		}
-		a.fileOutline(c, t, ch)
+		sf := ui.SearchField(fp.filterSig).Placeholder("筛选文件…")
+		sf.Label("筛选文件").Style(
+			s.FontSize(captionSize), s.Background(s.Transparent),
+			s.PaddingY(space1), s.Margin(space2, space2, space1, space2),
+		)
+		ui.Show(func() bool { return fp.filterSig.Get() != "" },
+			func() { a.filterResults(ch) },
+			func() { a.fileOutline(ch) },
+		)
 	})
 }
 
-func (a *App) fileOutline(c *ui.Context, t *ui.Theme, ch *chat) {
+func (a *App) fileOutline(ch *chat) {
 	fp := ch.files
-	if active := fp.activeRel(ch.cwd); active != fp.shown {
-		fp.shown = active
-		fp.chosen.Clear()
-		if active != "" {
-			fp.chosen.Add(active)
+	// 当前标签变化时同步文件树选中项。
+	ui.Watch(func() string {
+		fp.tabsSig.Get()
+		fp.activeSig.Get()
+		fp.rev.Get()
+		return fp.activeRel(ch.cwd)
+	}, func(active, _ string) {
+		if active != fp.shown {
+			fp.shown = active
+			fp.chosen.Set(active)
 		}
-	}
-	var clicked string
-	var prefix ui.Element
-	fp.tree.Prefix = func(r ui.OutlineRow) { prefix = filePrefix(c, t, r) }
-	tree := outlineTree(c, t, &fp.tree, &fp.chosen, fp.kids[""], fp.children,
-		func(item string) {
-			prefix.ContextMenu(a.pathMenu(ch, item))
-			a.fileItem(c, t, ch, item, &clicked)
-		}).OnChange(func() { a.openChosen(ch) }).
-		OnSubmit(func() { a.activateFileTreeSelection(ch) })
-	a.handleFileEntryShortcuts(tree, ch, ch.files.selectedItem())
-	fp.tree.Prefix = nil
-	if fp.reveal != "" {
-		for i := range fp.tree.Rows() {
-			if fp.tree.Item(i) == fp.reveal {
-				fp.tree.List.ScrollIntoView(i)
-				fp.reveal = ""
-				break
+	})
+	// 展开新目录时懒加载其子条目。
+	ui.Effect(func() {
+		dirs := fp.openDirs.Keys()
+		opened := make(map[string]bool, len(dirs))
+		for _, dir := range dirs {
+			opened[dir] = true
+			if !fp.opened[dir] && fp.isDir[dir] {
+				a.readDir(ch, dir)
 			}
 		}
+		fp.opened = opened
+	})
+
+	roots := func() []string {
+		fp.rev.Get()
+		return fp.kids[""]
 	}
-	if clicked != "" {
-		chooseDir(&fp.chosen, &fp.tree.Open, clicked)
-	}
-	opened := make(map[string]bool)
-	for dir := range fp.tree.Open.All() {
-		opened[dir] = true
-		if !fp.opened[dir] && fp.isDir[dir] {
-			a.readDir(ch, dir)
+	tree := outlineTree(roots, fp.openDirs, fp.chosen, fp.children, func(item string, r ui.TreeRow) {
+		el := r.Element()
+		el.ContextMenu(a.pathMenu(ch, item))
+		if fp.isDir[item] {
+			el.OnPointer(func(ev ui.PointerEvent) {
+				if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks == 1 {
+					chooseDir(fp.chosen, fp.openDirs, item)
+				}
+			})
 		}
-	}
-	fp.opened = opened
+		a.fileItem(ch, item)
+	})
+	tree.OnActivate(func(item string) { a.activateFileItem(ch, item) }).
+		OnChange(func() { a.openChosen(ch) })
+	a.bindFileEntryShortcuts(tree.Element, ch, func() string { return fp.chosen.Peek() })
+	ui.Effect(func() {
+		fp.rev.Get()
+		_ = fp.openDirs.Keys()
+		if fp.reveal == "" {
+			return
+		}
+		if idx := treeRowIndex(fp.kids[""], fp.openDirs, fp.children, fp.reveal); idx >= 0 {
+			tree.ScrollTo(idx, s.Center)
+			fp.reveal = ""
+		}
+	})
 }
 
-func (fp *filePanel) selectedItem() string {
-	var selected string
-	count := 0
-	for item := range fp.chosen.All() {
-		selected = item
-		count++
-		if count > 1 {
-			return ""
-		}
-	}
-	return selected
-}
-
-func (a *App) activateFileTreeSelection(ch *chat) {
+func (a *App) activateFileItem(ch *chat, rel string) {
 	fp := ch.files
-	rel := fp.selectedItem()
 	if rel == "" {
 		return
 	}
 	if fp.isDir[rel] {
-		chooseDir(&fp.chosen, &fp.tree.Open, rel)
+		chooseDir(fp.chosen, fp.openDirs, rel)
 		return
 	}
 	a.openFile(ch, rel)
 }
 
-func (a *App) handleFileEntryShortcuts(el ui.Element, ch *chat, rel string) {
-	if rel == "" {
-		return
+func (a *App) bindFileEntryShortcuts(el ui.Element, ch *chat, getRel func() string) {
+	del := func() {
+		if rel := getRel(); rel != "" {
+			a.beginFileDelete(ch, rel)
+		}
 	}
-	if el.Shortcut(ui.Cmd, ui.KeyBackspace) || el.Shortcut(ui.Cmd, ui.KeyDelete) {
-		a.beginFileDelete(ch, rel)
-		return
+	ren := func() {
+		if rel := getRel(); rel != "" {
+			a.beginFileRename(ch, rel)
+		}
 	}
-	if el.Shortcut(ui.Cmd, ui.KeyR) || el.Shortcut(0, ui.KeyF2) {
-		a.beginFileRename(ch, rel)
-	}
+	el.OnShortcut(ui.Cmd, ui.KeyBackspace, del).
+		OnShortcut(ui.Cmd, ui.KeyDelete, del).
+		OnShortcut(ui.Cmd, ui.KeyR, ren).
+		OnShortcut(0, ui.KeyF2, ren)
 }
 
 func (a *App) openChosen(ch *chat) {
 	fp := ch.files
+	item := fp.chosen.Peek()
 	active := fp.activeRel(ch.cwd)
-	for item := range fp.chosen.All() {
-		if !fp.isDir[item] && item != active {
-			a.openPreviewFile(ch, item)
-			return
-		}
+	if item != "" && !fp.isDir[item] && item != active {
+		a.openPreviewFile(ch, item)
 	}
 }
 
-func (a *App) fileItem(c *ui.Context, t *ui.Theme, ch *chat, item string, clicked *string) {
+func (a *App) fileItem(ch *chat, item string) {
 	isDir := ch.files.isDir[item]
-	row := treeItem(c, t, !isDir).Padding(space1, space2, space1, 0).
-		ContextMenu(a.pathMenu(ch, item))
+	row := treeItem(!isDir).Style(s.Padding(space1, space2, space1, 0))
 	row.Children(func() {
 		if !isDir {
-			renderFileIcon(c, t, fileIcon(item))
+			renderFileIcon(fileIcon(item))
 		}
-		ui.Text(c, path.Base(item)).FontSize(uiSize).SingleLine().Grow(1).MinWidth(0)
+		ui.Text(path.Base(item)).Style(
+			s.FontSize(uiSize), s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+		)
 	})
-	if isDir && row.Clicked() {
-		*clicked = item
-	} else if !isDir && row.RowDoubleClicked() {
-		a.openFile(ch, item)
-	}
 }
 
-func (a *App) filterResults(c *ui.Context, t *ui.Theme, ch *chat) {
+func (a *App) filterResults(ch *chat) {
 	fp, ix := ch.files, &ch.index
-	if ix.stale(ch.cwd) {
-		a.loadPaths(ch)
-	}
-	found := fp.found.get(rankKey{fp.filter, ix.version}, func() []string {
-		files := slices.DeleteFunc(slices.Clone(ix.paths), func(p string) bool {
-			return strings.HasSuffix(p, "/")
-		})
-		return rankPaths(files, fp.filter, mentionLimit)
+	ui.Effect(func() {
+		ch.stateRev.Get()
+		if ix.stale(ch.cwd) {
+			a.loadPaths(ch)
+		}
 	})
-	if len(found) == 0 {
-		if ix.loading {
-			panelLoading(c, t, "正在索引文件…")
-		} else {
-			panelEmpty(c, t, searchIcon, "没有匹配的文件", "", "", nil)
-		}
-		return
-	}
-	ui.Scroll(c).Grow(1).Padding(space1, space2, space2).Children(func() {
-		for _, p := range found {
-			a.resultRow(c, t, ch, p)
-		}
+	found := ui.NewMemoFunc(func() []string {
+		q := fp.filterSig.Get()
+		ch.stateRev.Get()
+		return fp.found.get(rankKey{q, ix.version}, func() []string {
+			files := slices.DeleteFunc(slices.Clone(ix.paths), func(p string) bool {
+				return strings.HasSuffix(p, "/")
+			})
+			return rankPaths(files, q, mentionLimit)
+		})
+	}, nil)
+
+	ui.Show(func() bool { return len(found.Get()) == 0 }, func() {
+		ui.Show(func() bool {
+			ch.stateRev.Get()
+			return ix.loading
+		}, func() {
+			panelLoading("正在索引文件…")
+		})
+		ui.Show(func() bool {
+			ch.stateRev.Get()
+			return !ix.loading
+		}, func() {
+			panelEmpty(searchIcon, "没有匹配的文件", "", "", nil)
+		})
+	})
+	ui.Show(func() bool { return len(found.Get()) > 0 }, func() {
+		ui.ScrollView().Style(s.Grow(1), s.Padding(space1, space2, space2, space2)).Children(func() {
+			ui.For(found, func(p string) string { return p }, func(p string) {
+				a.resultRow(ch, p)
+			})
+		})
 	})
 }
 
-func (a *App) resultRow(c *ui.Context, t *ui.Theme, ch *chat, p string) {
+func (a *App) resultRow(ch *chat, p string) {
 	dir, name := path.Split(p)
-	row := ui.ButtonBase(c.Key(p)).Justify(ui.Start).AlignItems(ui.Center).Gap(space2).
-		Padding(space1, space1+2).Radius(radiusSM).Label(p).ContextMenu(a.pathMenu(ch, p))
-	switch {
-	case ch.files.activePath() == filepath.Join(ch.cwd, p):
-		row.Background(fillSelected(t))
-	case row.Hovered():
-		row.Background(fillHover(t))
-	}
-	row.OnClick(func() { a.openPreviewFile(ch, p) })
-	if row.DoubleClicked() {
-		a.openFile(ch, p)
-	}
-	a.handleFileEntryShortcuts(row, ch, p)
+	abs := filepath.Join(ch.cwd, p)
+	row := ui.ButtonBase().Key(p).Style(
+		filterRowStyle,
+		s.When(func() bool {
+			ch.files.tabsSig.Get()
+			ch.files.activeSig.Get()
+			return ch.files.activePath() == abs
+		}, selectedFillStyle),
+	).Label(p).ContextMenu(a.pathMenu(ch, p)).
+		OnClick(func() { a.openPreviewFile(ch, p) }).
+		OnPointer(func(ev ui.PointerEvent) {
+			if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks >= 2 {
+				a.openFile(ch, p)
+			}
+		})
+	a.bindFileEntryShortcuts(row, ch, func() string { return p })
 	row.Children(func() {
-		renderFileIcon(c, t, fileIcon(p))
-		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-			ui.Text(c, name).FontSize(uiSize).SingleLine()
+		renderFileIcon(fileIcon(p))
+		ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+			ui.Text(name).Style(s.FontSize(uiSize), s.SingleLine(true))
 			if dir != "" {
-				ui.Text(c, strings.TrimSuffix(dir, "/")).FontSize(captionSize).
-					TextColor(t.TextMuted).SingleLine()
+				ui.Text(strings.TrimSuffix(dir, "/")).Style(
+					s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+				)
 			}
 		})
 	})

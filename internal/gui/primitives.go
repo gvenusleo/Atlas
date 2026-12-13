@@ -1,9 +1,11 @@
 package gui
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/egoist/mygo/plugins/loading"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -27,338 +29,355 @@ const (
 	dropdownMaxHeight = 320
 )
 
+// 标准原语的包级共享样式：驻留为单个 4 字节样式 ID，交互态由引擎零绑定驱动。
+var (
+	btnBaseStyle = s.Of(
+		s.Align(s.Center), s.Justify(s.Center), s.Gap(space2),
+		s.Height(controlHeightMD), s.Padding(0, space3), s.Radius(radiusSM),
+	)
+	btnVariantStyles = [5]s.Attr{
+		btnPrimary: s.Of(
+			s.Background(s.Palette.Accent),
+			s.TextColor(s.Palette.AccentText),
+			s.Hover(s.Background(s.Palette.AccentHover)),
+			s.Pressed(s.Background(s.Palette.AccentPressed)),
+		),
+		btnSecondary: s.Of(
+			s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+			s.Background(tokenFillSubtle),
+			s.TextColor(s.Palette.Text),
+			s.Hover(s.Background(tokenFillHover)),
+			s.Pressed(s.Background(tokenFillPressed)),
+		),
+		btnGhost: s.Of(
+			s.TextColor(s.Palette.Text),
+			s.Hover(s.Background(tokenFillHover)),
+			s.Pressed(s.Background(tokenFillPressed)),
+		),
+		btnDanger: s.Of(
+			s.Background(s.Palette.Danger),
+			s.TextColor(onMediaOverlayFg()),
+		),
+		btnDangerGhost: s.Of(
+			s.TextColor(s.Palette.Danger),
+			s.Hover(s.Background(tokenFillDangerSubtle)),
+			s.Pressed(s.Background(tokenFillDangerHover)),
+		),
+	}
+
+	quietBtnStyle = s.Of(
+		s.Radius(radiusSM), s.Justify(s.Center), s.Align(s.Center),
+		s.Hover(s.Background(tokenFillHover)),
+		s.Pressed(s.Background(tokenFillPressed)),
+	)
+	iconBtnStyle = s.Of(
+		s.Radius(radiusSM), s.Justify(s.Center), s.Align(s.Center),
+		s.TextColor(s.Palette.TextMuted),
+		s.Hover(s.Background(tokenFillHover)),
+		s.Pressed(s.Background(tokenFillPressed)),
+	)
+	textBtnStyle = s.Of(
+		s.Height(controlHeightSM), s.Padding(0, space2), s.Radius(radiusSM),
+		s.Justify(s.Center), s.Align(s.Center),
+		s.TextColor(s.Palette.TextMuted),
+		s.Hover(s.Background(tokenFillHover)),
+		s.Pressed(s.Background(tokenFillPressed)),
+	)
+	textFieldStyle = s.Of(
+		s.Padding(space1+1, space2), s.Radius(radiusSM),
+		s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+		s.Focused(s.BorderColor(s.Palette.Focus)),
+		s.Invalid(s.BorderColor(s.Palette.Danger)),
+	)
+	textAreaStyle = s.Of(
+		s.Padding(space2, space3), s.Radius(radiusSM),
+		s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+		s.Focused(s.BorderColor(s.Palette.Focus)),
+		s.Invalid(s.BorderColor(s.Palette.Danger)),
+	)
+	selectTriggerCompactStyle = s.Of(
+		s.Justify(s.Start), s.Align(s.Center), s.Gap(space1),
+		s.Height(controlHeightSM), s.Padding(0, space2), s.Radius(radiusSM),
+		s.MinWidth(0), s.NoShrink(false), s.Shrink(1),
+		s.Hover(s.Background(tokenFillHover)),
+		s.Pressed(s.Background(tokenFillPressed)),
+	)
+	selectTriggerBoxedStyle = s.Of(
+		s.Justify(s.Start), s.Align(s.Center), s.Gap(space2),
+		s.Height(controlHeightMD), s.Padding(0, space3), s.Radius(radiusSM),
+		s.MinWidth(0), s.NoShrink(false), s.Shrink(1), s.MaxWidth(selectTriggerMaxWidth),
+		s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+		s.Background(tokenFillSubtle),
+		s.Hover(s.Background(tokenFillHover)),
+		s.Pressed(s.Background(tokenFillPressed)),
+	)
+	popupRowBaseStyle = s.Of(
+		s.Padding(space1+2, space2+2), s.Radius(radiusSM),
+	)
+	popupItemStyle = s.Of(
+		popupRowBaseStyle,
+		s.Focused(s.Background(tokenFillHover)),
+	)
+	popupHoverItemStyle = s.Of(
+		popupRowBaseStyle,
+		s.Hover(s.Background(tokenFillHover)),
+		s.FocusVisible(s.Background(tokenFillHover)),
+	)
+)
+
 // uiButton 构建内置 Default/Hover/Pressed/FocusVisible/Disabled 五态的标准按钮。
-func uiButton(
-	c *ui.Context, t *ui.Theme, variant btnVariant, glyph *ui.SVG, label string,
-	disabled bool, click func(),
+func uiButton[L ui.StringValue, D ui.BoolValue](
+	variant btnVariant, glyph *ui.SVG, label L, disabled D, click func(),
 ) ui.Element {
-	btn := ui.ButtonBase(c).AlignItems(ui.Center).Justify(ui.Center).Gap(space2).
-		Height(controlHeightMD).Padding(0, space3).Radius(radiusSM).Label(label).
-		Disabled(disabled)
-	textColor := styleButton(btn, t, variant, disabled)
-	if disabled {
-		btn.Opacity(disabledAlpha)
-	} else {
+	btn := ui.ButtonBase().
+		Style(btnBaseStyle, btnVariantStyles[variant]).
+		Label(label).Disabled(disabled)
+	if variant == btnDanger {
+		c := ui.Current()
+		btn.Style(s.Dynamic(func() s.Attr {
+			d := c.Theme().Danger
+			black := maskOpaqueColor()
+			return s.Of(
+				s.Hover(s.Background(d.Mix(black, 0.1))),
+				s.Pressed(s.Background(d.Mix(black, 0.2))),
+			)
+		}))
+	}
+	if click != nil {
 		btn.OnClick(click)
 	}
 	btn.Children(func() {
 		if glyph != nil {
-			ui.Icon(c, glyph).FontSize(iconSM).TextColor(textColor).Shrink(0)
+			ui.Icon(glyph).Style(s.FontSize(iconSM), s.NoShrink(true))
 		}
-		ui.Text(c, label).FontSize(uiSize).TextColor(textColor).SingleLine()
+		ui.Text(label).Style(s.FontSize(uiSize), s.SingleLine(true))
 	})
 	return btn
 }
 
-func styleButton(btn ui.Element, t *ui.Theme, variant btnVariant, disabled bool) ui.Color {
-	hovered := !disabled && btn.Hovered()
-	pressed := !disabled && btn.Pressed()
-	switch variant {
-	case btnPrimary:
-		switch {
-		case pressed:
-			btn.Background(t.AccentPressed)
-		case hovered:
-			btn.Background(t.AccentHover)
-		default:
-			btn.Background(t.Accent)
-		}
-		return t.AccentText
-	case btnDanger:
-		black := maskOpaqueColor()
-		switch {
-		case pressed:
-			btn.Background(t.Danger.Mix(black, 0.2))
-		case hovered:
-			btn.Background(t.Danger.Mix(black, 0.1))
-		default:
-			btn.Background(t.Danger)
-		}
-		return onMediaOverlayFg()
-	case btnDangerGhost:
-		switch {
-		case pressed:
-			btn.Background(fillDangerHover(t))
-		case hovered:
-			btn.Background(fillDangerSubtle(t))
-		}
-		return t.Danger
-	case btnSecondary:
-		btn.Border(1, borderDefault(t))
-		switch {
-		case pressed:
-			btn.Background(fillPressed(t))
-		case hovered:
-			btn.Background(fillHover(t))
-		default:
-			btn.Background(fillSubtle(t))
-		}
-		return t.Text
-	default:
-		switch {
-		case pressed:
-			btn.Background(fillPressed(t))
-		case hovered:
-			btn.Background(fillHover(t))
-		}
-		return t.Text
+// quietButton 为工具栏与页签提供 Ghost 按钮基础样式，内置 Hover/Pressed 态。
+func quietButton[L ui.StringValue](label L, click func()) ui.Element {
+	btn := ui.ButtonBase().Style(quietBtnStyle).Label(label)
+	if click != nil {
+		btn.OnClick(click)
 	}
-}
-
-// quietButton 为工具栏与页签提供 Ghost 按钮基础样式，内置 Hover/Pressed/Disabled 态。
-func quietButton(c *ui.Context, t *ui.Theme, label string, click func()) ui.Element {
-	btn := ui.ButtonBase(c).Radius(radiusSM).Justify(ui.Center).AlignItems(ui.Center).
-		Label(label)
-	switch {
-	case btn.Pressed():
-		btn.Background(fillPressed(t))
-	case btn.Hovered():
-		btn.Background(fillHover(t))
-	}
-	btn.OnClick(click)
 	return btn
 }
 
-// iconButton 构建方形纯图标按钮，图标尺寸取固定 Token，禁用态不响应悬停并降低不透明度。
-func iconButton(
-	c *ui.Context, t *ui.Theme, glyph *ui.SVG, label string, size float32, click func(),
+// iconButton 构建方形纯图标按钮，图标尺寸取固定 Token。
+func iconButton[G ui.SVGValue, L ui.StringValue](
+	glyph G, label L, size float32, click func(),
 ) ui.Element {
-	return uiIconButton(c, t, glyph, label, size, false, false, click)
+	return uiIconButton(glyph, label, size, false, false, click)
 }
 
-func uiIconButton(
-	c *ui.Context, t *ui.Theme, glyph *ui.SVG, label string, size float32,
-	active, disabled bool, click func(),
+func uiIconButton[G ui.SVGValue, L ui.StringValue, A, D ui.BoolValue](
+	glyph G, label L, size float32, active A, disabled D, click func(),
 ) ui.Element {
-	btn := ui.ButtonBase(c).Size(size, size).Radius(radiusSM).Justify(ui.Center).
-		AlignItems(ui.Center).Label(label).Tooltip(label).Disabled(disabled)
-	iconColor := t.TextMuted
-	if disabled {
-		btn.Opacity(disabledAlpha)
-	} else {
-		switch {
-		case active && btn.Hovered():
-			btn.Background(fillActiveHover(t))
-			iconColor = accentFg(t)
-		case active:
-			btn.Background(fillActive(t))
-			iconColor = accentFg(t)
-		case btn.Pressed():
-			btn.Background(fillPressed(t))
-		case btn.Hovered():
-			btn.Background(fillHover(t))
-		}
+	c := ui.Current()
+	btn := ui.ButtonBase().
+		Style(iconBtnStyle, s.Width(size), s.Height(size), activeFillWhen(active)).
+		Label(label).Tooltip(label).Disabled(disabled)
+	if click != nil {
 		btn.OnClick(click)
 	}
 	glyphSize := float32(iconMD)
 	if size < controlHeightSM {
 		glyphSize = iconSM
 	}
-	btn.Children(func() { ui.Icon(c, glyph).FontSize(glyphSize).TextColor(iconColor) })
-	return btn
-}
-
-// textButton 构建紧凑文字按钮，用于工具栏与折叠展开控制。
-func textButton(c *ui.Context, t *ui.Theme, label, tip string, click func()) ui.Element {
-	return uiTextButton(c, t, label, tip, false, click)
-}
-
-func uiTextButton(
-	c *ui.Context, t *ui.Theme, label, tip string, disabled bool, click func(),
-) ui.Element {
-	btn := ui.ButtonBase(c).Height(controlHeightSM).Padding(0, space2).Radius(radiusSM).
-		Justify(ui.Center).AlignItems(ui.Center).Label(label).Tooltip(tip).Disabled(disabled)
-	if disabled {
-		btn.Opacity(disabledAlpha)
-	} else {
-		switch {
-		case btn.Pressed():
-			btn.Background(fillPressed(t))
-		case btn.Hovered():
-			btn.Background(fillHover(t))
-		}
-		btn.OnClick(click)
-	}
 	btn.Children(func() {
-		ui.Text(c, label).FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
+		ui.Icon(glyph).Style(s.FontSize(glyphSize), s.TextColor(func() s.Color {
+			if evalBool(active) {
+				return accentFg(c.Theme())
+			}
+			return s.Palette.TextMuted
+		}))
 	})
 	return btn
 }
 
-// uiTextField 构建单行输入框，统一边框、聚焦态与错误态。
-func uiTextField(
-	c *ui.Context, t *ui.Theme, key string, value *string, hint string, hasErr bool,
-) ui.Element {
-	input := ui.TextInputBase(c.Key(key), value).Padding(space1+1, space2).
-		Radius(radiusSM).FocusRing(false).Placeholder(hint)
-	border := borderDefault(t)
-	switch {
-	case hasErr:
-		border = t.Danger
-	case input.Focused():
-		border = borderFocus(t)
-	}
-	return input.Border(1, border)
+// textButton 构建紧凑文字按钮，用于工具栏与折叠展开控制。
+func textButton[L, T ui.StringValue](label L, tip T, click func()) ui.Element {
+	return uiTextButton(label, tip, false, click)
 }
 
-// uiTextArea 构建多行输入框，统一边框、聚焦态与错误态。
-func uiTextArea(
-	c *ui.Context, t *ui.Theme, key string, value *string, hint string, hasErr bool,
+func uiTextButton[L, T ui.StringValue, D ui.BoolValue](
+	label L, tip T, disabled D, click func(),
 ) ui.Element {
-	input := ui.TextAreaBase(c.Key(key), value).Padding(space2, space3).
-		Radius(radiusSM).FocusRing(false).Placeholder(hint)
-	border := borderDefault(t)
-	switch {
-	case hasErr:
-		border = t.Danger
-	case input.Focused():
-		border = borderFocus(t)
+	btn := ui.ButtonBase().Style(textBtnStyle).Label(label).Tooltip(tip).Disabled(disabled)
+	if click != nil {
+		btn.OnClick(click)
 	}
-	return input.Border(1, border)
+	btn.Children(func() {
+		ui.Text(label).Style(s.FontSize(captionSize), s.SingleLine(true))
+	})
+	return btn
+}
+
+// uiTextField 构建单行输入框，统一边框、聚焦态与错误态，返回具体类型以便调用 Password/OnSubmit。
+func uiTextField[E ui.BoolValue](
+	key string, value *ui.Signal[string], hint string, hasErr E,
+) *ui.TextInputElement {
+	in := ui.TextInputBase(value).Placeholder(hint)
+	in.Key(key).FocusRing(false).Invalid(hasErr).Style(textFieldStyle)
+	return in
+}
+
+// uiTextArea 构建多行输入框，统一边框、聚焦态与错误态，返回具体类型以便调用 Lines。
+func uiTextArea[E ui.BoolValue](
+	key string, value *ui.Signal[string], hint string, hasErr E,
+) *ui.TextAreaElement {
+	in := ui.TextAreaBase(value).Placeholder(hint)
+	in.Key(key).FocusRing(false).Invalid(hasErr).Style(textAreaStyle)
+	return in
 }
 
 // uiFormRow 构建左定宽标签列、右控件列的单行表单项。
-func uiFormRow(c *ui.Context, label string, control func()) {
-	ui.Row(c).MinHeight(formRowMinHeight).AlignItems(ui.Center).Gap(space3).Children(func() {
-		ui.Text(c, label).FontSize(uiSize).Width(formLabelWidth).Shrink(0)
+func uiFormRow(label string, control func()) {
+	ui.Row().Style(s.MinHeight(formRowMinHeight), s.Align(s.Center), s.Gap(space3)).Children(func() {
+		ui.Text(label).Style(s.FontSize(uiSize), s.Width(formLabelWidth), s.NoShrink(true))
 		control()
 	})
 }
 
 // uiFormRowTop 构建左定宽顶部对齐标签列、右多行控件列的表单项，保持表单内对齐方式一致。
-func uiFormRowTop(c *ui.Context, label string, control func()) {
-	ui.Row(c).MinHeight(formRowMinHeight).AlignItems(ui.Start).Gap(space3).Children(func() {
-		ui.Text(c, label).FontSize(uiSize).Width(formLabelWidth).Padding(space1, 0, 0).Shrink(0)
-		ui.Column(c).Grow(1).MinWidth(0).Gap(space1).Children(control)
+func uiFormRowTop(label string, control func()) {
+	ui.Row().Style(s.MinHeight(formRowMinHeight), s.Align(s.Start), s.Gap(space3)).Children(func() {
+		ui.Text(label).Style(
+			s.FontSize(uiSize), s.Width(formLabelWidth), s.NoShrink(true),
+			s.Padding(space1, 0, 0),
+		)
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(space1)).Children(control)
 	})
 }
 
 // uiFormBlock 构建顶部标签配全宽多行输入区的表单项。
-func uiFormBlock(c *ui.Context, label string, control func()) {
-	ui.Column(c).Gap(space1).Children(func() {
-		ui.Text(c, label).FontSize(uiSize)
+func uiFormBlock(label string, control func()) {
+	ui.Column().Style(s.Gap(space1)).Children(func() {
+		ui.Text(label).Style(s.FontSize(uiSize))
 		control()
 	})
 }
 
-type selectSearchState struct {
-	open   bool
-	query  string
-	lastQ  string
-	nav    listNav
-	scroll ui.ScrollState
-}
-
 // fieldSelect 构建表单内带边框的选择器；选项超过阈值时自动附带搜索过滤。
-func fieldSelect[T comparable](
-	c *ui.Context, t *ui.Theme, key, label string, value *T, options []T,
-	name func(T) string, disabled bool, onChange func(),
+func fieldSelect[T comparable, D ui.BoolValue](
+	key, label string, value *ui.Signal[T], options func() []T,
+	name func(T) string, disabled D, onChange func(),
 ) {
-	if len(options) > selectSearchThreshold {
-		searchableSelect(c, t, key, label, nil, true, value, options, name, nil, disabled, onChange)
-		return
-	}
-	sel := ui.SelectBase(c.Key(key), value)
-	styleSelectTrigger(c, t, sel.Trigger, label, nil, name(*value), true, disabled).
-		OnChange(onChange)
-	dropdownOptions(c, t, sel, value, options, name, nil)
+	ui.DynamicOn(func() bool { return len(options()) > selectSearchThreshold }, func(searchable bool) {
+		if searchable {
+			searchableSelect(key, label, nil, true, value, options, name, nil, disabled, onChange)
+			return
+		}
+		sel := ui.SelectBase(value)
+		sel.Trigger.Key(key)
+		styleSelectTrigger(sel.Trigger, label, nil, func() string { return name(value.Get()) }, true, disabled)
+		if onChange != nil {
+			sel.Trigger.OnChange(onChange)
+		}
+		dropdownOptions(sel, value, options, name, nil)
+	})
 }
 
-func styleSelectTrigger(
-	c *ui.Context, t *ui.Theme, trigger ui.Element, label string, glyph *ui.SVG,
-	text string, boxed, disabled bool,
+func styleSelectTrigger[L, V ui.StringValue, D ui.BoolValue](
+	trigger ui.Element, label L, glyph *ui.SVG,
+	text V, boxed bool, disabled D,
 ) ui.Element {
-	height, fontSize, padX, gap := float32(controlHeightSM), float32(captionSize),
-		float32(space2), float32(space1)
+	base := selectTriggerCompactStyle
+	fontSize := float32(captionSize)
+	textColor := s.Palette.TextMuted
 	if boxed {
-		height, fontSize, padX, gap = controlHeightMD, uiSize, space3, space2
-		trigger.Border(1, borderDefault(t)).Background(fillSubtle(t)).
-			MaxWidth(selectTriggerMaxWidth)
+		base = selectTriggerBoxedStyle
+		fontSize = uiSize
+		textColor = s.Palette.Text
 	}
-	trigger.Justify(ui.Start).AlignItems(ui.Center).Gap(gap).Height(height).
-		Padding(0, padX).Radius(radiusSM).MinWidth(0).Shrink(1).
-		Label(label).Tooltip(text).Disabled(disabled).DimDisabled(false)
-	if disabled {
-		trigger.Opacity(disabledAlpha)
-	} else {
-		switch {
-		case trigger.Pressed():
-			trigger.Background(fillPressed(t))
-		case trigger.Hovered():
-			trigger.Background(fillHover(t))
-		}
-	}
+	trigger.Style(base).Label(label).Tooltip(text).Disabled(disabled)
 	trigger.Children(func() {
 		if glyph != nil {
-			ui.Icon(c, glyph).FontSize(iconSM).TextColor(t.TextMuted).Shrink(0)
+			ui.Icon(glyph).Style(s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 		}
-		color := t.TextMuted
+		ui.Text(text).Style(
+			s.FontSize(fontSize), s.TextColor(textColor),
+			s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+		)
 		if boxed {
-			color = t.Text
-		}
-		ui.Text(c, text).FontSize(fontSize).TextColor(color).SingleLine().MinWidth(0).Shrink(1)
-		if boxed {
-			ui.Icon(c, chevronDownIcon).FontSize(iconSM).TextColor(t.TextMuted).Shrink(0)
+			ui.Icon(chevronDownIcon).Style(
+				s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+			)
 		}
 	})
 	return trigger
 }
 
-func searchableSelect[T comparable](
-	c *ui.Context, t *ui.Theme, key, label string, glyph *ui.SVG, boxed bool,
-	value *T, options []T, name func(T) string, separate func(T, T) bool,
-	disabled bool, onChange func(),
+func searchableSelect[T comparable, D ui.BoolValue](
+	key, label string, glyph *ui.SVG, boxed bool,
+	value *ui.Signal[T], options func() []T, name func(T) string, separate func(T, T) bool,
+	disabled D, onChange func(),
 ) {
-	btn := ui.ButtonBase(c.Key(key))
-	st := ui.Local(btn, "select-search", func() selectSearchState {
-		return selectSearchState{nav: listNav{pointer: noPointer}}
+	open := ui.NewSignal(false)
+	query := ui.NewSignal("")
+	selIdx := ui.NewSignal(0)
+	var keyNav bool
+	scroll := ui.NewScrollState()
+
+	btn := ui.ButtonBase().Key(key)
+	styleSelectTrigger(btn, label, glyph, func() string { return name(value.Get()) }, boxed, disabled)
+	btn.OnClick(func() {
+		if evalBool(disabled) {
+			return
+		}
+		next := !open.Peek()
+		if next {
+			query.Set("")
+			keyNav = false
+			selIdx.Set(0)
+		}
+		open.Set(next)
 	})
-	styleSelectTrigger(c, t, btn, label, glyph, name(*value), boxed, disabled)
-	if !disabled {
-		btn.OnClick(func() {
-			st.open = !st.open
-			if st.open {
-				st.query, st.lastQ = "", ""
-				st.nav = listNav{pointer: noPointer}
+	if _, isConst := any(disabled).(bool); !isConst {
+		ui.Watch(func() bool { return evalBool(disabled) }, func(off, _ bool) {
+			if off {
+				open.Set(false)
 			}
 		})
 	}
-	if !st.open || disabled {
-		return
-	}
-	searchableSelectPopover(c, t, btn, st, value, options, name, separate, onChange)
-}
 
-func searchableSelectPopover[T comparable](
-	c *ui.Context, t *ui.Theme, anchor ui.Element, st *selectSearchState,
-	value *T, options []T, name func(T) string, separate func(T, T) bool, onChange func(),
-) {
-	ui.PopoverBase(c.Key("select-popover"), anchor, &st.open, func(panel ui.Element) {
-		popupPanel(panel, t).MinWidth(max(anchor.Bounds().W, 240)).MaxWidth(340).
-			Margin(space1, 0, space1, 0)
-		if st.query != st.lastQ {
-			st.nav.index, st.lastQ = 0, st.query
-		}
-		filtered := filterSelectOptions(options, st.query, name)
+	btnSize := btn.Size()
+	ui.PopoverBase(btn, open, func(panel ui.Element) {
+		filtered := ui.NewMemoFunc(func() []T {
+			return filterSelectOptions(options(), query.Get(), name)
+		}, nil)
+		ui.Watch(query.Get, func(_, _ string) {
+			keyNav = false
+			selIdx.Set(0)
+		})
+
 		pick := func(opt T) {
-			st.open = false
-			if *value != opt {
-				*value = opt
+			open.Set(false)
+			if value.Peek() != opt {
+				value.Set(opt)
 				if onChange != nil {
 					onChange()
 				}
 			}
 		}
-		ui.Row(c).AlignItems(ui.Center).Gap(space2).Padding(space1, space2).Children(func() {
-			ui.Icon(c, searchIcon).FontSize(iconSM).TextColor(t.TextMuted).Shrink(0)
-			ui.TextInputBase(c.Key("search"), &st.query).AutoFocus().Grow(1).MinWidth(0).
-				Placeholder("搜索…").OnTextKey(func(k ui.TextKey) bool {
-				return handleSearchSelectKey(k, st, filtered, pick)
+
+		popupPanel(panel).Style(
+			s.MinWidth(func() s.Length { return s.Px(max(btnSize.Get().Width, 240)) }),
+			s.MaxWidth(340),
+		)
+		ui.Row().Style(s.Align(s.Center), s.Gap(space2), s.Padding(space1, space2)).Children(func() {
+			ui.Icon(searchIcon).Style(
+				s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+			)
+			in := ui.TextInputBase(query).Placeholder("搜索…").OnTextKey(func(k ui.TextKey) bool {
+				return handleSearchSelectKey(k, open, selIdx, &keyNav, filtered.Peek(), pick)
 			})
+			in.Key("search").AutoFocus().Style(s.Grow(1), s.MinWidth(0))
 		})
-		ui.Divider(c).Margin(space1, space1)
-		renderSearchableOptions(c, t, st, filtered, *value, name, separate, pick)
-	})
+		ui.Divider().Style(s.Margin(space1, space1))
+		renderSearchableOptions(scroll, filtered, selIdx, &keyNav, value, name, separate, pick)
+	}, ui.Placement{Offset: space1})
 }
 
 func filterSelectOptions[T any](options []T, query string, name func(T) string) []T {
@@ -376,22 +395,25 @@ func filterSelectOptions[T any](options []T, query string, name func(T) string) 
 }
 
 func handleSearchSelectKey[T any](
-	k ui.TextKey, st *selectSearchState, filtered []T, pick func(T),
+	k ui.TextKey, open *ui.Signal[bool], selIdx *ui.Signal[int], keyNav *bool,
+	filtered []T, pick func(T),
 ) bool {
 	if k.Mods == 0 && k.Key == ui.KeyEscape {
-		st.open = false
+		open.Set(false)
 		return true
 	}
 	n := len(filtered)
 	if n == 0 {
 		return false
 	}
-	i := st.nav.row(n)
+	i := min(max(0, selIdx.Peek()), n-1)
 	switch {
 	case k.Mods == 0 && k.Key == ui.KeyUp, k.Mods == ui.Ctrl && k.Key == ui.KeyP:
-		st.nav.index, st.nav.moved = (i+n-1)%n, true
+		*keyNav = true
+		selIdx.Set((i + n - 1) % n)
 	case k.Mods == 0 && k.Key == ui.KeyDown, k.Mods == ui.Ctrl && k.Key == ui.KeyN:
-		st.nav.index, st.nav.moved = (i+1)%n, true
+		*keyNav = true
+		selIdx.Set((i + 1) % n)
 	case k.Mods == 0 && k.Key == ui.KeyEnter:
 		pick(filtered[i])
 	default:
@@ -401,64 +423,45 @@ func handleSearchSelectKey[T any](
 }
 
 func renderSearchableOptions[T comparable](
-	c *ui.Context, t *ui.Theme, st *selectSearchState, filtered []T,
-	current T, name func(T) string, separate func(T, T) bool, pick func(T),
+	scroll *ui.ScrollState, filtered *ui.Memo[[]T], selIdx *ui.Signal[int], keyNav *bool,
+	current ui.Reader[T], name func(T) string, separate func(T, T) bool, pick func(T),
 ) {
-	if len(filtered) == 0 {
-		ui.Text(c, "没有匹配项").FontSize(captionSize).TextColor(t.TextMuted).
-			Padding(space3).TextAlign(ui.Center)
-		return
-	}
-	sel := st.nav.row(len(filtered))
-	ui.Scroll(c).TrackScroll(&st.scroll).MaxHeight(dropdownMaxHeight).Children(func() {
-		for i, opt := range filtered {
-			if separate != nil && i > 0 && separate(filtered[i-1], opt) {
-				ui.Divider(c.Key(struct{ next T }{opt})).Margin(space1, space2)
-			}
-			row := popupItem(ui.ButtonBase(c.Key(opt)), t).Justify(ui.Start).
-				AlignItems(ui.Center).Gap(space2).Label(name(opt)).KeepFocus()
-			if x, y, over := row.PointerPosition(); over {
-				b := row.Bounds()
-				st.nav.pointerTo([2]float32{b.X + x, b.Y + y}, i)
-			}
-			if i == sel {
-				row.Background(fillHover(t))
-				if st.nav.moved {
-					row.ScrollIntoView()
-				}
-			}
-			row.OnClick(func() { pick(opt) })
-			row.Children(func() {
-				checked := opt == current
-				txt := ui.Text(c, name(opt)).FontSize(uiSize).SingleLine().Grow(1).MinWidth(0)
-				if checked {
-					txt.TextColor(accentFg(t))
-				}
-				menuCheckSlot(c, t, checked)
-			})
-		}
-	})
-	st.nav.moved = false
-}
-
-// dropdownOptions 画标准下拉选项列表，当前项用强调色。
-func dropdownOptions[T comparable](
-	c *ui.Context, t *ui.Theme, sel ui.SelectParts[T], value *T, options []T, name func(T) string,
-	separate func(T, T) bool,
-) {
-	sel.Popup(func(panel ui.Element) {
-		popupPanel(panel, t).Margin(space1, 0, space1, 0).Children(func() {
-			ui.Scroll(c).MaxHeight(dropdownMaxHeight).Children(func() {
-				for i, option := range options {
-					if separate != nil && i > 0 && separate(options[i-1], option) {
-						ui.Divider(c.Key(option)).Margin(space1, space2)
+	isSel := ui.NewSelector(selIdx)
+	isCur := ui.NewSelector(current)
+	ui.Show(func() bool { return len(filtered.Get()) == 0 }, func() {
+		ui.Text("没有匹配项").Style(
+			s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+			s.Padding(space3), s.TextAlign(s.Center),
+		)
+	}, func() {
+		ui.ScrollView().TrackScroll(scroll).Style(s.MaxHeight(dropdownMaxHeight)).Children(func() {
+			ui.Dynamic(func() {
+				items := filtered.Get()
+				for i, opt := range items {
+					if separate != nil && i > 0 && separate(items[i-1], opt) {
+						ui.Divider().Style(s.Margin(space1, space2))
 					}
-					item := popupItem(sel.Item(option), t)
-					item.Children(func() {
-						text := ui.Text(c, name(option)).FontSize(uiSize).SingleLine()
-						if option == *value {
-							text.TextColor(accentFg(t))
+					row := ui.ButtonBase().Style(
+						popupRowBaseStyle,
+						s.Justify(s.Start), s.Align(s.Center), s.Gap(space2),
+						s.When(func() bool { return isSel.Is(i) }, s.Background(tokenFillHover)),
+					).Label(name(opt)).KeepFocus()
+					row.OnPointerMove(func(_, _ float32) {
+						*keyNav = false
+						if selIdx.Peek() != i {
+							selIdx.Set(i)
 						}
+					})
+					row.OnClick(func() { pick(opt) })
+					ui.Effect(func() {
+						if isSel.Is(i) && *keyNav {
+							row.ScrollIntoView(ui.ScrollIntoViewOptions{})
+						}
+					})
+					row.Children(func() {
+						checked := func() bool { return isCur.Is(opt) }
+						menuChoiceText(name(opt), checked)
+						menuCheckSlot(checked)
 					})
 				}
 			})
@@ -466,124 +469,252 @@ func dropdownOptions[T comparable](
 	})
 }
 
-// popupItem 统一弹出列表与补全行内边距、圆角与高亮态。
-func popupItem(item ui.Element, t *ui.Theme) ui.Element {
-	item.Padding(space1+2, space2+2).Radius(radiusSM)
-	if item.Highlighted() {
-		item.Background(fillHover(t))
-	}
-	return item
-}
-
-// confirmDialog 统一破坏性或重要操作确认框：安全项「取消」默认聚焦，危险操作使用实心危险色。
-func confirmDialog(
-	c *ui.Context, key string, open *bool, title, message, action string, danger bool,
-) bool {
-	if !*open {
-		return false
-	}
-	t := c.Theme()
-	width, _ := c.Size()
-	confirmed := false
-	modalAlert(c, key, func(backdrop, panel ui.Element) {
-		if backdrop.OverlayShortcut(0, ui.KeyEscape) && action != "" {
-			*open = false
-		}
-		panel.Label(title).Description(message).
-			Width(min(t.Space(100), width-t.Space(10))).
-			Padding(space5).Gap(space3).Children(func() {
-			ui.Text(c, title).FontSize(headingSize).Bold().Shrink(0)
-			if message != "" {
-				ui.Scroll(c).MinHeight(0).Shrink(1).Children(func() {
-					ui.Text(c, message).FontSize(uiSize).TextColor(t.TextMuted).Shrink(0)
+// dropdownOptions 画标准下拉选项列表，当前项用强调色。
+func dropdownOptions[T comparable](
+	sel *ui.SelectParts[T], value *ui.Signal[T], options func() []T, name func(T) string,
+	separate func(T, T) bool,
+) {
+	c := ui.Current()
+	isCur := ui.NewSelector(value)
+	sel.Popup(func(panel ui.Element) {
+		popupPanel(panel).Children(func() {
+			ui.ScrollView().Style(s.MaxHeight(dropdownMaxHeight)).Children(func() {
+				ui.Dynamic(func() {
+					opts := options()
+					for i, option := range opts {
+						if separate != nil && i > 0 && separate(opts[i-1], option) {
+							ui.Divider().Style(s.Margin(space1, space2))
+						}
+						item := popupItem(sel.Item(option))
+						item.Children(func() {
+							ui.Text(name(option)).Style(
+								s.FontSize(uiSize), s.SingleLine(true),
+								s.Dynamic(func() s.Attr {
+									if isCur.Is(option) {
+										return s.TextColor(accentFg(c.Theme()))
+									}
+									return s.Attr{}
+								}),
+							)
+						})
+					}
 				})
-			}
-			if action == "" {
-				return
-			}
-			variant := btnPrimary
-			if danger {
-				variant = btnDanger
-			}
-			ui.Row(c).Wrap().Gap(space2).Justify(ui.End).Shrink(0).Children(func() {
-				if uiButton(c, t, btnSecondary, nil, "取消", false, nil).
-					AutoFocus().Clicked() {
-					*open = false
-				}
-				if uiButton(c, t, variant, nil, action, false, nil).Clicked() {
-					confirmed = true
-					*open = false
-				}
 			})
 		})
 	})
-	return confirmed
+}
+
+// popupItem 统一 MenuBase/SelectBase 选项内边距、圆角与焦点高亮态（避免与悬停叠加双高亮）。
+func popupItem(item ui.Element) ui.Element {
+	return item.Style(popupItemStyle)
+}
+
+// popupHoverItem 统一独立 Popover 列表项内边距、圆角与悬停/键盘焦点高亮态。
+func popupHoverItem(item ui.Element) ui.Element {
+	return item.Style(popupHoverItemStyle)
+}
+
+// confirmDialog 统一破坏性或重要操作确认框：安全项「取消」默认聚焦，危险操作使用实心危险色。
+func confirmDialog[T, M, A ui.StringValue](
+	key string, open *ui.Signal[bool], title T, message M, action A,
+	danger bool, onConfirm func(),
+) {
+	c := ui.Current()
+	size := c.Size()
+	modalAlert(key, open, func(backdrop, panel ui.Element) {
+		backdrop.OverlayShortcut(0, ui.KeyEscape, func() {
+			if evalString(action) != "" {
+				open.Set(false)
+			}
+		})
+		panel.Label(title).Description(message).Style(
+			s.Width(func() s.Length {
+				t := c.Theme()
+				return s.Px(min(t.Space(100), size.Get().Width-t.Space(10)))
+			}),
+			s.Padding(space5), s.Gap(space3),
+		).Children(func() {
+			ui.Text(title).Style(s.FontSize(headingSize), s.FontWeight(s.Bold), s.NoShrink(true))
+			ui.Show(func() bool { return evalString(message) != "" }, func() {
+				ui.ScrollView().Style(s.MinHeight(0), s.Shrink(1)).Children(func() {
+					ui.Text(message).Style(
+						s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+					)
+				})
+			})
+			ui.Show(func() bool { return evalString(action) != "" }, func() {
+				variant := btnPrimary
+				if danger {
+					variant = btnDanger
+				}
+				ui.Row().Style(
+					s.Wrap(true), s.Gap(space2), s.Justify(s.End), s.NoShrink(true),
+				).Children(func() {
+					uiButton(btnSecondary, nil, "取消", false, func() {
+						open.Set(false)
+					}).AutoFocus()
+					uiButton(variant, nil, action, false, func() {
+						open.Set(false)
+						if onConfirm != nil {
+							onConfirm()
+						}
+					})
+				})
+			})
+		})
+	})
 }
 
 // panelLoading 渲染异步面板统一的加载中状态。
-func panelLoading(c *ui.Context, t *ui.Theme, label string) {
-	panelLoadingSpinner(c, t, label, loading.Ring)
+func panelLoading(label string) {
+	panelLoadingSpinner(label, loading.Ring)
 }
 
-func panelLoadingSpinner(
-	c *ui.Context, t *ui.Theme, label string,
-	spinner func(*ui.Context, ...loading.Options) ui.Element,
-) {
-	ui.Column(c).Grow(1).Justify(ui.Center).AlignItems(ui.Center).Gap(space2).Padding(space6).
-		Children(func() {
-			spinner(c, loading.Options{Color: t.TextMuted})
-			if label != "" {
-				ui.Text(c, label).FontSize(captionSize).TextColor(t.TextMuted)
-			}
-		})
+func panelLoadingSpinner(label string, spinner func(...loading.Options) ui.Element) {
+	ui.Column().Style(
+		s.Grow(1), s.Justify(s.Center), s.Align(s.Center), s.Gap(space2), s.Padding(space6),
+	).Children(func() {
+		spinner(loading.Options{Color: s.Palette.TextMuted})
+		if label != "" {
+			ui.Text(label).Style(s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted))
+		}
+	})
 }
 
 // panelError 渲染异步面板统一的错误状态，提供可选恢复按钮。
-func panelError(
-	c *ui.Context, t *ui.Theme, title, detail, retryLabel string, retry func(),
-) {
-	ui.Column(c).Grow(1).Justify(ui.Center).AlignItems(ui.Center).Gap(space2).Padding(space6).
-		Children(func() {
-			ui.Text(c, title).FontSize(bodySize).TextColor(t.Danger).TextAlign(ui.Center)
-			if detail != "" {
-				ui.Text(c, detail).FontSize(captionSize).TextColor(t.TextMuted).
-					TextAlign(ui.Center).Selectable()
-			}
-			if retry != nil && retryLabel != "" {
-				uiButton(c, t, btnSecondary, rotateCCWIcon, retryLabel, false, retry)
-			}
+func panelError[T, D ui.StringValue](title T, detail D, retryLabel string, retry func()) {
+	ui.Column().Style(
+		s.Grow(1), s.Justify(s.Center), s.Align(s.Center), s.Gap(space2), s.Padding(space6),
+	).Children(func() {
+		ui.Text(title).Style(
+			s.FontSize(bodySize), s.TextColor(s.Palette.Danger), s.TextAlign(s.Center),
+		)
+		ui.Show(func() bool { return evalString(detail) != "" }, func() {
+			ui.Text(detail).Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center),
+			).Selectable()
 		})
+		if retry != nil && retryLabel != "" {
+			uiButton(btnSecondary, rotateCCWIcon, retryLabel, false, retry)
+		}
+	})
 }
 
 // panelEmpty 渲染空状态：图标、标题、辅助说明与可选主动作。
-func panelEmpty(
-	c *ui.Context, t *ui.Theme, glyph *ui.SVG, title, hint, actionLabel string, action func(),
-) {
+func panelEmpty(glyph *ui.SVG, title, hint, actionLabel string, action func()) {
 	var actions func()
 	if action != nil && actionLabel != "" {
 		actions = func() {
-			uiButton(c, t, btnSecondary, nil, actionLabel, false, action)
+			uiButton(btnSecondary, nil, actionLabel, false, action)
 		}
 	}
-	panelEmptyActions(c, t, glyph, title, hint, actions)
+	panelEmptyActions(glyph, title, hint, actions)
 }
 
 // panelEmptyActions 渲染空状态，并在说明下方水平排布一组操作按钮。
-func panelEmptyActions(
-	c *ui.Context, t *ui.Theme, glyph *ui.SVG, title, hint string, actions func(),
-) {
-	ui.Column(c).Grow(1).Justify(ui.Center).AlignItems(ui.Center).Gap(space2).Padding(space6).
-		Children(func() {
-			if glyph != nil {
-				ui.Icon(c, glyph).FontSize(iconLG).TextColor(t.TextMuted)
-			}
-			ui.Text(c, title).FontSize(bodySize).TextColor(t.Text).TextAlign(ui.Center)
-			if hint != "" {
-				ui.Text(c, hint).FontSize(captionSize).TextColor(t.TextMuted).TextAlign(ui.Center)
-			}
-			if actions != nil {
-				ui.Row(c).AlignItems(ui.Center).Justify(ui.Center).Wrap().Gap(space2).
-					Margin(space1, 0, 0).Children(actions)
+func panelEmptyActions(glyph *ui.SVG, title, hint string, actions func()) {
+	ui.Column().Style(
+		s.Grow(1), s.Justify(s.Center), s.Align(s.Center), s.Gap(space2), s.Padding(space6),
+	).Children(func() {
+		if glyph != nil {
+			ui.Icon(glyph).Style(s.FontSize(iconLG), s.TextColor(s.Palette.TextMuted))
+		}
+		ui.Text(title).Style(
+			s.FontSize(bodySize), s.TextColor(s.Palette.Text), s.TextAlign(s.Center),
+		)
+		if hint != "" {
+			ui.Text(hint).Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center),
+			)
+		}
+		if actions != nil {
+			ui.Row().Style(
+				s.Align(s.Center), s.Justify(s.Center), s.Wrap(true),
+				s.Gap(space2), s.Margin(space1, 0, 0),
+			).Children(actions)
+		}
+	})
+}
+
+// atlasFindBar 为检查器窄面板（Markdown、CSV、终端）提供紧凑的中文查找栏，避免宽按钮在小宽度下裁切。
+func atlasFindBar(open *ui.Signal[bool], query *ui.Signal[string], matches func() int, current *ui.Signal[int]) {
+	ui.Show(open, func() {
+		count := ui.NewMemo(matches)
+		ui.Watch(func() [2]int { return [2]int{count.Get(), current.Get()} }, func(ni, _ [2]int) {
+			if n, i := ni[0], ni[1]; i >= n && i > 0 || i < 0 {
+				current.Set(max(0, min(i, n-1)))
 			}
 		})
+		step := func(delta int) {
+			if n := count.Peek(); n > 0 {
+				current.Set((current.Peek() + delta + n) % n)
+			}
+		}
+		noMatches := func() bool { return count.Get() == 0 }
+		ui.Row().Role(ui.RoleToolbar).Label("查找").Style(
+			s.Align(s.Center), s.Gap(space1), s.NoShrink(true),
+			s.Padding(space1+1, space2), s.Background(s.Palette.Surface),
+			s.BorderColor(tokenBorderSubtle), s.BorderWidth(0, 0, 1, 0),
+		).Children(func() {
+			ui.Shortcut(ui.Cmd, ui.KeyG, func() { step(1) })
+			ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyG, func() { step(-1) })
+			ui.Shortcut(0, ui.KeyEscape, func() { open.Set(false) })
+			in := ui.TextInput(query).Placeholder("查找…").OnSubmit(func() { step(1) })
+			in.Label("查找").AutoFocus().Style(
+				textFieldStyle, s.FontSize(captionSize), s.Padding(space1, space2),
+				s.Grow(1), s.MinWidth(60), s.Shrink(1),
+			)
+			ui.Text(func() string {
+				if query.Get() == "" {
+					return ""
+				}
+				n := count.Get()
+				if n == 0 {
+					return "无匹配"
+				}
+				return fmt.Sprintf("%d/%d", current.Get()+1, n)
+			}).Role(ui.RoleStatus).Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+				s.SingleLine(true), s.NoShrink(true), s.Padding(0, space1),
+			)
+			uiIconButton(arrowUpIcon, "上一处", controlHeightSM, false, noMatches, func() { step(-1) }).
+				Tooltip("上一处 (⇧⌘G)").Style(s.NoShrink(true))
+			uiIconButton(arrowDownIcon, "下一处", controlHeightSM, false, noMatches, func() { step(1) }).
+				Tooltip("下一处 (⌘G)").Style(s.NoShrink(true))
+			iconButton(closeIcon, "关闭", controlHeightSM, func() { open.Set(false) }).
+				Tooltip("关闭 (Esc)").Style(s.NoShrink(true))
+		})
+	})
+}
+
+// evalBool 读取任意 ui.BoolValue 的当前值（可在绑定或 handler 中复用）。
+func evalBool[V ui.BoolValue](v V) bool {
+	switch x := any(v).(type) {
+	case bool:
+		return x
+	case func() bool:
+		return x()
+	case *ui.Signal[bool]:
+		return x.Get()
+	case *ui.Memo[bool]:
+		return x.Get()
+	default:
+		return false
+	}
+}
+
+// evalString 读取任意 ui.StringValue 的当前值。
+func evalString[V ui.StringValue](v V) string {
+	switch x := any(v).(type) {
+	case string:
+		return x
+	case func() string:
+		return x()
+	case *ui.Signal[string]:
+		return x.Get()
+	case *ui.Memo[string]:
+		return x.Get()
+	default:
+		return ""
+	}
 }

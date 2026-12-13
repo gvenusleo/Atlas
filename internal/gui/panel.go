@@ -1,10 +1,12 @@
 package gui
 
+import "github.com/egoist/mygo/ui"
+
 // sidePanel 是右侧检查器的三个页签：更改、文件、终端。
 type sidePanel int
 
 const (
-	noPanel sidePanel = iota
+	_ sidePanel = iota
 	termPanel
 	changesPanel
 	filesPanel
@@ -21,7 +23,7 @@ func (a *App) togglePanel(p sidePanel) {
 		return
 	}
 	if a.showTasks {
-		a.showTasks = false
+		a.setShowTasks(false)
 		a.switchInspectorTab(ch, p)
 		return
 	}
@@ -37,7 +39,8 @@ func (a *App) switchInspectorTab(ch *chat, p sidePanel) {
 	if ch.panelOpen(p) || p == changesPanel && !a.hasRepos(ch) {
 		return
 	}
-	ch.inspectorOpen, ch.inspectorTab = true, p
+	ch.setInspectorOpen(true)
+	ch.setInspectorTab(p)
 	switch p {
 	case changesPanel:
 		a.openChangesPanel(ch)
@@ -47,6 +50,7 @@ func (a *App) switchInspectorTab(ch *chat, p sidePanel) {
 		if len(ch.terms) == 0 {
 			a.newTerminal(ch)
 		}
+		ui.Flush()
 		ch.focusTerm()
 	}
 	a.syncWatch(ch)
@@ -54,16 +58,16 @@ func (a *App) switchInspectorTab(ch *chat, p sidePanel) {
 
 // closeInspector 收起右侧检查器，并取消扩展态。
 func (a *App) closeInspector(ch *chat) {
-	ch.inspectorOpen = false
-	ch.inspectorExpanded = false
+	ch.setInspectorOpen(false)
+	setSig(ch.inspectorExpandedSig, false)
 	a.syncWatch(ch)
 }
 
 // closePanel 关闭指定页签；若是当前页签则收起检查器。
 func (ch *chat) closePanel(p sidePanel) {
 	if ch.inspectorTab == p {
-		ch.inspectorOpen = false
-		ch.inspectorExpanded = false
+		ch.setInspectorOpen(false)
+		setSig(ch.inspectorExpandedSig, false)
 	}
 }
 
@@ -86,8 +90,9 @@ func (ch *chat) toggleExpand(p sidePanel) {
 	if !ch.inspectorOpen {
 		return
 	}
-	ch.inspectorExpanded = !ch.inspectorExpanded
+	setSig(ch.inspectorExpandedSig, !peekSig(ch.inspectorExpandedSig))
 	if p == termPanel {
+		ui.Flush()
 		ch.focusTerm()
 	}
 }

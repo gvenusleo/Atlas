@@ -48,24 +48,34 @@ type modelsPage struct {
 	keys          map[string]bool  // 各服务是否有可用的 API Key（auth.json 或内联 api_key）
 	pickModel     string           // 默认模型下拉中选中的模型引用，空表示自动
 	pickThinking  string           // 默认模型下拉中选中的思考深度，空表示模型默认
-	pickCacheTTL  int              // 全局默认缓存失效时间（秒），0 表示停用
+	pickCacheTTL  *ui.Signal[int]  // 全局默认缓存失效时间（秒），0 表示停用
 	loadErr       string
 	saveErr       string
 	refreshErr    string
 	provider      string // 当前服务，空表示总览
-	crumb         int    // MyGo 返回的祖先层级索引
 	providerForm  *providerSettingsForm
 	modelForm     *modelSettingsForm
-	leaveOpen     bool
+	leaveOpen     *ui.Signal[bool]
 	nextCategory  int
 	nextProvider  string
-	deleteOpen    bool
-	serviceScroll ui.ScrollState
-	modelScroll   ui.ScrollState
-	formScroll    ui.ScrollState
+	deleteOpen    *ui.Signal[bool]
+	serviceScroll *ui.ScrollState
+	modelScroll   *ui.ScrollState
+	formScroll    *ui.ScrollState
 	focusService  string
 	focusModel    string
 	focusAddModel bool
+}
+
+func newModelsPage() modelsPage {
+	return modelsPage{
+		pickCacheTTL:  ui.NewSignal(0),
+		leaveOpen:     ui.NewSignal(false),
+		deleteOpen:    ui.NewSignal(false),
+		serviceScroll: ui.NewScrollState(),
+		modelScroll:   ui.NewScrollState(),
+		formScroll:    ui.NewScrollState(),
+	}
 }
 
 // loadModels 读入 settings.json 与各服务的凭据状态。文件缺失视为零配置；读取或校验失败时
@@ -76,17 +86,20 @@ func (a *App) loadModels() {
 	dir, err := config.Dir()
 	if err != nil {
 		p.loadErr = err.Error()
+		a.bumpSettings()
 		return
 	}
 	cfg, snapshot, err := config.LoadSnapshot(dir)
 	if err != nil {
 		p.loadErr = err.Error()
+		a.bumpSettings()
 		return
 	}
 	p.cfg, p.snapshot = cfg, snapshot
 	p.pickModel, p.pickThinking = cfg.DefaultModel, cfg.DefaultThinking
-	p.pickCacheTTL = int(cfg.EffectiveCacheTTL().Seconds())
+	p.pickCacheTTL.Set(int(cfg.EffectiveCacheTTL().Seconds()))
 	p.refreshKeys(dir)
+	a.bumpSettings()
 }
 
 // refreshKeys 更新各服务是否具备可用的 API Key（优先 auth.json，其次内联 api_key）。
@@ -106,11 +119,13 @@ func (p *modelsPage) hasDraft() bool {
 	return p.providerForm.dirty() || p.modelForm.dirty()
 }
 
-func (p *modelsPage) openProvider(name string) {
+func (a *App) openProvider(name string) {
+	p := &a.settings.models
 	p.provider = name
 	p.saveErr = ""
-	p.modelScroll = ui.ScrollState{}
+	p.modelScroll = ui.NewScrollState()
 	p.focusModel, p.focusAddModel = "", false
+	a.bumpSettings()
 }
 
 func (a *App) goBackModelSettings() {
@@ -125,7 +140,9 @@ func (a *App) goBackModelSettings() {
 func (a *App) leaveModelSettings(category int, provider string) {
 	p := &a.settings.models
 	if p.hasDraft() {
-		p.leaveOpen, p.nextCategory, p.nextProvider = true, category, provider
+		p.nextCategory, p.nextProvider = category, provider
+		p.leaveOpen.Set(true)
+		a.bumpSettings()
 		return
 	}
 	a.finishLeavingModelSettings(category, provider)
@@ -134,7 +151,7 @@ func (a *App) leaveModelSettings(category int, provider string) {
 func (a *App) finishLeavingModelSettings(category int, provider string) {
 	s := &a.settings
 	p := &s.models
-	s.category, s.navCategory = category, category
+	s.setCategory(category)
 	if provider == "" {
 		p.focusService = p.provider
 	} else if p.modelForm != nil {
@@ -143,27 +160,31 @@ func (a *App) finishLeavingModelSettings(category int, provider string) {
 	}
 	p.provider = provider
 	p.providerForm, p.modelForm = nil, nil
-	p.leaveOpen, p.deleteOpen = false, false
+	p.leaveOpen.Set(false)
+	p.deleteOpen.Set(false)
 	p.saveErr = ""
+	a.bumpSettings()
 }
 
 func (a *App) chooseSettingsCategory() {
 	s := &a.settings
-	next := s.navCategory
-	if next == s.category {
+	next := s.navCategory.Peek()
+	cur := s.currentCategory()
+	if next == cur {
 		return
 	}
-	if s.category == categoryModels {
-		s.navCategory = s.category
+	if cur == categoryModels {
+		s.navCategory.Set(cur)
 		a.leaveModelSettings(next, s.models.provider)
 		return
 	}
-	if s.category == categoryAgents {
-		s.navCategory = s.category
+	if cur == categoryAgents {
+		s.navCategory.Set(cur)
 		a.leaveAgentSettings(next)
 		return
 	}
-	s.category = next
+	s.setCategory(next)
+	a.bumpSettings()
 }
 
 // defaultModelChoices 构建“默认模型”两级选择器的候选项：首项为“自动”，其后按服务列出模型。
@@ -251,12 +272,13 @@ func (a *App) commitModels(edit func(next *config.Settings), changes ...config.K
 	a.tasks.modelConfigGen++
 	a.tasks.modelConfig = &next
 	p.pickModel, p.pickThinking = next.DefaultModel, next.DefaultThinking
-	p.pickCacheTTL = int(next.EffectiveCacheTTL().Seconds())
+	setSig(p.pickCacheTTL, int(next.EffectiveCacheTTL().Seconds()))
 	p.refreshKeys(dir)
 	if err != nil {
 		a.toastSettingsError(err.Error())
 	}
 	a.refreshOptions()
+	a.bumpSettings()
 	return nil
 }
 
@@ -274,14 +296,19 @@ func (a *App) chooseDefaultModel(model, thinking string) {
 		p.saveErr = "保存失败：" + err.Error()
 		p.pickModel, p.pickThinking = p.cfg.DefaultModel, p.cfg.DefaultThinking
 	}
+	a.bumpSettings()
 }
 
 var cacheTTLPresets = []int{0, 300, 600, 1800, 3600}
 
 func (p *modelsPage) cacheTTLOptions() []int {
 	options := slices.Clone(cacheTTLPresets)
-	if !slices.Contains(options, p.pickCacheTTL) {
-		options = append(options, p.pickCacheTTL)
+	cur := 0
+	if p.pickCacheTTL != nil {
+		cur = p.pickCacheTTL.Get()
+	}
+	if !slices.Contains(options, cur) {
+		options = append(options, cur)
 		slices.Sort(options)
 	}
 	return options
@@ -305,14 +332,14 @@ func formatCacheTTL(seconds int) string {
 
 func (a *App) chooseCacheTTL() {
 	p := &a.settings.models
-	if p.cfg == nil {
+	if p.cfg == nil || p.pickCacheTTL == nil {
 		return
 	}
 	prev := int(p.cfg.EffectiveCacheTTL().Seconds())
-	if p.pickCacheTTL == prev {
+	chosen := p.pickCacheTTL.Peek()
+	if chosen == prev {
 		return
 	}
-	chosen := p.pickCacheTTL
 	p.saveErr = ""
 	if err := a.commitModels(func(next *config.Settings) {
 		if chosen == int(config.DefaultCacheTTL.Seconds()) {
@@ -322,21 +349,23 @@ func (a *App) chooseCacheTTL() {
 		}
 	}); err != nil {
 		p.saveErr = "保存失败：" + err.Error()
-		p.pickCacheTTL = prev
+		p.pickCacheTTL.Set(prev)
+		a.bumpSettings()
 	}
 }
 
 // providerSettingsForm 保留连接参数和打开编辑页时的凭据快照。
 type providerSettingsForm struct {
 	orig                         string
-	name, baseURL, key           string
+	name, baseURL, key           *ui.Signal[string]
 	inlineKey                    string
-	api                          config.WireAPI
+	api                          *ui.Signal[config.WireAPI]
 	apis                         []config.WireAPI
 	keys                         map[string]string
 	keysErr                      error
-	showKey                      bool
+	showKey                      *ui.Signal[bool]
 	nameErr, urlErr, keyErr, err string
+	rev                          *ui.Signal[int]
 	initial                      providerFormSnap
 }
 
@@ -346,7 +375,12 @@ type providerFormSnap struct {
 }
 
 func (f *providerSettingsForm) snapshot() providerFormSnap {
-	return providerFormSnap{name: f.name, baseURL: f.baseURL, key: f.key, api: f.api}
+	return providerFormSnap{
+		name:    f.name.Get(),
+		baseURL: f.baseURL.Get(),
+		key:     f.key.Get(),
+		api:     f.api.Get(),
+	}
 }
 
 func (f *providerSettingsForm) dirty() bool {
@@ -362,14 +396,21 @@ func (a *App) editProvider(name string) {
 		return
 	}
 	f := &providerSettingsForm{
-		api:  config.WireAPIOpenAIResponses,
-		apis: slices.Clone(supportedWireAPIs),
+		name:    ui.NewSignal(""),
+		baseURL: ui.NewSignal(""),
+		key:     ui.NewSignal(""),
+		api:     ui.NewSignal(config.WireAPIOpenAIResponses),
+		apis:    slices.Clone(supportedWireAPIs),
+		showKey: ui.NewSignal(false),
+		rev:     ui.NewSignal(0),
 	}
 	if name != "" {
 		prov := p.cfg.Providers[name]
-		f.orig, f.name, f.baseURL, f.inlineKey = name, name, prov.BaseURL, prov.APIKey
+		f.orig, f.inlineKey = name, prov.APIKey
+		f.name.Set(name)
+		f.baseURL.Set(prov.BaseURL)
 		if prov.WireAPI != "" {
-			f.api = prov.WireAPI
+			f.api.Set(prov.WireAPI)
 			if !slices.Contains(f.apis, prov.WireAPI) {
 				f.apis = append(f.apis, prov.WireAPI)
 			}
@@ -379,19 +420,21 @@ func (a *App) editProvider(name string) {
 	if err == nil {
 		f.keys, err = config.ReadAPIKeys(dir)
 	}
-	f.key, f.keysErr = cmp.Or(f.keys[name], f.inlineKey), err
+	f.key.Set(cmp.Or(f.keys[name], f.inlineKey))
+	f.keysErr = err
 	if err != nil {
 		f.keyErr = "无法读取 API Key：" + err.Error()
 	}
 	f.initial = f.snapshot()
 	p.saveErr = ""
-	p.formScroll = ui.ScrollState{}
+	p.formScroll = ui.NewScrollState()
 	p.providerForm = f
+	a.bumpSettings()
 }
 
 func (f *providerSettingsForm) validate(cfg *config.Settings) (string, config.Provider, bool) {
 	f.nameErr, f.urlErr, f.keyErr, f.err = "", "", "", ""
-	name := strings.TrimSpace(f.name)
+	name := strings.TrimSpace(f.name.Peek())
 	switch {
 	case name == "":
 		f.nameErr = "请输入服务名称"
@@ -402,19 +445,20 @@ func (f *providerSettingsForm) validate(cfg *config.Settings) (string, config.Pr
 			f.nameErr = "已存在名为 " + name + " 的服务"
 		}
 	}
-	base := strings.TrimSpace(f.baseURL)
+	base := strings.TrimSpace(f.baseURL.Peek())
 	u, err := url.Parse(base)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		f.urlErr = "请输入以 http:// 或 https:// 开头的有效地址"
 	}
 	if f.nameErr != "" || f.urlErr != "" {
+		bump(f.rev)
 		return "", config.Provider{}, false
 	}
 	models := map[string]config.Model{}
 	if f.orig != "" && len(cfg.Providers[f.orig].Models) > 0 {
 		models = maps.Clone(cfg.Providers[f.orig].Models)
 	}
-	prov := config.Provider{WireAPI: f.api, BaseURL: base, Models: models}
+	prov := config.Provider{WireAPI: f.api.Peek(), BaseURL: base, Models: models}
 	if f.keepInline() {
 		prov.APIKey = f.inlineKey
 	}
@@ -430,11 +474,12 @@ func (f *providerSettingsForm) originalKey(name string) *string {
 
 // keepInline 报告此次保存是否保留原内联 api_key：凭据未修改时原样保留，改动后迁移至 auth.json。
 func (f *providerSettingsForm) keepInline() bool {
-	return f.inlineKey != "" && strings.TrimSpace(f.key) == cmp.Or(f.keys[f.orig], f.inlineKey)
+	return f.inlineKey != "" &&
+		strings.TrimSpace(f.key.Peek()) == cmp.Or(f.keys[f.orig], f.inlineKey)
 }
 
 func (f *providerSettingsForm) keyChanges(name string, renamed bool) ([]config.KeyChange, error) {
-	key := strings.TrimSpace(f.key)
+	key := strings.TrimSpace(f.key.Peek())
 	inlineOnly := f.keepInline() && f.keys[f.orig] == ""
 	if f.keysErr != nil && (!inlineOnly && key != "" || renamed) {
 		return nil, f.keysErr
@@ -473,6 +518,7 @@ func (a *App) saveProvider() {
 	changes, err := f.keyChanges(name, renamed)
 	if err != nil {
 		f.keyErr = err.Error()
+		bump(f.rev)
 		return
 	}
 	err = a.commitModels(func(next *config.Settings) {
@@ -486,14 +532,16 @@ func (a *App) saveProvider() {
 	}, changes...)
 	if err != nil {
 		f.err = "保存失败：" + err.Error()
+		bump(f.rev)
 		return
 	}
 	p.saveErr = ""
 	if p.provider != name {
-		p.openProvider(name)
+		a.openProvider(name)
 	}
 	p.focusAddModel = len(prov.Models) == 0
 	p.providerForm = nil
+	a.bumpSettings()
 }
 
 func (a *App) requestProviderDeletion() {
@@ -504,9 +552,11 @@ func (a *App) requestProviderDeletion() {
 	}
 	if f.keysErr != nil {
 		p.saveErr = "无法删除服务：" + f.keysErr.Error()
+		bump(f.rev)
 		return
 	}
-	p.deleteOpen = true
+	p.deleteOpen.Set(true)
+	a.bumpSettings()
 }
 
 // deleteProvider 删除服务及其保存在 auth.json 中的 API Key。
@@ -523,26 +573,29 @@ func (a *App) deleteProvider(f *providerSettingsForm) {
 	}, change)
 	if err != nil {
 		p.saveErr = "删除服务失败：" + err.Error()
+		bump(f.rev)
+		a.bumpSettings()
 		return
 	}
 	p.providerForm = nil
-	p.openProvider("")
+	a.openProvider("")
 }
 
 // modelSettingsForm 保留原模型元数据，以便保存时保留表单没有提供的字段。
 type modelSettingsForm struct {
 	provider, origID                        string
-	id, name, context, output               string
-	images                                  bool
-	kind                                    thinkingKind
-	levels                                  []bool
+	id, name, context, output               *ui.Signal[string]
+	images                                  *ui.Signal[bool]
+	kind                                    *ui.Signal[thinkingKind]
+	levels                                  []*ui.Signal[bool]
 	orig                                    config.Model
 	images0                                 bool
 	kind0                                   thinkingKind
 	levels0                                 []bool
 	idErr, contextErr, outputErr, levelsErr string
 	err                                     string
-	capabilitiesOpen                        bool
+	capabilitiesOpen                        *ui.Signal[bool]
+	rev                                     *ui.Signal[int]
 	initial                                 modelFormSnap
 }
 
@@ -553,10 +606,18 @@ type modelFormSnap struct {
 	levels                    []bool
 }
 
+func (f *modelSettingsForm) levelBools() []bool {
+	out := make([]bool, len(f.levels))
+	for i, sig := range f.levels {
+		out[i] = sig.Get()
+	}
+	return out
+}
+
 func (f *modelSettingsForm) snapshot() modelFormSnap {
 	return modelFormSnap{
-		id: f.id, name: f.name, context: f.context, output: f.output,
-		images: f.images, kind: f.kind, levels: slices.Clone(f.levels),
+		id: f.id.Get(), name: f.name.Get(), context: f.context.Get(), output: f.output.Get(),
+		images: f.images.Get(), kind: f.kind.Get(), levels: f.levelBools(),
 	}
 }
 
@@ -565,9 +626,10 @@ func (f *modelSettingsForm) dirty() bool {
 		return false
 	}
 	base := f.initial
-	return f.id != base.id || f.name != base.name || f.context != base.context ||
-		f.output != base.output || f.images != base.images || f.kind != base.kind ||
-		!slices.Equal(f.levels, base.levels)
+	return f.id.Get() != base.id || f.name.Get() != base.name ||
+		f.context.Get() != base.context || f.output.Get() != base.output ||
+		f.images.Get() != base.images || f.kind.Get() != base.kind ||
+		!slices.Equal(f.levelBools(), base.levels)
 }
 
 func (a *App) editModel(id string) {
@@ -580,10 +642,22 @@ func (a *App) editModel(id string) {
 	if !ok {
 		return
 	}
+	levels := make([]*ui.Signal[bool], len(thinkingLevels))
+	for i := range levels {
+		levels[i] = ui.NewSignal(false)
+	}
 	f := &modelSettingsForm{
-		provider: provider,
-		levels:   make([]bool, len(thinkingLevels)),
-		levels0:  make([]bool, len(thinkingLevels)),
+		provider:         provider,
+		id:               ui.NewSignal(""),
+		name:             ui.NewSignal(""),
+		context:          ui.NewSignal(""),
+		output:           ui.NewSignal(""),
+		images:           ui.NewSignal(false),
+		kind:             ui.NewSignal(thinkingNone),
+		levels:           levels,
+		levels0:          make([]bool, len(thinkingLevels)),
+		capabilitiesOpen: ui.NewSignal(false),
+		rev:              ui.NewSignal(0),
 	}
 	if id != "" {
 		m, exists := prov.Models[id]
@@ -591,61 +665,64 @@ func (a *App) editModel(id string) {
 			return
 		}
 		f.populate(id, m)
-		f.capabilitiesOpen = f.images || f.kind != thinkingNone ||
-			f.context != "" || f.output != "" || len(m.ReasoningOptions) > 0
+		f.capabilitiesOpen.Set(f.images.Peek() || f.kind.Peek() != thinkingNone ||
+			f.context.Peek() != "" || f.output.Peek() != "" || len(m.ReasoningOptions) > 0)
 	}
 	f.initial = f.snapshot()
 	p.saveErr = ""
-	p.formScroll = ui.ScrollState{}
+	p.formScroll = ui.NewScrollState()
 	p.modelForm = f
+	a.bumpSettings()
 }
 
 func (f *modelSettingsForm) capabilitiesSummary() string {
 	var parts []string
-	if f.images {
+	if f.images.Get() {
 		parts = append(parts, "图片输入")
 	}
-	switch f.kind {
+	switch f.kind.Get() {
 	case thinkingToggle:
 		parts = append(parts, "思考开关")
 	case thinkingEffort:
 		parts = append(parts, "思考档位")
 	}
-	if strings.TrimSpace(f.context) != "" {
+	if strings.TrimSpace(f.context.Get()) != "" {
 		parts = append(parts, "上下文窗口")
 	}
-	if strings.TrimSpace(f.output) != "" {
+	if strings.TrimSpace(f.output.Get()) != "" {
 		parts = append(parts, "输出上限")
 	}
 	return strings.Join(parts, " · ")
 }
 
 func (f *modelSettingsForm) populate(id string, m config.Model) {
-	f.origID, f.id, f.name, f.orig = id, id, m.Name, m
+	f.origID, f.orig = id, m
+	f.id.Set(id)
+	f.name.Set(m.Name)
 	if m.ContextWindow > 0 {
-		f.context = strconv.FormatInt(m.ContextWindow, 10)
+		f.context.Set(strconv.FormatInt(m.ContextWindow, 10))
 	}
 	if m.MaxOutput > 0 {
-		f.output = strconv.FormatInt(m.MaxOutput, 10)
+		f.output.Set(strconv.FormatInt(m.MaxOutput, 10))
 	}
-	f.images = m.Modalities.AcceptsImages()
+	f.images.Set(m.Modalities.AcceptsImages())
 	for _, option := range m.ReasoningOptions {
 		if option.Type != config.ReasoningTypeEffort {
 			continue
 		}
 		for _, v := range option.Values {
 			if i := slices.Index(thinkingLevels, v); i >= 0 {
-				f.levels[i] = true
+				f.levels[i].Set(true)
 			}
 		}
 	}
-	f.images0, f.kind0, f.levels0 = f.images, thinkingKindOf(m), slices.Clone(f.levels)
-	f.kind = f.kind0
+	f.images0, f.kind0, f.levels0 = f.images.Peek(), thinkingKindOf(m), f.levelBools()
+	f.kind.Set(f.kind0)
 }
 
 func (f *modelSettingsForm) validate(prov config.Provider) (string, config.Model, bool) {
 	f.idErr, f.contextErr, f.outputErr, f.levelsErr, f.err = "", "", "", "", ""
-	id := strings.TrimSpace(f.id)
+	id := strings.TrimSpace(f.id.Peek())
 	switch {
 	case id == "":
 		f.idErr = "请输入模型 ID"
@@ -654,28 +731,31 @@ func (f *modelSettingsForm) validate(prov config.Provider) (string, config.Model
 			f.idErr = "该服务下已存在模型 ID " + id
 		}
 	}
-	ctxVal, ctxErr := parseTokens(f.context)
+	ctxVal, ctxErr := parseTokens(f.context.Peek())
 	if ctxErr != nil {
 		f.contextErr = ctxErr.Error()
 	}
-	outVal, outErr := parseTokens(f.output)
+	outVal, outErr := parseTokens(f.output.Peek())
 	if outErr != nil {
 		f.outputErr = outErr.Error()
 	}
-	reasoningChanged := f.kind != f.kind0 || !slices.Equal(f.levels, f.levels0)
-	if reasoningChanged && f.kind == thinkingEffort && !slices.Contains(f.levels, true) {
+	kind := f.kind.Peek()
+	levels := f.levelBools()
+	reasoningChanged := kind != f.kind0 || !slices.Equal(levels, f.levels0)
+	if reasoningChanged && kind == thinkingEffort && !slices.Contains(levels, true) {
 		f.levelsErr = "请至少选择一个思考档位"
 	}
 	if f.idErr != "" || f.contextErr != "" || f.outputErr != "" || f.levelsErr != "" {
-		f.capabilitiesOpen = f.capabilitiesOpen || f.contextErr != "" ||
-			f.outputErr != "" || f.levelsErr != ""
+		f.capabilitiesOpen.Set(f.capabilitiesOpen.Peek() || f.contextErr != "" ||
+			f.outputErr != "" || f.levelsErr != "")
+		bump(f.rev)
 		return "", config.Model{}, false
 	}
 	out := f.orig
-	out.Name = strings.TrimSpace(f.name)
+	out.Name = strings.TrimSpace(f.name.Peek())
 	out.ContextWindow, out.MaxOutput = ctxVal, outVal
-	if f.images != f.images0 {
-		out.Modalities.Input = withImage(out.Modalities.Input, f.images)
+	if images := f.images.Peek(); images != f.images0 {
+		out.Modalities.Input = withImage(out.Modalities.Input, images)
 	}
 	if reasoningChanged {
 		f.applyThinking(&out)
@@ -692,6 +772,7 @@ func (a *App) saveModel() {
 	prov, ok := p.cfg.Providers[f.provider]
 	if !ok {
 		f.err = "对应的模型服务已不存在"
+		bump(f.rev)
 		return
 	}
 	id, model, valid := f.validate(prov)
@@ -710,11 +791,13 @@ func (a *App) saveModel() {
 	})
 	if err != nil {
 		f.err = "保存失败：" + err.Error()
+		bump(f.rev)
 		return
 	}
 	p.saveErr = ""
 	p.modelForm = nil
 	p.focusModel = id
+	a.bumpSettings()
 }
 
 func cloneModels(src map[string]config.Model) map[string]config.Model {
@@ -749,7 +832,8 @@ func (a *App) requestModelDeletion() {
 	}
 	needsConfirm := a.modelDeletionImpact(f.provider, f.origID) != "" || f.dirty()
 	if needsConfirm {
-		p.deleteOpen = true
+		p.deleteOpen.Set(true)
+		a.bumpSettings()
 		return
 	}
 	a.deleteModel(f.provider, f.origID)
@@ -810,10 +894,15 @@ func (a *App) deleteModel(provider, id string) {
 	})
 	if err != nil {
 		p.saveErr = "删除模型失败：" + err.Error()
+		if p.modelForm != nil {
+			bump(p.modelForm.rev)
+		}
+		a.bumpSettings()
 		return
 	}
 	p.modelForm = nil
 	p.focusAddModel = true
+	a.bumpSettings()
 	a.toastSettingsUndo("已删除模型 "+cmp.Or(removed.Name, id), func() {
 		a.undoDeleteModel(provider, id, removed, wasDefault, prevThinking)
 	})
@@ -829,10 +918,12 @@ func (a *App) undoDeleteModel(
 	prov, ok := p.cfg.Providers[provider]
 	if !ok {
 		p.saveErr = "无法撤销删除：模型服务已不存在"
+		a.bumpSettings()
 		return
 	}
 	if _, occupied := prov.Models[id]; occupied {
 		p.saveErr = "无法撤销删除：模型 ID " + id + " 已被占用"
+		a.bumpSettings()
 		return
 	}
 	p.saveErr = ""
@@ -846,11 +937,13 @@ func (a *App) undoDeleteModel(
 		}
 	}); err != nil {
 		p.saveErr = "撤销删除失败：" + err.Error()
+		a.bumpSettings()
 		return
 	}
 	if p.provider == provider && p.modelForm == nil && p.providerForm == nil {
 		p.focusModel, p.focusAddModel = id, false
 	}
+	a.bumpSettings()
 }
 
 func parseTokens(text string) (int64, error) {
@@ -933,19 +1026,21 @@ func thinkingKindOf(m config.Model) thinkingKind {
 
 func (f *modelSettingsForm) applyThinking(m *config.Model) {
 	options := slices.Clone(m.ReasoningOptions)
+	kind := f.kind.Peek()
+	levels := f.levelBools()
 	var added []string
-	if f.kind == thinkingEffort {
-		for i, on := range f.levels {
+	if kind == thinkingEffort {
+		for i, on := range levels {
 			if on && !f.levels0[i] {
 				added = append(added, thinkingLevels[i])
 			}
 		}
 	}
-	if f.kind != f.kind0 {
+	if kind != f.kind0 {
 		options = slices.DeleteFunc(options, func(o config.ReasoningOption) bool {
 			return o.Type == config.ReasoningTypeEffort || o.Type == config.ReasoningTypeToggle
 		})
-		switch f.kind {
+		switch kind {
 		case thinkingEffort:
 			option := config.ReasoningOption{Type: config.ReasoningTypeEffort, Values: added}
 			options = slices.Insert(options, 0, option)
@@ -961,7 +1056,7 @@ func (f *modelSettingsForm) applyThinking(m *config.Model) {
 			}
 			values := slices.DeleteFunc(slices.Clone(option.Values), func(v string) bool {
 				idx := slices.Index(thinkingLevels, v)
-				return idx >= 0 && !f.levels[idx]
+				return idx >= 0 && !levels[idx]
 			})
 			options[i].Values = append(values, added...)
 			added = nil

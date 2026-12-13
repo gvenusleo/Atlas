@@ -3,9 +3,11 @@ package gui
 import (
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
+	"github.com/egoist/mygo/ui/syntax"
 
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
@@ -102,22 +104,73 @@ const (
 	iconLG = 28 // 空状态里的大图标
 )
 
+// 零绑定语义色与自适应阴影：利用 s.Palette 与少量 s.LightDark 对在绘制期解析，避免主题切换触发绑定。
+var (
+	tokenSurfaceElevated   = s.LightDark(s.Palette.Background, s.Palette.Surface)
+	tokenFillSubtle        = s.LightDark(s.Palette.Text.Alpha(0.05), s.Palette.Text.Alpha(0.07))
+	tokenFillHover         = s.Palette.SurfaceHover
+	tokenFillPressed       = s.Palette.SurfacePressed
+	tokenFillSelected      = s.LightDark(s.Palette.Text.Alpha(0.085), s.Palette.Text.Alpha(0.12))
+	tokenFillActive        = s.LightDark(s.Palette.Accent.Alpha(0.13), s.Palette.Accent.Alpha(0.18))
+	tokenFillDangerSubtle  = s.LightDark(s.Palette.Danger.Alpha(0.13), s.Palette.Danger.Alpha(0.18))
+	tokenFillDangerHover   = s.LightDark(s.Palette.Danger.Alpha(0.22), s.Palette.Danger.Alpha(0.28))
+	tokenFillDangerPressed = s.LightDark(s.Palette.Danger.Alpha(0.30), s.Palette.Danger.Alpha(0.36))
+	tokenBorderSubtle      = s.Palette.Border.Alpha(0.75)
+	tokenOutlineDot        = s.LightDark(s.Palette.TextMuted.Alpha(0.35), s.Palette.TextMuted.Alpha(0.45))
+
+	tokenOverlayBackdrop = s.LightDark(s.RGBA(0, 0, 0, 0.30), s.RGBA(0, 0, 0, 0.50))
+	tokenCardShadowColor = s.LightDark(s.RGBA(0, 0, 0, 0.06), s.RGBA(0, 0, 0, 0.35))
+	tokenPopShadowColor  = s.LightDark(s.RGBA(0, 0, 0, 0.16), s.RGBA(0, 0, 0, 0.45))
+	tokenSegShadowColor  = s.LightDark(s.RGBA(0, 0, 0, 0.06), s.Transparent)
+
+	cardShadowAttr      = s.Shadow(s.BoxShadow{Y: 1, Blur: 4, Color: tokenCardShadowColor})
+	segmentedShadowAttr = s.Shadow(s.BoxShadow{Y: 1, Blur: 2, Color: tokenSegShadowColor})
+	popoverShadowAttr   = s.Shadow(s.BoxShadow{Y: 6, Blur: 20, Color: tokenPopShadowColor})
+
+	chevronAnimAttr = ui.Animate(&ui.Transition{
+		Animation: ui.Animation{Duration: 150 * time.Millisecond, Ease: ui.EaseOut},
+		Pose:      true,
+	})
+
+	collapsiblePanelAttr = s.Of(
+		ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 200 * time.Millisecond, Ease: ui.EaseOut}}),
+		s.Enter(s.Collapse(true)),
+		s.Exit(s.Collapse(true)),
+	)
+
+	quietListRowStyle = s.Hover(s.Background(tokenFillSubtle))
+
+	selectedFillStyle = s.Of(
+		s.Background(tokenFillSelected),
+		s.Hover(s.Background(tokenFillSelected)),
+		s.Pressed(s.Background(tokenFillSelected)),
+	)
+	topSubtleBorderStyle = s.Of(s.BorderWidth(1, 0, 0, 0), s.BorderColor(tokenBorderSubtle))
+)
+
+// themeConfig 记录会触发窗口主题重建的配置项。
+type themeConfig struct {
+	palette  string
+	uiFont   string
+	codeFont string
+}
+
 // palette 是一套主题色。强调色分成两个：accent 是实心填充用的，上面放 onAccent 的字；
 // accentFg 是文字、图标与链接用的。暗色主题里两者通常不是同一个色。
 type palette struct {
-	canvas, subtle           ui.Color // 主区底色、次级底色（侧栏、用户消息）
-	border                   ui.Color
-	text, muted              ui.Color
-	accent, accentFg         ui.Color
-	onAccent                 ui.Color // 放在 accent 上的文字
-	danger, success, running ui.Color
+	canvas, subtle           s.Color // 主区底色、次级底色（侧栏、用户消息）
+	border                   s.Color
+	text, muted              s.Color
+	accent, accentFg         s.Color
+	onAccent                 s.Color // 放在 accent 上的文字
+	danger, success, running s.Color
 }
 
 // scheme 是一套配色：亮暗两个应用色板、两组终端的 16 色，以及两组代码高亮色。
 type scheme struct {
 	light, dark             palette
-	lightANSI, darkANSI     [16]ui.Color
-	lightTokens, darkTokens [6]ui.Color
+	lightANSI, darkANSI     [16]s.Color
+	lightTokens, darkTokens [6]s.Color
 }
 
 // activeScheme 是当前配色，只经 useScheme 在主线程改写。
@@ -139,7 +192,7 @@ func schemePalette(sc scheme, dark bool) palette {
 	return sc.light
 }
 
-func schemeTokens(sc scheme, dark bool) [6]ui.Color {
+func schemeTokens(sc scheme, dark bool) [6]s.Color {
 	if dark {
 		return sc.darkTokens
 	}
@@ -147,145 +200,110 @@ func schemeTokens(sc scheme, dark bool) [6]ui.Color {
 }
 
 // accentFg 是当前主题里文字、图标与淡底用的强调色；实心填充用 t.Accent。
-func accentFg(t *ui.Theme) ui.Color {
+func accentFg(t *ui.Theme) s.Color {
 	return currentPalette(t).accentFg
 }
 
 // 语义表面与交互态色板：亮暗模式分别校准，确保对比度一致。
-func surfaceCanvas(t *ui.Theme) ui.Color  { return t.Background }
-func surfaceSidebar(t *ui.Theme) ui.Color { return t.Surface }
-func surfaceElevated(t *ui.Theme) ui.Color {
+func surfaceCanvas(t *ui.Theme) s.Color  { return t.Background }
+func surfaceSidebar(t *ui.Theme) s.Color { return t.Surface }
+func surfaceElevated(t *ui.Theme) s.Color {
 	if t.Dark {
 		return t.Surface
 	}
 	return t.Background
 }
-func surfaceCode(t *ui.Theme) ui.Color {
+func surfaceCode(t *ui.Theme) s.Color {
 	if t.Dark {
 		return t.Text.Alpha(0.045).Over(t.Background)
 	}
 	return t.Text.Alpha(0.035).Over(t.Background)
 }
 
-func fillSubtle(t *ui.Theme) ui.Color {
+func surfaceElevatedAttr() s.Attr {
+	return s.Background(tokenSurfaceElevated)
+}
+
+func surfaceCodeAttr() s.Attr {
+	c := ui.Current()
+	return s.Background(func() s.Color { return surfaceCode(c.Theme()) })
+}
+
+func accentFgAttr() s.Attr {
+	c := ui.Current()
+	return s.TextColor(func() s.Color { return accentFg(c.Theme()) })
+}
+
+func accentFgBgAttr() s.Attr {
+	c := ui.Current()
+	return s.Background(func() s.Color { return accentFg(c.Theme()) })
+}
+
+func activeFillWhen[C ui.BoolValue](cond C) s.Attr {
+	c := ui.Current()
+	return s.Dynamic(func() s.Attr {
+		if evalBool(cond) {
+			return activeFillStyle(c.Theme())
+		}
+		return s.Attr{}
+	})
+}
+
+func activeFillStyle(t *ui.Theme) s.Attr {
+	bg := fillActive(t)
+	hover := fillActiveHover(t)
+	return s.Of(
+		s.Background(bg),
+		s.Hover(s.Background(hover)),
+		s.Pressed(s.Background(hover)),
+	)
+}
+
+func fillSubtle(t *ui.Theme) s.Color {
 	if t.Dark {
 		return t.Text.Alpha(0.07)
 	}
 	return t.Text.Alpha(0.05)
 }
-func fillHover(t *ui.Theme) ui.Color {
+func fillHover(t *ui.Theme) s.Color {
 	if t.Dark {
 		return t.Text.Alpha(0.11)
 	}
 	return t.Text.Alpha(0.08)
 }
-func fillPressed(t *ui.Theme) ui.Color {
+func fillPressed(t *ui.Theme) s.Color {
 	if t.Dark {
 		return t.Text.Alpha(0.16)
 	}
 	return t.Text.Alpha(0.12)
 }
-func fillSelected(t *ui.Theme) ui.Color {
-	if t.Dark {
-		return t.Text.Alpha(0.12)
-	}
-	return t.Text.Alpha(0.085)
-}
-func fillActive(t *ui.Theme) ui.Color {
+func fillActive(t *ui.Theme) s.Color {
 	if t.Dark {
 		return accentFg(t).Alpha(0.18)
 	}
 	return accentFg(t).Alpha(0.13)
 }
-func fillActiveHover(t *ui.Theme) ui.Color {
+func fillActiveHover(t *ui.Theme) s.Color {
 	if t.Dark {
 		return accentFg(t).Alpha(0.26)
 	}
 	return accentFg(t).Alpha(0.20)
 }
-func fillDangerSubtle(t *ui.Theme) ui.Color {
-	if t.Dark {
-		return t.Danger.Alpha(0.18)
-	}
-	return t.Danger.Alpha(0.13)
-}
-func fillDangerHover(t *ui.Theme) ui.Color {
-	if t.Dark {
-		return t.Danger.Alpha(0.28)
-	}
-	return t.Danger.Alpha(0.22)
-}
-func fillDangerPressed(t *ui.Theme) ui.Color {
-	if t.Dark {
-		return t.Danger.Alpha(0.36)
-	}
-	return t.Danger.Alpha(0.30)
-}
 
-func borderSubtle(t *ui.Theme) ui.Color  { return t.Border.Alpha(0.75) }
-func borderDefault(t *ui.Theme) ui.Color { return t.Border }
-func borderFocus(t *ui.Theme) ui.Color   { return t.Focus }
-func segmentedThumbBg(t *ui.Theme) ui.Color {
+func segmentedThumbBg(t *ui.Theme) s.Color {
 	if t.Dark {
 		return t.Text.Alpha(0.14).Over(t.Surface)
 	}
 	return t.Background
 }
-func outlineDotColor(t *ui.Theme) ui.Color {
-	if t.Dark {
-		return t.TextMuted.Alpha(0.45)
-	}
-	return t.TextMuted.Alpha(0.35)
-}
 
-func onMediaOverlayBg() ui.Color { return ui.RGBA(0, 0, 0, 0.65) }
-func onMediaOverlayFg() ui.Color { return ui.RGB(255, 255, 255) }
-func maskOpaqueColor() ui.Color  { return ui.RGB(0, 0, 0) }
-func overlayBackdropColor(t *ui.Theme) ui.Color {
-	if t.Dark {
-		return ui.RGBA(0, 0, 0, 0.50)
-	}
-	return ui.RGBA(0, 0, 0, 0.30)
-}
-func fadeStopColor(t *ui.Theme, a float32) ui.Color { return t.Background.Alpha(a) }
-func transparentOf(c ui.Color) ui.Color             { return c.Alpha(0) }
-func bannerBg(color ui.Color) ui.Color {
-	return color.Alpha(0.12)
-}
-func pillBg(color ui.Color) ui.Color {
-	return color.Alpha(0.15)
-}
+func onMediaOverlayBg() s.Color      { return s.RGBA(0, 0, 0, 0.65) }
+func onMediaOverlayFg() s.Color      { return s.RGB(255, 255, 255) }
+func maskOpaqueColor() s.Color       { return s.RGB(0, 0, 0) }
+func bannerBg(color s.Color) s.Color { return color.Alpha(0.12) }
+func pillBg(color s.Color) s.Color   { return color.Alpha(0.15) }
 
-func cardShadowColor(t *ui.Theme) ui.Color {
-	if t.Dark {
-		return ui.RGBA(0, 0, 0, 0.35)
-	}
-	return ui.RGBA(0, 0, 0, 0.06)
-}
-
-func popoverShadowColor(t *ui.Theme) ui.Color {
-	if t.Dark {
-		return ui.RGBA(0, 0, 0, 0.45)
-	}
-	return ui.RGBA(0, 0, 0, 0.16)
-}
-
-func applyCardShadow(el ui.Element, t *ui.Theme) ui.Element {
-	return el.Shadow(0, 1, 4, 0, cardShadowColor(t))
-}
-
-func applySegmentedShadow(el ui.Element, t *ui.Theme) ui.Element {
-	if t.Dark {
-		return el
-	}
-	return el.Shadow(0, 1, 2, 0, cardShadowColor(t))
-}
-
-func applyPopoverShadow(el ui.Element, t *ui.Theme) ui.Element {
-	return el.Shadow(0, 6, 20, 0, popoverShadowColor(t))
-}
-
-func usageColor(t *ui.Theme, used float32) ui.Color {
+func usageColor(t *ui.Theme, used float32) s.Color {
 	switch {
 	case used >= 0.95:
 		return t.Danger
@@ -296,7 +314,7 @@ func usageColor(t *ui.Theme, used float32) ui.Color {
 	}
 }
 
-func quotaColor(t *ui.Theme, remaining float32) ui.Color {
+func quotaColor(t *ui.Theme, remaining float32) s.Color {
 	switch {
 	case remaining <= 0.05:
 		return t.Danger
@@ -307,7 +325,7 @@ func quotaColor(t *ui.Theme, remaining float32) ui.Color {
 	}
 }
 
-func contextSegmentColor(t *ui.Theme, kind protocol.ContextSegmentKind) ui.Color {
+func contextSegmentColor(t *ui.Theme, kind protocol.ContextSegmentKind) s.Color {
 	tok := schemeTokens(activeScheme, t.Dark)
 	switch kind {
 	case protocol.ContextSegmentSystem:
@@ -321,85 +339,118 @@ func contextSegmentColor(t *ui.Theme, kind protocol.ContextSegmentKind) ui.Color
 	}
 }
 
-func usageTrackColor(t *ui.Theme) ui.Color    { return fillHover(t) }
-func usageReservedColor(t *ui.Theme) ui.Color { return outlineDotColor(t) }
+func usageTrackColor(t *ui.Theme) s.Color { return fillHover(t) }
+func usageReservedColor(t *ui.Theme) s.Color {
+	if t.Dark {
+		return t.TextMuted.Alpha(0.45)
+	}
+	return t.TextMuted.Alpha(0.35)
+}
 
-func checkerLight(t *ui.Theme) ui.Color {
+func checkerLight(t *ui.Theme) s.Color {
 	if t.Dark {
 		return t.Text.Alpha(0.08).Over(t.Background)
 	}
 	return t.Text.Alpha(0.03).Over(t.Background)
 }
 
-func checkerDark(t *ui.Theme) ui.Color {
+func checkerDark(t *ui.Theme) s.Color {
 	if t.Dark {
 		return t.Text.Alpha(0.15).Over(t.Background)
 	}
 	return t.Text.Alpha(0.08).Over(t.Background)
 }
 
-// quietRows 让树的选中行沿用 fillSelected 的淡底和正文色，悬停用更淡的 fillSubtle。
-func quietRows(c *ui.Context, t *ui.Theme, fn func()) {
-	local := *t
-	local.Accent, local.AccentText = fillSelected(t), t.Text
-	local.InactiveAccent = local.Accent
-	local.SurfacePressed = local.Accent
-	local.SurfaceHover = fillSubtle(t)
-	c.SetTheme(&local)
-	fn()
-	c.SetTheme(t)
-}
-
 // quietSplit 构造悬停与拖动时不变色的原生分割容器；line 为悬停与拖动时分隔线的颜色。
 func quietSplit(
-	c *ui.Context, t *ui.Theme, size *float32, line ui.Color, first, second func(),
-) ui.Element {
-	local := *t
-	local.Accent = line
-	c.SetTheme(&local)
-	restore := func(fn func()) func() {
-		return func() {
-			c.SetTheme(t)
-			fn()
+	size *ui.Signal[float32], line func(*ui.Theme) s.Color, first, second func(),
+) *ui.SplitElement {
+	c := ui.Current()
+	outer := ui.NewMemo(func() *ui.Theme { return c.Theme() })
+	var sp *ui.SplitElement
+	ui.Themed(func() *ui.Theme {
+		t := *outer.Get()
+		t.Accent = line(&t)
+		return &t
+	}).Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0), s.Background(s.Transparent)).Children(func() {
+		restore := func(fn func()) func() {
+			return func() {
+				ui.Themed(outer.Get).
+					Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0), s.Background(s.Transparent)).
+					Children(fn)
+			}
 		}
-	}
-	el := ui.Split(c, size, restore(first), restore(second))
-	c.SetTheme(t)
-	return el
+		sp = ui.Split(size, restore(first), restore(second))
+	})
+	return sp
 }
 
-// applyTheme 在系统的亮色或暗色主题上换成当前配色的色板与选定的界面字体，返回本帧的主题。
-func (a *App) applyTheme(c *ui.Context) *ui.Theme {
-	t := *c.Theme()
-	p := currentPalette(&t)
+// buildTheme 根据指定配色、亮暗模式与界面字体构造完整的 MyGo 主题。
+func buildTheme(sc scheme, dark bool, uiFont string) *ui.Theme {
+	var t ui.Theme
+	if dark {
+		t = *ui.DarkTheme()
+	} else {
+		t = *ui.LightTheme()
+	}
+	p := schemePalette(sc, dark)
+	t.Dark = dark
 	t.Background, t.Surface = p.canvas, p.subtle
+	t.Border, t.Text, t.TextMuted = p.border, p.text, p.muted
 	t.SurfaceHover = fillHover(&t)
 	t.SurfacePressed = fillPressed(&t)
-	t.Border, t.Text, t.TextMuted = p.border, p.text, p.muted
-	black, white := ui.RGB(0, 0, 0), ui.RGB(255, 255, 255)
+	black, white := s.RGB(0, 0, 0), s.RGB(255, 255, 255)
 	t.Accent = p.accent
 	t.AccentHover, t.AccentPressed = p.accent.Mix(black, 0.1), p.accent.Mix(black, 0.2)
-	if t.Dark {
+	if dark {
 		t.AccentHover, t.AccentPressed = p.accent.Mix(white, 0.12), p.accent.Mix(black, 0.15)
 	}
 	t.AccentText = p.onAccent
 	t.Danger, t.Warning, t.Success = p.danger, p.running, p.success
-	t.InactiveAccent = ui.Transparent
+	t.InactiveAccent = s.Transparent
 	t.Selection, t.Focus = p.accent.Alpha(0.25), p.accent
 	t.FocusRingWidth, t.FocusRingOffset = 2, 1
 	t.Inverse, t.InverseText = p.text, p.canvas
 	t.Scrollbar, t.ScrollbarWidth = p.text.Alpha(0.32), 6
 	t.Radius, t.Spacing, t.FontSize = radiusSM, space1, uiSize
+	t.DisabledOpacity = disabledAlpha
 	t.TooltipDelay = 600 * time.Millisecond
-	t.Font = a.prefs.uiFamily()
-	if code := codeTheme(&t); a.code == nil || *a.code != *code {
-		a.code = code
-	}
-	for _, theme := range []*markdown.Theme{a.md.Theme, a.mdNote.Theme} {
-		theme.Link, theme.CodeColors = p.accentFg, a.code
-	}
-	c.SetTheme(&t)
+	t.Font = uiFont
 	return &t
+}
+
+// syncWindowTheme 在窗口根视图挂载时注册响应式主题同步，仅在配色、亮暗或字体变更时运行。
+func (a *App) syncWindowTheme(mainWindow bool) {
+	c := ui.Current()
+	ui.Effect(func() {
+		cfg := a.themeCfg.Get()
+		sc := schemeChoices[schemeIndex(cfg.palette)].scheme
+		activeScheme = sc
+		c.SetThemes(buildTheme(sc, false, cfg.uiFont), buildTheme(sc, true, cfg.uiFont))
+	})
+	if !mainWindow {
+		return
+	}
+	ui.Effect(func() {
+		cfg := a.themeCfg.Get()
+		t := c.Theme()
+		sc := activeScheme
+		code := codeTheme(t)
+		if a.code == nil || *a.code != *code {
+			a.code = code
+		}
+		mdCode := markdownCodeColors(sc)
+		linkColor := s.LightDark(schemePalette(sc, false).accentFg, schemePalette(sc, true).accentFg)
+		for _, theme := range []*markdown.Theme{a.md.Theme, a.mdNote.Theme, a.mdFile.Theme} {
+			if theme == nil {
+				continue
+			}
+			theme.Link = linkColor
+			theme.CodeColors = mdCode
+			theme.CodeFont = cfg.codeFont
+		}
+		a.refreshOpenEditorsAndTerminals(t)
+	})
 }
 
 // codeTheme 是代码与对比的配色。
@@ -414,14 +465,14 @@ func codeTheme(t *ui.Theme) *editor.Theme {
 
 		LineNumber:        t.TextMuted.Alpha(0.75),
 		ActiveLineNumber:  t.Text,
-		ActiveLine:        ui.RGBA(0, 0, 0, 0.035),
+		ActiveLine:        s.RGBA(0, 0, 0, 0.035),
 		Selection:         t.Selection,
 		InactiveSelection: t.Selection.Alpha(0.55),
 		Cursor:            t.Accent,
-		MatchingBracket:   ui.RGBA(0, 0, 0, 0.3),
-		Match:             ui.RGBA(255, 200, 0, 0.3),
-		CurrentMatch:      ui.RGBA(255, 140, 0, 0.45),
-		Occurrence:        ui.RGBA(0, 0, 0, 0.07),
+		MatchingBracket:   s.RGBA(0, 0, 0, 0.3),
+		Match:             s.RGBA(255, 200, 0, 0.3),
+		CurrentMatch:      s.RGBA(255, 140, 0, 0.45),
+		Occurrence:        s.RGBA(0, 0, 0, 0.07),
 		IndentGuide:       t.Border.Alpha(0.55),
 		ActiveIndentGuide: t.TextMuted.Alpha(0.6),
 		WrapGuide:         t.Border.Alpha(0.6),
@@ -437,28 +488,61 @@ func codeTheme(t *ui.Theme) *editor.Theme {
 		Modified: diffColor(t, ansi[4], ansi[12]),
 	}
 	if t.Dark {
-		th.ActiveLine = ui.RGBA(255, 255, 255, 0.045)
-		th.MatchingBracket = ui.RGBA(255, 255, 255, 0.35)
-		th.Match = ui.RGBA(255, 210, 60, 0.22)
-		th.CurrentMatch = ui.RGBA(255, 160, 40, 0.5)
-		th.Occurrence = ui.RGBA(255, 255, 255, 0.1)
+		th.ActiveLine = s.RGBA(255, 255, 255, 0.045)
+		th.MatchingBracket = s.RGBA(255, 255, 255, 0.35)
+		th.Match = s.RGBA(255, 210, 60, 0.22)
+		th.CurrentMatch = s.RGBA(255, 160, 40, 0.5)
+		th.Occurrence = s.RGBA(255, 255, 255, 0.1)
 	}
 	setTokens(th, t, tok)
 	return th
 }
 
-func diffColor(t *ui.Theme, normal, bright ui.Color) ui.Color {
+// markdownCodeColors 返回亮暗自适应的代码块 token 配色，切换系统外观时已缓存的 Markdown 代码块无需重新分块即可即时跟随。
+func markdownCodeColors(sc scheme) *markdown.CodeColors {
+	light, dark := schemeTokens(sc, false), schemeTokens(sc, true)
+	tok := func(i int) s.Color { return s.LightDark(light[i], dark[i]) }
+	cc := &markdown.CodeColors{Text: s.Palette.Text}
+	cc.Tokens[syntax.TokenText].Color = s.Palette.Text
+	cc.Tokens[syntax.TokenVariable].Color = s.Palette.Text
+	cc.Tokens[syntax.TokenPunctuation].Color = s.Palette.Text
+	cc.Tokens[syntax.TokenEmphasis] = markdown.TokenStyle{Color: s.Palette.Text, Italic: true}
+	cc.Tokens[syntax.TokenStrong] = markdown.TokenStyle{Color: s.Palette.Text, Bold: true}
+	cc.Tokens[syntax.TokenKeyword].Color = tok(0)
+	cc.Tokens[syntax.TokenOperator].Color = tok(0)
+	cc.Tokens[syntax.TokenString].Color = tok(1)
+	cc.Tokens[syntax.TokenLink].Color = tok(1)
+	cc.Tokens[syntax.TokenCode].Color = tok(1)
+	cc.Tokens[syntax.TokenInserted].Color = s.Palette.Success
+	cc.Tokens[syntax.TokenNumber].Color = tok(2)
+	cc.Tokens[syntax.TokenConstant].Color = tok(2)
+	cc.Tokens[syntax.TokenProperty].Color = tok(2)
+	cc.Tokens[syntax.TokenAttribute].Color = tok(2)
+	cc.Tokens[syntax.TokenEscape].Color = tok(2)
+	cc.Tokens[syntax.TokenHeading] = markdown.TokenStyle{Color: tok(2), Bold: true}
+	cc.Tokens[syntax.TokenFunction].Color = tok(3)
+	cc.Tokens[syntax.TokenMeta].Color = tok(3)
+	cc.Tokens[syntax.TokenType].Color = tok(4)
+	cc.Tokens[syntax.TokenTag].Color = tok(5)
+	cc.Tokens[syntax.TokenRegexp].Color = tok(5)
+	cc.Tokens[syntax.TokenComment].Color = s.Palette.TextMuted
+	cc.Tokens[syntax.TokenDeleted].Color = s.Palette.Danger
+	cc.Tokens[syntax.TokenInvalid].Color = s.Palette.Danger
+	return cc
+}
+
+func diffColor(t *ui.Theme, normal, bright s.Color) s.Color {
 	if t.Dark && lightness(normal) > lightness(bright) {
 		return normal
 	}
 	return bright
 }
 
-func lightness(c ui.Color) float32 {
+func lightness(c s.Color) float32 {
 	return 0.2126*float32(c.R) + 0.7152*float32(c.G) + 0.0722*float32(c.B)
 }
 
-func setTokens(th *editor.Theme, t *ui.Theme, tok [6]ui.Color) {
+func setTokens(th *editor.Theme, t *ui.Theme, tok [6]s.Color) {
 	th.Tokens[editor.TokenText].Color = t.Text
 	th.Tokens[editor.TokenVariable].Color = t.Text
 	th.Tokens[editor.TokenPunctuation].Color = t.Text

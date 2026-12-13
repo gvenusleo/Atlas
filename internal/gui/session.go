@@ -37,7 +37,7 @@ func (a *App) open(id string) {
 // 标题栏上有回到定时任务视图的返回。
 func (a *App) openRun(info protocol.SessionInfo) {
 	if a.openSession(info) {
-		a.fromTasks = true
+		setSig(a.fromTasksSig, true)
 	}
 }
 
@@ -47,16 +47,16 @@ func (a *App) leave() bool {
 	if ch == nil {
 		return true
 	}
-	ch.usageOpen = false
+	setSig(ch.usageOpen, false)
 	if !ch.fresh() {
 		return true
 	}
 	if ch.choosing {
-		a.toast = "请等待模型配置完成"
+		a.showToast("请等待模型配置完成")
 		return false
 	}
 	if n := ch.dirtyTabs(); n > 0 {
-		a.toast = fmt.Sprintf("文件面板里有 %d 个未保存的修改，先保存或关闭它们", n)
+		a.showToast(fmt.Sprintf("文件面板里有 %d 个未保存的修改，先保存或关闭它们", n))
 		return false
 	}
 	ch.closePanels()
@@ -70,12 +70,16 @@ func (a *App) openSession(info protocol.SessionInfo) bool {
 		return false
 	}
 	a.wt.picker = nil
-	a.showTasks, a.fromTasks = false, false
+	a.bumpWorktree()
+	a.setShowTasks(false)
+	setSig(a.fromTasksSig, false)
 	a.dialog.clearTransient()
 	id := info.SessionID
 	badge := a.takeBadge(id)
 	if ch := a.chats[id]; ch != nil {
-		a.current, ch.unread = ch, false
+		ch.unread = false
+		a.setCurrent(ch)
+		a.bumpNav()
 		a.touchChat(ch)
 		a.evictIdleChats()
 		if ch.cwdGone && !ch.loading { // 目录可能已经恢复，重新打开一次
@@ -86,13 +90,13 @@ func (a *App) openSession(info protocol.SessionInfo) bool {
 		return true
 	}
 	a.keys++
-	ch := &chat{
-		key: "chat-" + strconv.Itoa(a.keys), id: id, cwd: info.Cwd,
-		agentID: info.AgentID, agentName: cmp.Or(info.AgentName, a.agentDisplayName(info.AgentID)),
-		caps:  info.Capabilities,
-		title: info.Title, saved: true, err: badge.err, inspectorTab: changesPanel,
-	}
-	a.chats[id], a.current = ch, ch
+	ch := newChat("chat-"+strconv.Itoa(a.keys), id, info.Cwd, info.AgentID,
+		cmp.Or(info.AgentName, a.agentDisplayName(info.AgentID)))
+	ch.caps, ch.saved, ch.err = info.Capabilities, true, badge.err
+	ch.setTitle(info.Title)
+	a.chats[id] = ch
+	a.setCurrent(ch)
+	a.bumpNav()
 	a.touchChat(ch)
 	a.evictIdleChats()
 	a.openSaved(ch)
@@ -102,8 +106,12 @@ func (a *App) openSession(info protocol.SessionInfo) bool {
 // askReopen 保留失效状态；后台会话等用户切回后再提示，避免打断当前会话。
 func (a *App) askReopen(ch *chat) {
 	ch.ready, ch.needsReopen = false, true
+	ch.bump()
 	if a.current == ch && !a.showTasks {
-		a.dialog.reopenChat, a.dialog.reopenOpen = ch, true
+		a.dialog.reopenChat = ch
+		if a.dialog.reopenOpen != nil {
+			a.dialog.reopenOpen.Set(true)
+		}
 	}
 }
 
@@ -123,6 +131,7 @@ func (a *App) openSaved(ch *chat) {
 	ch.ready, ch.loading, ch.choosing = false, true, false
 	ch.refreshingOptions = 0
 	ch.starts++
+	ch.bump()
 	id, gen, cwd := ch.id, ch.starts, ch.cwd
 	record, blocked := a.wt.recoveries[id], a.worktreeBlocked(cwd)
 	endOpen := a.trackSessionOpen(cwd)
@@ -174,8 +183,8 @@ func (a *App) finishOpen(
 		ch.historyEnd = resp.LastSeq
 	}
 	if openErr == nil {
-		if a.dialog.reopenChat == ch {
-			a.dialog.reopenOpen = false
+		if a.dialog.reopenChat == ch && a.dialog.reopenOpen != nil {
+			a.dialog.reopenOpen.Set(false)
 		}
 		ch.attach(resp.ConfigOptions, resp.State)
 		if ch.agentID != "" && ch.agentStatus == protocol.AgentReady {
@@ -189,8 +198,8 @@ func (a *App) finishOpen(
 		}
 		a.refreshBranch(ch, true)
 	} else if errors.Is(openErr, fs.ErrNotExist) {
-		if a.askCwdGone(ch) && a.dialog.reopenChat == ch {
-			a.dialog.reopenOpen = false
+		if a.askCwdGone(ch) && a.dialog.reopenChat == ch && a.dialog.reopenOpen != nil {
+			a.dialog.reopenOpen.Set(false)
 		}
 	} else if ch.needsReopen {
 		a.askReopen(ch)
@@ -198,6 +207,7 @@ func (a *App) finishOpen(
 	if err := cmp.Or(openErr, historyErr); err != nil {
 		ch.err = err.Error()
 	}
+	ch.bump()
 	for _, n := range pending {
 		a.applyNotification(ch, n)
 	}
@@ -217,6 +227,7 @@ func (a *App) startSession(ch *chat, lazy bool) {
 	ch.choosing, ch.refreshingOptions = false, 0
 	if err := requireWorktreeRecovery(a.wt.recoveries[ch.id], ch.cwd); err != nil {
 		ch.err = err.Error()
+		ch.bump()
 		a.askCwdGone(ch)
 		return
 	}
@@ -232,12 +243,14 @@ func (a *App) startSession(ch *chat, lazy bool) {
 				ch.agentStatus, ch.agentError, ch.agentStderr = ag.Status, ag.Error, ag.Stderr
 				ch.auth, ch.caps = ag.Auth, ag.Capabilities
 			}
+			ch.bump()
 			return
 		}
 	}
 	gen, optionsGen := ch.starts, a.optionsRefresh
 	req := a.newSessionRequest(ch)
 	ch.starting = true
+	ch.bump()
 	launchTask := ch.job != nil
 	endOpen := a.trackSessionOpen(req.Cwd)
 	go func() {
@@ -254,6 +267,7 @@ func (a *App) startSession(ch *chat, lazy bool) {
 			case err != nil:
 				ch.starting = false
 				ch.err = err.Error()
+				ch.bump()
 				if launchTask {
 					a.failTask(ch, err)
 				} else if errors.Is(err, fs.ErrNotExist) {
@@ -267,6 +281,9 @@ func (a *App) startSession(ch *chat, lazy bool) {
 			ch.id, ch.err = id, ""
 			a.chats[id] = ch
 			ch.attach(resp.ConfigOptions, resp.State)
+			if a.current == ch {
+				a.syncSelectedSession()
+			}
 			if ch.agentID != "" {
 				if ch.agentStatus == protocol.AgentReady {
 					a.onAgentReadyForQuota(ch.agentID)
@@ -316,8 +333,15 @@ func (a *App) trackSessionOpen(cwd string) func() {
 // askCwdGone 确认工作目录是否仍需恢复。只在用户正在查看该会话时显示恢复对话框。
 func (a *App) askCwdGone(ch *chat) bool {
 	ch.cwdGone = a.wt.recoveries[ch.id].Root != "" || cwdMissing(ch.cwd)
+	ch.bump()
 	if ch.cwdGone && a.current == ch && !a.showTasks {
-		a.dialog.cwdGoneChat, a.dialog.cwdGoneErr, a.dialog.cwdGoneOpen = ch, "", true
+		a.dialog.cwdGoneChat = ch
+		if a.dialog.cwdGoneErr != nil {
+			a.dialog.cwdGoneErr.Set("")
+		}
+		if a.dialog.cwdGoneOpen != nil {
+			a.dialog.cwdGoneOpen.Set(true)
+		}
 	}
 	return ch.cwdGone
 }
@@ -337,8 +361,18 @@ func (a *App) createCwd(ch *chat) {
 	if a.worktreeBlocked(ch.cwd) || a.wt.recoveries[ch.id].Root != "" {
 		return
 	}
+	setErr := func(msg string) {
+		if a.dialog.cwdGoneErr != nil {
+			a.dialog.cwdGoneErr.Set(msg)
+		}
+	}
 	done := func() {
-		ch.cwdGone, a.dialog.cwdGoneOpen, a.dialog.cwdGoneErr = false, false, ""
+		ch.cwdGone = false
+		if a.dialog.cwdGoneOpen != nil {
+			a.dialog.cwdGoneOpen.Set(false)
+		}
+		setErr("")
+		ch.bump()
 		if ch.id == "" {
 			a.start(ch)
 			return
@@ -351,14 +385,14 @@ func (a *App) createCwd(ch *chat) {
 		done()
 	case errors.Is(err, fs.ErrExist):
 		if info, statErr := os.Stat(ch.cwd); statErr != nil || !info.IsDir() {
-			a.dialog.cwdGoneErr = "同名文件已存在，请先处理它"
+			setErr("同名文件已存在，请先处理它")
 			return
 		}
 		done()
 	case errors.Is(err, fs.ErrNotExist):
-		a.dialog.cwdGoneErr = "父目录不存在，请检查磁盘是否已挂载"
+		setErr("父目录不存在，请检查磁盘是否已挂载")
 	default:
-		a.dialog.cwdGoneErr = "新建目录失败：" + err.Error()
+		setErr("新建目录失败：" + err.Error())
 	}
 }
 
@@ -366,7 +400,10 @@ func (a *App) createCwd(ch *chat) {
 // 大纲要跳到的提问还没加载时（ch.seekSeq），不论滚到哪里都取，最后一页恰好取到它为止。
 // 列表的行有 Key，往前加入时当前看的位置不动。
 func (a *App) loadOlder(ch *chat) {
-	first, last := ch.list.Visible()
+	if ch.listEl == nil {
+		return
+	}
+	first, last := ch.listEl.Visible()
 	if (last < first || first >= olderNear) && ch.seekSeq == 0 {
 		return
 	}
@@ -378,6 +415,7 @@ func (a *App) loadOlder(ch *chat) {
 		limit = min(limit, int(ch.oldest-ch.seekSeq))
 	}
 	ch.paging = true
+	ch.bump()
 	id, before, gen := ch.id, ch.oldest, ch.starts
 	go func() {
 		history, err := a.service.ListHistory(context.Background(),
@@ -389,6 +427,7 @@ func (a *App) loadOlder(ch *chat) {
 			}
 			if err != nil {
 				ch.err, ch.oldest, ch.seekSeq = err.Error(), 0, 0 // 不再重试
+				ch.bump()
 				return
 			}
 			ch.prepend(history.Updates, history.Oldest)
@@ -413,7 +452,8 @@ func (a *App) refresh() {
 				a.refresh()
 			}
 			if err != nil {
-				a.err = err.Error()
+				setSig(a.errSig, err.Error())
+				a.bumpNav()
 				return
 			}
 			if a.nav.drag.key != "" {
@@ -479,7 +519,10 @@ func (a *App) applySessionList(list sessionList, emptied map[string]bool) bool {
 	changed := !slices.Equal(order, a.prefs.SessionGroupOrder) ||
 		!slices.Equal(collapsed, a.prefs.SessionGroupCollapsed)
 	a.prefs.SessionGroupOrder, a.prefs.SessionGroupCollapsed = order, collapsed
-	a.err, a.nav.infos, a.nav.groups, a.nav.listed = "", list.infos, ordered, true
+	a.syncCollapsedSet()
+	setSig(a.errSig, "")
+	a.nav.infos, a.nav.groups, a.nav.listed = list.infos, ordered, true
+	a.bumpNav()
 	return changed || a.nav.groupSaveRetry
 }
 
@@ -489,14 +532,16 @@ func (a *App) loadAllSessions(gen int) {
 		req := protocol.ListSessionsRequest{All: true}
 		list, err := a.service.ListSessions(context.Background(), req)
 		a.win.Update(func() {
-			if !a.launch.open || a.launch.gen != gen {
+			if !a.launch.isOpen() || a.launch.gen != gen {
 				return
 			}
 			if err != nil {
 				a.launch.sessionErr = "未能读取全部会话，搜索结果可能不全"
+				a.launch.bump()
 				return
 			}
 			a.launch.infos = list.Sessions
+			a.launch.bump()
 		})
 	}()
 }
@@ -508,7 +553,7 @@ func (a *App) renameSession(id, title string) {
 		err := service.RenameSession(context.Background(), req)
 		win.Update(func() {
 			if err != nil {
-				a.toast = "重命名失败：" + err.Error()
+				a.showToast("重命名失败：" + err.Error())
 				return
 			}
 			a.refresh()
@@ -523,7 +568,7 @@ func (a *App) deleteSession(id string, localOnly bool) {
 		err := service.DeleteSession(context.Background(), req)
 		win.Update(func() {
 			if err != nil {
-				a.toast = "删除会话失败：" + err.Error()
+				a.showToast("删除会话失败：" + err.Error())
 				return
 			}
 			a.dropChat(id)
@@ -554,7 +599,7 @@ func (a *App) dropChat(id string) {
 		}
 		a.current = nil
 		a.newChatAtLazy(cwd)
-		a.showTasks = showTasks
+		a.setShowTasks(showTasks)
 	}
 }
 
@@ -565,8 +610,6 @@ type groupDeletion struct {
 	localOnly       map[string]bool
 	cwdCount        int
 	removeOnlyCount int
-	open            bool
-	deleting        bool
 }
 
 func (a *App) askDeleteGroup(g group) {
@@ -587,13 +630,19 @@ func (a *App) askDeleteGroup(g group) {
 	}
 	a.dialog.groupDelete = groupDeletion{
 		title: g.title, ids: ids, localOnly: localOnly,
-		cwdCount: len(cwds), removeOnlyCount: removeOnly, open: true,
+		cwdCount: len(cwds), removeOnlyCount: removeOnly,
+	}
+	bump(a.dialog.groupDeleteRev)
+	if a.dialog.groupDeleteOpen != nil {
+		a.dialog.groupDeleteOpen.Set(true)
 	}
 }
 
 // deleteGroupSessions 逐个删除已经确认的会话，让忙碌会话或单条失败不影响其余会话。
 func (a *App) deleteGroupSessions() {
-	a.dialog.groupDelete.deleting = true
+	if a.dialog.groupDeletingOpen != nil {
+		a.dialog.groupDeletingOpen.Set(true)
+	}
 	ids := a.dialog.groupDelete.ids
 	localOnly := maps.Clone(a.dialog.groupDelete.localOnly)
 	go func() {
@@ -614,10 +663,14 @@ func (a *App) deleteGroupSessions() {
 				a.dropChat(id)
 			}
 			a.dialog.groupDelete = groupDeletion{}
+			if a.dialog.groupDeletingOpen != nil {
+				a.dialog.groupDeletingOpen.Set(false)
+			}
+			bump(a.dialog.groupDeleteRev)
 			a.refresh()
 			if len(reasons) > 0 {
-				a.toast = fmt.Sprintf("已删除 %d 个会话，保留 %d 个：%s",
-					len(deleted), len(ids)-len(deleted), strings.Join(reasons, "、"))
+				a.showToast(fmt.Sprintf("已删除 %d 个会话，保留 %d 个：%s",
+					len(deleted), len(ids)-len(deleted), strings.Join(reasons, "、")))
 			}
 		})
 	}()
@@ -641,6 +694,7 @@ func (a *App) chooseOption(ch *chat, req protocol.SetConfigOptionRequest) {
 		return
 	}
 	ch.choosing = true
+	ch.bump()
 	starts, optionsGen := ch.starts, a.optionsRefresh
 	newChat := ch.job == nil && ch.fresh() && ch.agentID == ""
 	go func() {
@@ -655,6 +709,7 @@ func (a *App) chooseOption(ch *chat, req protocol.SetConfigOptionRequest) {
 			} else if err != nil && ch.ready {
 				ch.err = err.Error()
 			}
+			ch.bump()
 			if newChat && optionsGen != a.optionsRefresh {
 				a.refreshDraftOptions(ch)
 			}
@@ -685,11 +740,14 @@ func (a *App) setCwd(ch *chat, cwd string) {
 		ch.changes.stopDebounce()
 	}
 	ch.files, ch.changes = nil, nil
-	ch.inspectorOpen, ch.inspectorExpanded = false, false
+	ch.setInspectorOpen(false)
+	setSig(ch.inspectorExpandedSig, false)
 	if a.fileCreate != nil && a.fileCreate.ch == ch {
 		a.fileCreate = nil
+		a.bumpFileDlg()
 	}
 	ch.cwd, a.newCwd, a.cwd = cwd, cwd, cwd
+	ch.bump()
 	a.restartWith(ch, ch.id == "" && !ch.starting)
 }
 
@@ -699,10 +757,12 @@ func (a *App) restartNow(ch *chat) { a.restartWith(ch, false) }
 func (a *App) restartWith(ch *chat, lazy bool) {
 	a.discard(ch)
 	ch.id, ch.ready, ch.err, ch.options, ch.commands = "", false, "", nil, nil
-	ch.starting, ch.plans, ch.planOpen = false, nil, false
+	ch.starting, ch.plans = false, nil
+	setSig(ch.planOpen, false)
 	ch.cwdGone = false
 	ch.usage = protocol.Usage{}
-	ch.usageOpen = false
+	setSig(ch.usageOpen, false)
+	ch.bump()
 	a.startSession(ch, lazy)
 }
 
@@ -711,6 +771,7 @@ func (a *App) refreshOptions() {
 	a.optionsRefresh++
 	gen := a.optionsRefresh
 	a.settings.models.refreshErr = ""
+	a.bumpSettings()
 	for _, ch := range slices.Collect(maps.Values(a.chats)) {
 		if ch.job != nil || ch.agentID != "" || !ch.ready || a.worktreeBlocked(ch.cwd) {
 			continue
@@ -721,6 +782,7 @@ func (a *App) refreshOptions() {
 		}
 		id, epoch, starts := ch.id, ch.epoch, ch.starts
 		ch.refreshingOptions = gen
+		ch.bump()
 		endOpen := a.trackSessionOpen(ch.cwd)
 		waitOp, finishOp := a.queueSessionOp(id)
 		go func() {
@@ -745,10 +807,12 @@ func (a *App) refreshOptions() {
 					return
 				}
 				if err != nil {
+					ch.bump()
 					a.modelRefreshFailed(err)
 					return
 				}
 				ch.options = resp.ConfigOptions
+				ch.bump()
 				if a.current != ch {
 					a.evictIdleChats()
 				}
@@ -764,6 +828,7 @@ func (a *App) refreshDraftOptions(ch *chat) {
 	}
 	id, starts, gen := ch.id, ch.starts, a.optionsRefresh
 	ch.refreshingOptions = gen
+	ch.bump()
 	req := a.newSessionRequest(ch)
 	endOpen := a.trackSessionOpen(req.Cwd)
 	go func() {
@@ -781,6 +846,7 @@ func (a *App) refreshDraftOptions(ch *chat) {
 				return
 			}
 			if err != nil {
+				ch.bump()
 				a.modelRefreshFailed(err)
 				return
 			}
@@ -796,9 +862,7 @@ func (a *App) refreshDraftOptions(ch *chat) {
 func (a *App) modelRefreshFailed(err error) {
 	if a.settings.models.refreshErr == "" {
 		a.settings.models.refreshErr = "部分会话的模型列表未刷新：" + err.Error()
-		if a.settingsWin != nil {
-			a.settingsWin.Invalidate()
-		}
+		a.bumpSettings()
 	}
 }
 
@@ -845,6 +909,7 @@ func (a *App) send(ch *chat, text string, nextTurn bool) bool {
 		return false
 	}
 	ch.attachments = nil
+	ch.bump()
 	return true
 }
 
@@ -852,11 +917,11 @@ func (a *App) submitPrompt(
 	ch *chat, draft promptDraft, prompt []protocol.ContentBlock, nextTurn bool,
 ) bool {
 	if a.branchSwitchPending(ch.cwd, ch.branch.dir) {
-		a.toast = branchSwitchWait
+		a.showToast(branchSwitchWait)
 		return false
 	}
 	if a.worktreeBlocked(ch.cwd) {
-		a.toast = "工作树正在维护，请稍后再试"
+		a.showToast("工作树正在维护，请稍后再试")
 		return false
 	}
 	if ch.cwdGone && a.askCwdGone(ch) {
@@ -868,13 +933,13 @@ func (a *App) submitPrompt(
 	if !ch.canSend() {
 		switch {
 		case ch.preparing > 0:
-			a.toast = "正在处理图片，请稍候"
+			a.showToast("正在处理图片，请稍候")
 		case ch.queueEditing != nil:
-			a.toast = "请先结束编辑待发消息"
+			a.showToast("请先结束编辑待发消息")
 		case ch.loading || ch.id == "" || (ch.choosing && ch.fresh()):
-			a.toast = "会话正在准备中，请稍候"
+			a.showToast("会话正在准备中，请稍候")
 		default:
-			a.toast = "上一条消息正在发送中，请稍候"
+			a.showToast("上一条消息正在发送中，请稍候")
 		}
 		return false
 	}
@@ -885,7 +950,7 @@ func (a *App) submitPrompt(
 	if slices.ContainsFunc(prompt, func(b protocol.ContentBlock) bool {
 		return b.Type == protocol.ContentImage
 	}) && !ch.acceptsImages() {
-		a.toast = ch.noImagesHint()
+		a.showToast(ch.noImagesHint())
 		return false
 	}
 	req := protocol.SendPromptRequest{SessionID: ch.id, Prompt: prompt}
@@ -895,16 +960,17 @@ func (a *App) submitPrompt(
 		if nextTurn {
 			req.Delivery = protocol.PromptNextTurn
 		} else if ch.run.Kind == protocol.RunCompaction {
-			a.toast = "手动压缩期间仅支持排到下一轮"
+			a.showToast("手动压缩期间仅支持排到下一轮")
 			return false
 		} else if (ch.agentID == "" || ch.caps.Compact) && len(prompt) == 1 &&
 			prompt[0].Type == protocol.ContentText && prompt[0].Text == "/compact" {
-			a.toast = "/compact 仅支持排到下一轮"
+			a.showToast("/compact 仅支持排到下一轮")
 			return false
 		}
 	}
 	ch.submissions = append(ch.submissions, promptSubmission{request: req, draft: draft})
 	ch.err = ""
+	ch.bump()
 	if len(ch.submissions) == 1 {
 		a.sendNext(ch)
 	}
@@ -929,6 +995,7 @@ func (a *App) retryFailedRun(ch *chat) {
 		return
 	}
 	ch.loadingRetry = true
+	ch.bump()
 	win, service := a.win, a.service
 	id, seq, starts, version := ch.id, ch.runPromptSeq, ch.starts, ch.run.Version
 	go func() {
@@ -943,12 +1010,13 @@ func (a *App) retryFailedRun(ch *chat) {
 		}
 		win.Update(func() {
 			ch.loadingRetry = false
+			ch.bump()
 			if a.current != ch || ch.starts != starts || ch.run.Version != version ||
 				!ch.canRetryRun() {
 				return
 			}
 			if err != nil || len(prompt) == 0 {
-				a.toast = "无法读取用于重试的用户消息"
+				a.showToast("无法读取用于重试的用户消息")
 				return
 			}
 			draft := ch.promptDraftFrom(prompt)
@@ -1000,6 +1068,7 @@ func (a *App) sendNext(ch *chat) {
 func (a *App) sendLazyExternal(ch *chat, submission promptSubmission, gen int) {
 	newReq := a.newSessionRequest(ch)
 	ch.starting = true
+	ch.bump()
 	endOpen := a.trackSessionOpen(newReq.Cwd)
 	go func() {
 		ctx := context.Background()
@@ -1009,6 +1078,7 @@ func (a *App) sendLazyExternal(ch *chat, submission promptSubmission, gen int) {
 				endOpen()
 				if ch.starts == gen {
 					ch.starting = false
+					ch.bump()
 					a.refreshAgents()
 				}
 				a.finishSubmission(ch, submission, gen, err)
@@ -1032,6 +1102,7 @@ func (a *App) sendLazyExternal(ch *chat, submission promptSubmission, gen int) {
 			}
 			if a.current == ch {
 				a.cwd = resp.State.Cwd
+				a.syncSelectedSession()
 			}
 			a.refreshAgents()
 			attached <- true
@@ -1057,7 +1128,8 @@ func (a *App) finishSubmission(ch *chat, finished promptSubmission, gen int, err
 		if ch.queueEditing == nil && !ch.hasDraft() && ch.preparing == 0 &&
 			len(ch.submissions) == 0 && len(ch.failedDrafts) == 0 {
 			ch.promptDraft = finished.draft
-			a.loadDraftThumbnails(finished.draft.attachments)
+			ch.setInput(finished.draft.input)
+			a.loadDraftThumbnails(ch, finished.draft.attachments)
 		} else {
 			ch.keepFailedDraft(finished.draft, err.Error())
 		}
@@ -1065,6 +1137,7 @@ func (a *App) finishSubmission(ch *chat, finished promptSubmission, gen int, err
 			a.finish(ch, err)
 		}
 	}
+	ch.bump()
 	if len(ch.submissions) != 0 {
 		a.sendNext(ch)
 	}
@@ -1074,9 +1147,10 @@ func (a *App) finishSubmission(ch *chat, finished promptSubmission, gen int, err
 func (a *App) finish(ch *chat, err error) {
 	switch {
 	case errors.Is(err, protocol.ErrNothingToCompact):
-		a.toast = err.Error()
+		a.showToast(err.Error())
 	case err != nil:
 		ch.err = err.Error()
+		ch.bump()
 		if ch.id != "" &&
 			(errors.Is(err, protocol.ErrConflict) || errors.Is(err, protocol.ErrNotFound)) {
 			a.askReopen(ch)
@@ -1091,8 +1165,9 @@ func (a *App) finish(ch *chat, err error) {
 // pickDir 让用户为尚未保存的新会话选择工作目录。
 func (a *App) pickDir(ch *chat) {
 	a.pickDirectory(ch, func(cwd string) {
-		d := &worktreePicker{ch: ch, starts: ch.starts, cwd: ch.cwd}
+		d := newWorktreePicker(ch)
 		a.wt.picker = d
+		a.bumpWorktree()
 		a.useWorktree(d, cwd)
 	})
 }

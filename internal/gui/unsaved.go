@@ -6,13 +6,31 @@ import (
 	"slices"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 type unsavedAsk struct {
 	ch   *chat
 	tabs []*fileTab
-	open bool
+	open *ui.Signal[bool]
+	rev  *ui.Signal[int]
+}
+
+func newUnsavedAsk() unsavedAsk {
+	return unsavedAsk{
+		open: ui.NewSignal(false),
+		rev:  ui.NewSignal(0),
+	}
+}
+
+func (p *unsavedAsk) reset() {
+	p.ch = nil
+	p.tabs = nil
+	if p.open != nil {
+		p.open.Set(false)
+	}
+	bump(p.rev)
 }
 
 func (a *App) closeFileTab(ch *chat, tb *fileTab) {
@@ -41,7 +59,10 @@ func (a *App) continueClosingTabs() {
 			return
 		}
 		if tb.dirty() {
-			p.open = true
+			if p.open != nil {
+				p.open.Set(true)
+			}
+			bump(p.rev)
 			return
 		}
 		p.ch.files.removeTab(tb)
@@ -50,16 +71,16 @@ func (a *App) continueClosingTabs() {
 	if p.ch != nil && p.ch.filesOpen() {
 		p.ch.files.focus.Focus()
 	}
-	*p = unsavedAsk{}
+	p.reset()
 }
 
 func (a *App) finishClosingTab(message string) {
 	p := &a.unsaved
 	if message != "" {
-		a.toast = relOrAbs(p.ch.cwd, p.tabs[0].path) + "：" + message
+		a.showToast(relOrAbs(p.ch.cwd, p.tabs[0].path) + "：" + message)
 	}
 	if message != "" || a.current != p.ch || a.showTasks {
-		*p = unsavedAsk{}
+		p.reset()
 		return
 	}
 	p.ch.files.removeTab(p.tabs[0])
@@ -67,37 +88,45 @@ func (a *App) finishClosingTab(message string) {
 	a.continueClosingTabs()
 }
 
-func (a *App) unsavedDialog(c *ui.Context) {
+func (a *App) unsavedDialog() {
 	p := &a.unsaved
-	if !p.open {
-		return
-	}
-	if a.current != p.ch || a.showTasks {
-		*p = unsavedAsk{}
-		return
-	}
-	t := c.Theme()
-	tb := p.tabs[0]
-	compactModal(c, "unsaved-file", &p.open, func() {
-		if !p.open {
-			return
+	ui.Watch(func() bool {
+		p.rev.Get()
+		return p.open.Get() && (a.currentSig.Get() != p.ch || a.showTasksSig.Get())
+	}, func(left, _ bool) {
+		if left && p.open.Peek() {
+			p.reset()
 		}
-		name := relOrAbs(p.ch.cwd, tb.path)
-		ui.Text(c, "要保存“"+name+"”的修改吗？").FontSize(headingSize).Bold()
-		ui.Text(c, "不保存的话，这些修改会丢掉").FontSize(uiSize).TextColor(t.TextMuted)
-		ui.Row(c).Gap(space2).Justify(ui.End).Children(func() {
-			uiButton(c, t, btnSecondary, nil, "取消", false, func() { *p = unsavedAsk{} }).
+	})
+	ui.Watch(p.open.Get, func(open, prev bool) {
+		if prev && !open && p.ch != nil && len(p.tabs) > 0 && !p.tabs[0].saving {
+			p.reset()
+		}
+	})
+	compactModal("unsaved-file", p.open, func(_ ui.Element) {
+		lastTitle := ""
+		ui.Text(func() string {
+			p.rev.Get()
+			if p.ch != nil && len(p.tabs) > 0 {
+				lastTitle = "要保存“" + relOrAbs(p.ch.cwd, p.tabs[0].path) + "”的修改吗？"
+			}
+			return lastTitle
+		}).Style(s.FontSize(headingSize), s.FontWeight(s.Bold))
+		ui.Text("不保存的话，这些修改会丢掉").Style(s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted))
+		ui.Row().Style(s.Gap(space2), s.Justify(s.End)).Children(func() {
+			uiButton(btnSecondary, nil, "取消", false, func() { p.reset() }).
 				AutoFocus()
-			uiButton(c, t, btnDanger, nil, "不保存", false, func() { a.finishClosingTab("") })
-			uiButton(c, t, btnPrimary, nil, "保存", false, func() {
-				p.open = false
-				a.saveTab(p.ch, tb, a.finishClosingTab)
+			uiButton(btnDanger, nil, "不保存", false, func() { a.finishClosingTab("") })
+			uiButton(btnPrimary, nil, "保存", false, func() {
+				if p.ch == nil || len(p.tabs) == 0 {
+					return
+				}
+				ch, tb := p.ch, p.tabs[0]
+				p.open.Set(false)
+				a.saveTab(ch, tb, a.finishClosingTab)
 			})
 		})
 	})
-	if !p.open {
-		*p = unsavedAsk{}
-	}
 }
 
 func (a *App) allOpenChats() []*chat {
@@ -116,6 +145,12 @@ func (a *App) dirtyTabs() int {
 	return n
 }
 
+func (a *App) setQuitDirty(n int) {
+	if a.quitDirtySig != nil {
+		a.quitDirtySig.Set(n)
+	}
+}
+
 func (a *App) confirmQuit(e *mygo.QuitEvent) {
 	if e.SessionEnding {
 		return
@@ -123,7 +158,7 @@ func (a *App) confirmQuit(e *mygo.QuitEvent) {
 	if n := a.dirtyTabs(); n > 0 && !a.discardOK {
 		e.PreventDefault()
 		a.win.Update(func() {
-			a.quitDirty = n
+			a.setQuitDirty(n)
 			a.reveal()
 		})
 		return
@@ -137,38 +172,45 @@ func (a *App) confirmQuit(e *mygo.QuitEvent) {
 			a.toastSettingsError("正在保存全局指令，请稍候再退出")
 			return
 		}
-		a.settings.closeConfirmOpen, a.settings.confirmQuit = true, true
-		win.Invalidate()
+		a.settings.confirmQuit = true
+		if a.settings.closeConfirmOpen != nil {
+			a.settings.closeConfirmOpen.Set(true)
+		}
+		a.bumpSettings()
 	}
 }
 
-func (a *App) quitDialog(c *ui.Context) {
-	if a.quitDirty == 0 {
-		return
-	}
-	t := c.Theme()
-	open := true
-	compactModal(c, "quit-unsaved", &open, func() {
-		title := fmt.Sprintf("有 %d 个文件的修改还没保存", a.quitDirty)
-		ui.Text(c, title).FontSize(headingSize).Bold()
-		ui.Text(c, "退出前可以全部保存，或直接丢弃未保存的修改").
-			FontSize(uiSize).TextColor(t.TextMuted)
-		ui.Row(c).Gap(space2).Justify(ui.End).Children(func() {
-			uiButton(c, t, btnSecondary, nil, "取消", false, func() { a.quitDirty = 0 }).
+func (a *App) quitDialog() {
+	open := ui.NewSignal(false)
+	ui.Watch(a.quitDirtySig.Get, func(n, _ int) { open.Set(n > 0) })
+	ui.Watch(open.Get, func(v, prev bool) {
+		if prev && !v && a.quitDirtySig.Peek() != 0 {
+			a.setQuitDirty(0)
+		}
+	})
+	compactModal("quit-unsaved", open, func(_ ui.Element) {
+		lastCount := 0
+		ui.Text(func() string {
+			if n := a.quitDirtySig.Get(); n > 0 {
+				lastCount = n
+			}
+			return fmt.Sprintf("有 %d 个文件的修改还没保存", lastCount)
+		}).Style(s.FontSize(headingSize), s.FontWeight(s.Bold))
+		ui.Text("退出前可以全部保存，或直接丢弃未保存的修改").
+			Style(s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted))
+		ui.Row().Style(s.Gap(space2), s.Justify(s.End)).Children(func() {
+			uiButton(btnSecondary, nil, "取消", false, func() { a.setQuitDirty(0) }).
 				AutoFocus()
-			uiButton(c, t, btnDanger, nil, "丢弃修改并退出", false, func() {
-				a.quitDirty = 0
+			uiButton(btnDanger, nil, "丢弃修改并退出", false, func() {
+				a.setQuitDirty(0)
 				a.discardOK = true
 				mygo.App.Quit()
 			})
-			uiButton(c, t, btnPrimary, nil, "全部保存并退出", false, func() {
+			uiButton(btnPrimary, nil, "全部保存并退出", false, func() {
 				a.saveAllAndQuit()
 			})
 		})
 	})
-	if !open {
-		a.quitDirty = 0
-	}
 }
 
 func (a *App) saveAllAndQuit() {
@@ -188,7 +230,7 @@ func (a *App) saveAllAndQuit() {
 		}
 	}
 	if len(pending) == 0 {
-		a.quitDirty = 0
+		a.setQuitDirty(0)
 		mygo.App.Quit()
 		return
 	}
@@ -202,11 +244,11 @@ func (a *App) saveAllAndQuit() {
 			}
 			if left == 0 {
 				if failed || a.dirtyTabs() > 0 {
-					a.quitDirty = 0
-					a.toast = "部分文件未能保存，请先处理冲突或错误"
+					a.setQuitDirty(0)
+					a.showToast("部分文件未能保存，请先处理冲突或错误")
 					return
 				}
-				a.quitDirty = 0
+				a.setQuitDirty(0)
 				mygo.App.Quit()
 			}
 		})

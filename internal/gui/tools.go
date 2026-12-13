@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
@@ -20,7 +21,22 @@ const (
 	panelHeight = 280
 )
 
-var codeFont = ui.Font{Family: monoFamily, Size: codeSize}
+var codeFont = editor.Font{Family: monoFamily, Size: codeSize}
+
+var (
+	expandCardTriggerStyle = s.Of(
+		s.Align(s.Center), s.Gap(space1+2), s.Padding(space2, space3),
+		s.Hover(s.Background(tokenFillSubtle)),
+	)
+	expandFlatTriggerStyle = s.Of(
+		s.Align(s.Center), s.Gap(space1+2), s.AlignSelf(s.Start), s.Padding(space1/2, 0),
+	)
+	toolPathBtnStyle = s.Of(
+		s.AlignSelf(s.Start), s.Padding(1, space1), s.Radius(radiusXS),
+		s.Cursor(s.CursorPointer),
+		s.Hover(s.Background(tokenFillHover)),
+	)
+)
 
 var toolVerbs = map[string][2]string{
 	"shell":     {"已运行", "正在运行"},
@@ -148,9 +164,9 @@ func (it *item) stats() (added, removed int) {
 	return v.added, v.removed
 }
 
-func lineCount(s string) int {
+func lineCount(str string) int {
 	n := 0
-	for range strings.Lines(s) {
+	for range strings.Lines(str) {
 		n++
 	}
 	return n
@@ -192,120 +208,218 @@ func (it *item) title() (verb, subject, tip string) {
 }
 
 // stepGroup 构建一组连续的思考与工具调用；默认折叠，由用户手动展开或收起。
-func (a *App) stepGroup(c *ui.Context, t *ui.Theme, items []*item) {
-	if len(items) == 1 {
-		a.stepRow(c, t, items[0], false)
-		return
-	}
-	label, added, removed := groupSummary(items)
-	expandable(c, t, &items[0].shown, label, false, func() {
-		ui.Text(c, label).FontSize(uiSize).TextColor(t.TextMuted).SingleLine()
-		if added+removed > 0 {
-			diffPill(c, t, added, removed)
+func (a *App) stepGroup(ch *chat, itemsSig *ui.Signal[[]*item]) {
+	ui.Show(func() bool { return len(itemsSig.Get()) > 1 }, func() {
+		items := itemsSig.Peek()
+		if len(items) == 0 {
+			return
 		}
-	}, func() {
-		ui.Column(c).Margin(space1, 0, 0).Radius(radiusMD).
-			Border(1, borderSubtle(t)).Clip().
-			Children(func() {
-				for i, it := range items {
-					row := ui.Column(c.Key(it.id))
-					if i > 0 {
-						row.BorderWidth(1, 0, 0, 0).BorderColor(borderSubtle(t))
-					}
-					row.Children(func() { a.stepRow(c, t, it, true) })
-				}
+		first := items[0]
+		summary := ui.NewMemo(func() struct {
+			label          string
+			added, removed int
+		} {
+			cur := itemsSig.Get()
+			for _, it := range cur {
+				it.rev.Get()
+			}
+			l, ad, rm := groupSummary(cur)
+			return struct {
+				label          string
+				added, removed int
+			}{l, ad, rm}
+		})
+		expandable(ch, first.shownSig, func() string { return summary.Get().label }, false, func() {
+			ui.Text(func() string { return summary.Get().label }).Style(
+				s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+			)
+			ui.Show(func() bool {
+				st := summary.Get()
+				return st.added+st.removed > 0
+			}, func() {
+				diffPill(func() (int, int) {
+					st := summary.Get()
+					return st.added, st.removed
+				})
 			})
+		}, func() {
+			ui.Column().Style(
+				s.Margin(space1, 0, 0, 0), s.Radius(radiusMD),
+				s.BorderWidth(1), s.BorderColor(tokenBorderSubtle), s.Overflow(s.Clip),
+			).Children(func() {
+				ui.For(itemsSig, func(it *item) int { return it.id }, func(it *item) {
+					row := ui.Column().Key(it.id).Style(s.When(func() bool {
+						cur := itemsSig.Get()
+						return len(cur) > 0 && cur[0] != it
+					}, topSubtleBorderStyle))
+					row.Children(func() { a.stepRow(ch, it, true) })
+				})
+			})
+		})
+	}, func() {
+		if items := itemsSig.Peek(); len(items) == 1 {
+			a.stepRow(ch, items[0], false)
+		}
 	})
 }
 
-func (a *App) stepRow(c *ui.Context, t *ui.Theme, it *item, card bool) {
+func (a *App) stepRow(ch *chat, it *item, card bool) {
 	if it.kind == itemThinking {
-		a.thinkStep(c, t, it, card)
+		a.thinkStep(ch, it, card)
 		return
 	}
-	a.toolStep(c, t, it, card)
+	a.toolStep(ch, it, card)
 }
 
-func (a *App) thinkStep(c *ui.Context, t *ui.Theme, it *item, card bool) {
-	if !it.done && !it.startedAt.IsZero() {
+func (a *App) thinkStep(ch *chat, it *item, card bool) {
+	c := ui.Current()
+	tick := ui.NewSignal(0)
+	ui.Effect(func() {
+		if it.doneSig.Get() || it.startedAt.IsZero() {
+			return
+		}
+		var cancel func()
+		var next func()
+		next = func() {
+			d := time.Since(it.startedAt)
+			tick.Set(tick.Peek() + 1)
+			cancel = c.After(time.Second-d%time.Second, next)
+		}
 		d := time.Since(it.startedAt)
-		c.After(time.Second - d%time.Second)
+		cancel = c.After(time.Second-d%time.Second, next)
+		ui.OnCleanup(func() {
+			if cancel != nil {
+				cancel()
+			}
+		})
+	})
+	label := func() string {
+		it.doneSig.Get()
+		tick.Get()
+		return thinkingLabel(it)
 	}
-	label := thinkingLabel(it)
-	expandable(c, t, &it.open, label, card, func() {
-		ui.Text(c, label).FontSize(uiSize).TextColor(t.TextMuted).SingleLine()
+	expandable(ch, it.openSig, label, card, func() {
+		ui.Text(label).ContentTransition(ui.ContentTransition{Numeric: true}).Style(
+			s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+		)
 	}, func() {
-		scrolledPanelBody(c, t, card, func() { a.showItemMarkdown(c, it) })
+		scrolledPanelBody(card, func() { a.showItemMarkdown(ch, it) })
 	})
 }
 
-func (a *App) toolStep(c *ui.Context, t *ui.Theme, it *item, card bool) {
-	verb, subject, tip := it.title()
-	added, removed := it.stats()
-	expandable(c, t, &it.open, strings.TrimSpace(verb+" "+subject), card, func() {
-		ui.Text(c, verb).FontSize(uiSize).TextColor(t.TextMuted).SingleLine()
-		if subject != "" {
-			ui.Text(c, subject).FontSize(uiSize).SingleLine().Tooltip(tip)
-		}
-		if added+removed > 0 {
-			diffPill(c, t, added, removed)
-		}
-		if it.failed {
-			ui.Text(c, "失败").FontSize(uiSize).TextColor(t.Danger).SingleLine()
-		}
+func (a *App) toolStep(ch *chat, it *item, card bool) {
+	info := ui.NewMemo(func() struct {
+		verb, subject, tip string
+		added, removed     int
+		failed             bool
+	} {
+		it.rev.Get()
+		v, sub, tip := it.title()
+		ad, rm := it.stats()
+		return struct {
+			verb, subject, tip string
+			added, removed     int
+			failed             bool
+		}{v, sub, tip, ad, rm, it.failed}
+	})
+	label := func() string {
+		st := info.Get()
+		return strings.TrimSpace(st.verb + " " + st.subject)
+	}
+	expandable(ch, it.openSig, label, card, func() {
+		ui.Text(func() string { return info.Get().verb }).Style(
+			s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+		)
+		ui.Show(func() bool { return info.Get().subject != "" }, func() {
+			ui.Text(func() string { return info.Get().subject }).Style(
+				s.FontSize(uiSize), s.SingleLine(true),
+			).Tooltip(func() string { return info.Get().tip })
+		})
+		ui.Show(func() bool {
+			st := info.Get()
+			return st.added+st.removed > 0
+		}, func() {
+			diffPill(func() (int, int) {
+				st := info.Get()
+				return st.added, st.removed
+			})
+		})
+		ui.Show(func() bool { return info.Get().failed }, func() {
+			ui.Text("失败").Style(
+				s.FontSize(uiSize), s.TextColor(s.Palette.Danger), s.SingleLine(true),
+			)
+		})
 	}, func() {
-		panelBody(c, t, card, func() { a.toolDetail(c, t, it) })
+		panelBody(card, func() {
+			ui.Dynamic(func() {
+				it.rev.Get()
+				a.toolDetail(ch, it)
+			})
+		})
 	})
 }
 
-func panelBody(c *ui.Context, t *ui.Theme, card bool, fn func()) {
+func panelBody(card bool, fn func()) {
 	if card {
-		ui.Column(c).Padding(0, space3, space3).Children(fn)
+		ui.Column().Style(s.Padding(0, space3, space3, space3)).Children(fn)
 		return
 	}
-	ui.Column(c).Margin(space1, 0, 0).Padding(space3).Radius(radiusMD).
-		Border(1, borderSubtle(t)).Clip().Children(fn)
+	ui.Column().Style(
+		s.Margin(space1, 0, 0, 0), s.Padding(space3), s.Radius(radiusMD),
+		s.BorderWidth(1), s.BorderColor(tokenBorderSubtle), s.Overflow(s.Clip),
+	).Children(fn)
 }
 
-func scrolledPanelBody(c *ui.Context, t *ui.Theme, card bool, fn func()) {
+func scrolledPanelBody(card bool, fn func()) {
 	inner := func() {
 		padTop := float32(space3)
 		if card {
 			padTop = 0
 		}
-		ui.Column(c).Padding(padTop, space4, space3, space3).Children(fn)
+		ui.Column().Style(s.Padding(padTop, space4, space3, space3)).Children(fn)
 	}
 	if card {
-		scrolled(c, inner)
+		scrolled(inner)
 		return
 	}
-	ui.Column(c).Margin(space1, 0, 0).Radius(radiusMD).
-		Border(1, borderSubtle(t)).Clip().Children(func() { scrolled(c, inner) })
+	ui.Column().Style(
+		s.Margin(space1, 0, 0, 0), s.Radius(radiusMD),
+		s.BorderWidth(1), s.BorderColor(tokenBorderSubtle), s.Overflow(s.Clip),
+	).Children(func() { scrolled(inner) })
 }
 
-func scrolled(c *ui.Context, fn func()) {
-	ui.Scroll(c).MaxHeight(panelHeight).Children(fn)
+func scrolled(fn func()) {
+	ui.ScrollView().Style(s.MaxHeight(panelHeight)).Children(fn)
 }
 
-func expandable(
-	c *ui.Context, t *ui.Theme, open *bool, label string, card bool, head, body func(),
+func expandable[L ui.StringValue](
+	ch *chat, open *ui.Signal[bool], label L, card bool, head, body func(),
 ) {
-	p := ui.CollapsibleBase(c, open)
-	tr := p.Trigger.AlignItems(ui.Center).Gap(space1 + 2).Label(label)
+	p := ui.CollapsibleBase(open)
+	trigStyle := expandFlatTriggerStyle
 	if card {
-		tr.Padding(space2, space3)
-		if tr.Hovered() {
-			tr.Background(fillSubtle(t))
-		}
-	} else {
-		tr.AlignSelf(ui.Start).Padding(space1/2, 0)
+		trigStyle = expandCardTriggerStyle
 	}
-	tr.Children(func() {
+	p.Trigger.Style(trigStyle).Label(label).OnChange(func() {
+		if ch != nil && ch.listEl != nil {
+			ch.listEl.HoldPlace()
+		}
+	}).Children(func() {
 		head()
-		ui.Icon(c, chevronIcon).FontSize(iconSM).TextColor(t.TextMuted).
-			Rotate(90 * p.Progress())
+		ui.Icon(chevronIcon).Style(
+			s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted), chevronAnimAttr,
+			s.Rotate(func() float32 {
+				if open.Get() {
+					return 90
+				}
+				return 0
+			}),
+		)
 	})
-	p.Panel(body)
+	p.Panel(func(panel ui.Element) {
+		panel.Style(collapsiblePanelAttr)
+		body()
+	})
 }
 
 const (
@@ -327,27 +441,27 @@ func (g tally) phrase() string {
 	if g.running > 0 {
 		verb = verbs[1]
 	}
-	var s string
+	var out string
 	switch {
 	case g.key == thinkingKey && g.running > 0:
 		return "思考中"
 	case g.key == thinkingKey:
 		return "已思考"
 	case g.key == otherKey && g.running > 0:
-		s = fmt.Sprintf("正在调用 %d 个工具", g.n)
+		out = fmt.Sprintf("正在调用 %d 个工具", g.n)
 	case g.key == otherKey:
-		s = fmt.Sprintf("已调用 %d 个工具", g.n)
+		out = fmt.Sprintf("已调用 %d 个工具", g.n)
 	case g.key == "shell":
-		s = fmt.Sprintf("%s %d 个命令", verb, g.n)
+		out = fmt.Sprintf("%s %d 个命令", verb, g.n)
 	case len(g.files) == 1:
-		s = verb + " " + filepath.Base(g.files[0])
+		out = verb + " " + filepath.Base(g.files[0])
 	default:
-		s = fmt.Sprintf("%s %d 个文件", verb, max(len(g.files), g.n))
+		out = fmt.Sprintf("%s %d 个文件", verb, max(len(g.files), g.n))
 	}
 	if g.failed > 0 {
-		s += fmt.Sprintf("（%d 个失败）", g.failed)
+		out += fmt.Sprintf("（%d 个失败）", g.failed)
 	}
-	return s
+	return out
 }
 
 func groupSummary(items []*item) (label string, added, removed int) {
@@ -388,23 +502,35 @@ func groupSummary(items []*item) (label string, added, removed int) {
 
 const badgeHeight = controlHeightSM - space1
 
-func diffPill(c *ui.Context, t *ui.Theme, added, removed int) {
-	ui.Row(c).Height(badgeHeight).Shrink(0).Radius(radiusXS).Clip().Children(func() {
-		ui.Row(c).Height(badgeHeight).AlignItems(ui.Center).Padding(0, space1+2).
-			Background(pillBg(t.Success)).Children(func() {
-			ui.Text(c, fmt.Sprintf("+%d", added)).FontSize(captionSize).TextColor(t.Success).
-				SingleLine()
+func diffPill(counts func() (added, removed int)) {
+	ui.Row().Style(
+		s.Height(badgeHeight), s.NoShrink(true), s.Radius(radiusXS), s.Overflow(s.Clip),
+	).Children(func() {
+		ui.Row().Style(
+			s.Height(badgeHeight), s.Align(s.Center), s.Padding(0, space1+2),
+			s.Background(pillBg(s.Palette.Success)),
+		).Children(func() {
+			ui.Text(func() string {
+				ad, _ := counts()
+				return fmt.Sprintf("+%d", ad)
+			}).ContentTransition(ui.ContentTransition{Numeric: true}).
+				Style(s.FontSize(captionSize), s.TextColor(s.Palette.Success), s.SingleLine(true))
 		})
-		ui.Row(c).Height(badgeHeight).AlignItems(ui.Center).Padding(0, space1+2).
-			Background(pillBg(t.Danger)).Children(func() {
-			ui.Text(c, fmt.Sprintf("−%d", removed)).FontSize(captionSize).TextColor(t.Danger).
-				SingleLine()
+		ui.Row().Style(
+			s.Height(badgeHeight), s.Align(s.Center), s.Padding(0, space1+2),
+			s.Background(pillBg(s.Palette.Danger)),
+		).Children(func() {
+			ui.Text(func() string {
+				_, rm := counts()
+				return fmt.Sprintf("−%d", rm)
+			}).ContentTransition(ui.ContentTransition{Numeric: true}).
+				Style(s.FontSize(captionSize), s.TextColor(s.Palette.Danger), s.SingleLine(true))
 		})
 	})
 }
 
-func note(c *ui.Context, text string, size float32, color ui.Color) {
-	ui.Text(c, text).Selectable().FontSize(size).TextColor(color)
+func note(text string, size float32, color s.Color) {
+	ui.Text(text).Selectable().Style(s.FontSize(size), s.TextColor(color))
 }
 
 func thinkingLabel(it *item) string {
@@ -441,37 +567,37 @@ func location(cwd, tool string, v *callView) string {
 	return path
 }
 
-func (a *App) toolDetail(c *ui.Context, t *ui.Theme, it *item) {
+func (a *App) toolDetail(ch *chat, it *item) {
 	v := it.view()
-	ui.Column(c).Gap(space2).Children(func() {
+	ui.Column().Style(s.Gap(space2)).Children(func() {
 		builtin := it.isBuiltinTool()
 		showDiffs := !builtin && !it.failed && len(it.pictures) == 0 && len(v.diffs) > 0
-		diffLines := a.toolLocationHeader(c, t, it, v, builtin, showDiffs)
+		diffLines := a.toolLocationHeader(ch, it, v, builtin, showDiffs)
 		switch {
 		case it.failed && (!builtin || it.tool != "shell"):
 		case builtin && it.tool == "shell":
-			shellCommand(c, t, v)
+			shellCommand(v)
 		case len(it.pictures) > 0 && (!builtin || it.tool == "read"):
-			a.picturePreview(c, t, it)
+			a.picturePreview(it)
 		case builtin && it.tool == "read":
-			fileContent(c, t, it, v)
+			fileContent(it, v)
 		case builtin && it.verbKey() == "overwrite":
-			overwritten(c, t, v)
+			overwritten(v)
 		case builtin && (it.tool == "write" || it.tool == "edit"):
-			diffBody(c, t, it, v)
+			diffBody(it, v)
 		case showDiffs:
-			a.toolDiffsBody(c, t, it, v, diffLines)
+			a.toolDiffsBody(ch, it, v, diffLines)
 		default:
 			if it.args != "" {
-				note(c, truncate(it.args, bodyRunes), captionSize, t.TextMuted)
+				note(truncate(it.args, bodyRunes), captionSize, s.Palette.TextMuted)
 			}
 		}
 		if it.result != "" && (it.failed || (builtin && it.tool == "shell") || !builtin) {
-			color := t.Text
+			color := s.Palette.Text
 			if it.failed && (!builtin || it.tool != "shell") {
-				color = t.Danger
+				color = s.Palette.Danger
 			}
-			shellOutput(c, truncate(it.result, outputRunes), color)
+			shellOutput(truncate(it.result, outputRunes), color)
 		}
 	})
 }
@@ -492,16 +618,16 @@ func toolPathLabel(cwd, path string, line int) string {
 }
 
 func (a *App) toolLocationHeader(
-	c *ui.Context, t *ui.Theme, it *item, v *callView, builtin, showDiffs bool,
+	ch *chat, it *item, v *callView, builtin, showDiffs bool,
 ) map[string]int {
-	cwd := a.current.cwd
+	cwd := ch.cwd
 	if builtin && v.args.Path != "" {
 		path := location(cwd, it.tool, v)
 		line := 0
 		if it.tool == "read" && v.window.Start >= 1 {
 			line = v.window.Start
 		}
-		a.toolPathButton(c.Key("open-path"), t, path, resolveToolPath(cwd, v.args.Path), line)
+		a.toolPathButton(path, resolveToolPath(cwd, v.args.Path), line)
 		return nil
 	}
 	if len(it.locations) == 0 {
@@ -538,10 +664,9 @@ func (a *App) toolLocationHeader(
 	if len(locs) == 0 {
 		return diffLines
 	}
-	ui.Row(c).Wrap().Gap(space1).Children(func() {
-		for i, loc := range locs {
+	ui.Row().Style(s.Wrap(true), s.Gap(space1)).Children(func() {
+		for _, loc := range locs {
 			a.toolPathButton(
-				c.Key(fmt.Sprintf("open-loc-%d", i)), t,
 				toolPathLabel(cwd, loc.Path, loc.Line),
 				resolveToolPath(cwd, loc.Path), loc.Line,
 			)
@@ -551,56 +676,64 @@ func (a *App) toolLocationHeader(
 }
 
 func (a *App) toolDiffsBody(
-	c *ui.Context, t *ui.Theme, it *item, v *callView, diffLines map[string]int,
+	ch *chat, it *item, v *callView, diffLines map[string]int,
 ) {
-	cwd := a.current.cwd
+	cwd := ch.cwd
 	for i, d := range v.diffs {
 		if i < len(it.toolDiffs) && it.toolDiffs[i].Path != "" {
 			target := resolveToolPath(cwd, it.toolDiffs[i].Path)
 			line := diffLines[target]
-			a.toolPathButton(c.Key(fmt.Sprintf("diff-path-%d", i)), t,
-				toolPathLabel(cwd, it.toolDiffs[i].Path, line), target, line)
+			a.toolPathButton(toolPathLabel(cwd, it.toolDiffs[i].Path, line), target, line)
 		}
-		diffBox(c, t, []*editor.DiffState{d})
+		diffBox([]*editor.DiffState{d})
 	}
 }
 
-func (a *App) toolPathButton(c *ui.Context, t *ui.Theme, label, target string, line int) {
-	btn := ui.ButtonBase(c).AlignSelf(ui.Start).
-		Padding(1, space1).Radius(radiusXS).Label(label).Tooltip("在文件面板中打开").
-		Cursor(ui.CursorPointer)
-	if btn.Hovered() {
-		btn.Background(fillHover(t))
-	}
-	btn.OnClick(func() { a.openLinkPath(target, line, "") })
-	btn.Children(func() {
-		ui.Text(c, label).FontSize(captionSize).TextColor(accentFg(t))
-	})
+func (a *App) toolPathButton(label, target string, line int) {
+	ui.ButtonBase().Style(toolPathBtnStyle).Label(label).Tooltip("在文件面板中打开").
+		OnClick(func() { a.openLinkPath(target, line, 0, "") }).
+		Children(func() {
+			ui.Text(label).Style(s.FontSize(captionSize), accentFgAttr())
+		})
 }
 
 func readOnlyCode(text string, lang *editor.Language, label string) *editor.State {
 	buf := editor.NewBuffer(text)
 	buf.SetLanguage(lang)
-	return &editor.State{Buffer: buf, ReadOnly: true, SoftWrap: true, FitContent: true,
+	return &editor.State{
+		Buffer: buf, ReadOnly: true, SoftWrap: true, FitContent: true,
 		LineNumbers: editor.LineNumbersOff, NoFolding: true, NoActiveLine: true,
-		NoIndentGuides: true, NoScrollPastEnd: true, Font: codeFont, Label: label}
+		NoIndentGuides: true, NoScrollPastEnd: true, Font: codeFont, Label: label,
+	}
 }
 
-func shellCommand(c *ui.Context, t *ui.Theme, v *callView) {
+func shellCommand(v *callView) {
+	c := ui.Current()
 	if v.code == nil {
 		v.code = readOnlyCode(v.args.Command, editor.LanguageNamed("bash"), "命令")
 	}
-	v.code.Theme, v.code.Font = codeTheme(t), codeFont
-	ui.Row(c).AlignItems(ui.Start).Padding(space2, space3).
-		Background(surfaceCode(t)).Radius(radiusMD).Children(func() {
-		ui.Text(c, "$").Font(codeFont.Family).FontSize(codeFont.Size).TextColor(t.TextMuted)
-		editor.View(c, v.code).Grow(1).MinWidth(0)
+	ui.Effect(func() {
+		v.code.Theme, v.code.Font = codeTheme(c.Theme()), codeFont
+		v.code.Refresh()
+	})
+	ui.Row().Style(
+		s.Align(s.Start), s.Padding(space2, space3),
+		surfaceCodeAttr(), s.Radius(radiusMD),
+	).Children(func() {
+		ui.Text("$").Style(
+			s.Font(func() string { return codeFont.Family }),
+			s.FontSize(codeFont.Size), s.TextColor(s.Palette.TextMuted),
+		)
+		editor.View(v.code).Style(s.Grow(1), s.MinWidth(0))
 	})
 }
 
-func shellOutput(c *ui.Context, text string, color ui.Color) {
-	scrolled(c, func() {
-		ui.Text(c, strings.TrimRight(text, "\n")).Selectable().Font(codeFont.Family).
-			FontSize(codeFont.Size).TextColor(color).Padding(0, space3, 0, 0)
+func shellOutput(text string, color s.Color) {
+	scrolled(func() {
+		ui.Text(strings.TrimRight(text, "\n")).Selectable().Style(
+			s.Font(func() string { return codeFont.Family }),
+			s.FontSize(codeFont.Size), s.TextColor(color),
+			s.Padding(0, space3, 0, 0),
+		)
 	})
 }

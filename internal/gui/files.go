@@ -13,33 +13,64 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
+	"github.com/egoist/mygo/ui/markdown"
 	"github.com/gvenusleo/atlas/internal/tools"
 )
 
 // filePanel 是会话的文件面板：文件树、筛选，以及打开的文件标签。
 type filePanel struct {
-	treeHidden bool
-	treeWidth  float32
+	treeHiddenSig *ui.Signal[bool]
+	treeWidthSig  *ui.Signal[float32]
 
 	// 文件树，见 tree.go。条目是相对工作目录的路径。
-	cwd    string                  // kids 对应的工作目录
-	gen    int                     // 换一次工作目录加一，读目录的结果据此判断是否过时
-	kids   map[string][]string     // 读过的目录里的条目，键是目录的路径，根是 ""
-	isDir  map[string]bool         // 条目是不是目录
-	tree   ui.OutlineState[string] // 展开着的目录与滚动位置
-	chosen ui.Selection[string]    // 选中的条目
-	opened map[string]bool         // 上一帧展开着的目录，用来发现新展开的
-	shown  string                  // 上一帧选中的当前标签的文件，它换了就重新选中
-	reveal string                  // 创建后等待目录读完，再将这一项滚入可见范围
+	cwd      string              // kids 对应的工作目录
+	gen      int                 // 换一次工作目录加一，读目录的结果据此判断是否过时
+	kids     map[string][]string // 读过的目录里的条目，键是目录的路径，根是 ""
+	isDir    map[string]bool     // 条目是不是目录
+	openDirs *ui.Set[string]     // 展开着的目录
+	chosen   *ui.Signal[string]  // 选中的条目
+	opened   map[string]bool     // 已发起过读取的展开目录，避免重复读取
+	shown    string              // 上次同步的当前标签文件
+	reveal   string              // 创建或重命名后待滚入可见范围的项
 
-	filter string                  // 筛选框里的文字，非空时文件树换成筛选结果
-	found  memo[rankKey, []string] // 筛选的结果
+	filterSig *ui.Signal[string]
+	found     memo[rankKey, []string] // 筛选的结果
 
-	tabs   []*fileTab
-	active int // 当前标签
-	bar    tabBar
-	focus  ui.Handle
-	next   int // 已建的标签数，用作标签的标识
+	tabs      []*fileTab
+	tabsSig   *ui.Signal[[]*fileTab]
+	active    int // 当前标签
+	activeSig *ui.Signal[int]
+	focus     ui.Element
+	next      int // 已建的标签数，用作标签的标识
+	rev       *ui.Signal[int]
+}
+
+func newFilePanel() *filePanel {
+	return &filePanel{
+		treeHiddenSig: ui.NewSignal(false),
+		treeWidthSig:  ui.NewSignal[float32](treeDefault),
+		openDirs:      ui.NewSet[string](),
+		chosen:        ui.NewSignal(""),
+		opened:        map[string]bool{},
+		filterSig:     ui.NewSignal(""),
+		tabsSig:       ui.NewSignalFunc([]*fileTab(nil), nil),
+		activeSig:     ui.NewSignal(0),
+		rev:           ui.NewSignal(0),
+	}
+}
+
+func (fp *filePanel) bump() { bump(fp.rev) }
+
+func (fp *filePanel) syncTabs() {
+	setSig(fp.tabsSig, slices.Clone(fp.tabs))
+	setSig(fp.activeSig, fp.active)
+	fp.bump()
+}
+
+func (fp *filePanel) setActive(i int) {
+	fp.active = i
+	setSig(fp.activeSig, i)
+	fp.bump()
 }
 
 // fileEntry 是目录里的一项。
@@ -72,32 +103,49 @@ type fileTab struct {
 	err          string   // 最近一次保存失败的原因
 
 	// 同时有源码和预览的格式默认显示预览。
-	render        bool
-	anchor        string             // Markdown 预览下一帧要定位的标题
-	anchorVersion uint64             // 同一标题连续跳转也要滚动
-	scroll        ui.ScrollState     // 预览（Markdown、图片、SVG）滚到的位置，切走再回来时还在
-	edited        memo[uint64, bool] // 有没有未保存的修改，按缓冲区的 version 缓存
-	mdImages      markdownImages
-	md            memo[uint64, *markdownPreview]
-	svg           memo[uint64, svgImage] // SVG 解析出来的图，按缓冲区的 version 缓存
-	csv           memo[uint64, csvTable] // 表格，按缓冲区的 version 缓存
-	order         memo[orderKey, []int]  // 表格要显示的行号，按内容与排序缓存
-	table         ui.ListState           // 表格视图的选中与滚动
-	sort          ui.SortOrder           // 表格按哪一列排，零值是不排
-	sorted        ui.SortOrder           // 表格现在按哪个排序显示，用来发现排序变了
+	renderSig *ui.Signal[bool]
+	anchorSig *ui.Signal[string]    // Markdown 预览挂载或切回时要定位的标题
+	mdView    *markdown.ViewElement // 当前挂载的 Markdown 预览，供重复跳转同一锚点
+	findOpen  *ui.Signal[bool]      // Markdown/CSV 预览查找条展开状态
+	scroll    *ui.ScrollState
+	edited    memo[uint64, bool] // 有没有未保存的修改，按缓冲区的 version 缓存
+	mdImages  markdownImages
+	diagrams  mermaidLayouts // 跨编辑保留的 Mermaid 布局缓存，仅在重新加载文件时清空
+	md        memo[uint64, *markdownPreview]
+	svg       memo[uint64, svgImage] // SVG 解析出来的图，按缓冲区的 version 缓存
+	csv       memo[uint64, csvTable] // 表格，按缓冲区的 version 缓存
+	sortSig   *ui.Signal[ui.SortOrder]
+	rev       *ui.Signal[int]
+}
+
+func newFileTab(id int, abs string, preview bool) *fileTab {
+	return &fileTab{
+		id:        id,
+		path:      abs,
+		loading:   true,
+		preview:   preview,
+		renderSig: ui.NewSignal(false),
+		anchorSig: ui.NewSignal(""),
+		findOpen:  ui.NewSignal(false),
+		scroll:    ui.NewScrollState(),
+		sortSig:   ui.NewSignal(ui.SortOrder{}),
+		rev:       ui.NewSignal(0),
+	}
+}
+
+func (tb *fileTab) bump() { bump(tb.rev) }
+
+func (tb *fileTab) setRender(v bool) {
+	setSig(tb.renderSig, v)
+	if !v {
+		setSig(tb.findOpen, false)
+	}
 }
 
 // fileStat 是磁盘上一个文件的修改时间与大小，一样就当作没有变过。
 type fileStat struct {
 	mtime time.Time
 	size  int64
-}
-
-// orderKey 是显示顺序的缓存键：内容变了或者排序变了才重排。
-type orderKey struct {
-	version    uint64
-	column     string
-	descending bool
 }
 
 // tabContent 是读一个文件的结果：文本进编辑器，img 不为空时是图片，note 不为空时是
@@ -114,10 +162,20 @@ func (s fileStat) same(info fs.FileInfo) bool {
 	return info.ModTime().Equal(s.mtime) && info.Size() == s.size
 }
 
-// dirty 报告标签里有没保存的修改。逐帧要问，比较文本不便宜，所以按 version 缓存。
+// dirty 报告标签里有没保存的修改，按缓冲区 version 缓存。
 func (tb *fileTab) dirty() bool {
 	return tb.ed != nil && (tb.saveDiverged ||
 		tb.edited.get(tb.ed.Buffer.Version(), tb.ed.Buffer.Modified))
+}
+
+// dirtyReactive 在响应式绑定中追踪编辑器的版本号与保存状态。
+func (tb *fileTab) dirtyReactive() bool {
+	tb.rev.Get()
+	if tb.ed == nil {
+		return false
+	}
+	ver := tb.ed.Version()
+	return tb.saveDiverged || tb.edited.get(ver, tb.ed.Buffer.Modified)
 }
 
 // markSaved 把缓冲区现在的文本当作已保存的。
@@ -125,16 +183,18 @@ func (tb *fileTab) markSaved() {
 	tb.ed.Buffer.MarkSaved()
 	tb.saveDiverged = false
 	tb.edited.forget()
+	tb.bump()
 }
 
 type markdownPreview struct {
-	text     string
-	diagrams mermaidLayouts
+	text string
 }
 
 // previewMarkdown 在缓冲区变化前沿用解析所用的文本与图表布局。
 func (tb *fileTab) previewMarkdown() *markdownPreview {
-	return tb.md.get(tb.ed.Buffer.Version(), func() *markdownPreview {
+	tb.rev.Get()
+	ver := tb.ed.Version()
+	return tb.md.get(ver, func() *markdownPreview {
 		return &markdownPreview{text: tb.ed.Buffer.String()}
 	})
 }
@@ -170,15 +230,22 @@ func (a *App) toggleFiles() { a.togglePanel(filesPanel) }
 
 func (a *App) openFilesPanel(ch *chat) {
 	if ch.files == nil {
-		ch.files = &filePanel{treeWidth: treeDefault}
+		ch.files = newFilePanel()
 	}
 	fp := ch.files
 	if fp.kids == nil || fp.cwd != ch.cwd {
 		fp.reset(ch.cwd)
 	}
+	ch.bump()
 	// 面板隐藏时文件树不更新，重新显示时需重读根目录和已展开的目录。
 	a.readDir(ch, "")
 	clear(fp.opened)
+	for _, dir := range fp.openDirs.PeekKeys() {
+		if fp.isDir[dir] {
+			fp.opened[dir] = true
+			a.readDir(ch, dir)
+		}
+	}
 	for _, tb := range fp.tabs {
 		a.syncTab(tb)
 	}
@@ -189,9 +256,10 @@ func (fp *filePanel) reset(cwd string) {
 	fp.cwd = cwd
 	fp.gen++
 	fp.kids, fp.isDir, fp.opened = map[string][]string{}, map[string]bool{}, map[string]bool{}
-	fp.tree.Open.Clear()
-	fp.chosen.Clear()
+	fp.openDirs.Clear()
+	fp.chosen.Set("")
 	fp.shown, fp.reveal = "", ""
+	fp.bump()
 }
 
 // readDir 在后台（重新）读取工作目录下相对路径 rel 的目录，读完之前先用旧的条目。
@@ -209,6 +277,7 @@ func (a *App) readDir(ch *chat, rel string) {
 				fp.isDir[kids[i]] = e.dir
 			}
 			fp.kids[rel] = kids
+			fp.bump()
 		})
 	}()
 }
@@ -262,8 +331,9 @@ func (a *App) openFileMode(ch *chat, p string, preview bool) {
 	if i := slices.IndexFunc(fp.tabs, func(tb *fileTab) bool { return tb.path == abs }); i >= 0 {
 		if !preview {
 			fp.tabs[i].preview = false
+			fp.tabs[i].bump()
 		}
-		fp.active, fp.bar.reveal = i, fp.tabs[i].id
+		fp.setActive(i)
 		a.syncTab(fp.tabs[i])
 		return
 	}
@@ -273,44 +343,50 @@ func (a *App) openFileMode(ch *chat, p string, preview bool) {
 			return tab.preview && !tab.dirty() && !tab.saving
 		}); i >= 0 {
 			fp.next++
-			tb = &fileTab{id: fp.next, path: abs, loading: true, preview: true}
+			tb = newFileTab(fp.next, abs, true)
 			tb.onSave = func() { a.saveTab(ch, tb, nil) }
 			tb.onQuote = func() { a.quoteFileToComposer(ch, tb) }
 			fp.tabs[i] = tb
-			fp.active, fp.bar.reveal = i, tb.id
+			fp.active = i
 		}
 	}
 	if tb == nil {
 		fp.next++
-		tb = &fileTab{id: fp.next, path: abs, loading: true, preview: preview}
+		tb = newFileTab(fp.next, abs, preview)
 		tb.onSave = func() { a.saveTab(ch, tb, nil) }
 		tb.onQuote = func() { a.quoteFileToComposer(ch, tb) }
 		fp.tabs = append(fp.tabs, tb)
-		fp.active, fp.bar.reveal = len(fp.tabs)-1, tb.id
+		fp.active = len(fp.tabs) - 1
 	}
+	fp.syncTabs()
+	ch.bump()
 	go func() {
 		content := readTab(abs)
-		a.win.Update(func() { tb.load(content) })
+		a.win.Update(func() {
+			tb.load(content)
+			fp.bump()
+			ch.bump()
+		})
 	}()
 }
 
 // tabLabels 为同名文件标签补充上级目录名用于消歧。
-func (fp *filePanel) tabLabels() []string {
+func (fp *filePanel) tabLabels() map[int]string {
 	counts := make(map[string]int, len(fp.tabs))
 	for _, tb := range fp.tabs {
 		counts[filepath.Base(tb.path)]++
 	}
-	labels := make([]string, len(fp.tabs))
-	for i, tb := range fp.tabs {
+	labels := make(map[int]string, len(fp.tabs))
+	for _, tb := range fp.tabs {
 		base := filepath.Base(tb.path)
 		if counts[base] > 1 {
 			parent := filepath.Base(filepath.Dir(tb.path))
 			if parent != "" && parent != "." && parent != string(filepath.Separator) {
-				labels[i] = parent + "/" + base
+				labels[tb.id] = parent + "/" + base
 				continue
 			}
 		}
-		labels[i] = base
+		labels[tb.id] = base
 	}
 	return labels
 }
@@ -350,25 +426,29 @@ func (tb *fileTab) load(content tabContent) {
 	tb.saveDiverged = false
 	tb.edited.forget() // 新的缓冲区，旧的缓存不能用
 	tb.md = memo[uint64, *markdownPreview]{}
+	tb.diagrams = nil
 	tb.mdImages.forgetLocalImages()
 	tb.svg.forget()
 	tb.csv.forget()
-	tb.order.forget()
+	setSig(tb.findOpen, false)
 	if content.note != "" || content.img != nil {
-		tb.ed, tb.position, tb.heading, tb.anchor = nil, nil, "", ""
+		tb.ed, tb.position, tb.heading = nil, nil, ""
+		setSig(tb.anchorSig, "")
+		tb.bump()
 		return
 	}
 	buf := editor.NewBuffer(content.text)
 	buf.SetLanguage(editor.LanguageFor(tb.path))
-	tb.render = isMarkdown(tb.path) || isCSV(tb.path) || isSVG(tb.path)
+	render := isMarkdown(tb.path) || isCSV(tb.path) || isSVG(tb.path)
+	tb.setRender(render)
 	tb.ed = &editor.State{
 		Buffer:   buf,
-		SoftWrap: (tb.render && isMarkdown(tb.path)) || extOf(tb.path) == ".txt",
+		SoftWrap: (render && isMarkdown(tb.path)) || extOf(tb.path) == ".txt",
 		Font:     codeFont, Label: filepath.Base(tb.path),
 		// 释放 ⌘K，避免编辑器和弦前缀拦截全局启动器快捷键。
 		Bindings: []editor.Binding{{Mods: ui.Cmd, Key: ui.KeyK, Command: editor.NoCommand}},
-		OnInput: func(ev ui.InputEvent) bool {
-			if ev.Kind == ui.InputKeyDown && ev.Mods == ui.Cmd {
+		OnInput: func(ev editor.InputEvent) bool {
+			if ev.Kind == editor.InputKeyDown && ev.Mods == ui.Cmd {
 				switch ev.Key {
 				case ui.KeyS:
 					tb.onSave()
@@ -384,18 +464,22 @@ func (tb *fileTab) load(content tabContent) {
 		},
 	}
 	tb.applyFileLocation()
+	tb.bump()
 }
 
 // showPosition 在源码中定位；文件尚未读完时保留请求，读完后再定位。
 func (tb *fileTab) showPosition(pos editor.Pos) {
-	tb.position, tb.heading, tb.anchor = &pos, "", ""
+	tb.position, tb.heading = &pos, ""
+	setSig(tb.anchorSig, "")
 	tb.applyFileLocation()
+	tb.bump()
 }
 
 // showHeading 让 Markdown 链接即使从源码模式进入，也在预览中定位。
 func (tb *fileTab) showHeading(heading string) {
-	tb.position, tb.heading, tb.anchor = nil, heading, ""
+	tb.position, tb.heading = nil, heading
 	tb.applyFileLocation()
+	tb.bump()
 }
 
 func (tb *fileTab) applyFileLocation() {
@@ -408,27 +492,29 @@ func (tb *fileTab) applyFileLocation() {
 		return
 	}
 	if pos != nil {
-		tb.render = false
+		tb.setRender(false)
+		setSig(tb.anchorSig, "")
 		tb.ed.GoTo(*pos)
 	} else if heading != "" {
-		tb.render = true
-		tb.anchor = heading
+		tb.setRender(true)
+		if tb.anchorSig.Peek() == heading && tb.mdView != nil {
+			tb.mdView.ScrollToAnchor(heading)
+		} else {
+			tb.anchorSig.Set(heading)
+		}
 	}
 }
 
 // moveTab 将标签移到原顺序的插入位置，不重建标签或切换活动文件。
-func (fp *filePanel) moveTab(tb *fileTab, gap int) {
-	i := slices.Index(fp.tabs, tb)
-	if i < 0 || gap < 0 || gap > len(fp.tabs) || gap == i || gap == i+1 {
+func (fp *filePanel) moveTab(from, to int) {
+	if from < 0 || from >= len(fp.tabs) || to < 0 || to > len(fp.tabs) ||
+		to == from || to == from+1 {
 		return
 	}
 	active := fp.tabs[fp.active]
-	if gap > i {
-		gap--
-	}
-	fp.tabs = slices.Delete(fp.tabs, i, i+1)
-	fp.tabs = slices.Insert(fp.tabs, gap, tb)
+	fp.tabs = ui.MoveItems(slices.Clone(fp.tabs), []int{from}, to)
 	fp.active = slices.Index(fp.tabs, active)
+	fp.syncTabs()
 }
 
 // removeTab 关闭标签。活动标签关闭后优先显示右邻，没有右邻时显示左邻。
@@ -437,23 +523,17 @@ func (fp *filePanel) removeTab(tb *fileTab) {
 	if i < 0 {
 		return
 	}
-	wasActive := i == fp.active
 	fp.tabs = slices.Delete(fp.tabs, i, i+1)
 	if i < fp.active {
 		fp.active--
 	}
 	fp.active = max(min(fp.active, len(fp.tabs)-1), 0)
-	if wasActive || fp.bar.reveal == tb.id {
-		fp.bar.reveal = 0
-		if len(fp.tabs) != 0 {
-			fp.bar.reveal = fp.tabs[fp.active].id
-		}
-	}
+	fp.syncTabs()
 }
 
 // activePath 返回当前标签的文件的绝对路径，没有标签时为空。
 func (fp *filePanel) activePath() string {
-	if fp.active < len(fp.tabs) {
+	if fp.active >= 0 && fp.active < len(fp.tabs) {
 		return fp.tabs[fp.active].path
 	}
 	return ""
@@ -480,7 +560,7 @@ func (tb *fileTab) selectedLines() (start, end int, hasSel bool) {
 }
 
 func (a *App) quoteFileToComposer(ch *chat, tb *fileTab) {
-	if tb == nil || tb.ed == nil || tb.render || tb.gone {
+	if tb == nil || tb.ed == nil || peekSig(tb.renderSig) || tb.gone {
 		return
 	}
 	start, end, _ := tb.selectedLines()
@@ -495,8 +575,6 @@ func (a *App) stepFileTab(ch *chat, delta int) {
 		return
 	}
 	n := len(fp.tabs)
-	fp.active = (fp.active + delta%n + n) % n
-	tb := fp.tabs[fp.active]
-	fp.bar.reveal = tb.id
-	a.syncTab(tb)
+	fp.setActive((fp.active + delta%n + n) % n)
+	a.syncTab(fp.tabs[fp.active])
 }

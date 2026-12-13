@@ -54,7 +54,7 @@ func TestBranchBusyAcrossDirectories(t *testing.T) {
 			branch: testBranch(t, sub)}
 		idle := &chat{cwd: target.cwd, branch: testBranch(t, target.cwd)}
 		a := &App{chats: map[string]*chat{"running": running}}
-		if got := a.branchBusy(idle); got != target.busy {
+		if _, got := a.branchBusySession(idle); got != target.busy {
 			t.Errorf("工作目录 %s：禁止切换=%v，期望 %v", target.cwd, got, target.busy)
 		}
 	}
@@ -71,12 +71,12 @@ func TestBranchBusyWhileStartingTurn(t *testing.T) {
 		func() { a.tasks.launched = map[string]*chat{"task": {cwd: cwd, job: &taskRun{}}} },
 	} {
 		start()
-		if !a.branchBusy(ch) {
+		if _, busy := a.branchBusySession(ch); !busy {
 			t.Error("同一工作树开始处理用户消息时仍可切换分支")
 		}
 		other.submissions, other.resuming, a.tasks.launched = nil, false, nil
 	}
-	if a.branchBusy(ch) {
+	if _, busy := a.branchBusySession(ch); busy {
 		t.Fatal("工作树空闲后仍无法切换分支")
 	}
 }

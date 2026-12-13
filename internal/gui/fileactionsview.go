@@ -4,92 +4,186 @@ import (
 	"path"
 	"path/filepath"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-func (a *App) fileCreateDialog(c *ui.Context) {
-	f := a.fileCreate
-	open := f != nil && f.matchesChat(a.current)
-	t := c.Theme()
-	compactModal(c, "file-create", &open, func() {
-		title := "新建文本文件"
-		hint := "例如：notes.md 或 docs/readme.md"
+func (a *App) fileCreateDialog() {
+	open := ui.NewSignal(false)
+	ui.Watch(func() bool {
+		a.fileDlgRev.Get()
+		cur := a.currentSig.Get()
+		return a.fileCreate != nil && a.fileCreate.matchesChat(cur)
+	}, func(want, _ bool) {
+		open.Set(want)
+	})
+	ui.Watch(open.Get, func(v, prev bool) {
+		if prev && !v {
+			f := a.fileCreate
+			if f == nil || !f.creating || !f.matchesChat(a.current) {
+				a.fileCreate = nil
+				a.bumpFileDlg()
+			} else {
+				open.Set(true)
+			}
+		}
+	})
+	compactModal("file-create", open, func(_ ui.Element) {
+		f := a.fileCreate
+		if f == nil {
+			return
+		}
+		title, hint := "新建文本文件", "例如：notes.md 或 docs/readme.md"
 		if f.dir {
-			title = "新建目录"
-			hint = "例如：components 或 pkg/util"
+			title, hint = "新建目录", "例如：components 或 pkg/util"
 		}
-		ui.Text(c, title).FontSize(headingSize).Bold()
-		ui.Text(c, "创建到："+shortPath(filepath.Join(f.cwd, f.parent))).Width(340).
-			FontSize(captionSize).TextColor(t.TextMuted)
+		ui.Text(title).Style(s.FontSize(headingSize), s.FontWeight(s.Bold))
+		ui.Text("创建到："+shortPath(filepath.Join(f.cwd, f.parent))).Style(
+			s.Width(340), s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+		)
 		create := func() { a.createEntry(f) }
-		uiTextField(c, t, "create-name", &f.name, hint, f.err != "").
-			AutoFocus().Width(340).Disabled(f.creating).OnSubmit(create)
-		ui.Text(c, "输入相对路径，可用 / 自动创建父目录").Width(340).
-			FontSize(captionSize).TextColor(t.TextMuted)
-		if f.err != "" {
-			ui.Text(c, f.err).Width(340).FontSize(captionSize).TextColor(t.Danger)
+		busy := func() bool {
+			a.fileDlgRev.Get()
+			return f.creating
 		}
-		ui.Row(c.Key("actions")).Gap(space2).Justify(ui.End).Children(func() {
-			uiButton(c, t, btnSecondary, nil, "取消", f.creating, func() { a.fileCreate = nil })
-			label := "创建"
-			if f.creating {
-				label = "正在创建…"
+		hasErr := func() bool {
+			a.fileDlgRev.Get()
+			return f.err != ""
+		}
+		in := uiTextField("create-name", f.nameSig, hint, hasErr).OnSubmit(create)
+		in.AutoFocus().Style(s.Width(340)).Disabled(busy)
+		ui.Text("输入相对路径，可用 / 自动创建父目录").Style(
+			s.Width(340), s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+		)
+		ui.Show(hasErr, func() {
+			ui.Text(func() string {
+				a.fileDlgRev.Get()
+				return f.err
+			}).Style(s.Width(340), s.FontSize(captionSize), s.TextColor(s.Palette.Danger))
+		})
+		ui.Row().Key("actions").Style(s.Gap(space2), s.Justify(s.End)).Children(func() {
+			uiButton(btnSecondary, nil, "取消", busy, func() {
+				a.fileCreate = nil
+				a.bumpFileDlg()
+			})
+			label := func() string {
+				a.fileDlgRev.Get()
+				if f.creating {
+					return "正在创建…"
+				}
+				return "创建"
 			}
-			uiButton(c, t, btnPrimary, nil, label, f.creating, create)
+			uiButton(btnPrimary, nil, label, busy, create)
 		})
 	})
-	if !open && (f == nil || !f.creating || !f.matchesChat(a.current)) {
-		a.fileCreate = nil
-	}
 }
 
-func (a *App) fileRenameDialog(c *ui.Context) {
-	f := a.fileRename
-	open := f != nil && f.matchesChat(a.current)
-	t := c.Theme()
-	compactModal(c, "file-rename", &open, func() {
-		ui.Text(c, "重命名").FontSize(headingSize).Bold()
-		ui.Text(c, shortPath(filepath.Join(f.cwd, f.rel))).Width(340).
-			FontSize(captionSize).TextColor(t.TextMuted)
+func (a *App) fileRenameDialog() {
+	open := ui.NewSignal(false)
+	ui.Watch(func() bool {
+		a.fileDlgRev.Get()
+		cur := a.currentSig.Get()
+		return a.fileRename != nil && a.fileRename.matchesChat(cur)
+	}, func(want, _ bool) {
+		open.Set(want)
+	})
+	ui.Watch(open.Get, func(v, prev bool) {
+		if prev && !v {
+			f := a.fileRename
+			if f == nil || !f.busy || !f.matchesChat(a.current) {
+				a.fileRename = nil
+				a.bumpFileDlg()
+			} else {
+				open.Set(true)
+			}
+		}
+	})
+	compactModal("file-rename", open, func(_ ui.Element) {
+		f := a.fileRename
+		if f == nil {
+			return
+		}
+		ui.Text("重命名").Style(s.FontSize(headingSize), s.FontWeight(s.Bold))
+		ui.Text(shortPath(filepath.Join(f.cwd, f.rel))).Style(
+			s.Width(340), s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+		)
 		rename := func() { a.renameEntry(f) }
-		uiTextField(c, t, "rename-entry", &f.name, "输入新名称", f.err != "").
-			AutoFocus().Width(340).Disabled(f.busy).OnSubmit(rename)
-		if f.err != "" {
-			ui.Text(c, f.err).Width(340).FontSize(captionSize).TextColor(t.Danger)
+		busy := func() bool {
+			a.fileDlgRev.Get()
+			return f.busy
 		}
-		ui.Row(c.Key("actions")).Gap(space2).Justify(ui.End).Children(func() {
-			uiButton(c, t, btnSecondary, nil, "取消", f.busy, func() { a.fileRename = nil })
-			label := "保存"
-			if f.busy {
-				label = "重命名中…"
+		hasErr := func() bool {
+			a.fileDlgRev.Get()
+			return f.err != ""
+		}
+		in := uiTextField("rename-entry", f.nameSig, "输入新名称", hasErr).OnSubmit(rename)
+		in.AutoFocus().Style(s.Width(340)).Disabled(busy)
+		ui.Show(hasErr, func() {
+			ui.Text(func() string {
+				a.fileDlgRev.Get()
+				return f.err
+			}).Style(s.Width(340), s.FontSize(captionSize), s.TextColor(s.Palette.Danger))
+		})
+		ui.Row().Key("actions").Style(s.Gap(space2), s.Justify(s.End)).Children(func() {
+			uiButton(btnSecondary, nil, "取消", busy, func() {
+				a.fileRename = nil
+				a.bumpFileDlg()
+			})
+			label := func() string {
+				a.fileDlgRev.Get()
+				if f.busy {
+					return "重命名中…"
+				}
+				return "保存"
 			}
-			uiButton(c, t, btnPrimary, nil, label, f.busy, rename)
+			uiButton(btnPrimary, nil, label, busy, rename)
 		})
 	})
-	if !open && (f == nil || !f.busy || !f.matchesChat(a.current)) {
-		a.fileRename = nil
-	}
 }
 
-func (a *App) fileDeleteDialog(c *ui.Context) {
-	d := a.fileDelete
-	open := d != nil && d.matchesChat(a.current)
-	if !open {
-		a.fileDelete = nil
-		return
+func (a *App) fileDeleteDialog() {
+	open := ui.NewSignal(false)
+	ui.Watch(func() bool {
+		a.fileDlgRev.Get()
+		cur := a.currentSig.Get()
+		return a.fileDelete != nil && a.fileDelete.matchesChat(cur)
+	}, func(want, _ bool) {
+		open.Set(want)
+		if !want && a.fileDelete != nil {
+			a.fileDelete = nil
+		}
+	})
+	ui.Watch(open.Get, func(v, prev bool) {
+		if prev && !v && a.fileDelete != nil {
+			a.fileDelete = nil
+			a.bumpFileDlg()
+		}
+	})
+	title := func() string {
+		a.fileDlgRev.Get()
+		d := a.fileDelete
+		if d == nil {
+			return ""
+		}
+		kind := "文件"
+		if d.isDir {
+			kind = "目录"
+		}
+		return "删除" + kind + "“" + path.Base(d.rel) + "”？"
 	}
-	kind := "文件"
-	if d.isDir {
-		kind = "目录"
+	msg := func() string {
+		a.fileDlgRev.Get()
+		if a.fileDelete == nil {
+			return ""
+		}
+		return "“" + a.fileDelete.rel + "”将被移入废纸篓"
 	}
-	title := "删除" + kind + "“" + path.Base(d.rel) + "”？"
-	msg := "“" + d.rel + "”将被移入废纸篓"
-	if confirmDialog(c, "file-delete-confirm", &open, title, msg, "移入废纸篓", true) {
-		a.trash(d.ch, d.rel)
-		a.fileDelete = nil
-		return
-	}
-	if !open {
-		a.fileDelete = nil
-	}
+	confirmDialog("file-delete-confirm", open, title, msg, "移入废纸篓", true, func() {
+		d := a.fileDelete
+		if d != nil {
+			a.fileDelete = nil
+			a.bumpFileDlg()
+			a.trash(d.ch, d.rel)
+		}
+	})
 }
