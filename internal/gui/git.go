@@ -46,17 +46,38 @@ type repoCheck struct {
 }
 
 // inRepo 报告会话的工作目录是不是 git 工作树，分支栏据此决定显不显示。
-func (ch *chat) inRepo() bool {
-	if ch.repo.cwd != ch.cwd || time.Since(ch.repo.at) > gitCheckAge {
-		ch.repo = repoCheck{cwd: ch.cwd, at: time.Now(), ok: findGitRoot(ch.cwd) != ""}
+// 首次检查直接完成，过期刷新放到后台以免慢盘阻塞主线程。
+func (a *App) inRepo(ch *chat) bool {
+	r := &ch.repo
+	if r.cwd != ch.cwd || a.win == nil {
+		*r = repoCheck{cwd: ch.cwd, at: time.Now(), ok: findGitRoot(ch.cwd) != ""}
+		return r.ok
 	}
-	return ch.repo.ok
+	if r.scanning || time.Since(r.at) <= gitCheckAge {
+		return r.ok
+	}
+	r.scanning = true
+	cwd := ch.cwd
+	go func() {
+		ok := findGitRoot(cwd) != ""
+		a.win.Update(func() {
+			if ch.cwd != cwd {
+				return
+			}
+			changed := r.ok != ok
+			*r = repoCheck{cwd: cwd, at: time.Now(), ok: ok}
+			if changed {
+				ch.bump()
+			}
+		})
+	}()
+	return r.ok
 }
 
 // hasRepos 报告更改面板有没有可看的仓库：工作目录在 git 工作树里，或其下有子仓库。
 // 找子仓库要遍历目录，放到后台；结果回来之前沿用上次的结论。
 func (a *App) hasRepos(ch *chat) bool {
-	if ch.inRepo() {
+	if a.inRepo(ch) {
 		return true
 	}
 	r := &ch.subs

@@ -128,9 +128,7 @@ func (it *item) view() *callView {
 			details := it.decoded[protocol.WriteDetails]()
 			v.overwrote, v.old = details.Overwrote, details.Old
 			if v.old != nil {
-				d := fileDiff(v.args.Path, *v.old, v.args.Content)
-				v.diffs = []*editor.DiffState{d}
-				v.added, v.removed = d.Stats()
+				v.added, v.removed = diffLineStats(*v.old, v.args.Content)
 			}
 		case "edit":
 			for _, e := range v.args.Edits {
@@ -146,14 +144,26 @@ func (it *item) view() *callView {
 			if td.OldText != nil {
 				oldText = *td.OldText
 			}
-			d := fileDiff(td.Path, oldText, td.NewText)
-			v.diffs = append(v.diffs, d)
-			a, r := d.Stats()
+			a, r := diffLineStats(oldText, td.NewText)
 			v.added, v.removed = v.added+a, v.removed+r
 		}
 	}
 	it.call = v
 	return v
+}
+
+func (v *callView) ensureToolDiffs(it *item) {
+	if v.diffs != nil || len(it.toolDiffs) == 0 {
+		return
+	}
+	v.diffs = make([]*editor.DiffState, 0, len(it.toolDiffs))
+	for _, td := range it.toolDiffs {
+		oldText := ""
+		if td.OldText != nil {
+			oldText = *td.OldText
+		}
+		v.diffs = append(v.diffs, fileDiff(td.Path, oldText, td.NewText))
+	}
 }
 
 func (it *item) decoded[T any]() (v T) {
@@ -297,7 +307,8 @@ func (a *App) thinkStep(ch *chat, it *item, card bool) {
 	c := ui.Current()
 	tick := ui.NewSignal(0)
 	ui.Effect(func() {
-		if it.doneSig.Get() || it.startedAt.IsZero() {
+		if it.doneSig.Get() || it.startedAt.IsZero() ||
+			a.currentSig.Get() != ch || a.showTasksSig.Get() {
 			return
 		}
 		var cancel func()
@@ -316,8 +327,11 @@ func (a *App) thinkStep(ch *chat, it *item, card bool) {
 		})
 	})
 	label := func() string {
-		it.doneSig.Get()
-		tick.Get()
+		if !it.doneSig.Get() {
+			tick.Get()
+			a.currentSig.Get()
+			a.showTasksSig.Get()
+		}
 		return thinkingLabel(it)
 	}
 	expandable(ch, it.openSig, label, card, func() {
@@ -683,7 +697,10 @@ func (a *App) toolDetail(ch *chat, it *item) {
 	v := it.view()
 	ui.Column().Style(s.Gap(space2)).Children(func() {
 		builtin := it.isBuiltinTool()
-		showDiffs := !builtin && !it.failed && len(it.pictures) == 0 && len(v.diffs) > 0
+		showDiffs := !builtin && !it.failed && len(it.pictures) == 0 && len(it.toolDiffs) > 0
+		if showDiffs {
+			v.ensureToolDiffs(it)
+		}
 		diffLines := a.toolLocationHeader(ch, it, v, builtin, showDiffs)
 		switch {
 		case it.failed && (!builtin || it.tool != "shell"):

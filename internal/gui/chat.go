@@ -146,7 +146,9 @@ type chat struct {
 	blocksSig    *ui.Signal[[]*chatBlock]
 	streaming    *item // 正在流出的文字或思考
 	streamText   strings.Builder
-	retry        string // 正在重试时的提示，下一个增量或这一轮结束时清掉
+	loadingBatch bool             // 正在批量回放历史，文本在切块或结束时一次性定稿
+	loadTools    map[string]*item // 批量回放期间按 callID 索引工具卡片
+	retry        string           // 正在重试时的提示，下一个增量或这一轮结束时清掉
 	next         int
 
 	// 界面自己的状态。
@@ -172,7 +174,9 @@ type chat struct {
 	seekSeq    int64
 	listEl     *ui.ListElement[*chatBlock, int]
 	listScroll *ui.ScrollState
-	outline    outline // 会话大纲
+	mainBox    ui.Element // 当前会话主区容器，用于读取精确可用宽度
+	sideFocus  ui.Element // 当前会话右侧检查器焦点容器
+	outline    outline    // 会话大纲
 	mdImages   markdownImages
 
 	lastWheelUp          time.Time
@@ -389,15 +393,24 @@ func (ch *chat) add(kind itemKind, text string) *item {
 
 // tool 返回指定调用对应的工具卡片，没有时创建。
 func (ch *chat) tool(callID string) (*item, bool) {
-	for _, it := range slices.Backward(ch.items) {
-		if it.kind == itemTool && it.callID == callID {
+	if ch.loadTools != nil {
+		if it := ch.loadTools[callID]; it != nil {
 			return it, false
+		}
+	} else {
+		for _, it := range slices.Backward(ch.items) {
+			if it.kind == itemTool && it.callID == callID {
+				return it, false
+			}
 		}
 	}
 	ch.endStream()
 	it := ch.add(itemTool, "")
 	it.callID, it.external, it.startedAt = callID, ch.agentID != "", time.Now()
 	it.setDone(false)
+	if ch.loadTools != nil {
+		ch.loadTools[callID] = it
+	}
 	return it, true
 }
 
@@ -420,6 +433,9 @@ func (ch *chat) stream(kind itemKind, msg string) (*item, bool) {
 // endStream 结束正在流出的内容块：下一块、工具调用或别的消息开始时，它就已经写完。
 func (ch *chat) endStream() {
 	if ch.streaming != nil {
+		if ch.loadingBatch {
+			ch.streaming.setText(ch.streamText.String())
+		}
 		if ch.streaming.kind == itemThinking && !ch.streaming.startedAt.IsZero() {
 			ch.streaming.endedAt = time.Now()
 		}
@@ -530,6 +546,12 @@ func (ch *chat) load(updates []protocol.Update, oldest int64) {
 	ch.outline.reset(ch.outline.gen + 1)
 	ch.items, ch.streaming = nil, nil
 	ch.streamText.Reset()
+	ch.loadingBatch = true
+	ch.loadTools = make(map[string]*item)
+	defer func() {
+		ch.loadingBatch = false
+		ch.loadTools = nil
+	}()
 	for _, u := range updates {
 		ch.applyInner(u)
 	}
@@ -542,7 +564,7 @@ func (ch *chat) load(updates []protocol.Update, oldest int64) {
 // prepend 把更早的一页历史排到已有显示项之前。页的边界可能把一次工具调用与它的结果拆开：
 // 结果已在后一页里时，调用先在这页里建好，把结果并过来，不重复显示。
 func (ch *chat) prepend(updates []protocol.Update, oldest int64) {
-	older := &chat{next: ch.next}
+	older := &chat{next: ch.next, agentID: ch.agentID}
 	older.load(updates, oldest)
 	for _, it := range older.items {
 		if it.kind != itemTool || it.done {
@@ -553,9 +575,33 @@ func (ch *chat) prepend(updates []protocol.Update, oldest int64) {
 		})
 		if i >= 0 {
 			o := ch.items[i]
-			it.result, it.details, it.failed = o.result, o.details, o.failed
-			it.pictures = o.pictures
-			it.setDone(true)
+			if o.args != "" {
+				it.args = o.args
+			}
+			if o.result != "" {
+				it.result = o.result
+			}
+			if len(o.details) > 0 {
+				it.details = o.details
+			}
+			if len(o.pictures) > 0 {
+				it.pictures = o.pictures
+			}
+			it.failed = o.failed
+			if len(o.toolDiffs) > 0 {
+				it.toolDiffs = o.toolDiffs
+			}
+			if len(o.locations) > 0 {
+				it.locations = o.locations
+			}
+			if o.titleText != "" {
+				it.titleText = o.titleText
+			}
+			if o.toolKind != "" {
+				it.toolKind = o.toolKind
+			}
+			it.call = nil
+			it.setDone(o.done)
 			ch.items = slices.Delete(ch.items, i, i+1)
 		}
 	}
@@ -602,14 +648,18 @@ func (ch *chat) applyInner(u protocol.Update) bool {
 		it, added := ch.stream(itemAssistant, u.MessageID)
 		ch.streamText.WriteString(u.Content.Text)
 		it.at = u.At
-		it.setText(ch.streamText.String())
+		if !ch.loadingBatch {
+			it.setText(ch.streamText.String())
+		}
 		return added || retryCleared
 	case protocol.AgentThoughtChunk:
 		retryCleared := ch.retry != ""
 		ch.retry = ""
 		it, added := ch.stream(itemThinking, u.MessageID)
 		ch.streamText.WriteString(u.Content.Text)
-		it.setText(ch.streamText.String())
+		if !ch.loadingBatch {
+			it.setText(ch.streamText.String())
+		}
 		return added || retryCleared
 	case protocol.AssistantMessageSaved:
 		ch.finishAssistant(u)
@@ -690,7 +740,13 @@ func (ch *chat) applyInner(u protocol.Update) bool {
 		// 这条回复作废：丢掉它已流出的文字、思考与半截的工具调用，等重新请求。
 		ch.endStream()
 		ch.items = slices.DeleteFunc(ch.items, func(it *item) bool {
-			return it.msg == u.MessageID && it.kind != itemUser
+			if it.msg != u.MessageID || it.kind == itemUser {
+				return false
+			}
+			if ch.loadTools != nil && it.kind == itemTool {
+				delete(ch.loadTools, it.callID)
+			}
+			return true
 		})
 		ch.retry = retryNotice(u)
 		return true
@@ -715,6 +771,9 @@ func (ch *chat) finishAssistant(u protocol.AssistantMessageSaved) {
 			it.kind == itemTool && it.msg == "" && toolIDs[it.callID]
 		if !belongs || it.kind == itemUser || it.kind == itemSkill {
 			return false
+		}
+		if ch.loadTools != nil && it.kind == itemTool {
+			delete(ch.loadTools, it.callID)
 		}
 		streamed = append(streamed, it)
 		return true

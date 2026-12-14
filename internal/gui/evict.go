@@ -10,6 +10,10 @@ import (
 // 避免后台常驻时历史会话、图片位图与目录监视器无界增长。
 const maxIdleChats = 12
 
+// maxMountedViews 是主区最多同时保持挂载（非当前项隐藏）的会话视图数；
+// 按最近查看顺序 LRU 淘汰，避免切换或停留后重复销毁重建整棵视图树与重排 Markdown。
+const maxMountedViews = 4
+
 // sessionBadge 在后台会话被回收后保留侧栏与任务历史的轻量状态点，
 // 以及未写入历史的运行错误，重开时恢复显示。
 type sessionBadge struct {
@@ -158,6 +162,34 @@ func (a *App) queueSessionOp(id string) (wait, finish func()) {
 	return wait, finish
 }
 
+// syncMountedChats 按最近查看顺序维护主区挂载视图池，超出 maxMountedViews 时仅卸载 UI 树，
+// 后台会话状态与后端订阅仍保留在 a.chats 中。
+func (a *App) syncMountedChats() {
+	next := slices.DeleteFunc(slices.Clone(a.mountedChats), func(ch *chat) bool {
+		return ch == nil || !a.chatActive(ch)
+	})
+	if a.current != nil && !slices.Contains(next, a.current) {
+		next = append(next, a.current)
+	}
+	for len(next) > maxMountedViews {
+		dropIdx := -1
+		for i, ch := range next {
+			if ch == a.current {
+				continue
+			}
+			if dropIdx < 0 || ch.used < next[dropIdx].used {
+				dropIdx = i
+			}
+		}
+		if dropIdx < 0 {
+			break
+		}
+		next = slices.Delete(next, dropIdx, dropIdx+1)
+	}
+	a.mountedChats = next
+	setSig(a.mountedChatsSig, next)
+}
+
 func (a *App) evictChat(ch *chat) {
 	if b, ok := badgeOf(ch); ok {
 		if a.badges == nil {
@@ -171,6 +203,7 @@ func (a *App) evictChat(ch *chat) {
 	}
 	ch.closePanels()
 	delete(a.chats, ch.id)
+	a.syncMountedChats()
 	a.closeSession(ch.id)
 }
 

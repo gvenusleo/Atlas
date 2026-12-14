@@ -142,10 +142,10 @@ func (a *App) renderAgentMenuItems(m *ui.MenuParts, open *ui.Signal[bool], ch *c
 
 func (a *App) configPickers(ch *chat) {
 	narrow := ui.NewMemo(func() bool {
-		if a.mainBox == (ui.Element{}) {
+		if ch.mainBox == (ui.Element{}) {
 			return false
 		}
-		w := a.mainBox.Size().Get().Width
+		w := ch.mainBox.Size().Get().Width
 		return w > 0 && w < narrowConfigCutoff
 	})
 	type barKey struct {
@@ -458,7 +458,7 @@ func (a *App) folder(ch *chat) {
 	)
 	mode := func() folderMode {
 		ch.stateRev.Get()
-		if !ch.cwdGone && ch.inRepo() {
+		if !ch.cwdGone && a.inRepo(ch) {
 			return folderGit
 		}
 		if ch.fresh() {

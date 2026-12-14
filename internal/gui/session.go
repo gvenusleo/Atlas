@@ -80,7 +80,6 @@ func (a *App) openSession(info protocol.SessionInfo) bool {
 		ch.unread = false
 		a.setCurrent(ch)
 		a.bumpNav()
-		a.touchChat(ch)
 		a.evictIdleChats()
 		if ch.cwdGone && !ch.loading { // 目录可能已经恢复，重新打开一次
 			a.openSaved(ch)
@@ -97,7 +96,6 @@ func (a *App) openSession(info protocol.SessionInfo) bool {
 	a.chats[id] = ch
 	a.setCurrent(ch)
 	a.bumpNav()
-	a.touchChat(ch)
 	a.evictIdleChats()
 	a.openSaved(ch)
 	return true
@@ -261,7 +259,8 @@ func (a *App) startSession(ch *chat, lazy bool) {
 			switch {
 			case gen != ch.starts:
 				if err == nil && id != ch.id {
-					a.closeSession(id)
+					a.releaseUnusedSession(id, req.AgentID,
+						resp.State.AgentStatus, resp.State.Capabilities.Delete)
 				}
 				return
 			case err != nil:
@@ -600,7 +599,9 @@ func (a *App) dropChat(id string) {
 		a.current = nil
 		a.newChatAtLazy(cwd)
 		a.setShowTasks(showTasks)
+		return
 	}
+	a.syncMountedChats()
 }
 
 // groupDeletion 固定待确认的会话与每条的本地移除语义，侧栏刷新不会改变删除范围。
@@ -871,11 +872,46 @@ func (a *App) discard(ch *chat) {
 	ch.starts++ // 使尚未返回的会话与分支结果失效
 	ch.stopWatchHead()
 	ch.branch = branchState{}
-	if ch.id == "" {
+	id := ch.id
+	if id == "" {
 		return
 	}
-	delete(a.chats, ch.id)
-	a.closeSession(ch.id)
+	delete(a.chats, id)
+	a.syncMountedChats()
+	if ch.fresh() {
+		a.releaseUnusedSession(id, ch.agentID, ch.agentStatus, ch.caps.Delete)
+		return
+	}
+	a.closeSession(id)
+}
+
+// releaseUnusedSession 释放从未发送过消息的新会话：仅在外部 Agent 已就绪且支持远端删除时
+// 删除空会话，避免断连时拉起子进程或向本地索引写入隐藏条目。
+func (a *App) releaseUnusedSession(
+	id, agentID string, status protocol.AgentStatus, canDelete bool,
+) {
+	if agentID != "" && status == protocol.AgentReady && canDelete {
+		a.discardExternalSession(id)
+		return
+	}
+	a.closeSession(id)
+}
+
+func (a *App) discardExternalSession(id string) {
+	if a.service == nil || id == "" {
+		return
+	}
+	waitOp, finishOp := a.queueSessionOp(id)
+	go func() {
+		defer finishOp()
+		waitOp()
+		ctx := context.Background()
+		if err := a.service.DeleteSession(ctx, protocol.DeleteSessionRequest{
+			SessionID: id,
+		}); err != nil {
+			_ = a.service.CloseSession(ctx, protocol.CloseSessionRequest{SessionID: id})
+		}
+	}()
 }
 
 // closeSession 在后台通知核心，这个界面不再订阅会话 id。
@@ -1089,7 +1125,8 @@ func (a *App) sendLazyExternal(ch *chat, submission promptSubmission, gen int) {
 		a.win.Update(func() {
 			endOpen()
 			if ch.starts != gen {
-				a.closeSession(resp.SessionID)
+				a.releaseUnusedSession(resp.SessionID, newReq.AgentID,
+					resp.State.AgentStatus, resp.State.Capabilities.Delete)
 				attached <- false
 				return
 			}

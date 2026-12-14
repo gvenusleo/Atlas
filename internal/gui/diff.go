@@ -23,6 +23,24 @@ type editDiff struct {
 	shift              int      // 这处替换使文件多出的换行数，累计到后面各处在新文件里的起始行
 }
 
+// diffLineStats 仅统计两段文本的增删行数，不挂语法高亮也不保留编辑器缓冲。
+func diffLineStats(oldText, newText string) (added, removed int) {
+	if oldText == newText {
+		return 0, 0
+	}
+	if oldText == "" {
+		return lineCount(newText), 0
+	}
+	if newText == "" {
+		return 0, lineCount(oldText)
+	}
+	state := &editor.DiffState{
+		Old: editor.NewBuffer(oldText),
+		New: editor.NewBuffer(newText),
+	}
+	return state.Stats()
+}
+
 // diffEdit 对比一处替换的前后文本。找出改动与统计增删都用 DiffView 自己的 diff（不渲染
 // 也能算），这里只把它找出的改动区间排成补丁里的行。
 func diffEdit(oldText, newText string) editDiff {
@@ -147,6 +165,9 @@ func fileContent(it *item, v *callView) {
 
 func overwritten(v *callView) {
 	if v.old != nil {
+		if v.diffs == nil {
+			v.diffs = []*editor.DiffState{fileDiff(v.args.Path, *v.old, v.args.Content)}
+		}
 		diffBox(v.diffs)
 		return
 	}

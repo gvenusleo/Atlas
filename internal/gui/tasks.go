@@ -375,7 +375,6 @@ func (a *App) startTaskRun(task schedule.Task, at time.Time, show bool) {
 		a.setShowTasks(false)
 		setSig(a.fromTasksSig, true)
 		a.setCurrent(ch)
-		a.touchChat(ch)
 		a.showToast("已启动任务“" + task.Name + "”")
 	}
 	a.bumpTasks()

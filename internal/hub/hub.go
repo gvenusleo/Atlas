@@ -588,16 +588,21 @@ func (c *conn) ListHistory(
 	if err != nil {
 		return protocol.ListHistoryResponse{}, err
 	}
-	return cli.ListHistory(remoteID, req.Before)
+	return cli.ListHistory(remoteID, req.Before, req.Limit)
 }
 
 func (c *conn) ListUserMessages(
 	ctx context.Context, req protocol.ListUserMessagesRequest,
 ) (protocol.ListUserMessagesResponse, error) {
-	if _, _, isACP := parseSessionID(req.SessionID); !isACP {
+	agentID, remoteID, isACP := parseSessionID(req.SessionID)
+	if !isACP {
 		return c.builtin.ListUserMessages(ctx, req)
 	}
-	return protocol.ListUserMessagesResponse{}, protocol.ErrUnsupported
+	cli, err := c.hub.client(agentID)
+	if err != nil {
+		return protocol.ListUserMessagesResponse{}, err
+	}
+	return cli.ListUserMessages(remoteID, req.Before)
 }
 
 func (c *conn) ListAgents(

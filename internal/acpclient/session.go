@@ -207,6 +207,7 @@ func (c *Client) loadRemoteSession(
 	s.mu.Lock()
 	s.replaying = false
 	s.activeUserMsg, s.activeAgentMsg = "", ""
+	s.history = compactHistoryEntries(s.history)
 	if len(options) > 0 {
 		s.options = options
 	}
@@ -245,26 +246,6 @@ func (c *Client) forgetSession(remoteID string, target *session) {
 		delete(c.sessions, remoteID)
 	}
 	c.mu.Unlock()
-}
-
-// ListHistory 返回已缓冲的外部会话历史；before > 0 时仅返回序号小于 before 的记录，
-// 与 OpenSessionResponse.LastSeq 配合避免和实时通知重复。
-func (c *Client) ListHistory(
-	remoteID string, before int64,
-) (protocol.ListHistoryResponse, error) {
-	s, err := c.lookupSession(remoteID)
-	if err != nil {
-		return protocol.ListHistoryResponse{}, err
-	}
-	s.mu.Lock()
-	updates := make([]protocol.Update, 0, len(s.history))
-	for _, entry := range s.history {
-		if before <= 0 || entry.seq < before {
-			updates = append(updates, entry.update)
-		}
-	}
-	s.mu.Unlock()
-	return protocol.ListHistoryResponse{Updates: updates, Oldest: 0}, nil
 }
 
 // ListSessions 当进程已连接且 Agent 支持 session/list 时查询远端会话列表。

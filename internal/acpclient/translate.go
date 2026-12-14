@@ -148,7 +148,7 @@ func selectPermissionOption(options []acp.PermissionOption) acp.RequestPermissio
 
 func translateCapabilities(caps acp.AgentCapabilities) protocol.SessionCapabilities {
 	return protocol.SessionCapabilities{
-		HistoryPaging: false,
+		HistoryPaging: true,
 		Rename:        caps.SessionCapabilities.Title != nil,
 		Delete:        caps.SessionCapabilities.Delete != nil,
 		InTurnQueue:   false,

@@ -435,29 +435,36 @@ func (a *App) assistantActions(cb *chatBlock) {
 func (a *App) runStatus(ch *chat, alpha *ui.Animated) {
 	c := ui.Current()
 	elapsedText := ui.NewSignal(ch.lastRunText)
-
-	ui.Watch(ch.runSig.Get, func(r, _ protocol.RunStateUpdate) {
-		if r.Running && r.Since.IsZero() {
+	visible := func() bool { return a.currentSig.Get() == ch && !a.showTasksSig.Get() }
+	type runWatch struct {
+		run     protocol.RunStateUpdate
+		visible bool
+	}
+	ui.Watch(func() runWatch {
+		return runWatch{run: ch.runSig.Get(), visible: visible()}
+	}, func(st, _ runWatch) {
+		if !st.run.Running {
+			return
+		}
+		if st.run.Since.IsZero() {
 			ch.lastRunText = ""
 			elapsedText.Set("")
-		} else if r.Running && !r.Since.IsZero() {
-			txt := runTime(max(time.Since(r.Since), 0))
-			ch.lastRunText = txt
-			elapsedText.Set(txt)
+		} else if st.visible {
+			ch.lastRunText = runTime(max(time.Since(st.run.Since), 0))
+			elapsedText.Set(ch.lastRunText)
 		}
 	})
 	ui.Effect(func() {
 		r := ch.runSig.Get()
-		if !r.Running || r.Since.IsZero() {
+		if !r.Running || r.Since.IsZero() || !visible() {
 			return
 		}
 		var cancel func()
 		var tick func()
 		tick = func() {
 			d := max(time.Since(r.Since), 0)
-			txt := runTime(d)
-			ch.lastRunText = txt
-			elapsedText.Set(txt)
+			ch.lastRunText = runTime(d)
+			elapsedText.Set(ch.lastRunText)
 			cancel = c.After(time.Second-d%time.Second, tick)
 		}
 		d := max(time.Since(r.Since), 0)
@@ -470,16 +477,16 @@ func (a *App) runStatus(ch *chat, alpha *ui.Animated) {
 	})
 
 	ui.Row().Key("run-status").Style(
-		s.Height(barButton), s.Align(s.Center), s.Gap(space2),
-		ui.LiveOpacity(alpha),
+		s.Height(barButton), s.Align(s.Center), s.Gap(space2), ui.LiveOpacity(alpha),
 	).IgnoreInput(func() bool { return !ch.runSig.Get().Running }).Children(func() {
-		spinner := loading.Eclipse(loading.Options{Size: iconXS, Color: s.Palette.TextMuted})
-		spinner.Label(func() string {
-			if ch.runSig.Get().Running {
-				return "运行中"
-			}
-			return ""
-		})
+		loading.Eclipse(loading.Options{Size: iconXS, Color: s.Palette.TextMuted}).Label(
+			func() string {
+				if ch.runSig.Get().Running {
+					return "运行中"
+				}
+				return ""
+			},
+		)
 		ui.Show(func() bool { return elapsedText.Get() != "" }, func() {
 			ui.Text(elapsedText).ContentTransition(ui.ContentTransition{Numeric: true}).Style(
 				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),

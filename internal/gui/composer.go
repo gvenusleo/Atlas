@@ -375,9 +375,10 @@ func (a *App) composerText(
 	}
 	ui.Watch(func() bool {
 		ch.stateRev.Get()
-		return ch.loading
-	}, func(loading, prev bool) {
-		if prev && !loading && !a.sidebarKeyNav() && !a.inspectorFocused() && !ch.panelOpen(termPanel) {
+		return a.currentSig.Get() == ch && !a.showTasksSig.Get() && !ch.loading
+	}, func(active, prev bool) {
+		if active && !prev && !a.sidebarKeyNav() && !a.inspectorFocused() &&
+			!ch.panelOpen(termPanel) {
 			input.Focus()
 		}
 	})
