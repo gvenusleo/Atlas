@@ -587,6 +587,20 @@ func (a *App) drawChangeOptionsMenu(
 		cp.bump()
 	})
 	ui.Divider().Style(s.Margin(space1, space1))
+	if cp.opts.allFiles && len(cp.paths) > 0 {
+		if cp.hasCollapsed() {
+			a.optionActionRow("opt-expand-all", chevronDownIcon, "全部展开", func() {
+				open.Set(false)
+				a.setAllChangesExpanded(ch, true)
+			})
+		}
+		if cp.hasExpanded() {
+			a.optionActionRow("opt-collapse-all", chevronIcon, "全部折叠", func() {
+				open.Set(false)
+				a.setAllChangesExpanded(ch, false)
+			})
+		}
+	}
 	a.optionActionRow("opt-refresh", rotateCCWIcon, "刷新更改", func() {
 		open.Set(false)
 		a.refreshChanges(ch)

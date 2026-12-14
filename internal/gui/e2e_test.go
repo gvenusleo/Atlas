@@ -405,3 +405,149 @@ func TestGUIHeadlessBranchSwitchMutexAndFilePanelE2E(t *testing.T) {
 	waitForUI(t, tt, "文件标签页打开", func() bool { return tt.HasText("关闭文件") })
 	assertUIReactiveHealth(t, tt)
 }
+
+func initGUIManyChangesRepo(t *testing.T, dir string, count int) []string {
+	t.Helper()
+	runGUIGit(t, dir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(".atlas/\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, count)
+	for i := range count {
+		name := fmt.Sprintf("file_%02d.txt", i+1)
+		names[i] = name
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("before\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGUIGit(t, dir, "add", ".")
+	runGUIGit(t, dir, "commit", "-m", "初始提交")
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("after\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return names
+}
+
+// 桌面 GUI 黑盒端到端测试：全部文件连续视图默认全展开（含超过 20 个文件）、吸顶头点击折叠与菜单全部折叠/展开。
+func TestGUIHeadlessAllFilesDiffExpandCollapseE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEText(w, "ok")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	names := initGUIManyChangesRepo(t, homeDir, 22)
+
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "输入框就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("main")
+	})
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
+	waitForUI(t, tt, "更改面板列出全部更改", func() bool {
+		return tt.HasText("file_01.txt") && tt.HasText("22")
+	})
+
+	if err := tt.Click("视图选项"); err != nil {
+		t.Fatalf("打开视图选项菜单失败：%v", err)
+	}
+	waitForUI(t, tt, "视图选项菜单出现全部文件连续视图", func() bool {
+		return tt.HasText("全部文件连续视图")
+	})
+	if err := tt.Click("全部文件连续视图"); err != nil {
+		t.Fatalf("切换全部文件连续视图失败：%v", err)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	// 1. 超过 20 个文件时仍应全部默认展开，且全部加载完成后不被淘汰折叠。
+	allWithPrefix := func(prefix string) bool {
+		for _, name := range names {
+			if _, ok := tt.AccessNamed(prefix + name); !ok {
+				return false
+			}
+		}
+		return true
+	}
+	waitForUI(t, tt, "22 个文件全部默认展开且读取完成", func() bool {
+		return allWithPrefix("折叠 ") && !tt.HasText("正在读取对比…")
+	})
+
+	// 2. 点击吸顶文件头中部标题区可折叠与再展开。
+	firstBtn, ok := tt.AccessNamed("折叠 file_01.txt")
+	if !ok {
+		t.Fatal("未找到 file_01.txt 的展开态文件头按钮")
+	}
+	if firstBtn.Bounds.W < 100 {
+		t.Fatalf("吸顶文件头可点击区过窄：%.1f（应覆盖标题区而非仅左侧箭头）", firstBtn.Bounds.W)
+	}
+	mid := ui.Point{
+		X: firstBtn.Bounds.X + firstBtn.Bounds.W*0.5,
+		Y: firstBtn.Bounds.Y + firstBtn.Bounds.H*0.5,
+	}
+	tt.ClickAt(mid)
+	waitForUI(t, tt, "点击文件头标题区折叠 file_01.txt", func() bool {
+		_, ok := tt.AccessNamed("展开 file_01.txt")
+		return ok
+	})
+	tt.ClickAt(mid)
+	waitForUI(t, tt, "再次点击文件头标题区展开 file_01.txt", func() bool {
+		_, ok := tt.AccessNamed("折叠 file_01.txt")
+		return ok
+	})
+
+	// 3. 部分折叠时菜单同时展示「全部展开」与「全部折叠」，点击「全部折叠」后全部收起。
+	tt.ClickAt(mid)
+	waitForUI(t, tt, "再次折叠 file_01.txt", func() bool {
+		_, ok := tt.AccessNamed("展开 file_01.txt")
+		return ok
+	})
+	if err := tt.Click("视图选项"); err != nil {
+		t.Fatalf("打开视图选项菜单失败：%v", err)
+	}
+	waitForUI(t, tt, "部分折叠时同时显示全部展开与全部折叠", func() bool {
+		return tt.HasText("全部展开") && tt.HasText("全部折叠")
+	})
+	if err := tt.Click("全部折叠"); err != nil {
+		t.Fatalf("点击全部折叠失败：%v", err)
+	}
+	waitForUI(t, tt, "22 个文件全部折叠", func() bool {
+		return allWithPrefix("展开 ")
+	})
+
+	// 4. 全折叠时菜单仅显示「全部展开」，点击后恢复全部展开。
+	if err := tt.Click("视图选项"); err != nil {
+		t.Fatalf("打开视图选项菜单失败：%v", err)
+	}
+	waitForUI(t, tt, "全折叠时仅显示全部展开", func() bool {
+		return tt.HasText("全部展开") && !tt.HasText("全部折叠")
+	})
+	if err := tt.Click("全部展开"); err != nil {
+		t.Fatalf("点击全部展开失败：%v", err)
+	}
+	waitForUI(t, tt, "22 个文件重新全部展开", func() bool {
+		return allWithPrefix("折叠 ") && !tt.HasText("正在读取对比…")
+	})
+
+	// 5. 全展开时菜单仅显示「全部折叠」，且改变面板宽度时标题区增删行数徽标应立即跟随而不滞后弹跳。
+	if err := tt.Click("视图选项"); err != nil {
+		t.Fatalf("打开视图选项菜单失败：%v", err)
+	}
+	waitForUI(t, tt, "全展开时仅显示全部折叠", func() bool {
+		return tt.HasText("全部折叠") && !tt.HasText("全部展开")
+	})
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(300 * time.Millisecond)
+
+	if err := tt.Click("文件树"); err != nil {
+		t.Fatalf("收起文件树改变 diff 宽度失败：%v", err)
+	}
+	tt.Frame()
+	if tt.Animating() {
+		t.Fatal("改变 diff 面板宽度后标题区增删行数徽标不应触发位移动画")
+	}
+	assertUIReactiveHealth(t, tt)
+}

@@ -15,8 +15,6 @@ import (
 const (
 	changeDebounce       = 300 * time.Millisecond
 	changeViewCacheLimit = 20
-	allFilesAllOpenMax   = 20
-	allFilesAutoExpand   = 15
 	diffSplitMinWidth    = 640
 )
 
@@ -68,8 +66,7 @@ type changePanel struct {
 	view          *changeView
 	views         map[string]*changeView
 	scrollY       map[string]float64 // 淘汰缓存后保留轻量滚动位置
-	expanded      map[string]bool    // 全部文件连续视图下各文件的展开态
-	expandInit    map[string]bool    // 是否已初始化过该文件在全部文件视图的展开态
+	collapsed     map[string]bool    // 全部文件连续视图下被手动折叠的文件
 	useClock      uint64
 	paths         []string // 当前过滤条件下的有序文件列表
 	reveal        bool
@@ -87,6 +84,7 @@ func newChangePanel(opts changeOptions) *changePanel {
 		filterSig:     ui.NewSignal(""),
 		openDirs:      ui.NewSet[string](),
 		chosenSig:     ui.NewSignal(""),
+		collapsed:     map[string]bool{},
 		allScroll:     ui.NewScrollState(),
 		treeHiddenSig: ui.NewSignal(false),
 		treeWidthSig:  ui.NewSignal[float32](treeDefault),
@@ -171,8 +169,7 @@ func (cp *changePanel) reset(cwd string) {
 	cp.selected, cp.view, cp.paths = "", nil, nil
 	cp.views = map[string]*changeView{}
 	cp.scrollY = map[string]float64{}
-	cp.expanded = map[string]bool{}
-	cp.expandInit = map[string]bool{}
+	cp.collapsed = map[string]bool{}
 	cp.allScroll = ui.NewScrollState()
 	cp.reveal, cp.scrollTo = false, ""
 	cp.bump()
@@ -222,8 +219,7 @@ func (a *App) setChangeScope(ch *chat, scope changeScope) {
 	cp.chosenSig.Set("")
 	cp.views = map[string]*changeView{}
 	cp.scrollY = map[string]float64{}
-	cp.expanded = map[string]bool{}
-	cp.expandInit = map[string]bool{}
+	cp.collapsed = map[string]bool{}
 	cp.allScroll = ui.NewScrollState()
 	cp.view, cp.scrollTo = nil, ""
 	cp.bump()
@@ -302,45 +298,65 @@ func (a *App) loadActiveDiffs(ch *chat) {
 
 func (a *App) loadAllExpandedDiffs(ch *chat) {
 	cp := ch.changes
-	cp.syncExpandedDefaults()
 	for _, rel := range cp.paths {
-		if cp.expanded[rel] {
+		if cp.isExpanded(rel) {
 			a.loadDiffFor(ch, rel, false)
 		}
 	}
-	if cp.selected != "" && cp.expanded[cp.selected] {
+	if cp.selected != "" && cp.isExpanded(cp.selected) {
 		cp.view = cp.views[cp.selected]
 	} else {
 		cp.view = nil
 	}
 }
 
-func (cp *changePanel) syncExpandedDefaults() {
-	if cp.expanded == nil {
-		cp.expanded = map[string]bool{}
+func (cp *changePanel) isExpanded(rel string) bool {
+	return !cp.collapsed[rel]
+}
+
+func (cp *changePanel) hasExpanded() bool {
+	return slices.ContainsFunc(cp.paths, cp.isExpanded)
+}
+
+func (cp *changePanel) hasCollapsed() bool {
+	return slices.ContainsFunc(cp.paths, func(rel string) bool { return cp.collapsed[rel] })
+}
+
+func (a *App) toggleChangeSection(ch *chat, rel string) {
+	cp := ch.changes
+	if cp.isExpanded(rel) {
+		cp.collapsed[rel] = true
+		if cp.view != nil && cp.view.path == rel {
+			cp.view = nil
+		}
+	} else {
+		delete(cp.collapsed, rel)
+		cp.selected = rel
+		cp.choose(rel)
+		a.loadDiffFor(ch, rel, false)
 	}
-	if cp.expandInit == nil {
-		cp.expandInit = map[string]bool{}
+	cp.bump()
+}
+
+func (a *App) setAllChangesExpanded(ch *chat, expanded bool) {
+	cp := ch.changes
+	if cp == nil {
+		return
 	}
-	openCount := 0
-	for _, open := range cp.expanded {
-		if open {
-			openCount++
+	if expanded {
+		for _, rel := range cp.paths {
+			delete(cp.collapsed, rel)
+		}
+		a.loadAllExpandedDiffs(ch)
+	} else {
+		for _, rel := range cp.paths {
+			cp.collapsed[rel] = true
+		}
+		if cp.view != nil && cp.collapsed[cp.view.path] {
+			cp.view = nil
 		}
 	}
-	limit := allFilesAutoExpand
-	if len(cp.paths) <= allFilesAllOpenMax {
-		limit = len(cp.paths)
-	}
-	for _, rel := range cp.paths {
-		if !cp.expandInit[rel] {
-			cp.expandInit[rel] = true
-			if openCount < limit {
-				cp.expanded[rel] = true
-				openCount++
-			}
-		}
-	}
+	cp.bump()
 }
 
 func (cp *changePanel) choose(rel string) {
@@ -357,8 +373,7 @@ func (a *App) selectChangeFile(ch *chat, rel string, scrollTo bool) {
 	cp.selected = rel
 	cp.choose(rel)
 	if cp.opts.allFiles {
-		cp.expanded[rel] = true
-		cp.expandInit[rel] = true
+		delete(cp.collapsed, rel)
 		if scrollTo {
 			cp.scrollTo = rel
 		}
@@ -388,8 +403,7 @@ func (a *App) stepFile(ch *chat, delta int) {
 	cp.choose(cp.selected)
 	cp.revealFile()
 	if cp.opts.allFiles {
-		cp.expanded[cp.selected] = true
-		cp.expandInit[cp.selected] = true
+		delete(cp.collapsed, cp.selected)
 		cp.scrollTo = cp.selected
 	}
 	a.loadDiffFor(ch, cp.selected, false)
@@ -417,7 +431,7 @@ func (cp *changePanel) activeChangeView() *changeView {
 		return cp.view
 	}
 	for _, rel := range cp.paths {
-		if !cp.expanded[rel] {
+		if !cp.isExpanded(rel) {
 			continue
 		}
 		if v := cp.views[rel]; v != nil && v.diff != nil {
@@ -426,11 +440,11 @@ func (cp *changePanel) activeChangeView() *changeView {
 			}
 		}
 	}
-	if cp.view != nil && cp.expanded[cp.view.path] {
+	if cp.view != nil && cp.isExpanded(cp.view.path) {
 		return cp.view
 	}
 	for _, rel := range cp.paths {
-		if cp.expanded[rel] {
+		if cp.isExpanded(rel) {
 			if v := cp.views[rel]; v != nil && v.diff != nil {
 				return v
 			}
@@ -535,15 +549,17 @@ func (a *App) loadDiffFor(ch *chat, rel string, force bool) {
 				delete(cp.scrollY, rel)
 			}
 			view.apply(data, cp.opts, savedY, hasSaved)
-			cp.pruneViews(cp.opts.allFiles)
+			if !cp.opts.allFiles {
+				cp.pruneViews()
+			}
 			view.bump()
 			cp.bump()
 		})
 	}()
 }
 
-// pruneViews 按 LRU 上限裁剪缓存的 DiffState；全部文件模式下超限时一并折叠最久未使用的区块。
-func (cp *changePanel) pruneViews(allFiles bool) {
+// pruneViews 在单文件浏览模式下按 LRU 上限裁剪缓存的 DiffState。
+func (cp *changePanel) pruneViews() {
 	if len(cp.views) <= changeViewCacheLimit {
 		return
 	}
@@ -566,9 +582,6 @@ func (cp *changePanel) pruneViews(allFiles bool) {
 			cp.scrollY[p] = v.diff.ScrollY()
 		}
 		delete(cp.views, p)
-		if allFiles {
-			cp.expanded[p] = false
-		}
 	}
 }
 
@@ -705,7 +718,7 @@ func (a *App) applyDiffOptionChange(ch *chat, reload bool) {
 		cp.bump()
 		return
 	}
-	cp.pruneViews(false)
+	cp.pruneViews()
 	a.loadDiffFor(ch, cp.selected, false)
 	cp.bump()
 }
@@ -723,11 +736,7 @@ func (cp *changePanel) updateFiles() {
 		_, ok := cp.files[rel]
 		return !ok
 	})
-	maps.DeleteFunc(cp.expanded, func(rel string, _ bool) bool {
-		_, ok := cp.files[rel]
-		return !ok
-	})
-	maps.DeleteFunc(cp.expandInit, func(rel string, _ bool) bool {
+	maps.DeleteFunc(cp.collapsed, func(rel string, _ bool) bool {
 		_, ok := cp.files[rel]
 		return !ok
 	})
@@ -762,9 +771,6 @@ func (cp *changePanel) rebuildVisible() {
 		cp.revealFile()
 	}
 	cp.choose(cp.selected)
-	if cp.opts.allFiles {
-		cp.syncExpandedDefaults()
-	}
 }
 
 // buildCompactTree 构造单支目录压缩树：目录键统一以 "/" 结尾，避免与同名已删文件冲突。
