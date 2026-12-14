@@ -120,7 +120,7 @@ func (a *App) saveQueueEdit(ch *chat, text string) {
 	}
 	go func() {
 		err := a.service.UpdateQueuedPrompt(context.Background(), req)
-		a.win.Update(func() {
+		a.post(func() {
 			if a.chats[req.SessionID] == ch {
 				ch.finishQueueEdit(edit, err)
 			}
@@ -159,7 +159,7 @@ func (a *App) deleteQueuedPrompt(ch *chat, item protocol.QueuedPrompt) {
 	}
 	go func() {
 		err := a.service.DeleteQueuedPrompt(context.Background(), req)
-		a.win.Update(func() {
+		a.post(func() {
 			if err != nil && a.chats[req.SessionID] == ch {
 				if a.current == ch {
 					a.showToast(err.Error())
@@ -195,7 +195,7 @@ func (a *App) resumePromptQueue(ch *chat) {
 		if err == nil {
 			err = a.service.ResumePromptQueue(context.Background(), req)
 		}
-		a.win.Update(func() {
+		a.post(func() {
 			if a.chats[req.SessionID] == ch {
 				ch.resuming = false
 				ch.bump()
@@ -284,7 +284,7 @@ func (a *App) loadDraftThumbnails(ch *chat, attachments []*attachment) {
 		img := f.image
 		go func() {
 			bitmap, _ := decodePicture(img, userPictureEdge)
-			a.win.Update(func() {
+			a.post(func() {
 				f.bitmap = bitmap
 				ch.bump()
 			})

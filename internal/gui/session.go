@@ -152,7 +152,7 @@ func (a *App) openSaved(ch *chat) {
 			req.Before = resp.LastSeq + 1
 		}
 		history, historyErr := a.service.ListHistory(ctx, req)
-		a.win.Update(func() {
+		a.post(func() {
 			endOpen()
 			if ch.starts != gen || ch.id != id || a.chats[id] != ch {
 				if openErr == nil && a.chats[id] == nil {
@@ -218,7 +218,7 @@ func (a *App) finishOpen(
 func (a *App) start(ch *chat) { a.startSession(ch, true) }
 
 func (a *App) startSession(ch *chat, lazy bool) {
-	if a.win == nil || a.worktreeBlocked(ch.cwd) {
+	if !a.canPost() || a.worktreeBlocked(ch.cwd) {
 		return
 	}
 	ch.starts++
@@ -254,7 +254,7 @@ func (a *App) startSession(ch *chat, lazy bool) {
 	go func() {
 		resp, err := a.service.NewSession(context.Background(), req)
 		id := resp.SessionID
-		a.win.Update(func() {
+		a.post(func() {
 			endOpen()
 			switch {
 			case gen != ch.starts:
@@ -419,7 +419,7 @@ func (a *App) loadOlder(ch *chat) {
 	go func() {
 		history, err := a.service.ListHistory(context.Background(),
 			protocol.ListHistoryRequest{SessionID: id, Before: before, Limit: limit})
-		a.win.Update(func() {
+		a.post(func() {
 			ch.paging = false
 			if ch.starts != gen || a.chats[id] != ch {
 				return
@@ -444,7 +444,7 @@ func (a *App) refresh() {
 	recoveries := maps.Clone(a.wt.recoveries)
 	go func() {
 		list, err := readSessionList(a.service, recoveries)
-		a.win.Update(func() {
+		a.post(func() {
 			a.nav.reading = false
 			if a.nav.readAgain {
 				a.nav.readAgain = false
@@ -530,7 +530,7 @@ func (a *App) loadAllSessions(gen int) {
 	go func() {
 		req := protocol.ListSessionsRequest{All: true}
 		list, err := a.service.ListSessions(context.Background(), req)
-		a.win.Update(func() {
+		a.post(func() {
 			if !a.launch.isOpen() || a.launch.gen != gen {
 				return
 			}
@@ -546,11 +546,11 @@ func (a *App) loadAllSessions(gen int) {
 }
 
 func (a *App) renameSession(id, title string) {
-	win, service := a.win, a.service
+	service := a.service
 	req := protocol.RenameSessionRequest{SessionID: id, Title: strings.TrimSpace(title)}
 	go func() {
 		err := service.RenameSession(context.Background(), req)
-		win.Update(func() {
+		a.post(func() {
 			if err != nil {
 				a.showToast("重命名失败：" + err.Error())
 				return
@@ -561,11 +561,11 @@ func (a *App) renameSession(id, title string) {
 }
 
 func (a *App) deleteSession(id string, localOnly bool) {
-	win, service := a.win, a.service
+	service := a.service
 	req := protocol.DeleteSessionRequest{SessionID: id, LocalOnly: localOnly}
 	go func() {
 		err := service.DeleteSession(context.Background(), req)
-		win.Update(func() {
+		a.post(func() {
 			if err != nil {
 				a.showToast("删除会话失败：" + err.Error())
 				return
@@ -659,7 +659,7 @@ func (a *App) deleteGroupSessions() {
 				reasons = append(reasons, reason)
 			}
 		}
-		a.win.Update(func() {
+		a.post(func() {
 			for _, id := range deleted {
 				a.dropChat(id)
 			}
@@ -700,7 +700,7 @@ func (a *App) chooseOption(ch *chat, req protocol.SetConfigOptionRequest) {
 	newChat := ch.job == nil && ch.fresh() && ch.agentID == ""
 	go func() {
 		resp, err := a.service.SetConfigOption(context.Background(), req)
-		a.win.Update(func() {
+		a.post(func() {
 			if ch.starts != starts {
 				return
 			}
@@ -792,7 +792,7 @@ func (a *App) refreshOptions() {
 			resp, err := a.service.OpenSession(context.Background(),
 				protocol.OpenSessionRequest{SessionID: id})
 			finishOp()
-			a.win.Update(func() {
+			a.post(func() {
 				endOpen()
 				if ch.refreshingOptions == gen {
 					ch.refreshingOptions = 0
@@ -834,7 +834,7 @@ func (a *App) refreshDraftOptions(ch *chat) {
 	endOpen := a.trackSessionOpen(req.Cwd)
 	go func() {
 		resp, err := a.service.NewSession(context.Background(), req)
-		a.win.Update(func() {
+		a.post(func() {
 			endOpen()
 			if ch.refreshingOptions == gen {
 				ch.refreshingOptions = 0
@@ -1032,7 +1032,7 @@ func (a *App) retryFailedRun(ch *chat) {
 	}
 	ch.loadingRetry = true
 	ch.bump()
-	win, service := a.win, a.service
+	service := a.service
 	id, seq, starts, version := ch.id, ch.runPromptSeq, ch.starts, ch.run.Version
 	go func() {
 		history, err := service.ListHistory(context.Background(), protocol.ListHistoryRequest{
@@ -1044,7 +1044,7 @@ func (a *App) retryFailedRun(ch *chat) {
 				prompt = append(prompt, u.Content)
 			}
 		}
-		win.Update(func() {
+		a.post(func() {
 			ch.loadingRetry = false
 			ch.bump()
 			if a.current != ch || ch.starts != starts || ch.run.Version != version ||
@@ -1086,7 +1086,7 @@ func (a *App) sendNext(ch *chat) {
 			finishOp()
 			if err == nil {
 				// 打开时的快照须先于此次发送产生的更新进入主线程队列。
-				a.win.Update(func() {
+				a.post(func() {
 					if ch.starts == gen && a.chats[id] == ch {
 						ch.attach(resp.ConfigOptions, resp.State)
 					}
@@ -1096,7 +1096,7 @@ func (a *App) sendNext(ch *chat) {
 		if err == nil {
 			_, err = a.service.SendPrompt(ctx, submission.request)
 		}
-		a.win.Update(func() { a.finishSubmission(ch, submission, gen, err) })
+		a.post(func() { a.finishSubmission(ch, submission, gen, err) })
 	}()
 }
 
@@ -1110,7 +1110,7 @@ func (a *App) sendLazyExternal(ch *chat, submission promptSubmission, gen int) {
 		ctx := context.Background()
 		resp, err := a.service.NewSession(ctx, newReq)
 		if err != nil {
-			a.win.Update(func() {
+			a.post(func() {
 				endOpen()
 				if ch.starts == gen {
 					ch.starting = false
@@ -1122,7 +1122,7 @@ func (a *App) sendLazyExternal(ch *chat, submission promptSubmission, gen int) {
 			return
 		}
 		attached := make(chan bool, 1)
-		a.win.Update(func() {
+		a.post(func() {
 			endOpen()
 			if ch.starts != gen {
 				a.releaseUnusedSession(resp.SessionID, newReq.AgentID,
@@ -1149,7 +1149,7 @@ func (a *App) sendLazyExternal(ch *chat, submission promptSubmission, gen int) {
 		}
 		submission.request.SessionID = resp.SessionID
 		_, sendErr := a.service.SendPrompt(ctx, submission.request)
-		a.win.Update(func() { a.finishSubmission(ch, submission, gen, sendErr) })
+		a.post(func() { a.finishSubmission(ch, submission, gen, sendErr) })
 	}()
 }
 
@@ -1219,7 +1219,7 @@ func (a *App) pickDirectory(ch *chat, apply func(string)) {
 		if err != nil || len(paths) == 0 {
 			return
 		}
-		a.win.Update(func() {
+		a.post(func() {
 			if a.current == ch && !a.showTasks && ch.starts == starts && ch.fresh() {
 				apply(paths[0])
 			}

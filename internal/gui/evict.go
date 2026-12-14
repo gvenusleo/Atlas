@@ -146,8 +146,8 @@ func (a *App) queueSessionOp(id string) (wait, finish func()) {
 	a.sessionOps[id] = done
 	finish = sync.OnceFunc(func() {
 		close(done)
-		if a.win != nil {
-			a.win.Update(func() {
+		if a.canPost() {
+			a.post(func() {
 				if a.sessionOps[id] == done {
 					delete(a.sessionOps, id)
 				}

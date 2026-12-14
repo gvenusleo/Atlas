@@ -267,7 +267,7 @@ func (a *App) readDir(ch *chat, rel string) {
 	fp, cwd, gen := ch.files, ch.cwd, ch.files.gen
 	go func() {
 		entries := readEntries(filepath.Join(cwd, rel))
-		a.win.Update(func() {
+		a.post(func() {
 			if fp.gen != gen { // 读的时候换了工作目录的，结果作废
 				return
 			}
@@ -362,7 +362,7 @@ func (a *App) openFileMode(ch *chat, p string, preview bool) {
 	ch.bump()
 	go func() {
 		content := readTab(abs)
-		a.win.Update(func() {
+		a.post(func() {
 			tb.load(content)
 			fp.bump()
 			ch.bump()

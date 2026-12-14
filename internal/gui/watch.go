@@ -29,7 +29,7 @@ func (a *App) watchFiles(ch *chat) {
 			if err != nil {
 				return
 			}
-			a.win.Update(func() {
+			a.post(func() {
 				if ctx.Err() != nil || ch.starts != starts || !a.chatActive(ch) {
 					return
 				}
@@ -58,7 +58,7 @@ func (a *App) watchHead(ch *chat) {
 			if _, err := w.Next(ctx); err != nil {
 				return
 			}
-			a.win.Update(func() {
+			a.post(func() {
 				if ctx.Err() != nil || ch.starts != starts || !a.chatActive(ch) {
 					return
 				}

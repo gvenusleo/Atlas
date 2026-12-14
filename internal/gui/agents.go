@@ -522,7 +522,7 @@ func (a *App) testAgentForm() {
 	svc := a.service
 	go func() {
 		resp, err := svc.TestAgent(context.Background(), req)
-		a.win.Update(func() {
+		a.post(func() {
 			cur := a.settings.agents.form
 			if cur != f || cur.test.gen != gen {
 				return
@@ -631,7 +631,7 @@ func (a *App) reloadAgentsBackend() {
 	svc := a.service
 	go func() {
 		err := svc.ReloadAgents(context.Background(), protocol.ReloadAgentsRequest{})
-		a.win.Update(func() {
+		a.post(func() {
 			if err != nil {
 				a.toastSettingsError("重新加载外部 Agent 失败：" + err.Error())
 				return
@@ -647,7 +647,7 @@ func (a *App) refreshAgents() {
 	svc := a.service
 	go func() {
 		resp, err := svc.ListAgents(context.Background(), protocol.ListAgentsRequest{})
-		a.win.Update(func() {
+		a.post(func() {
 			if err != nil {
 				return
 			}
@@ -790,7 +790,7 @@ func (a *App) reconnectAgent(ch *chat) {
 		err := svc.ReconnectAgent(context.Background(), protocol.ReconnectAgentRequest{
 			AgentID: agentID,
 		})
-		a.win.Update(func() {
+		a.post(func() {
 			ch.reconnecting = false
 			if !a.isLiveChat(ch) || ch.starts != starts {
 				return
@@ -827,7 +827,7 @@ func (a *App) authenticateAgent(ch *chat, methodID string) {
 		err := svc.AuthenticateAgent(context.Background(), protocol.AuthenticateAgentRequest{
 			AgentID: agentID, MethodID: methodID,
 		})
-		a.win.Update(func() {
+		a.post(func() {
 			ch.authenticating = false
 			if !a.isLiveChat(ch) || ch.starts != starts {
 				return

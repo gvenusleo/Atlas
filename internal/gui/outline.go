@@ -269,7 +269,7 @@ func (a *App) fetchOlder(ch *chat) {
 	go func() {
 		resp, err := a.service.ListUserMessages(context.Background(),
 			protocol.ListUserMessagesRequest{SessionID: id, Before: before})
-		a.win.Update(func() {
+		a.post(func() {
 			if o.gen != gen {
 				return
 			}

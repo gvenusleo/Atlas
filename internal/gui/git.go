@@ -49,7 +49,7 @@ type repoCheck struct {
 // 首次检查直接完成，过期刷新放到后台以免慢盘阻塞主线程。
 func (a *App) inRepo(ch *chat) bool {
 	r := &ch.repo
-	if r.cwd != ch.cwd || a.win == nil {
+	if r.cwd != ch.cwd || !a.canPost() {
 		*r = repoCheck{cwd: ch.cwd, at: time.Now(), ok: findGitRoot(ch.cwd) != ""}
 		return r.ok
 	}
@@ -60,7 +60,7 @@ func (a *App) inRepo(ch *chat) bool {
 	cwd := ch.cwd
 	go func() {
 		ok := findGitRoot(cwd) != ""
-		a.win.Update(func() {
+		a.post(func() {
 			if ch.cwd != cwd {
 				return
 			}
@@ -89,7 +89,7 @@ func (a *App) hasRepos(ch *chat) bool {
 	cwd := ch.cwd
 	go func() {
 		found := len(findRepos(cwd)) > 0
-		a.win.Update(func() {
+		a.post(func() {
 			ch.subs = repoCheck{cwd: cwd, at: time.Now(), ok: found}
 			ch.bump()
 		})

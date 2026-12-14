@@ -135,6 +135,20 @@ type App struct {
 	quitting bool       // 退出已经确认，窗口接着关闭；退出被取消时清除
 }
 
+// canPost 报告主界面是否已就绪，可接收后台 goroutine 投递回主线程的回调。
+func (a *App) canPost() bool { return a.win != nil || a.mainCtx != nil }
+
+// post 把后台结果投递回主线程：真实窗口走 Window.Update，无头测试走 mainCtx.Post。
+func (a *App) post(fn func()) {
+	if a.win != nil {
+		a.win.Update(fn)
+		return
+	}
+	if a.mainCtx != nil {
+		a.mainCtx.Post(fn)
+	}
+}
+
 // Run 打开窗口，连接核心，阻塞到应用退出；退出时用 shutdown 关闭核心。
 func Run(
 	connect func(protocol.Subscriber) protocol.Service, shutdown func(context.Context) error,
@@ -366,10 +380,10 @@ func (a *App) refreshOpenEditorsAndTerminals(t *ui.Theme) {
 
 // Receive 接收后端推来的更新，交给主线程应用到对应的会话或全局 Agent 状态。
 func (a *App) Receive(n protocol.Notification) {
-	if a.win == nil {
+	if !a.canPost() {
 		return
 	}
-	a.win.Update(func() {
+	a.post(func() {
 		if u, ok := n.Update.(protocol.AgentStateUpdate); ok {
 			a.applyAgentStateUpdate(u)
 		}

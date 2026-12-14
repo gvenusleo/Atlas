@@ -40,13 +40,13 @@ func (a *App) saveTab(ch *chat, tb *fileTab, then func(string)) {
 		}
 		return
 	}
-	buf, stat, win := tb.ed.Buffer, tb.stat, a.win
+	buf, stat := tb.ed.Buffer, tb.stat
 	snap := buf.Snapshot()
 	tb.saving, tb.err = true, ""
 	tb.bump()
 	go func() {
 		st, err := writeFile(path, snap, stat)
-		win.Update(func() {
+		a.post(func() {
 			a.endFileWrite(path)
 			message := tb.finishSave(buf, snap.Version(), st, err)
 			ch.bump()
@@ -199,7 +199,7 @@ func (a *App) reloadTab(tb *fileTab, force bool) {
 	p := tb.path
 	go func() {
 		content := readTab(p)
-		a.win.Update(func() {
+		a.post(func() {
 			if !tb.reload(content, force) {
 				a.reloadTab(tb, force)
 			}
