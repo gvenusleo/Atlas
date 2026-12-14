@@ -759,6 +759,9 @@ func (a *App) applyAgent(ch *chat, agentID string, userPicked bool) {
 	if !ch.fresh() || ch.agentID == agentID || a.worktreeBlocked(ch.cwd) {
 		return
 	}
+	// 先按旧 Agent 归属释放原草稿会话，避免修改 ch.agentID 后误判丢弃方式。
+	a.discard(ch)
+	ch.id = ""
 	a.newAgent = agentID
 	if userPicked {
 		a.newAgentPicked = true

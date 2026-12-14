@@ -43,7 +43,7 @@ func (a *App) refreshBranch(ch *chat, force bool) {
 	if !a.chatActive(ch) {
 		return
 	}
-	if a.wt.recoveries[ch.id].Root != "" || !ch.inRepo() {
+	if a.wt.recoveries[ch.id].Root != "" || !a.inRepo(ch) {
 		ch.branch = branchState{}
 		ch.bump()
 		return

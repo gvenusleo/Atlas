@@ -507,16 +507,17 @@ func columnPad(top, bottom float32, fn func()) ui.Element {
 	})
 }
 
-// main 构建主区：在定时任务视图与当前会话间切换，当前会话同层承载对话与右侧检查器。
+// main 构建主区：在定时任务视图与当前会话间切换，最近查看的少量会话视图保持挂载并隐藏非当前项。
 func (a *App) main(navShown *ui.Animated) {
-	ui.Show(a.showTasksSig, func() {
-		a.tasksView(navShown)
-	}, func() {
-		ui.DynamicOn(a.currentSig.Get, func(ch *chat) {
-			if ch == nil {
-				return
-			}
-			a.chatMain(ch, navShown)
+	ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		ui.Show(a.showTasksSig, func() {
+			a.tasksView(navShown)
+		})
+		ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).
+			Hidden(a.showTasksSig).Children(func() {
+			ui.For(a.mountedChatsSig, func(ch *chat) string { return ch.key }, func(ch *chat) {
+				a.chatMain(ch, navShown)
+			})
 		})
 	})
 }
@@ -536,12 +537,13 @@ func (a *App) chatMain(ch *chat, navShown *ui.Animated) {
 		return 0
 	}, ui.Animation{Duration: 180 * time.Millisecond})
 
-	root := ui.Box().Key("main-"+ch.key).Ref(&a.mainBox).Style(
+	root := ui.Box().Key("main-"+ch.key).Ref(&ch.mainBox).
+		Hidden(func() bool { return a.currentSig.Get() != ch }).Style(
 		s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background),
 		s.When(func() bool { v := shown.Get(); return v > 0 && v < 1 }, s.Overflow(s.ClipX)),
 	)
 	mainW := func() float32 {
-		if w := a.mainBox.Size().Get().Width; w > 0 {
+		if w := ch.mainBox.Size().Get().Width; w > 0 {
 			return w
 		}
 		return max(c.Size().Get().Width-a.nav.widthSig.Get()*navShown.Get(), sideMin)

@@ -107,9 +107,10 @@ func clampSideSlot(width, mainW float32) float32 {
 	return min(max(width, sideSlotMin), max(mainW-chatMin, sideSlotMin))
 }
 
-// inspectorFocused 报告当前焦点是否位于右侧检查器内。
+// inspectorFocused 报告当前焦点是否位于当前会话的右侧检查器内。
 func (a *App) inspectorFocused() bool {
-	return a.sideFocus != (ui.Element{}) && a.sideFocus.FocusWithin()
+	ch := a.current
+	return ch != nil && ch.sideFocus != (ui.Element{}) && ch.sideFocus.FocusWithin()
 }
 
 // inspectorLayer 统一承载右侧检查器的停靠、拖动调宽、滑入滑出与全区扩展，全程不卸载面板内容。
@@ -196,7 +197,7 @@ func (a *App) inspectorLayer(
 
 // inspectorCard 渲染单一右侧检查器浮动卡片：无框顶栏 + 当前面板正文。
 func (a *App) inspectorCard(ch *chat, cardW func() float32) {
-	ui.Column().Key(ch.key).Ref(&a.sideFocus).Style(
+	ui.Column().Key(ch.key).Ref(&ch.sideFocus).Style(
 		s.Grow(1), s.MinHeight(0), s.Radius(radiusMD),
 		s.Background(s.Palette.Background),
 		s.BorderWidth(1), s.BorderColor(s.Palette.Border),

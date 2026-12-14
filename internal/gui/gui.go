@@ -10,6 +10,7 @@ import (
 	"context"
 	"log"
 	"os"
+	"slices"
 	"strconv"
 	"time"
 
@@ -58,58 +59,58 @@ func peekSig[T any](sig *ui.Signal[T]) T {
 
 // App 持有桌面端的全部界面状态。
 type App struct {
-	service        protocol.Service
-	win            *mygo.Window
-	settingsWin    *mygo.Window
-	mainCtx        *ui.Context
-	settingsCtx    *ui.Context
-	nav            sidebarState
-	optionsRefresh int
-	chats          map[string]*chat // 已打开的会话，按会话 ID
-	chatUse        uint64
-	badges         map[string]sessionBadge    // 已回收会话的轻量状态点
-	viewCache      map[string]sessionViewMemo // 已回收会话的轻量界面视图状态
-	sessionOps     map[string]chan struct{}   // 同一会话的打开与关闭按发起顺序串行
-	current        *chat
-	currentSig     *ui.Signal[*chat]
-	newCwd         string // 新建页选择的工作目录
-	newAgent       string // 新建页选择的外部 Agent，空表示内置 Atlas
-	newAgentPicked bool   // 用户在本次运行中是否手动切换过新建页 Agent
-	agents         []protocol.AgentInfo
-	agentsLoaded   bool
-	agentsRev      *ui.Signal[int]
-	quotas         map[string]*agentQuotaState // 外部 Agent 账号级订阅额度缓存，按 agentID
-	quotaRev       *ui.Signal[int]
-	newModel       string // 新建页选择的模型，未选择时由核心决定
-	newThinking    string // 新建页选择的思考深度
-	cwd            string // 定时任务表单的默认工作目录
-	keys           int
-	md             markdown.Options
-	mdNote         markdown.Options // 思考详情、压缩摘要与技能正文使用较小的字号
-	mdFile         markdown.Options // 文件面板里的 Markdown 预览
-	mermaid        mermaidRenderer
-	code           *editor.Theme // 代码高亮，内容不变时沿用同一个指针
-	prefs          prefs
-	themeCfg       *ui.Signal[themeConfig]
-	clockTick      *ui.Signal[int] // 每分钟递增一次，驱动侧栏与消息相对时间更新
-	settings       settingsPage
-	settingsRev    *ui.Signal[int]
-	tasks          tasksPage
-	tasksRev       *ui.Signal[int]
-	showTasks      bool // 主区显示定时任务视图，而不是当前会话
-	showTasksSig   *ui.Signal[bool]
-	fromTasksSig   *ui.Signal[bool]
-	launch         launcher
-	sideWidthSig   *ui.Signal[float32] // 右侧检查器槽宽度（含右缘空隙）
-	mainBox        ui.Element          // 主区容器元素，用于读取精确可用宽度
-	sideFocus      ui.Element          // 右侧检查器焦点容器
-	menuChanges    *mygo.MenuItem
-	menuOutline    *mygo.MenuItem
-	shells         int // 已创建的终端数，用作终端标签的标识
-	hasUpdateSig   *ui.Signal[bool]
-	errSig         *ui.Signal[string]
-	toast          string // 无窗口测试时保留最近一条提示
-	lightbox       *ui.Signal[*imageLightbox]
+	service         protocol.Service
+	win             *mygo.Window
+	settingsWin     *mygo.Window
+	mainCtx         *ui.Context
+	settingsCtx     *ui.Context
+	nav             sidebarState
+	optionsRefresh  int
+	chats           map[string]*chat // 已打开的会话，按会话 ID
+	chatUse         uint64
+	badges          map[string]sessionBadge    // 已回收会话的轻量状态点
+	viewCache       map[string]sessionViewMemo // 已回收会话的轻量界面视图状态
+	sessionOps      map[string]chan struct{}   // 同一会话的打开与关闭按发起顺序串行
+	current         *chat
+	currentSig      *ui.Signal[*chat]
+	mountedChats    []*chat // 最近查看并保持挂载的会话视图，按 ch.used LRU 淘汰
+	mountedChatsSig *ui.Signal[[]*chat]
+	newCwd          string // 新建页选择的工作目录
+	newAgent        string // 新建页选择的外部 Agent，空表示内置 Atlas
+	newAgentPicked  bool   // 用户在本次运行中是否手动切换过新建页 Agent
+	agents          []protocol.AgentInfo
+	agentsLoaded    bool
+	agentsRev       *ui.Signal[int]
+	quotas          map[string]*agentQuotaState // 外部 Agent 账号级订阅额度缓存，按 agentID
+	quotaRev        *ui.Signal[int]
+	newModel        string // 新建页选择的模型，未选择时由核心决定
+	newThinking     string // 新建页选择的思考深度
+	cwd             string // 定时任务表单的默认工作目录
+	keys            int
+	md              markdown.Options
+	mdNote          markdown.Options // 思考详情、压缩摘要与技能正文使用较小的字号
+	mdFile          markdown.Options // 文件面板里的 Markdown 预览
+	mermaid         mermaidRenderer
+	code            *editor.Theme // 代码高亮，内容不变时沿用同一个指针
+	prefs           prefs
+	themeCfg        *ui.Signal[themeConfig]
+	clockTick       *ui.Signal[int] // 每分钟递增一次，驱动侧栏与消息相对时间更新
+	settings        settingsPage
+	settingsRev     *ui.Signal[int]
+	tasks           tasksPage
+	tasksRev        *ui.Signal[int]
+	showTasks       bool // 主区显示定时任务视图，而不是当前会话
+	showTasksSig    *ui.Signal[bool]
+	fromTasksSig    *ui.Signal[bool]
+	launch          launcher
+	sideWidthSig    *ui.Signal[float32] // 右侧检查器槽宽度（含右缘空隙）
+	menuChanges     *mygo.MenuItem
+	menuOutline     *mygo.MenuItem
+	shells          int // 已创建的终端数，用作终端标签的标识
+	hasUpdateSig    *ui.Signal[bool]
+	errSig          *ui.Signal[string]
+	toast           string // 无窗口测试时保留最近一条提示
+	lightbox        *ui.Signal[*imageLightbox]
 
 	dialog sessionDialogs
 
@@ -194,28 +195,29 @@ func Run(
 // newApp 创建应用状态，打开一个空白的新会话。
 func newApp() *App {
 	a := &App{
-		chats:        map[string]*chat{},
-		badges:       map[string]sessionBadge{},
-		viewCache:    map[string]sessionViewMemo{},
-		currentSig:   ui.NewSignal[*chat](nil),
-		agentsRev:    ui.NewSignal(0),
-		quotaRev:     ui.NewSignal(0),
-		themeCfg:     ui.NewSignal(themeConfig{}),
-		clockTick:    ui.NewSignal(0),
-		settingsRev:  ui.NewSignal(0),
-		tasksRev:     ui.NewSignal(0),
-		showTasksSig: ui.NewSignal(false),
-		fromTasksSig: ui.NewSignal(false),
-		sideWidthSig: ui.NewSignal[float32](sideSlotDefault),
-		hasUpdateSig: ui.NewSignal(false),
-		errSig:       ui.NewSignal(""),
-		lightbox:     ui.NewSignal[*imageLightbox](nil),
-		dialog:       newSessionDialogs(),
-		wtRev:        ui.NewSignal(0),
-		fileDlgRev:   ui.NewSignal(0),
-		branchRev:    ui.NewSignal(0),
-		unsaved:      newUnsavedAsk(),
-		quitDirtySig: ui.NewSignal(0),
+		chats:           map[string]*chat{},
+		badges:          map[string]sessionBadge{},
+		viewCache:       map[string]sessionViewMemo{},
+		currentSig:      ui.NewSignal[*chat](nil),
+		mountedChatsSig: ui.NewSignalFunc([]*chat(nil), slices.Equal),
+		agentsRev:       ui.NewSignal(0),
+		quotaRev:        ui.NewSignal(0),
+		themeCfg:        ui.NewSignal(themeConfig{}),
+		clockTick:       ui.NewSignal(0),
+		settingsRev:     ui.NewSignal(0),
+		tasksRev:        ui.NewSignal(0),
+		showTasksSig:    ui.NewSignal(false),
+		fromTasksSig:    ui.NewSignal(false),
+		sideWidthSig:    ui.NewSignal[float32](sideSlotDefault),
+		hasUpdateSig:    ui.NewSignal(false),
+		errSig:          ui.NewSignal(""),
+		lightbox:        ui.NewSignal[*imageLightbox](nil),
+		dialog:          newSessionDialogs(),
+		wtRev:           ui.NewSignal(0),
+		fileDlgRev:      ui.NewSignal(0),
+		branchRev:       ui.NewSignal(0),
+		unsaved:         newUnsavedAsk(),
+		quitDirtySig:    ui.NewSignal(0),
 		settings: settingsPage{
 			models: newModelsPage(),
 			agents: newAgentsPage(),
@@ -251,6 +253,8 @@ func (a *App) syncThemeConfig() {
 
 func (a *App) setCurrent(ch *chat) {
 	a.current = ch
+	a.touchChat(ch)
+	a.syncMountedChats()
 	setSig(a.currentSig, ch)
 	a.syncSelectedSession()
 }
@@ -509,7 +513,6 @@ func (a *App) openNewChat(cwd, agentID string, userPicked, lazy bool) bool {
 	a.keys++
 	ch := newChat("chat-"+strconv.Itoa(a.keys), "", cwd, agentID, a.agentDisplayName(agentID))
 	a.setCurrent(ch)
-	a.touchChat(ch)
 	a.evictIdleChats()
 	a.startSession(ch, lazy)
 	return true

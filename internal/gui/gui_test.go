@@ -68,6 +68,20 @@ func TestLiveAndReplayAgree(t *testing.T) {
 	if got := shape(ch); len(ch.items) != 3 || !slices.Equal(got, shape(history)) {
 		t.Errorf("实时 = %q\n回放 = %q，期望一样的三项", got, shape(history))
 	}
+	// 多分片批量回放（如外部 ACP 重放）也必须与定稿结果一致。
+	split := &chat{}
+	split.load([]protocol.Update{
+		protocol.UserMessageChunk{MessageID: "h2", Content: protocol.Text("看看 a.go"), Seq: 2},
+		protocol.AgentMessageChunk{MessageID: "h3", Content: protocol.Text("好")},
+		protocol.AgentMessageChunk{MessageID: "h3", Content: protocol.Text("的。")},
+		protocol.ToolCall{ToolCallID: "c1", Name: "read", RawInput: call,
+			Status: protocol.ToolPending, MessageID: "h3"},
+		protocol.ToolCallUpdate{ToolCallID: "c1", Status: protocol.ToolCompleted,
+			Content: []protocol.ToolCallContent{{Content: protocol.Text("package a")}}},
+	}, 1)
+	if got := shape(split); !slices.Equal(got, shape(history)) {
+		t.Errorf("多分片回放 = %q\n期望 = %q", got, shape(history))
+	}
 	if ch.run.Running {
 		t.Error("一轮结束后仍在运行")
 	}
@@ -409,5 +423,104 @@ func TestExternalNewChatConnectAndLeaveInFlight(t *testing.T) {
 	a.restartNow(active)
 	if active.starts == prev {
 		t.Fatalf("受阻重启在途新会话未递增 starts：%d", active.starts)
+	}
+}
+
+type discardSpy struct {
+	protocol.Service
+	closed  chan string
+	deleted chan string
+}
+
+func (s *discardSpy) CloseSession(_ context.Context, req protocol.CloseSessionRequest) error {
+	s.closed <- req.SessionID
+	return nil
+}
+
+func (s *discardSpy) DeleteSession(_ context.Context, req protocol.DeleteSessionRequest) error {
+	s.deleted <- req.SessionID
+	return nil
+}
+
+// 仅当未发送消息的外部 ACP 会话已就绪且支持远端删除时才调用 DeleteSession；
+// 内置草稿切到外部 Agent、断连或不支持删除的外部草稿必须走 CloseSession。
+func TestDiscardUnusedSessionRouting(t *testing.T) {
+	cwd := t.TempDir()
+	svc := &discardSpy{
+		closed:  make(chan string, 4),
+		deleted: make(chan string, 4),
+	}
+	a := &App{
+		service: svc, chats: map[string]*chat{},
+		agents: []protocol.AgentInfo{{
+			ID: "claude", Name: "Claude Code", Kind: protocol.AgentACP,
+			Status: protocol.AgentReady,
+		}},
+	}
+	// 1. 内置空白会话切到外部 Agent：按旧归属走 CloseSession，不得误调 DeleteSession。
+	builtin := &chat{key: "c1", id: "builtin-1", cwd: cwd}
+	a.chats[builtin.id] = builtin
+	a.applyAgent(builtin, "claude", true)
+	assertClosedSessions(t, svc.closed, "builtin-1")
+	if len(svc.deleted) != 0 {
+		t.Fatalf("内置草稿切外部 Agent 不应调用 DeleteSession：%q", <-svc.deleted)
+	}
+
+	// 2. 就绪且支持删除的空白 ACP 会话切回内置 Agent：走 DeleteSession。
+	readyACP := &chat{
+		key: "c2", id: "acp:claude:r1", cwd: cwd, agentID: "claude",
+		agentStatus: protocol.AgentReady,
+		caps:        protocol.SessionCapabilities{Delete: true},
+	}
+	a.chats[readyACP.id] = readyACP
+	a.applyAgent(readyACP, "", true)
+	assertClosedSessions(t, svc.deleted, "acp:claude:r1")
+
+	// 3. 断连或不支持删除的空白 ACP 会话丢弃：走 CloseSession，不拉起进程也不写隐藏索引。
+	discACP := &chat{
+		key: "c3", id: "acp:claude:r2", cwd: cwd, agentID: "claude",
+		agentStatus: protocol.AgentDisconnected,
+		caps:        protocol.SessionCapabilities{Delete: true},
+	}
+	a.chats[discACP.id] = discACP
+	a.discard(discACP)
+	noDelACP := &chat{
+		key: "c4", id: "acp:claude:r3", cwd: cwd, agentID: "claude",
+		agentStatus: protocol.AgentReady,
+	}
+	a.chats[noDelACP.id] = noDelACP
+	a.discard(noDelACP)
+	assertClosedSessions(t, svc.closed, "acp:claude:r2", "acp:claude:r3")
+	if len(svc.deleted) != 0 {
+		t.Fatalf("断连或不支持删除的空白 ACP 会话不应调用 DeleteSession：%q", <-svc.deleted)
+	}
+}
+
+// 跨页边界的外部工具调用合并必须保留后页补全的参数、diff、外部标记与真实完成态。
+func TestPrependExternalToolAcrossPages(t *testing.T) {
+	ch := &chat{agentID: "claude"}
+	ch.load([]protocol.Update{
+		protocol.ToolCallUpdate{
+			ToolCallID: "t1",
+			RawInput:   []byte(`{"path":"a.go"}`),
+			Status:     protocol.ToolInProgress,
+			Content: []protocol.ToolCallContent{{
+				Type: protocol.ToolContentDiff,
+				Diff: &protocol.ToolCallDiff{Path: "a.go", NewText: "package a\n"},
+			}},
+		},
+	}, 10)
+	ch.prepend([]protocol.Update{
+		protocol.ToolCall{
+			ToolCallID: "t1", Name: "edit", Title: "编辑 a.go", Status: protocol.ToolPending,
+		},
+	}, 1)
+	if len(ch.items) != 1 {
+		t.Fatalf("合并后应只有 1 条工具项，实际 %d", len(ch.items))
+	}
+	it := ch.items[0]
+	if !it.external || it.args != `{"path":"a.go"}` || len(it.toolDiffs) != 1 || it.done {
+		t.Fatalf("跨页外部工具合并结果异常：ext=%v args=%q diffs=%d done=%v",
+			it.external, it.args, len(it.toolDiffs), it.done)
 	}
 }
