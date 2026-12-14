@@ -12,10 +12,23 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 )
 
-var sectionToggleStyle = s.Of(
-	s.Width(barButton), s.Height(barButton), s.Radius(radiusSM),
-	s.Align(s.Center), s.Justify(s.Center),
-	s.Hover(s.Background(tokenFillHover)),
+var (
+	// 外层吸顶容器保持不透明底色，避免滚动时下方代码透出；内层整行叠加半透明悬停底色。
+	sectionHeaderStyle = s.Of(
+		s.Height(changeSectionHeadH), s.NoShrink(true),
+		s.Background(s.Palette.Surface), s.BorderColor(tokenBorderSubtle),
+		s.Position(s.Sticky), s.Top(0), s.BorderWidth(0, 0, 1, 0),
+	)
+	sectionHeaderRowStyle = s.Of(
+		s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Gap(space1),
+		s.Padding(0, space2, 0, 0),
+		s.Hover(s.Background(tokenFillHover)),
+	)
+	sectionToggleStyle = s.Of(
+		s.Grow(1), s.MinWidth(0), s.NoShrink(false), s.Shrink(1),
+		s.Height(s.Fill), s.Padding(0, space1, 0, space3),
+		s.Align(s.Center), s.Justify(s.Start), s.Gap(space1),
+	)
 )
 
 func (a *App) changeContent(
@@ -112,7 +125,7 @@ func (a *App) changeFileSection(ch *chat, rel string, effectiveSplit func() bool
 	cp := ch.changes
 	isOpen := func() bool {
 		cp.rev.Get()
-		return cp.expanded[rel]
+		return cp.isExpanded(rel)
 	}
 	section := ui.Column().Key("all-section-"+rel).Style(
 		s.Background(s.Palette.Background),
@@ -157,68 +170,62 @@ func (a *App) changeSectionHeader(ch *chat, rel string, isOpen func() bool) {
 		cp.rev.Get()
 		return cp.files[rel]
 	}
-	ui.Row().Key("sec-head-"+rel).Style(
-		s.Height(changeSectionHeadH), s.NoShrink(true), s.Align(s.Center), s.Gap(space1), s.Padding(0, space2),
-		s.Background(s.Palette.Surface), s.BorderColor(tokenBorderSubtle),
-		s.Position(s.Sticky), s.Top(0), s.BorderWidth(0, 0, 1, 0),
-	).Children(func() {
-		ui.ButtonBase().Key("toggle-" + rel).Style(sectionToggleStyle).
-			Label("展开或折叠文件对比").OnClick(func() {
-			next := !cp.expanded[rel]
-			cp.expanded[rel] = next
-			cp.expandInit[rel] = true
-			if next {
-				cp.selected = rel
-				cp.choose(rel)
-				a.loadDiffFor(ch, rel, false)
-			} else if cp.view != nil && cp.view.path == rel {
-				cp.view = nil
-			}
-			cp.bump()
-		}).Children(func() {
-			ui.Icon(chevronIcon).Style(
-				s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted), chevronAnimAttr,
-				s.Rotate(func() float32 {
+	ui.Box().Key("sec-head-" + rel).Style(sectionHeaderStyle).Children(func() {
+		ui.Row().Style(sectionHeaderRowStyle).Children(func() {
+			ui.ButtonBase().Key("toggle-" + rel).Style(sectionToggleStyle).
+				Label(func() string {
 					if isOpen() {
-						return 90
+						return "折叠 " + rel
 					}
-					return 0
-				}),
-			)
-		})
-		renderFileIcon(fileIcon(rel))
-		ui.Dynamic(func() {
-			changePathTitle(chgFn())
-		})
-		ui.Show(func() bool {
-			chg := chgFn()
-			return chg.added+chg.removed > 0
-		}, func() {
-			diffPill(func() (int, int) {
-				chg := chgFn()
-				return chg.added, chg.removed
+					return "展开 " + rel
+				}).
+				OnClick(func() { a.toggleChangeSection(ch, rel) }).
+				Children(func() {
+					ui.Icon(chevronIcon).Style(
+						s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted),
+						s.NoShrink(true), chevronAnimAttr,
+						s.Rotate(func() float32 {
+							if isOpen() {
+								return 90
+							}
+							return 0
+						}),
+					)
+					renderFileIcon(fileIcon(rel))
+					ui.Dynamic(func() {
+						changePathTitle(chgFn())
+					})
+					ui.Show(func() bool {
+						chg := chgFn()
+						return chg.added+chg.removed > 0
+					}, func() {
+						diffPill(func() (int, int) {
+							chg := chgFn()
+							return chg.added, chg.removed
+						})
+					})
+					changeStatusTagReactive(chgFn)
+				})
+			type secActKey struct {
+				v       *changeView
+				open    bool
+				canOpen bool
+			}
+			ui.DynamicOn(func() secActKey {
+				cp.rev.Get()
+				return secActKey{
+					v:       cp.views[rel],
+					open:    cp.isExpanded(rel),
+					canOpen: canOpenChangeFile(cp.files[rel]),
+				}
+			}, func(k secActKey) {
+				if k.v != nil && k.open {
+					a.changeActions(ch, k.v, chgFn, false)
+				} else {
+					changeButton(openFileIcon, "在文件面板打开",
+						!k.canOpen, func() { a.openChangeFile(ch, rel) })
+				}
 			})
-		})
-		changeStatusTagReactive(chgFn)
-		type secActKey struct {
-			v       *changeView
-			open    bool
-			canOpen bool
-		}
-		ui.DynamicOn(func() secActKey {
-			cp.rev.Get()
-			return secActKey{
-				v:       cp.views[rel],
-				open:    cp.expanded[rel],
-				canOpen: canOpenChangeFile(cp.files[rel]),
-			}
-		}, func(k secActKey) {
-			if k.v != nil && k.open {
-				a.changeActions(ch, k.v, chgFn, false)
-			} else {
-				changeButton(openFileIcon, "在文件面板打开",
-					!k.canOpen, func() { a.openChangeFile(ch, rel) })
-			}
 		})
 	})
 }
