@@ -14,7 +14,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
+
+	acp "github.com/coder/acp-go-sdk"
 
 	"github.com/gvenusleo/atlas/internal/config"
 	"github.com/gvenusleo/atlas/internal/protocol"
@@ -22,10 +25,11 @@ import (
 )
 
 const (
-	quotaCacheTTL       = 60 * time.Second
-	quotaCommandTimeout = 10 * time.Second
-	quotaStdoutLimit    = 256 * 1024
-	quotaErrorMaxRunes  = 200
+	quotaCacheTTL        = 60 * time.Second
+	quotaCommandTimeout  = 10 * time.Second
+	quotaStdoutLimit     = 256 * 1024
+	quotaErrorMaxRunes   = 200
+	subscriptionMaxRunes = 80
 )
 
 // QuotaFunc 按给定外部 Agent 配置拉取订阅剩余额度，测试可替换。
@@ -356,6 +360,66 @@ func clipQuotaError(raw string) string {
 	}
 	runes := []rune(line)
 	return string(runes[:quotaErrorMaxRunes]) + "…"
+}
+
+// applySessionMeta 在会话建立或加载成功后解除鉴权阻塞并记录响应中的订阅名称；
+// 若期间连接已关闭、切换或发生鉴权代次变更，则忽略过期响应，避免回写旧订阅名称。
+func (c *Client) applySessionMeta(
+	conn *acp.ClientSideConnection, gen uint64, meta acp.Meta,
+) {
+	sub := extractAntigravitySubscription(meta)
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	fresh := c.conn == conn && c.subscriptionGen == gen
+	authChanged := c.clearAuthRequiredLocked()
+	subChanged := false
+	if authChanged && c.clearSubscriptionLocked() {
+		subChanged = true
+	}
+	if sub != "" && fresh && c.subscription != sub {
+		c.subscription = sub
+		subChanged = true
+	}
+	c.mu.Unlock()
+	if authChanged {
+		c.invalidateQuota()
+	}
+	if authChanged || subChanged {
+		c.broadcastAgentState()
+	}
+}
+
+func extractAntigravitySubscription(meta acp.Meta) string {
+	raw, ok := meta["antigravity"]
+	if !ok || len(raw) == 0 {
+		return ""
+	}
+	var agy struct {
+		Tier struct {
+			Name string `json:"name"`
+		} `json:"tier"`
+	}
+	if err := json.Unmarshal(raw, &agy); err != nil {
+		return ""
+	}
+	return sanitizeSubscription(agy.Tier.Name)
+}
+
+func sanitizeSubscription(raw string) string {
+	line := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, firstLine(raw))
+	line = strings.TrimSpace(line)
+	if utf8.RuneCountInString(line) <= subscriptionMaxRunes {
+		return line
+	}
+	return string([]rune(line)[:subscriptionMaxRunes]) + "…"
 }
 
 func cloneQuotaResponse(resp protocol.GetAgentQuotaResponse) protocol.GetAgentQuotaResponse {

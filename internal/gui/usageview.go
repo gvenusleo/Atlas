@@ -1,6 +1,7 @@
 package gui
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
@@ -417,9 +418,15 @@ func (a *App) drawQuotaSection(agentID string) {
 		return m != quotaLoading && m != quotaError
 	}
 
-	ui.Column().Key("usage-quota").Style(s.Gap(space3)).Children(func() {
+	titleFn := func() string {
+		a.agentsRev.Get()
+		ag, _ := a.agentInfo(agentID)
+		return cmp.Or(ag.Subscription, "订阅剩余额度")
+	}
+
+	ui.Column().Key("usage-quota").Style(s.Gap(space2)).Children(func() {
 		ui.Row().Style(s.Align(s.Center), s.Gap(space2)).Children(func() {
-			ui.Text("订阅剩余额度").Style(
+			ui.Text(titleFn).Style(
 				s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted),
 				s.SingleLine(true), s.Grow(1), s.MinWidth(0),
 			)
@@ -755,5 +762,5 @@ func formatQuotaReset(resetAt time.Time, remaining float32, now time.Time) strin
 	if mins > 0 {
 		parts = append(parts, fmt.Sprintf("%d 分", mins))
 	}
-	return strings.Join(parts, " ") + "后重置"
+	return strings.Join(parts, " ")
 }

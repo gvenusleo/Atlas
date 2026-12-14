@@ -48,6 +48,7 @@ func (h *acpHandler) UnstableAuthStatusUpdate(
 	c.mu.Lock()
 	authenticated := false
 	if params.State == acp.UnstableAuthStateUnauthenticated {
+		c.clearSubscriptionLocked()
 		c.status = protocol.AgentAuthRequired
 		c.auth = &protocol.AuthChallenge{
 			Message: "需要登录后才能使用该 Agent",
@@ -55,6 +56,7 @@ func (h *acpHandler) UnstableAuthStatusUpdate(
 		}
 	} else if params.State == acp.UnstableAuthStateAuthenticated {
 		authenticated = true
+		c.clearSubscriptionLocked()
 		c.auth = nil
 		if c.status == protocol.AgentAuthRequired {
 			c.status = protocol.AgentReady
