@@ -20,7 +20,7 @@ func (a *App) startTray() {
 	onMain := func(fn func()) func(*mygo.MenuItem, *mygo.Window) {
 		return func(*mygo.MenuItem, *mygo.Window) {
 			if a.win != nil { // 窗口还没建好就点了
-				a.win.Update(fn)
+				a.post(fn)
 			}
 		}
 	}

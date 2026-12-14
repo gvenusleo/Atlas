@@ -1,4 +1,4 @@
-package acpclient
+package acpclient_test
 
 import (
 	"context"
@@ -10,17 +10,63 @@ import (
 
 	acp "github.com/coder/acp-go-sdk"
 
+	"github.com/gvenusleo/atlas/internal/acpclient"
 	"github.com/gvenusleo/atlas/internal/config"
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
-// 验证额度查询的并发合并、在途标脏防覆盖以及 Close 等待在途抓取退出。
+// 验证额度查询的并发合并、在途强刷防覆盖以及 Close 等待在途抓取退出。
 func TestClientQuotaConcurrencyAndClose(t *testing.T) {
+	// 1. 同代并发 GetQuota(false) 合并为单次抓取并命中缓存。
+	mergeStarted := make(chan struct{})
+	mergeRelease := make(chan struct{})
+	var mergeCalls atomic.Int32
+	agyCfg := config.AgentConfig{ID: "antigravity", Name: "Antigravity", Command: "agy"}
+	merged := acpclient.New(agyCfg, acpclient.Options{
+		FetchQuota: func(
+			_ context.Context, _ config.AgentConfig,
+		) (protocol.GetAgentQuotaResponse, error) {
+			if mergeCalls.Add(1) == 1 {
+				close(mergeStarted)
+				<-mergeRelease
+			}
+			return protocol.GetAgentQuotaResponse{
+				Groups:    []protocol.QuotaGroup{{Name: "shared"}},
+				FetchedAt: time.Now(),
+			}, nil
+		},
+	})
+	t.Cleanup(func() { _ = merged.Close(context.Background()) })
+
+	var mergeWG sync.WaitGroup
+	mergeWG.Go(func() {
+		if _, err := merged.GetQuota(t.Context(), false); err != nil {
+			t.Errorf("首次 GetQuota 失败：%v", err)
+		}
+	})
+	<-mergeStarted
+	for range 3 {
+		mergeWG.Go(func() {
+			resp, err := merged.GetQuota(t.Context(), false)
+			if err != nil || len(resp.Groups) != 1 || resp.Groups[0].Name != "shared" {
+				t.Errorf("并发合并 GetQuota 异常：resp=%+v err=%v", resp, err)
+			}
+		})
+	}
+	close(mergeRelease)
+	mergeWG.Wait()
+	if got := mergeCalls.Load(); got != 1 {
+		t.Fatalf("同代并发抓取次数 = %d，期望 1", got)
+	}
+
+	// 2. refresh=true 绕过旧在途抓取并推进代次，晚到的旧结果不得覆盖新缓存。
 	started1 := make(chan struct{})
 	release1 := make(chan struct{})
 	var calls atomic.Int32
-	cli := New(config.AgentConfig{ID: "antigravity", Name: "Antigravity", Command: "agy"}, Options{
-		FetchQuota: func(_ context.Context, _ config.AgentConfig) (protocol.GetAgentQuotaResponse, error) {
+	cli := acpclient.New(agyCfg, acpclient.Options{
+		FetchQuota: func(
+			_ context.Context, _ config.AgentConfig,
+		) (protocol.GetAgentQuotaResponse, error) {
 			if calls.Add(1) == 1 {
 				close(started1)
 				<-release1
@@ -43,16 +89,6 @@ func TestClientQuotaConcurrencyAndClose(t *testing.T) {
 		errCh <- err
 	}()
 	<-started1
-	// 同代并发请求合并到同一次抓取。
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		if _, err := cli.GetQuota(t.Context(), false); err != nil {
-			t.Errorf("并发 GetQuota 失败：%v", err)
-		}
-	})
-	// 稍等让第二个请求加入 inFlight 后再释放前强刷，避免调度抖动。
-	time.Sleep(10 * time.Millisecond)
-	cli.invalidateQuota()
 	resp, err := cli.GetQuota(t.Context(), true)
 	if err != nil || len(resp.Groups) != 1 || resp.Groups[0].Name != "fresh" {
 		t.Fatalf("refresh=true 应绕过旧在途抓取，实际 resp=%+v err=%v", resp, err)
@@ -61,22 +97,23 @@ func TestClientQuotaConcurrencyAndClose(t *testing.T) {
 	if err := <-errCh; err != nil {
 		t.Fatalf("首次抓取失败：%v", err)
 	}
-	wg.Wait()
 	if got := calls.Load(); got != 2 {
-		t.Fatalf("抓取次数 = %d，期望 2（同代合并 1 次 + 强刷 1 次）", got)
+		t.Fatalf("抓取次数 = %d，期望 2（首次 + 强刷）", got)
 	}
 	cached, err := cli.GetQuota(t.Context(), false)
 	if err != nil || len(cached.Groups) != 1 || cached.Groups[0].Name != "fresh" {
 		t.Fatalf("晚到旧抓取覆盖了新缓存：resp=%+v err=%v", cached, err)
 	}
 
+	// 3. Close 取消并等待在途额度抓取完全退出，之后调用返回 ErrClosed。
 	fetchStarted := make(chan struct{})
 	fetchExited := make(chan struct{})
-	closing := New(config.AgentConfig{ID: "antigravity", Name: "Antigravity", Command: "agy"}, Options{
-		FetchQuota: func(ctx context.Context, _ config.AgentConfig) (protocol.GetAgentQuotaResponse, error) {
+	closing := acpclient.New(agyCfg, acpclient.Options{
+		FetchQuota: func(
+			ctx context.Context, _ config.AgentConfig,
+		) (protocol.GetAgentQuotaResponse, error) {
 			close(fetchStarted)
 			<-ctx.Done()
-			time.Sleep(20 * time.Millisecond)
 			close(fetchExited)
 			return protocol.GetAgentQuotaResponse{}, ctx.Err()
 		},
@@ -116,13 +153,30 @@ func TestClientSubscriptionConcurrencyAndLifecycle(t *testing.T) {
 	dial, killLatest := pipeDial(fa)
 	var mu sync.Mutex
 	var states []protocol.AgentStateUpdate
-	cli := New(config.AgentConfig{ID: "antigravity", Name: "Antigravity", Command: "agy"}, Options{
+	unauthed := make(chan struct{}, 2)
+	disconnected := make(chan struct{}, 2)
+	agyCfg := config.AgentConfig{ID: "antigravity", Name: "Antigravity", Command: "agy"}
+	cli := acpclient.New(agyCfg, acpclient.Options{
 		Dial: dial,
 		OnNotify: func(n protocol.Notification) {
-			if u, ok := n.Update.(protocol.AgentStateUpdate); ok {
-				mu.Lock()
-				states = append(states, u)
-				mu.Unlock()
+			u, ok := n.Update.(protocol.AgentStateUpdate)
+			if !ok {
+				return
+			}
+			mu.Lock()
+			states = append(states, u)
+			mu.Unlock()
+			if u.Status == protocol.AgentAuthRequired {
+				select {
+				case unauthed <- struct{}{}:
+				default:
+				}
+			}
+			if u.Status == protocol.AgentDisconnected {
+				select {
+				case disconnected <- struct{}{}:
+				default:
+				}
 			}
 		},
 	})
@@ -171,7 +225,7 @@ func TestClientSubscriptionConcurrencyAndLifecycle(t *testing.T) {
 		t.Fatalf("过期在途响应回写了旧订阅名称：%q", got)
 	}
 
-	// 3. 收到未鉴权通知清空订阅名称，随后会话恢复鉴权时保留新响应里的订阅名称。
+	// 3. 远端推送未鉴权通知清空订阅名称，随后会话恢复鉴权时保留新响应里的订阅名称。
 	fa.mu.Lock()
 	fa.newSessionHook = func(context.Context) acp.Meta {
 		return mustTierMeta("Google AI Pro")
@@ -183,10 +237,22 @@ func TestClientSubscriptionConcurrencyAndLifecycle(t *testing.T) {
 	if got := cli.Info(false).Subscription; got != "Google AI Pro" {
 		t.Fatalf("切号后订阅名称 = %q，期望 %q", got, "Google AI Pro")
 	}
-	h := &acpHandler{client: cli}
-	_ = h.UnstableAuthStatusUpdate(t.Context(), acp.UnstableAuthStatusUpdateNotification{
-		State: acp.UnstableAuthStateUnauthenticated,
-	})
+	fa.mu.Lock()
+	conn := fa.conn
+	fa.mu.Unlock()
+	if err := conn.UnstableAuthStatusUpdate(
+		t.Context(),
+		acp.UnstableAuthStatusUpdateNotification{
+			State: acp.UnstableAuthStateUnauthenticated,
+		},
+	); err != nil {
+		t.Fatalf("发送未鉴权通知失败：%v", err)
+	}
+	select {
+	case <-unauthed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待未鉴权状态更新超时")
+	}
 	if got := cli.Info(false).Subscription; got != "" {
 		t.Fatalf("未鉴权通知后订阅名称未清空：%q", got)
 	}
@@ -199,15 +265,13 @@ func TestClientSubscriptionConcurrencyAndLifecycle(t *testing.T) {
 
 	// 4. 异常断连清空订阅名称。
 	killLatest()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		info := cli.Info(false)
-		if info.Status == protocol.AgentDisconnected && info.Subscription == "" {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-disconnected:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待异常断连状态更新超时")
 	}
-	if info := cli.Info(false); info.Status != protocol.AgentDisconnected || info.Subscription != "" {
+	info := cli.Info(false)
+	if info.Status != protocol.AgentDisconnected || info.Subscription != "" {
 		t.Fatalf("异常断连后状态异常：status=%q subscription=%q", info.Status, info.Subscription)
 	}
 

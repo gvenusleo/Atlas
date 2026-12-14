@@ -1,26 +1,40 @@
-package store
+package store_test
 
 import (
+	"database/sql"
 	"path/filepath"
 	"testing"
 	"time"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/gvenusleo/atlas/internal/store"
 )
 
 func TestSessionActivityTime(t *testing.T) {
 	ctx := t.Context()
-	db, err := Open(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	path := filepath.Join(t.TempDir(), "sessions.db")
+	db, err := store.Open(ctx, path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	entry := Entry{Kind: "user", Body: `{}`}
-	if _, err := db.Create(ctx, Info{ID: "session", Cwd: t.TempDir()}, entry); err != nil {
+	t.Cleanup(func() { _ = db.Close() })
+	entry := store.Entry{Kind: "user", Body: `{}`}
+	if _, err := db.Create(ctx, store.Info{ID: "session", Cwd: t.TempDir()}, entry); err != nil {
 		t.Fatal(err)
 	}
 	// 固定已有会话的时间，避免写入落在同一毫秒时掩盖排序变化。
 	before := time.UnixMilli(1)
-	if err := db.change(ctx, "UPDATE sessions SET updated_at = ? WHERE id = ?",
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.ExecContext(ctx, "UPDATE sessions SET updated_at = ? WHERE id = ?",
 		before.UnixMilli(), "session"); err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Rename(ctx, "session", "新标题"); err != nil {

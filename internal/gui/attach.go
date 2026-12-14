@@ -90,7 +90,7 @@ func (a *App) pickImages(ch *chat) {
 			Filters:  []mygo.FileFilter{{Name: "图片", Extensions: imageExts}},
 			Multiple: true,
 		})
-		a.win.Update(func() {
+		a.post(func() {
 			ch.preparing--
 			ch.bump()
 			if err == nil {
@@ -164,7 +164,7 @@ func (a *App) addImage(ch *chat, name string, open func() (io.ReadCloser, error)
 	ch.bump()
 	go func() {
 		img, bitmap, err := loadImage(open)
-		a.win.Update(func() {
+		a.post(func() {
 			ch.preparing--
 			if err != nil {
 				ch.bump()

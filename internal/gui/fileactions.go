@@ -112,7 +112,7 @@ func (a *App) createEntry(f *fileCreateForm) {
 	a.bumpFileDlg()
 	go func() {
 		err := createPath(abs, dir)
-		a.win.Update(func() {
+		a.post(func() {
 			a.endFileWrite(abs)
 			a.finishFileCreate(f, rel, err)
 		})
@@ -220,7 +220,7 @@ func (a *App) renameEntry(f *fileRenameForm) {
 	a.bumpFileDlg()
 	go func() {
 		err := renameWithoutReplace(oldAbs, newAbs)
-		a.win.Update(func() {
+		a.post(func() {
 			a.endFileWrite(oldAbs)
 			a.endFileWrite(newAbs)
 			a.finishFileRename(f, oldAbs, newAbs, newRel, parent, err)

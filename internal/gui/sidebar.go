@@ -463,7 +463,7 @@ func (a *App) setGroupOpen(key string, open bool) {
 		a.prefs.SessionGroupCollapsed = append(collapsed, key)
 	}
 	a.syncCollapsedSet()
-	a.win.Update(a.saveSessionGroupCollapsed)
+	a.post(a.saveSessionGroupCollapsed)
 }
 
 func (a *App) findGroupByKey(key string) (group, bool) {

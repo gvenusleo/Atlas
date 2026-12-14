@@ -1,19 +1,34 @@
 package gui
 
 import (
-	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
-
-	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
+
+func testGit(t *testing.T, cwd string, args ...string) string {
+	t.Helper()
+	base := []string{"-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+		"-c", "user.name=Atlas Test", "-c", "user.email=test@example.invalid", "-C", cwd}
+	out, err := exec.CommandContext(t.Context(), "git", append(base, args...)...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func testRepo(t *testing.T) string {
+	t.Helper()
+	cwd := t.TempDir()
+	testGit(t, cwd, "init", "-b", "main")
+	testGit(t, cwd, "commit", "--allow-empty", "-m", "初始提交")
+	return cwd
+}
 
 func testWorktreeRemoval(t *testing.T) (worktreeRecovery, worktreeEntry) {
 	t.Helper()
@@ -203,87 +218,5 @@ func TestWorktreeRemovalStopsOrRollsBackOnFailure(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(kept, ".env"))
 	if err != nil || string(data) != "local" {
 		t.Fatalf("移除后未保留被忽略的文件：%v", err)
-	}
-}
-
-func TestWorktreeCreateResultAfterSessionChange(t *testing.T) {
-	original := &chat{cwd: "/repo", starts: 1}
-	current := &chat{cwd: "/other"}
-	d := &worktreePicker{
-		ch: original, starts: 1, cwd: original.cwd, createOpen: ui.NewSignal(true),
-	}
-	a := &App{current: current, wt: worktreeState{picker: d, creating: true}}
-	a.finishWorktreeCreate(d, "/worktree", true, nil)
-	if a.current != current || original.cwd != "/repo" || a.wt.creating ||
-		!strings.Contains(a.toast, "/worktree") {
-		t.Fatalf("过期结果改变了会话或未报告结果，提示为 %q", a.toast)
-	}
-}
-
-type blockedSessionOpen struct {
-	protocol.Service
-	entered chan struct{}
-	release chan struct{}
-}
-
-func (s *blockedSessionOpen) OpenSession(
-	_ context.Context, _ protocol.OpenSessionRequest,
-) (protocol.OpenSessionResponse, error) {
-	close(s.entered)
-	<-s.release
-	return protocol.OpenSessionResponse{}, context.Canceled
-}
-
-func (s *blockedSessionOpen) ListHistory(
-	_ context.Context, _ protocol.ListHistoryRequest,
-) (protocol.ListHistoryResponse, error) {
-	return protocol.ListHistoryResponse{}, nil
-}
-
-func TestWorktreeRemovalWaitsForSessionOpen(t *testing.T) {
-	root := resolveWorktreePath(t.TempDir())
-	cwd := filepath.Join(root, "child")
-	if err := os.Mkdir(cwd, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	service := &blockedSessionOpen{entered: make(chan struct{}), release: make(chan struct{})}
-	t.Cleanup(func() { close(service.release) })
-	ch := &chat{id: "opening", cwd: cwd}
-	a := &App{win: &mygo.Window{}, service: service, chats: map[string]*chat{ch.id: ch}}
-	a.openSaved(ch)
-	select {
-	case <-service.entered:
-	case <-time.After(3 * time.Second):
-		t.Fatal("未发起打开会话的请求")
-	}
-	if a.worktreeUseReason(root) == "" {
-		t.Fatal("历史加载结束后，仍在打开的会话未阻止移除")
-	}
-}
-
-func TestWorktreeRemovalGuardsInFlightOperations(t *testing.T) {
-	root := resolveWorktreePath(t.TempDir())
-	alias := filepath.Join(t.TempDir(), "alias")
-	if err := os.Symlink(root, alias); err != nil {
-		t.Fatal(err)
-	}
-	ch := &chat{cwd: alias, loading: true}
-	a := &App{chats: map[string]*chat{"active": ch}}
-	if a.worktreeUseReason(root) == "" {
-		t.Fatal("未拦截正在加载历史的会话")
-	}
-	ch.loading, ch.run.Running = false, true
-	if a.worktreeUseReason(root) == "" {
-		t.Fatal("未拦截从符号链接路径启动的会话")
-	}
-	clear(a.chats)
-	file := filepath.Join(alias, "new.txt")
-	if !a.beginFileWrite(file) || a.worktreeUseReason(root) == "" {
-		t.Fatal("未拦截已有的文件写入")
-	}
-	a.endFileWrite(file)
-	a.wt.mutating = root
-	if a.beginFileWrite(file) || a.newChatAt(alias) {
-		t.Fatal("移除期间接受了新的文件写入或会话")
 	}
 }

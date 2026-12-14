@@ -76,7 +76,7 @@ func (a *App) settingsView() {
 		if a.settingsDialogOpen() || a.win == nil {
 			return
 		}
-		a.win.Update(func() {
+		a.post(func() {
 			a.reveal()
 			a.openLauncher()
 		})

@@ -57,14 +57,14 @@ func loadAppPrefs() prefs {
 // setPrefs 换上新的偏好并立即生效，随后保存；保存失败只提示，偏好在本次运行里仍有效。
 func (a *App) setPrefs(p prefs) {
 	if source := p.Theme; source != a.prefs.Theme && a.win != nil {
-		a.win.Update(func() { mygo.Theme.SetSource(source) })
+		a.post(func() { mygo.Theme.SetSource(source) })
 	}
 	if p.Palette != a.prefs.Palette {
 		useScheme(p.Palette)
 		a.rethemeTerminals()
 	}
 	if p.HideTray != a.prefs.HideTray && a.win != nil {
-		a.win.Update(a.syncTray)
+		a.post(a.syncTray)
 	}
 	a.prefs = p
 	a.applyFonts()
@@ -151,7 +151,7 @@ func (a *App) pickWorktreeDirectory() {
 	gen := a.settings.gen
 	go func() {
 		paths, err := mygo.Dialog.Open(options)
-		a.win.Update(func() {
+		a.post(func() {
 			if a.settings.gen != gen || a.settingsWin == nil {
 				return
 			}
@@ -412,7 +412,7 @@ func (a *App) scheduleSaveInstructions() {
 	}
 	a.bumpSettings()
 	g.timer = time.AfterFunc(instructionsSaveGap, func() {
-		a.win.Update(func() {
+		a.post(func() {
 			if a.settingsWin != nil && a.settings.gen == windowGen &&
 				a.settings.global.debounceGen == gen {
 				a.settings.global.timer = nil
@@ -445,7 +445,7 @@ func (a *App) flushInstructions(force bool) {
 	a.bumpSettings()
 	go func() {
 		st, err := saveInstructions(text, expected, force)
-		a.win.Update(func() { a.finishInstructionSave(windowGen, gen, st, err) })
+		a.post(func() { a.finishInstructionSave(windowGen, gen, st, err) })
 	}()
 }
 
@@ -515,7 +515,7 @@ func (a *App) loadFonts(gen int) {
 				mono = append(mono, f.Name)
 			}
 		}
-		a.win.Update(func() {
+		a.post(func() {
 			if s := &a.settings; s.gen == gen {
 				s.uiFonts = slices.Concat([]string{defaultFont}, all)
 				s.codeFonts = slices.Concat([]string{defaultFont}, mono)

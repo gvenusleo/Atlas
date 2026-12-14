@@ -23,7 +23,7 @@ func (a *App) installAppMenu() {
 	onMain := func(fn func()) func(*mygo.MenuItem, *mygo.Window) {
 		return func(*mygo.MenuItem, *mygo.Window) {
 			if a.win != nil {
-				a.win.Update(func() {
+				a.post(func() {
 					a.reveal()
 					fn()
 				})
@@ -39,7 +39,7 @@ func (a *App) installAppMenu() {
 			Label: "设置…", Accelerator: "Cmd+,",
 			Click: func(*mygo.MenuItem, *mygo.Window) {
 				if a.win != nil {
-					a.win.Update(a.openSettings)
+					a.post(a.openSettings)
 				}
 			},
 		}
@@ -115,7 +115,7 @@ func (a *App) handleMenuClose(_ *mygo.MenuItem, win *mygo.Window) {
 		win.Close()
 		return
 	}
-	a.win.Update(a.closeActiveOrWindow)
+	a.post(a.closeActiveOrWindow)
 }
 
 func (a *App) closeActiveOrWindow() {

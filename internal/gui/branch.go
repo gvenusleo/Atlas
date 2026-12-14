@@ -64,7 +64,7 @@ func (a *App) refreshBranch(ch *chat, force bool) {
 		if err == nil {
 			list, err = readBranches(cwd)
 		}
-		a.win.Update(func() {
+		a.post(func() {
 			if ch.starts != starts || !a.chatActive(ch) {
 				return
 			}
@@ -169,7 +169,7 @@ func (a *App) chooseBranch(ch *chat, name string, remote bool) {
 	a.bumpBranch()
 	go func() {
 		err := switchBranch(cwd, name, remote)
-		a.win.Update(func() {
+		a.post(func() {
 			delete(a.wt.switching, dir)
 			a.bumpBranch()
 			if ch.starts != starts {
@@ -226,12 +226,11 @@ func (a *App) createBranch(f *branchCreateForm) {
 	f.busy.Set(true)
 	f.err.Set("")
 	a.bumpBranch()
-	win := a.win
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
 		defer cancel()
 		_, err := gitOut(ctx, cwd, "switch", "-c", name)
-		win.Update(func() {
+		a.post(func() {
 			delete(a.wt.switching, dir)
 			f.busy.Set(false)
 			if err != nil {

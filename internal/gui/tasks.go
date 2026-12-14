@@ -130,15 +130,14 @@ func (a *App) openTaskForm(form *taskForm) {
 
 // loadTaskModelConfig 在打开入口时刷新配置，避免视图重建时发生磁盘读取。
 func (a *App) loadTaskModelConfig() {
-	win := a.win
-	if win == nil {
+	if !a.canPost() {
 		return
 	}
 	a.tasks.modelConfigGen++
 	gen := a.tasks.modelConfigGen
 	go func() {
 		cfg, _ := config.Load()
-		win.Update(func() {
+		a.post(func() {
 			if a.tasks.modelConfigGen == gen {
 				a.tasks.modelConfig = cfg
 				a.bumpTasks()
@@ -203,14 +202,13 @@ func taskThinkingChoices(choices []thinkingChoice, current string) []thinkingCho
 }
 
 func (a *App) pickTaskDirectory(f *taskForm) {
-	win := a.win
 	options := mygo.OpenDialogOptions{
-		Parent: win, Title: "选择工作目录", DefaultPath: f.cwd.Peek(), Directory: true,
+		Parent: a.win, Title: "选择工作目录", DefaultPath: f.cwd.Peek(), Directory: true,
 	}
 	go func() {
 		paths, err := mygo.Dialog.Open(options)
 		if err == nil && len(paths) > 0 {
-			win.Update(func() {
+			a.post(func() {
 				if a.tasks.form == f {
 					f.cwd.Set(paths[0])
 				}
@@ -281,7 +279,7 @@ func (a *App) readHistory(cursor string, apply func(protocol.ListSessionsRespons
 		Type: protocol.SessionScheduled, OwnerID: p.historyOwner, Cursor: cursor}
 	go func() {
 		resp, err := a.service.ListSessions(context.Background(), req)
-		a.win.Update(func() {
+		a.post(func() {
 			if gen != p.historyGen {
 				return
 			}
@@ -310,10 +308,10 @@ func (a *App) showMoreHistory() {
 // watchTasks 开始定期检查有没有任务到点，窗口创建之后调用一次；启动时先检查一次，
 // 刚错过一会儿的触发点也能赶上。
 func (a *App) watchTasks() {
-	a.win.Update(a.checkTasks)
+	a.post(a.checkTasks)
 	go func() {
 		for range time.Tick(checkEvery) {
-			a.win.Update(a.checkTasks)
+			a.post(a.checkTasks)
 		}
 	}()
 }
@@ -398,7 +396,7 @@ func (a *App) sendTask(ch *chat) {
 			_, err = a.service.SendPrompt(ctx, protocol.SendPromptRequest{
 				SessionID: id, Prompt: []protocol.ContentBlock{protocol.Text(task.Prompt)}})
 		}
-		a.win.Update(func() {
+		a.post(func() {
 			ch.job.sending = false
 			if err != nil {
 				a.failTask(ch, err)
@@ -448,7 +446,7 @@ func (a *App) titleTask(ch *chat) {
 	go func() {
 		err := a.service.RenameSession(context.Background(),
 			protocol.RenameSessionRequest{SessionID: id, Title: title})
-		a.win.Update(func() {
+		a.post(func() {
 			if err != nil {
 				a.showToast("任务会话改标题失败：" + err.Error())
 			}
@@ -488,7 +486,7 @@ func (a *App) removeTask(id string) {
 	}
 	go func() {
 		ids, err := a.deleteRuns(context.Background(), id)
-		a.win.Update(func() {
+		a.post(func() {
 			for _, id := range ids {
 				a.dropChat(id)
 			}

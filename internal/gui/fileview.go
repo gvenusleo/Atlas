@@ -480,7 +480,7 @@ func (a *App) markdownFile(ch *chat, tb *fileTab) {
 							buf := tb.ed.Buffer
 							version := buf.Version()
 							ext := opts.Extensions
-							a.win.Update(func() {
+							a.post(func() {
 								if a.canEditMarkdown(ch, tb) && tb.ed.Buffer == buf && buf.Version() == version {
 									editMarkdownTask(buf, ext, line, checked)
 									tb.bump()

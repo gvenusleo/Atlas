@@ -47,7 +47,7 @@ func (a *App) loadPaths(ch *chat) {
 	ix.cwd, ix.at, ix.loading = cwd, time.Now(), true
 	go func() {
 		list := listPaths(cwd)
-		a.win.Update(func() {
+		a.post(func() {
 			if ix.cwd == cwd { // 列的时候换了工作目录的，结果作废
 				ix.paths = list
 				ix.loading = false

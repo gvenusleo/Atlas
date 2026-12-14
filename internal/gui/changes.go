@@ -187,7 +187,7 @@ func (a *App) scheduleRefreshChanges(ch *chat) {
 	cp.stopDebounce()
 	gen, dgen := cp.gen, cp.debounceGen
 	cp.debounce = time.AfterFunc(changeDebounce, func() {
-		a.win.Update(func() {
+		a.post(func() {
 			if cp.gen != gen || cp.debounceGen != dgen ||
 				!a.chatActive(ch) || ch.changes != cp {
 				return
@@ -246,7 +246,7 @@ func (a *App) refreshChanges(ch *chat) {
 	cwd, gen, scope := cp.cwd, cp.gen, cp.scope
 	go func() {
 		set := loadChanges(cwd, scope)
-		a.win.Update(func() {
+		a.post(func() {
 			if cp.gen != gen || !a.chatActive(ch) || ch.changes != cp {
 				return
 			}
@@ -521,7 +521,7 @@ func (a *App) loadDiffFor(ch *chat, rel string, force bool) {
 		diffReadSem <- struct{}{}
 		data := readChange(cwd, chg, ignoreWS, effectiveForce)
 		<-diffReadSem
-		a.win.Update(func() {
+		a.post(func() {
 			if cp.gen != gen || view.seq != seq || !a.chatActive(ch) || ch.changes != cp {
 				return
 			}
