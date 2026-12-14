@@ -1,4 +1,4 @@
-package config
+package config_test
 
 import (
 	"os"
@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/gvenusleo/atlas/internal/config"
 )
 
 func TestSaveSettingsRestoresKeyWhenSettingsCannotBeWritten(t *testing.T) {
@@ -13,28 +15,30 @@ func TestSaveSettingsRestoresKeyWhenSettingsCannotBeWritten(t *testing.T) {
 		t.Skip("需要可由权限阻止创建文件的目录")
 	}
 	dir, readOnly := t.TempDir(), t.TempDir()
-	settings := filepath.Join(readOnly, SettingsFile)
+	settings := filepath.Join(readOnly, config.SettingsFile)
 	original := []byte("{}\n")
 	if err := os.WriteFile(settings, original, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(settings, filepath.Join(dir, SettingsFile)); err != nil {
+	if err := os.Symlink(settings, filepath.Join(dir, config.SettingsFile)); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, authFile), []byte(`{"service":"fixture"}`), 0o600); err != nil {
+	if err := os.WriteFile(
+		filepath.Join(dir, "auth.json"), []byte(`{"service":"fixture"}`), 0o600,
+	); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(readOnly, 0o500); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(readOnly, 0o700) })
-	snapshot, err := SaveSettings(dir, &Settings{}, original, KeyChange{
+	snapshot, err := config.SaveSettings(dir, &config.Settings{}, original, config.KeyChange{
 		Name: "renamed", After: new("fixture"),
-	}, KeyChange{Name: "service", Before: new("fixture")})
+	}, config.KeyChange{Name: "service", Before: new("fixture")})
 	if err == nil || snapshot != nil {
 		t.Fatalf("不可写的设置被报告为已保存：%v", err)
 	}
-	keys, err := ReadAPIKeys(dir)
+	keys, err := config.ReadAPIKeys(dir)
 	if err != nil || len(keys) != 1 || keys["service"] != "fixture" {
 		t.Fatalf("设置写入失败后没有恢复原凭据：%v", err)
 	}
@@ -44,8 +48,8 @@ func TestSaveSettingsRejectsConflictsBeforeChangingKeys(t *testing.T) {
 	for _, kind := range []string{"settings", "same key", "unrelated key"} {
 		t.Run(kind, func(t *testing.T) {
 			dir := t.TempDir()
-			settings := filepath.Join(dir, SettingsFile)
-			auth := filepath.Join(dir, authFile)
+			settings := filepath.Join(dir, config.SettingsFile)
+			auth := filepath.Join(dir, "auth.json")
 			original := []byte("{}\n")
 			oldKey := "old-fixture"
 			keyFile := `{"service":"old-fixture"}`
@@ -64,7 +68,7 @@ func TestSaveSettingsRejectsConflictsBeforeChangingKeys(t *testing.T) {
 			if err := os.WriteFile(auth, []byte(keyFile), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			_, err := SaveSettings(dir, &Settings{}, original, KeyChange{
+			_, err := config.SaveSettings(dir, &config.Settings{}, original, config.KeyChange{
 				Name: "service", Before: &oldKey, After: new("new-fixture"),
 			})
 			expectConflict := kind != "unrelated key"
@@ -79,8 +83,9 @@ func TestSaveSettingsRejectsConflictsBeforeChangingKeys(t *testing.T) {
 				}
 				return
 			}
-			keys, err := ReadAPIKeys(dir)
-			if err != nil || keys["service"] != "new-fixture" || keys["another"] != "external-fixture" {
+			keys, err := config.ReadAPIKeys(dir)
+			if err != nil || keys["service"] != "new-fixture" ||
+				keys["another"] != "external-fixture" {
 				t.Fatalf("没有合并无关条目的改动：%v", err)
 			}
 		})
@@ -89,17 +94,17 @@ func TestSaveSettingsRejectsConflictsBeforeChangingKeys(t *testing.T) {
 
 func TestSaveAndLoadDefaultModelAndThinking(t *testing.T) {
 	dir := t.TempDir()
-	want := &Settings{
+	want := &config.Settings{
 		DefaultModel:    "p/m",
 		DefaultThinking: "high",
-		Providers: map[string]Provider{
-			"p": {WireAPI: WireAPIOpenAIResponses, BaseURL: "https://api.example.com/v1"},
+		Providers: map[string]config.Provider{
+			"p": {WireAPI: config.WireAPIOpenAIResponses, BaseURL: "https://api.example.com/v1"},
 		},
 	}
-	if _, err := SaveSettings(dir, want, nil); err != nil {
+	if _, err := config.SaveSettings(dir, want, nil); err != nil {
 		t.Fatal(err)
 	}
-	got, err := LoadFrom(dir)
+	got, err := config.LoadFrom(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,34 +112,38 @@ func TestSaveAndLoadDefaultModelAndThinking(t *testing.T) {
 		t.Fatalf("往返结果 = (%q, %q)，期望 (%q, %q)",
 			got.DefaultModel, got.DefaultThinking, want.DefaultModel, want.DefaultThinking)
 	}
-	if got.CacheTTLSeconds != nil || got.EffectiveCacheTTL() != DefaultCacheTTL {
+	if got.CacheTTLSeconds != nil || got.EffectiveCacheTTL() != config.DefaultCacheTTL {
 		t.Fatalf("未配置 cache_ttl_seconds 时 = (%v, %v)，期望 (nil, %v)",
-			got.CacheTTLSeconds, got.EffectiveCacheTTL(), DefaultCacheTTL)
+			got.CacheTTLSeconds, got.EffectiveCacheTTL(), config.DefaultCacheTTL)
 	}
 
-	// 显式置 0（停用）必须区别于未配置并无损往返；负数必须拒绝。
+	// 显式置 0（停用）必须区别于未配置并无损往返；越界值在落盘前必须拒绝。
 	want.CacheTTLSeconds = new(0)
-	if _, err := SaveSettings(dir, want, nil); err == nil {
+	if _, err := config.SaveSettings(dir, want, nil); err == nil {
 		t.Fatal("带冲突的保存应失败")
 	}
-	_, snap, err := LoadSnapshot(dir)
+	_, snap, err := config.LoadSnapshot(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := SaveSettings(dir, want, snap); err != nil {
+	if _, err := config.SaveSettings(dir, want, snap); err != nil {
 		t.Fatal(err)
 	}
-	got, err = LoadFrom(dir)
+	got, err = config.LoadFrom(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.CacheTTLSeconds == nil || *got.CacheTTLSeconds != 0 || got.EffectiveCacheTTL() != 0 {
 		t.Fatalf("cache_ttl_seconds = 0 往返错误：%+v", got.CacheTTLSeconds)
 	}
-	for _, badSec := range []int{-1, maxCacheTTLSeconds + 1} {
-		bad := &Settings{CacheTTLSeconds: new(badSec)}
-		if err := bad.Validate(); err == nil {
-			t.Fatalf("非法 cache_ttl_seconds=%d 应当校验失败", badSec)
+	_, snap, err = config.LoadSnapshot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, badSec := range []int{-1, 365*24*3600 + 1} {
+		bad := &config.Settings{CacheTTLSeconds: new(badSec)}
+		if _, err := config.SaveSettings(dir, bad, snap); err == nil {
+			t.Fatalf("非法 cache_ttl_seconds=%d 应当被 SaveSettings 拒绝", badSec)
 		}
 	}
 }

@@ -1,4 +1,4 @@
-package llm
+package llm_test
 
 import (
 	"encoding/json/v2"
@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/gvenusleo/atlas/internal/agent"
+	"github.com/gvenusleo/atlas/internal/llm"
 )
 
 func TestAnthropicStreamsThinkingToolUseAlternatesRolesAndNetUsage(t *testing.T) {
@@ -63,7 +64,7 @@ func TestAnthropicStreamsThinkingToolUseAlternatesRolesAndNetUsage(t *testing.T)
 	t.Cleanup(server.Close)
 
 	// 传入带 /v1 尾缀的地址，验证不会拼成 /v1/v1/messages。
-	stream := AnthropicMessages(server.URL+"/v1", "fixture", "claude-test", true, 0, Options{})
+	stream := llm.AnthropicMessages(server.URL+"/v1", "fixture", "claude-test", true, 0, llm.Options{})
 	user := agent.UserMessage{Content: []agent.Content{agent.TextContent{Text: "问题"}}}
 	req := agent.StreamRequest{
 		Model:         "p/a",

@@ -545,15 +545,18 @@ func TestCloseSessionDoesNotStopTurn(t *testing.T) {
 		t.Fatalf("关闭时这一轮还在运行，会话 lookup = %v，期望仍然加载着", err)
 	}
 	close(release)
-	deadline := time.Now().Add(3 * time.Second)
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	timeout := time.After(3 * time.Second)
 	for {
 		if _, err := c.lookup(id); errors.Is(err, protocol.ErrNotFound) {
 			break
 		}
-		if time.Now().After(deadline) {
+		select {
+		case <-ticker.C:
+		case <-timeout:
 			t.Fatal("这一轮结束后会话没有卸载")
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 	// 这一轮跑完了：消息都已入库。
 	history, err := a.ListHistory(t.Context(),

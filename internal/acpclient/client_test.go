@@ -1,4 +1,4 @@
-package acpclient
+package acpclient_test
 
 import (
 	"context"
@@ -14,27 +14,33 @@ import (
 
 	acp "github.com/coder/acp-go-sdk"
 
+	"github.com/gvenusleo/atlas/internal/acpclient"
 	"github.com/gvenusleo/atlas/internal/config"
 	"github.com/gvenusleo/atlas/internal/protocol"
 	"github.com/gvenusleo/atlas/internal/shellenv"
 )
 
 type fakeAgent struct {
-	mu             sync.Mutex
-	conn           *acp.AgentSideConnection
-	requireAuth    bool
-	authed         bool
-	permOutcome    acp.RequestPermissionOutcome
-	promptCalls    []string
-	promptGate     chan struct{}
-	promptSignal   chan string
-	promptHook     func(ctx context.Context, text string) (acp.PromptResponse, error, bool)
-	newSessionHook func(ctx context.Context) acp.Meta
-	cancelCh       chan struct{}
-	renamedTitle   string
-	deletedID      string
-	boolConfig     bool
-	replayDone     bool
+	mu              sync.Mutex
+	conn            *acp.AgentSideConnection
+	requireAuth     bool
+	authed          bool
+	resumeOnly      bool
+	legacyModesOnly bool
+	permOutcome     acp.RequestPermissionOutcome
+	promptCalls     []string
+	promptGate      chan struct{}
+	promptSignal    chan string
+	promptHook      func(ctx context.Context, text string) (acp.PromptResponse, error, bool)
+	newSessionHook  func(ctx context.Context) acp.Meta
+	loadHook        func(
+		ctx context.Context, conn *acp.AgentSideConnection, sessionID acp.SessionId,
+	)
+	cancelCh     chan struct{}
+	renamedTitle string
+	deletedID    string
+	boolConfig   bool
+	replayDone   bool
 }
 
 var (
@@ -46,6 +52,27 @@ var (
 func (a *fakeAgent) Initialize(
 	_ context.Context, _ acp.InitializeRequest,
 ) (acp.InitializeResponse, error) {
+	a.mu.Lock()
+	resumeOnly := a.resumeOnly
+	a.mu.Unlock()
+	caps := acp.AgentCapabilities{
+		LoadSession:        true,
+		PromptCapabilities: acp.PromptCapabilities{Image: true},
+		SessionCapabilities: acp.SessionCapabilities{
+			List:   &acp.SessionListCapabilities{},
+			Delete: &acp.SessionDeleteCapabilities{},
+			Close:  &acp.SessionCloseCapabilities{},
+			Title:  &acp.SessionTitleCapabilities{},
+		},
+	}
+	if resumeOnly {
+		caps = acp.AgentCapabilities{
+			LoadSession: false,
+			SessionCapabilities: acp.SessionCapabilities{
+				Resume: &acp.SessionResumeCapabilities{},
+			},
+		}
+	}
 	return acp.InitializeResponse{
 		ProtocolVersion: acp.ProtocolVersionNumber,
 		AgentInfo:       &acp.Implementation{Name: "FakeACP", Version: "1.2.3"},
@@ -56,16 +83,7 @@ func (a *fakeAgent) Initialize(
 				Args: []string{"login"}, Env: map[string]string{"AUTH_MODE": "cli"},
 			}},
 		},
-		AgentCapabilities: acp.AgentCapabilities{
-			LoadSession:        true,
-			PromptCapabilities: acp.PromptCapabilities{Image: true},
-			SessionCapabilities: acp.SessionCapabilities{
-				List:   &acp.SessionListCapabilities{},
-				Delete: &acp.SessionDeleteCapabilities{},
-				Close:  &acp.SessionCloseCapabilities{},
-				Title:  &acp.SessionTitleCapabilities{},
-			},
-		},
+		AgentCapabilities: caps,
 	}, nil
 }
 
@@ -96,6 +114,7 @@ func (a *fakeAgent) NewSession(
 	needAuth := a.requireAuth && !a.authed
 	bVal := a.boolConfig
 	hook := a.newSessionHook
+	legacyOnly := a.legacyModesOnly
 	a.mu.Unlock()
 	if needAuth {
 		return acp.NewSessionResponse{}, acp.NewAuthRequired(nil)
@@ -104,7 +123,7 @@ func (a *fakeAgent) NewSession(
 	if hook != nil {
 		meta = hook(ctx)
 	}
-	return acp.NewSessionResponse{
+	resp := acp.NewSessionResponse{
 		Meta:      meta,
 		SessionId: "s-1",
 		Modes: &acp.SessionModeState{
@@ -114,13 +133,16 @@ func (a *fakeAgent) NewSession(
 				{Id: "plan", Name: "Plan"},
 			},
 		},
-		ConfigOptions: []acp.SessionConfigOption{{
+	}
+	if !legacyOnly {
+		resp.ConfigOptions = []acp.SessionConfigOption{{
 			Boolean: &acp.SessionConfigOptionBoolean{
 				Id: "fast", Name: "快速模式", Type: "boolean", CurrentValue: bVal,
 				Category: new(acp.SessionConfigOptionCategory("speed")),
 			},
-		}},
-	}, nil
+		}}
+	}
+	return resp, nil
 }
 
 func (a *fakeAgent) LoadSession(
@@ -128,7 +150,15 @@ func (a *fakeAgent) LoadSession(
 ) (acp.LoadSessionResponse, error) {
 	a.mu.Lock()
 	conn := a.conn
+	hook := a.loadHook
 	a.mu.Unlock()
+	if hook != nil {
+		hook(ctx, conn, params.SessionId)
+		a.mu.Lock()
+		a.replayDone = true
+		a.mu.Unlock()
+		return acp.LoadSessionResponse{}, nil
+	}
 	_ = conn.SessionUpdate(ctx, acp.SessionNotification{
 		SessionId: params.SessionId,
 		Update: acp.SessionUpdate{
@@ -338,10 +368,10 @@ func (a *fakeAgent) Prompt(
 	return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
 }
 
-func pipeDial(agent *fakeAgent) (DialFunc, func()) {
+func pipeDial(agent *fakeAgent) (acpclient.DialFunc, func()) {
 	var closeMu sync.Mutex
 	var closers []func()
-	dial := func(_ context.Context, _ config.AgentConfig) (*Transport, error) {
+	dial := func(_ context.Context, _ config.AgentConfig) (*acpclient.Transport, error) {
 		c2aR, c2aW := io.Pipe()
 		a2cR, a2cW := io.Pipe()
 		agentConn := acp.NewAgentSideConnection(agent, a2cW, c2aR)
@@ -357,7 +387,7 @@ func pipeDial(agent *fakeAgent) (DialFunc, func()) {
 		closeMu.Lock()
 		closers = append(closers, kill)
 		closeMu.Unlock()
-		return &Transport{
+		return &acpclient.Transport{
 			Stdin:  c2aW,
 			Stdout: a2cR,
 			Close: func() error {
@@ -383,10 +413,10 @@ func TestACPClientProtocolFlowAndAutoApprove(t *testing.T) {
 	var mu sync.Mutex
 	var notes []protocol.Notification
 	done := make(chan protocol.RunStateUpdate, 4)
-	cli := New(config.AgentConfig{
+	cli := acpclient.New(config.AgentConfig{
 		ID: "fake", Name: "Fake", Command: "fake",
 		Args: []string{"--profile", "work"}, Enabled: true,
-	}, Options{
+	}, acpclient.Options{
 		Dial: dial,
 		OnNotify: func(n protocol.Notification) {
 			mu.Lock()
@@ -512,10 +542,10 @@ func TestACPClientNextTurnQueueAndAuthAndReconnect(t *testing.T) {
 
 	disconnected := make(chan struct{}, 2)
 	done := make(chan protocol.RunStateUpdate, 4)
-	cli := New(config.AgentConfig{
+	cli := acpclient.New(config.AgentConfig{
 		ID: "fake", Name: "Fake", Command: "fake",
 		Args: []string{"--profile", "work"}, Enabled: true,
-	}, Options{
+	}, acpclient.Options{
 		Dial: dial,
 		OnNotify: func(n protocol.Notification) {
 			switch u := n.Update.(type) {
@@ -625,9 +655,9 @@ func TestACPClientCloseWhileRunningAndDisconnectError(t *testing.T) {
 	}
 	dial, killLatest := pipeDial(fa)
 	done := make(chan protocol.RunStateUpdate, 4)
-	cli := New(config.AgentConfig{
+	cli := acpclient.New(config.AgentConfig{
 		ID: "fake", Name: "Fake", Command: "fake", Enabled: true,
-	}, Options{
+	}, acpclient.Options{
 		Dial: dial,
 		OnNotify: func(n protocol.Notification) {
 			if rs, ok := n.Update.(protocol.RunStateUpdate); ok && !rs.Running {
@@ -716,9 +746,9 @@ func TestACPClientQueuedTurnNotCancelledAndGracefulCancel(t *testing.T) {
 	}
 	dial, _ := pipeDial(fa)
 	done := make(chan protocol.RunStateUpdate, 6)
-	cli := New(config.AgentConfig{
+	cli := acpclient.New(config.AgentConfig{
 		ID: "fake", Name: "Fake", Command: "fake", Enabled: true,
-	}, Options{
+	}, acpclient.Options{
 		Dial: dial,
 		OnNotify: func(n protocol.Notification) {
 			if rs, ok := n.Update.(protocol.RunStateUpdate); ok && !rs.Running {
@@ -751,7 +781,6 @@ func TestACPClientQueuedTurnNotCancelledAndGracefulCancel(t *testing.T) {
 	if got := <-fa.promptSignal; got != "二" {
 		t.Fatalf("应接续第二轮，实际收到 %q", got)
 	}
-	time.Sleep(30 * time.Millisecond)
 	close(gate2)
 	select {
 	case rs := <-done:
@@ -810,15 +839,29 @@ func TestACPClientPathLookupResumeCapsAndImmediateDisconnect(t *testing.T) {
 		t.Fatalf("LookPath 未从配置 PATH 解析到命令：got=%q err=%v", got, err)
 	}
 
-	// 2. 仅声明 resume 而无 loadSession 的 Agent 不得标为 CanReload。
-	caps := translateCapabilities(acp.AgentCapabilities{
-		LoadSession: false,
-		SessionCapabilities: acp.SessionCapabilities{
-			Resume: &acp.SessionResumeCapabilities{},
-		},
-	})
-	if caps.CanReload {
+	// 2. 仅声明 resume 而无 loadSession 的 Agent 不得标为 CanReload；仅返回旧版 modes 时回退映射为模式项。
+	resumeAgent := &fakeAgent{resumeOnly: true, legacyModesOnly: true}
+	resumeDial, _ := pipeDial(resumeAgent)
+	resumeCli := acpclient.New(config.AgentConfig{
+		ID: "resume-only", Name: "ResumeOnly", Command: "fake", Enabled: true,
+	}, acpclient.Options{Dial: resumeDial})
+	defer func() { _ = resumeCli.Close(context.Background()) }()
+	if _, err := resumeCli.EnsureConnected(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if resumeCli.Info(false).Capabilities.CanReload {
 		t.Fatal("仅支持 session/resume 不回放历史，CanReload 应为 false")
+	}
+	legacySession, err := resumeCli.NewSession(
+		t.Context(), protocol.NewSessionRequest{Cwd: t.TempDir()},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(legacySession.ConfigOptions) != 1 ||
+		legacySession.ConfigOptions[0].Category != protocol.ConfigCategoryMode ||
+		legacySession.ConfigOptions[0].CurrentValue != "code" {
+		t.Fatalf("未提供 configOptions 时应回退映射旧版 modes，实际：%+v", legacySession.ConfigOptions)
 	}
 
 	// 3. ACP 流关闭时，即使 Wait 仍在阻塞，也应立刻切为 disconnected。
@@ -826,10 +869,10 @@ func TestACPClientPathLookupResumeCapsAndImmediateDisconnect(t *testing.T) {
 	waitBlock := make(chan struct{})
 	var closePipes func()
 	disconnected := make(chan struct{}, 2)
-	cli := New(config.AgentConfig{
+	cli := acpclient.New(config.AgentConfig{
 		ID: "fake", Name: "Fake", Command: "fake", Enabled: true,
-	}, Options{
-		Dial: func(_ context.Context, _ config.AgentConfig) (*Transport, error) {
+	}, acpclient.Options{
+		Dial: func(_ context.Context, _ config.AgentConfig) (*acpclient.Transport, error) {
 			c2aR, c2aW := io.Pipe()
 			a2cR, a2cW := io.Pipe()
 			fa.mu.Lock()
@@ -839,7 +882,7 @@ func TestACPClientPathLookupResumeCapsAndImmediateDisconnect(t *testing.T) {
 				_ = c2aW.Close()
 				_ = a2cW.Close()
 			}
-			return &Transport{
+			return &acpclient.Transport{
 				Stdin:  c2aW,
 				Stdout: a2cR,
 				Wait:   func() error { <-waitBlock; return nil },
@@ -879,95 +922,47 @@ func TestACPClientPathLookupResumeCapsAndImmediateDisconnect(t *testing.T) {
 	}
 }
 
-func TestTranslateConfigOptionsPreferConfigOptionsOverLegacyModes(t *testing.T) {
-	legacyModes := &acp.SessionModeState{
-		CurrentModeId: "high",
-		AvailableModes: []acp.SessionMode{
-			{Id: "low", Name: "Thinking: low"},
-			{Id: "high", Name: "Thinking: high"},
-		},
-	}
-	raw := []acp.SessionConfigOption{
-		{
-			Select: &acp.SessionConfigOptionSelect{
-				Id: "model", Name: "Model", Type: "select",
-				Category:     new(acp.SessionConfigOptionCategory(protocol.ConfigCategoryModel)),
-				CurrentValue: "provider/m1",
-				Options: acp.SessionConfigSelectOptions{
-					Ungrouped: &acp.SessionConfigSelectOptionsUngrouped{
-						{Value: "provider/m1", Name: "provider/m1"},
-					},
-				},
-			},
-		},
-		{
-			Select: &acp.SessionConfigOptionSelect{
-				Id: "thought_level", Name: "Thinking", Type: "select",
-				Category:     new(acp.SessionConfigOptionCategory(protocol.ConfigCategoryThoughtLevel)),
-				CurrentValue: "high",
-				Options: acp.SessionConfigSelectOptions{
-					Ungrouped: &acp.SessionConfigSelectOptionsUngrouped{
-						{Value: "low", Name: "Thinking: low"},
-						{Value: "high", Name: "Thinking: high"},
-					},
-				},
-			},
-		},
-	}
-
-	// 提供 configOptions 时不再从旧版 modes 补出虚拟模式项，避免与 thought_level 等重复。
-	got := translateConfigOptions(raw, legacyModes)
-	if len(got) != 2 || got[0].ID != "model" || got[1].ID != "thought_level" {
-		t.Fatalf("已提供 configOptions 时不应补出虚拟模式项，实际：%+v", got)
-	}
-
-	// 仅提供旧版 modes、未提供 configOptions 时仍回退映射为虚拟模式项。
-	fallback := translateConfigOptions(nil, legacyModes)
-	if len(fallback) != 1 || fallback[0].ID != virtualModeConfigID ||
-		fallback[0].Category != protocol.ConfigCategoryMode ||
-		fallback[0].CurrentValue != "high" {
-		t.Fatalf("未提供 configOptions 时应回退为虚拟模式项，实际：%+v", fallback)
-	}
-}
-
 func TestACPClientHistoryCompactionAndPaging(t *testing.T) {
-	cfg := config.AgentConfig{ID: "fake", Name: "Fake", Command: "fake", Enabled: true}
-	cli := New(cfg, Options{})
+	fa := &fakeAgent{
+		loadHook: func(ctx context.Context, conn *acp.AgentSideConnection, sid acp.SessionId) {
+			send := func(u acp.SessionUpdate) {
+				_ = conn.SessionUpdate(ctx, acp.SessionNotification{SessionId: sid, Update: u})
+			}
+			send(acp.SessionUpdate{UserMessageChunk: &acp.SessionUpdateUserMessageChunk{
+				SessionUpdate: "user_message_chunk", Content: acp.TextBlock("第一"),
+			}})
+			send(acp.SessionUpdate{UserMessageChunk: &acp.SessionUpdateUserMessageChunk{
+				SessionUpdate: "user_message_chunk", Content: acp.TextBlock("问"),
+			}})
+			send(acp.SessionUpdate{AgentThoughtChunk: &acp.SessionUpdateAgentThoughtChunk{
+				SessionUpdate: "agent_thought_chunk", Content: acp.TextBlock("思"),
+			}})
+			send(acp.SessionUpdate{AgentThoughtChunk: &acp.SessionUpdateAgentThoughtChunk{
+				SessionUpdate: "agent_thought_chunk", Content: acp.TextBlock("考"),
+			}})
+			send(acp.SessionUpdate{AgentMessageChunk: &acp.SessionUpdateAgentMessageChunk{
+				SessionUpdate: "agent_message_chunk", Content: acp.TextBlock("第一"),
+			}})
+			send(acp.SessionUpdate{AgentMessageChunk: &acp.SessionUpdateAgentMessageChunk{
+				SessionUpdate: "agent_message_chunk", Content: acp.TextBlock("答"),
+			}})
+			send(acp.SessionUpdate{UserMessageChunk: &acp.SessionUpdateUserMessageChunk{
+				SessionUpdate: "user_message_chunk", Content: acp.TextBlock("第二问"),
+			}})
+			send(acp.SessionUpdate{AgentMessageChunk: &acp.SessionUpdateAgentMessageChunk{
+				SessionUpdate: "agent_message_chunk", Content: acp.TextBlock("第二答"),
+			}})
+		},
+	}
+	dial, _ := pipeDial(fa)
+	cli := acpclient.New(config.AgentConfig{
+		ID: "fake", Name: "Fake", Command: "fake", Enabled: true,
+	}, acpclient.Options{Dial: dial})
 	defer func() { _ = cli.Close(context.Background()) }()
 
-	s := &session{
-		client:      cli,
-		remoteID:    "r-hist",
-		compactions: make(map[string]*compactionState),
+	if _, err := cli.OpenSession(t.Context(), "r-hist", t.TempDir(), ""); err != nil {
+		t.Fatal(err)
 	}
-	now := time.Now()
-	s.appendHistoryLocked(protocol.UserMessageChunk{
-		MessageID: "u1", Content: protocol.Text("第一"), At: now,
-	})
-	s.appendHistoryLocked(protocol.UserMessageChunk{
-		MessageID: "u1", Content: protocol.Text("问"), At: now,
-	})
-	s.appendHistoryLocked(protocol.AgentThoughtChunk{
-		MessageID: "a1", Content: protocol.Text("思"),
-	})
-	s.appendHistoryLocked(protocol.AgentThoughtChunk{
-		MessageID: "a1", Content: protocol.Text("考"),
-	})
-	s.appendHistoryLocked(protocol.AgentMessageChunk{
-		MessageID: "a1", Content: protocol.Text("第一"), At: now,
-	})
-	s.appendHistoryLocked(protocol.AgentMessageChunk{
-		MessageID: "a1", Content: protocol.Text("答"), At: now,
-	})
-	s.appendHistoryLocked(protocol.UserMessageChunk{
-		MessageID: "u2", Content: protocol.Text("第二问"), At: now,
-	})
-	s.appendHistoryLocked(protocol.AgentMessageChunk{
-		MessageID: "a2", Content: protocol.Text("第二答"), At: now,
-	})
-	cli.mu.Lock()
-	cli.sessions["r-hist"] = s
-	cli.mu.Unlock()
 
 	// 最新一页限制 2 条：只返回第二轮的问答，并给出 Oldest 供继续向前翻页。
 	page1, err := cli.ListHistory("r-hist", 0, 2)

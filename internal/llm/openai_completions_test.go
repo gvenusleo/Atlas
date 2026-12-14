@@ -1,4 +1,4 @@
-package llm
+package llm_test
 
 import (
 	"encoding/json/v2"
@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/gvenusleo/atlas/internal/agent"
+	"github.com/gvenusleo/atlas/internal/llm"
 )
 
 func TestCompletionsStreamsToolArgumentsReplaysReasoningAndToolImages(t *testing.T) {
@@ -47,7 +48,7 @@ func TestCompletionsStreamsToolArgumentsReplaysReasoningAndToolImages(t *testing
 	}))
 	t.Cleanup(server.Close)
 
-	stream := OpenAICompletions(server.URL, "fixture", "a", true, 0, Options{})
+	stream := llm.OpenAICompletions(server.URL, "fixture", "a", true, 0, llm.Options{})
 	user := agent.UserMessage{Content: []agent.Content{agent.TextContent{Text: "问题"}}}
 	req := agent.StreamRequest{
 		Model:         "p/a",

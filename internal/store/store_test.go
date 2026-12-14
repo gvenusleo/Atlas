@@ -1,4 +1,4 @@
-package store
+package store_test
 
 import (
 	"database/sql"
@@ -7,21 +7,25 @@ import (
 	"path/filepath"
 	"testing"
 	"uuid"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/gvenusleo/atlas/internal/store"
 )
 
 // 追加只认调用方知道的最后序号：别的写入者先追加了，这次就冲突，什么也不写。
 // 追加带上下文起点时，读出上下文只从起点开始；blob 与记录同属一个会话，按内容寻址。
 func TestAppendAndRead(t *testing.T) {
 	ctx := t.Context()
-	db, err := Open(ctx, filepath.Join(t.TempDir(), "atlas.db"))
+	db, err := store.Open(ctx, filepath.Join(t.TempDir(), "atlas.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
 
-	entry := func(kind string) Entry { return Entry{Kind: kind, Body: `{"k":"` + kind + `"}`} }
+	entry := func(kind string) store.Entry { return store.Entry{Kind: kind, Body: `{"k":"` + kind + `"}`} }
 	id := uuid.NewV7().String()
-	info, err := db.Create(ctx, Info{ID: id, Cwd: "/", Model: "p/m"},
+	info, err := db.Create(ctx, store.Info{ID: id, Cwd: "/", Model: "p/m"},
 		entry("system_prompt"), entry("user"))
 	if err != nil || info.LastSeq != 2 || info.ContextFrom != 1 {
 		t.Fatalf("Create = %+v（%v），期望 LastSeq 为 2、ContextFrom 为 1", info, err)
@@ -30,12 +34,12 @@ func TestAppendAndRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Append(ctx, id, info.LastSeq, entry("user")); !errors.Is(err, ErrConflict) {
+	if _, err := db.Append(ctx, id, info.LastSeq, entry("user")); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("用过时的序号追加 = %v，期望 ErrConflict", err)
 	}
-	blob := Blob{Hash: "h", MIME: "image/png", Data: []byte{1, 2, 3}}
-	compaction := Entry{
-		Kind: "compaction", Body: `{"k":"compaction"}`, Blobs: []Blob{blob}, ContextFrom: 2,
+	blob := store.Blob{Hash: "h", MIME: "image/png", Data: []byte{1, 2, 3}}
+	compaction := store.Entry{
+		Kind: "compaction", Body: `{"k":"compaction"}`, Blobs: []store.Blob{blob}, ContextFrom: 2,
 	}
 	if seq, err = db.Append(ctx, id, seq, compaction); err != nil {
 		t.Fatal(err)
@@ -67,7 +71,7 @@ func TestAppendAndRead(t *testing.T) {
 	if err != nil || len(rng) != 3 || rng[0].Seq != 2 || rng[2].Seq != 4 {
 		t.Errorf("Range(2, 4) = %v（%v），期望第 2..4 条", rng, err)
 	}
-	if _, err := db.Range(ctx, "missing-session", 1, 10); !errors.Is(err, ErrNotFound) {
+	if _, err := db.Range(ctx, "missing-session", 1, 10); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("Range(不存在) = %v，期望 ErrNotFound", err)
 	}
 }
@@ -75,7 +79,7 @@ func TestAppendAndRead(t *testing.T) {
 func TestOpenReadOnly(t *testing.T) {
 	ctx := t.Context()
 	missing := filepath.Join(t.TempDir(), "missing.db")
-	if _, err := OpenReadOnly(ctx, missing); err == nil {
+	if _, err := store.OpenReadOnly(ctx, missing); err == nil {
 		t.Fatal("打开不存在的数据库应当失败")
 	}
 	if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
@@ -83,19 +87,19 @@ func TestOpenReadOnly(t *testing.T) {
 	}
 
 	dbPath := filepath.Join(t.TempDir(), "atlas.db")
-	rw, err := Open(ctx, dbPath)
+	rw, err := store.Open(ctx, dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = rw.Close() })
 
 	id := uuid.NewV7().String()
-	if _, err := rw.Create(ctx, Info{ID: id, Cwd: "/", Model: "p/m"},
-		Entry{Kind: "user", Body: `{"text":"hello"}`}); err != nil {
+	if _, err := rw.Create(ctx, store.Info{ID: id, Cwd: "/", Model: "p/m"},
+		store.Entry{Kind: "user", Body: `{"text":"hello"}`}); err != nil {
 		t.Fatal(err)
 	}
 
-	ro, err := OpenReadOnly(ctx, dbPath)
+	ro, err := store.OpenReadOnly(ctx, dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +141,7 @@ func TestOpenReadOnly(t *testing.T) {
 	}
 	_ = raw.Close()
 
-	roV1, err := OpenReadOnly(ctx, v1Path)
+	roV1, err := store.OpenReadOnly(ctx, v1Path)
 	if err != nil {
 		t.Fatalf("打开 v1 只读库失败：%v", err)
 	}
@@ -147,7 +151,7 @@ func TestOpenReadOnly(t *testing.T) {
 		t.Fatalf("v1 RangePage 异常：total=%d page=%v err=%v", total, page, err)
 	}
 	scanned := 0
-	err = roV1.ScanKind(ctx, "s1", "tool_result", func(r Record) (bool, error) {
+	err = roV1.ScanKind(ctx, "s1", "tool_result", func(r store.Record) (bool, error) {
 		scanned++
 		return true, nil
 	})

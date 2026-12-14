@@ -1,9 +1,12 @@
-package hub
+package hub_test
 
 import (
 	"context"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -13,24 +16,17 @@ import (
 
 	"github.com/gvenusleo/atlas/internal/acpclient"
 	"github.com/gvenusleo/atlas/internal/config"
+	"github.com/gvenusleo/atlas/internal/core"
+	"github.com/gvenusleo/atlas/internal/hub"
 	"github.com/gvenusleo/atlas/internal/protocol"
+	"github.com/gvenusleo/atlas/internal/store"
 )
-
-type stubBuiltin struct {
-	protocol.Service
-	sessions []protocol.SessionInfo
-}
-
-func (s *stubBuiltin) ListSessions(
-	_ context.Context, _ protocol.ListSessionsRequest,
-) (protocol.ListSessionsResponse, error) {
-	return protocol.ListSessionsResponse{Sessions: s.sessions}, nil
-}
 
 type stubAgent struct {
 	mu           sync.Mutex
 	conn         *acp.AgentSideConnection
 	withListDel  bool
+	nextID       string
 	listSessions []acp.SessionInfo
 	infinitePage bool
 	deletedIDs   []string
@@ -68,7 +64,13 @@ func (a *stubAgent) Logout(
 func (a *stubAgent) NewSession(
 	_ context.Context, _ acp.NewSessionRequest,
 ) (acp.NewSessionResponse, error) {
-	return acp.NewSessionResponse{SessionId: "r-1"}, nil
+	a.mu.Lock()
+	id := a.nextID
+	if id == "" {
+		id = "r-1"
+	}
+	a.mu.Unlock()
+	return acp.NewSessionResponse{SessionId: acp.SessionId(id)}, nil
 }
 
 func (a *stubAgent) LoadSession(
@@ -151,8 +153,24 @@ type subFunc func(protocol.Notification)
 
 func (f subFunc) Receive(n protocol.Notification) { f(n) }
 
+func openRealCore(t *testing.T, dbPath string) *core.Core {
+	t.Helper()
+	db, err := store.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := core.New(db, core.Options{})
+	t.Cleanup(func() { _ = c.Close(context.Background()) })
+	return c
+}
+
 func TestHubRoutingIndexPersistenceAndReload(t *testing.T) {
-	dir := t.TempDir()
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	dir := filepath.Join(homeDir, ".atlas")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	cfg := &config.AgentsConfig{
 		DefaultAgent: "stub",
 		Agents: []config.AgentConfig{{
@@ -163,6 +181,22 @@ func TestHubRoutingIndexPersistenceAndReload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	// 通过真实 SQLite 写入一条内置会话，验证 Hub 聚合真实内置 core 与外部 ACP 会话。
+	dbPath := filepath.Join(dir, "atlas.db")
+	db, err := store.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Create(t.Context(), store.Info{
+		ID: "builtin-1", Cwd: "/tmp", Title: "内置会话", Model: "p/m",
+	}, store.Entry{Kind: "user", Body: `{"content":[{"type":"text","text":"hi"}]}`}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c := openRealCore(t, dbPath)
 
 	dial := func(_ context.Context, _ config.AgentConfig) (*acpclient.Transport, error) {
 		c2aR, c2aW := io.Pipe()
@@ -180,16 +214,8 @@ func TestHubRoutingIndexPersistenceAndReload(t *testing.T) {
 		}, nil
 	}
 
-	builtinNow := time.Now().Add(-time.Hour)
-	builtin := &stubBuiltin{sessions: []protocol.SessionInfo{{
-		SessionID: "builtin-1", AgentName: "Atlas", Cwd: "/tmp", Title: "内置会话",
-		UpdatedAt: builtinNow, Capabilities: protocol.BuiltinCapabilities(),
-	}}}
-
 	done := make(chan string, 4)
-	h := New(func(protocol.Subscriber) protocol.Service { return builtin }, Options{
-		ConfigDir: dir, Dial: dial,
-	})
+	h := hub.New(c.Connect, hub.Options{ConfigDir: dir, Dial: dial})
 	defer func() { _ = h.Close(context.Background()) }()
 
 	svc := h.Connect(subFunc(func(n protocol.Notification) {
@@ -223,8 +249,8 @@ func TestHubRoutingIndexPersistenceAndReload(t *testing.T) {
 		t.Fatal("等待运行结束超时")
 	}
 
-	// 新建第二个 Hub 验证本地索引无需启动子进程即可合并列出外部会话。
-	h2 := New(func(protocol.Subscriber) protocol.Service { return builtin }, Options{
+	// 新建第二个 Hub 验证本地索引无需启动子进程即可合并列出内置与外部会话。
+	h2 := hub.New(c.Connect, hub.Options{
 		ConfigDir: dir,
 		Dial: func(context.Context, config.AgentConfig) (*acpclient.Transport, error) {
 			t.Fatal("列出本地索引会话不应冷启动外部子进程")
@@ -234,8 +260,12 @@ func TestHubRoutingIndexPersistenceAndReload(t *testing.T) {
 	defer func() { _ = h2.Close(context.Background()) }()
 	svc2 := h2.Connect(subFunc(func(protocol.Notification) {}))
 	list, err := svc2.ListSessions(ctx, protocol.ListSessionsRequest{})
-	if err != nil || len(list.Sessions) != 2 || list.Sessions[0].SessionID != "acp:stub:r-1" {
+	if err != nil || len(list.Sessions) != 2 {
 		t.Fatalf("聚合会话列表不符合预期：err=%v list=%+v", err, list.Sessions)
+	}
+	ids := []string{list.Sessions[0].SessionID, list.Sessions[1].SessionID}
+	if !slices.Contains(ids, "acp:stub:r-1") || !slices.Contains(ids, "builtin-1") {
+		t.Fatalf("聚合会话缺少内置或外部条目：%v", ids)
 	}
 
 	// 不支持远端 Delete 时（stub 未声明 delete 能力），DeleteSession 应成功从本地索引移除。
@@ -244,13 +274,9 @@ func TestHubRoutingIndexPersistenceAndReload(t *testing.T) {
 	); err != nil {
 		t.Fatalf("本地移除外部会话失败：%v", err)
 	}
-	listAfter, _ := svc2.ListSessions(ctx, protocol.ListSessionsRequest{})
-	if len(listAfter.Sessions) != 1 || listAfter.Sessions[0].SessionID != "builtin-1" {
-		// h2 有独立内存索引，用 svc 查验证。
-		listSelf, _ := svc.ListSessions(ctx, protocol.ListSessionsRequest{})
-		if len(listSelf.Sessions) != 1 || listSelf.Sessions[0].SessionID != "builtin-1" {
-			t.Fatalf("删除后应只剩内置会话：%+v", listSelf.Sessions)
-		}
+	listSelf, err := svc.ListSessions(ctx, protocol.ListSessionsRequest{})
+	if err != nil || len(listSelf.Sessions) != 1 || listSelf.Sessions[0].SessionID != "builtin-1" {
+		t.Fatalf("删除后应只剩内置会话：err=%v list=%+v", err, listSelf.Sessions)
 	}
 
 	// 停用 Agent 并 ReloadAgents 后，外部 Agent 应从列表消失。
@@ -268,7 +294,12 @@ func TestHubRoutingIndexPersistenceAndReload(t *testing.T) {
 }
 
 func TestHubIsolationCloseAndScheduledReject(t *testing.T) {
-	dir := t.TempDir()
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	dir := filepath.Join(homeDir, ".atlas")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	cfg := &config.AgentsConfig{
 		Agents: []config.AgentConfig{{
 			ID: "stub", Name: "Stub Agent", Command: "stub", Enabled: true,
@@ -287,10 +318,8 @@ func TestHubIsolationCloseAndScheduledReject(t *testing.T) {
 			Close: func() error { _ = c2aW.Close(); _ = a2cW.Close(); return nil },
 		}, nil
 	}
-	builtin := &stubBuiltin{}
-	h := New(func(protocol.Subscriber) protocol.Service { return builtin }, Options{
-		ConfigDir: dir, Dial: dial,
-	})
+	c := openRealCore(t, filepath.Join(dir, "atlas.db"))
+	h := hub.New(c.Connect, hub.Options{ConfigDir: dir, Dial: dial})
 	doneA := make(chan struct{}, 2)
 	leakedB := make(chan protocol.Notification, 8)
 	svcA := h.Connect(subFunc(func(n protocol.Notification) {
@@ -351,7 +380,13 @@ func TestHubIsolationCloseAndScheduledReject(t *testing.T) {
 }
 
 func TestHubLocalOnlyDeleteHiddenTruncatedListAndSharedClose(t *testing.T) {
-	dir, cwd := t.TempDir(), t.TempDir()
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	dir := filepath.Join(homeDir, ".atlas")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cwd := t.TempDir()
 	cfg := &config.AgentsConfig{
 		Agents: []config.AgentConfig{{
 			ID: "stub", Name: "Stub Agent", Command: "stub", Enabled: true,
@@ -375,9 +410,8 @@ func TestHubLocalOnlyDeleteHiddenTruncatedListAndSharedClose(t *testing.T) {
 			Close: func() error { _ = c2aW.Close(); _ = a2cW.Close(); return nil },
 		}, nil
 	}
-	h := New(func(protocol.Subscriber) protocol.Service { return &stubBuiltin{} }, Options{
-		ConfigDir: dir, Dial: dial,
-	})
+	c := openRealCore(t, filepath.Join(dir, "atlas.db"))
+	h := hub.New(c.Connect, hub.Options{ConfigDir: dir, Dial: dial})
 	defer func() { _ = h.Close(context.Background()) }()
 
 	doneB := make(chan struct{}, 2)
@@ -436,14 +470,34 @@ func TestHubLocalOnlyDeleteHiddenTruncatedListAndSharedClose(t *testing.T) {
 	}
 
 	// 远端分页被 20 页上限截断时，不得裁剪本地索引中超出前 20 页的已有记录。
-	h.index.upsert(indexedSession{SessionID: "page-21", AgentID: "stub", Cwd: cwd}, false)
+	ag.mu.Lock()
+	ag.nextID = "page-21"
+	ag.mu.Unlock()
+	extra, err := svcB.NewSession(ctx, protocol.NewSessionRequest{Cwd: cwd, AgentID: "stub"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svcB.SendPrompt(ctx, protocol.SendPromptRequest{
+		SessionID: extra.SessionID, Prompt: []protocol.ContentBlock{protocol.Text("落盘索引")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-doneB:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待 page-21 轮次结束超时")
+	}
 	ag.mu.Lock()
 	ag.infinitePage = true
 	ag.mu.Unlock()
-	if _, err := svcB.ListSessions(ctx, protocol.ListSessionsRequest{}); err != nil {
+	listed, err := svcB.ListSessions(ctx, protocol.ListSessionsRequest{})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := h.index.find("stub", "page-21"); !ok {
-		t.Fatal("分页截断不应清理第 21 页的已有本地索引")
+	found := slices.ContainsFunc(listed.Sessions, func(s protocol.SessionInfo) bool {
+		return s.SessionID == extra.SessionID
+	})
+	if !found {
+		t.Fatalf("分页截断不应清理第 21 页的已有本地索引：%q", extra.SessionID)
 	}
 }

@@ -1,4 +1,4 @@
-package store
+package store_test
 
 import (
 	"database/sql"
@@ -6,6 +6,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/gvenusleo/atlas/internal/store"
 )
 
 // v1Schema 是版本 1 的结构，用来造一个旧库。
@@ -64,18 +68,19 @@ func TestMigrationMatchesFreshSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	migrated, err := Open(ctx, oldPath)
+	migrated, err := store.Open(ctx, oldPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = migrated.Close() })
-	fresh, err := Open(ctx, filepath.Join(dir, "fresh.db"))
+	freshPath := filepath.Join(dir, "fresh.db")
+	fresh, err := store.Open(ctx, freshPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = fresh.Close() })
 
-	if got, want := shape(t, migrated), shape(t, fresh); got != want {
+	if got, want := shape(t, oldPath), shape(t, freshPath); got != want {
 		t.Errorf("升级后的结构与全新建库不一致：\n升级的：\n%s\n全新的：\n%s", got, want)
 	}
 	info, err := migrated.Get(ctx, "s1")
@@ -85,8 +90,13 @@ func TestMigrationMatchesFreshSchema(t *testing.T) {
 }
 
 // shape 列出库里每张表的列（名称、类型、非空、默认值、主键）与每个索引的列，用来比较结构。
-func shape(t *testing.T, d *DB) string {
+func shape(t *testing.T, path string) string {
 	t.Helper()
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
 	var lines []string
 	for _, query := range []string{
 		`SELECT m.name, p.name, p.type, p."notnull", coalesce(p.dflt_value, ''), p.pk
@@ -97,7 +107,7 @@ func shape(t *testing.T, d *DB) string {
          WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' AND x.key = 1
          ORDER BY m.name, i.name, x.seqno`,
 	} {
-		rows, err := d.db.QueryContext(t.Context(), query)
+		rows, err := raw.QueryContext(t.Context(), query)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -1,0 +1,407 @@
+package gui_test
+
+import (
+	"context"
+	"encoding/json/v2"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+
+	"github.com/gvenusleo/atlas/internal/core"
+	"github.com/gvenusleo/atlas/internal/gui"
+	"github.com/gvenusleo/atlas/internal/hub"
+	"github.com/gvenusleo/atlas/internal/protocol"
+	"github.com/gvenusleo/atlas/internal/schedule"
+	"github.com/gvenusleo/atlas/internal/store"
+)
+
+const composerPlaceholder = "/ 调用技能 · @ 引用文件 · 拖入图片或文件"
+
+type guiSubFunc func(protocol.Notification)
+
+func (f guiSubFunc) Receive(n protocol.Notification) { f(n) }
+
+func setupGUIEnv(t *testing.T, serverURL string) (homeDir, atlasDir, dbPath string) {
+	t.Helper()
+	homeDir = t.TempDir()
+	t.Setenv("HOME", homeDir)
+	atlasDir = filepath.Join(homeDir, ".atlas")
+	if err := os.MkdirAll(atlasDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	settings := fmt.Sprintf(`{
+		"default_model": "p/m",
+		"providers": {
+			"p": {
+				"api": "openai-responses",
+				"base_url": %q,
+				"models": {"m": {"context_window": 64000}}
+			}
+		}
+	}`, serverURL)
+	for name, content := range map[string]string{
+		"settings.json": settings,
+		"auth.json":     `{"p":"test-key"}`,
+	} {
+		if err := os.WriteFile(filepath.Join(atlasDir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return homeDir, atlasDir, filepath.Join(atlasDir, "atlas.db")
+}
+
+func mountHeadlessGUI(t *testing.T, atlasDir, dbPath string) (*gui.App, *ui.Tester, *hub.Hub) {
+	t.Helper()
+	db, err := store.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := core.New(db, core.Options{})
+	h := hub.New(c.Connect, hub.Options{ConfigDir: atlasDir})
+	app := gui.New(h.Connect)
+	tt := ui.NewTester(app.View(), 1280, 820)
+	t.Cleanup(func() {
+		app.Close()
+		tt.Close()
+		_ = h.Close(context.Background())
+		_ = c.Close(context.Background())
+	})
+	app.Start()
+	tt.Frame()
+	return app, tt, h
+}
+
+func waitForUI(t *testing.T, tt *ui.Tester, desc string, cond func() bool) {
+	t.Helper()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	timeout := time.After(5 * time.Second)
+	for {
+		tt.Frame()
+		if cond() {
+			return
+		}
+		select {
+		case <-ticker.C:
+		case <-timeout:
+			t.Fatalf("等待界面状态超时（%s），当前可见文本：%q", desc, tt.Texts())
+		}
+	}
+}
+
+func assertUIReactiveHealth(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if bad := tt.Untracked(); len(bad) > 0 {
+		t.Fatalf("检测到未追踪信号读取：%v", bad)
+	}
+	if bad := tt.StaticEffects(); len(bad) > 0 {
+		t.Fatalf("检测到静态 Effect/Watch：%v", bad)
+	}
+}
+
+func sendComposerPrompt(t *testing.T, tt *ui.Tester, text string) {
+	t.Helper()
+	if err := tt.Focus(composerPlaceholder); err != nil {
+		t.Fatalf("聚焦输入框失败：%v", err)
+	}
+	tt.Type(text)
+	tt.Frame()
+	if err := tt.Click("发送"); err != nil {
+		t.Fatalf("点击发送失败：%v", err)
+	}
+}
+
+func writeGUISSEText(w http.ResponseWriter, text string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	delta, _ := json.Marshal(map[string]any{"type": "response.output_text.delta", "delta": text})
+	completed, _ := json.Marshal(map[string]any{
+		"type": "response.completed",
+		"response": map[string]any{
+			"status": "completed",
+			"usage":  map[string]any{"input_tokens": 50, "output_tokens": 10, "total_tokens": 60},
+			"output": []map[string]any{{
+				"type": "message", "role": "assistant",
+				"content": []map[string]any{{"type": "output_text", "text": text}},
+			}},
+		},
+	})
+	fmt.Fprintf(w, "data: %s\n\ndata: %s\n\n", delta, completed)
+}
+
+func writeGUISSEWriteTool(w http.ResponseWriter, callID, path, content string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	args, _ := json.Marshal(map[string]string{"path": path, "content": content})
+	added, _ := json.Marshal(map[string]any{
+		"type": "response.output_item.added",
+		"item": map[string]any{
+			"type": "function_call", "id": "fc_1", "call_id": callID, "name": "write",
+		},
+	})
+	delta, _ := json.Marshal(map[string]any{
+		"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": string(args),
+	})
+	completed, _ := json.Marshal(map[string]any{
+		"type": "response.completed",
+		"response": map[string]any{
+			"status": "completed",
+			"usage":  map[string]any{"input_tokens": 40, "output_tokens": 10, "total_tokens": 50},
+			"output": []map[string]any{{
+				"type": "function_call", "id": "fc_1", "call_id": callID,
+				"name": "write", "arguments": string(args),
+			}},
+		},
+	})
+	fmt.Fprintf(w, "data: %s\n\ndata: %s\n\ndata: %s\n\n", added, delta, completed)
+}
+
+func runGUIGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	base := []string{
+		"-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+		"-c", "user.name=Atlas Test", "-c", "user.email=test@example.invalid", "-C", dir,
+	}
+	out, err := exec.CommandContext(
+		t.Context(), "git", append(base, args...)...,
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v 失败：%v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func initGUIGitRepo(t *testing.T, dir string) {
+	t.Helper()
+	runGUIGit(t, dir, "init", "-b", "main")
+	if err := os.WriteFile(
+		filepath.Join(dir, "tracked.go"), []byte("package demo\n"), 0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	runGUIGit(t, dir, "add", "tracked.go")
+	runGUIGit(t, dir, "commit", "-m", "初始提交")
+	runGUIGit(t, dir, "branch", "dev")
+	if err := os.WriteFile(
+		filepath.Join(dir, "tracked.go"), []byte("package demo\n// changed\n"), 0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(dir, "untracked_gui.txt"), []byte("new\n"), 0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 桌面 GUI 黑盒端到端测试：流式对话、真实工具写入、重启新实例回放历史一致性。
+func TestGUIHeadlessChatStreamReplayAndReopenE2E(t *testing.T) {
+	var step atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if step.Add(1) == 1 {
+			writeGUISSEWriteTool(w, "call-gui-w", "gui-e2e.txt", "from-gui-e2e\n")
+			return
+		}
+		writeGUISSEText(w, "桌面端实时回复完成")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	app1, tt1, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt1, "输入框就绪", func() bool { _, ok := tt1.Find(composerPlaceholder); return ok })
+	sendComposerPrompt(t, tt1, "请写入桌面测试文件")
+	waitForUI(t, tt1, "实时流式回复呈现", func() bool {
+		return tt1.HasText("桌面端实时回复完成") && tt1.HasText("请写入桌面测试文件")
+	})
+	if data, err := os.ReadFile(filepath.Join(homeDir, "gui-e2e.txt")); err != nil ||
+		string(data) != "from-gui-e2e\n" {
+		t.Fatalf("GUI 驱动的工具写入文件异常：%q（%v）", data, err)
+	}
+	assertUIReactiveHealth(t, tt1)
+	app1.Close()
+
+	_, tt2, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt2, "侧栏列出已保存会话", func() bool { return tt2.HasText("请写入桌面测试文件") })
+	if err := tt2.Click("请写入桌面测试文件"); err != nil {
+		t.Fatalf("点击侧栏会话失败：%v", err)
+	}
+	waitForUI(t, tt2, "历史回放呈现完整回复", func() bool { return tt2.HasText("桌面端实时回复完成") })
+	assertUIReactiveHealth(t, tt2)
+}
+
+// 定时任务端到端闭环测试：到点自动创建 scheduled 会话、回写 LastRun 与停用，重启不重复触发。
+func TestGUIHeadlessScheduledTaskTriggerAndNoDuplicateFireE2E(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		writeGUISSEText(w, "巡检结果正常")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	dueAt := time.Now().Add(-time.Minute).Truncate(time.Second)
+	task := schedule.Task{
+		ID: "daily-check", Name: "每日巡检任务", Prompt: "执行每日巡检", Cwd: homeDir,
+		Rule: schedule.Rule{Kind: schedule.Once, Time: dueAt}, Enabled: true,
+		Created: dueAt.Add(-time.Hour),
+	}
+	if err := schedule.Save(atlasDir, []schedule.Task{task}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, tt1, h1 := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt1, "定时任务完成模型请求", func() bool { return hits.Load() == 1 })
+	if err := tt1.Click("定时任务"); err != nil {
+		t.Fatalf("点击侧栏定时任务入口失败：%v", err)
+	}
+	waitForUI(t, tt1, "任务列表展示定时任务", func() bool { return tt1.HasText("每日巡检任务") })
+
+	svc := h1.Connect(guiSubFunc(func(protocol.Notification) {}))
+	waitForUI(t, tt1, "scheduled 会话写入数据库", func() bool {
+		list, err := svc.ListSessions(t.Context(), protocol.ListSessionsRequest{
+			Type: protocol.SessionScheduled, OwnerID: "daily-check",
+		})
+		return err == nil && len(list.Sessions) == 1
+	})
+	saved, err := schedule.Load(atlasDir)
+	if err != nil || len(saved) != 1 || saved[0].Enabled || saved[0].LastRun.IsZero() {
+		t.Fatalf("触发后 schedule.json 未更新 LastRun 或停用一次性任务：%+v（%v）", saved, err)
+	}
+	assertUIReactiveHealth(t, tt1)
+
+	_, tt2, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	tt2.Advance(200 * time.Millisecond)
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("重启后定时任务被重复触发：请求次数 = %d，期望 1", got)
+	}
+}
+
+// 桌面 GUI 黑盒端到端测试：多会话新建/切回隔离、Git 更改检查器（⇧⌘G）与全局启动器（⌘K）。
+func TestGUIHeadlessSessionSwitchLauncherAndGitInspectorE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw map[string]any
+		_ = json.UnmarshalRead(r.Body, &raw)
+		encoded, _ := json.Marshal(raw)
+		if strings.Contains(string(encoded), "第二会话问题") {
+			writeGUISSEText(w, "第二会话回答")
+			return
+		}
+		writeGUISSEText(w, "第一会话回答")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	initGUIGitRepo(t, homeDir)
+
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "输入框与分支就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("main")
+	})
+
+	sendComposerPrompt(t, tt, "第一会话问题")
+	waitForUI(t, tt, "第一会话完成回复", func() bool { return tt.HasText("第一会话回答") })
+	tt.Key(ui.Cmd, ui.KeyN)
+	waitForUI(t, tt, "切换到空白新会话", func() bool { return !tt.HasText("第一会话回答") })
+	sendComposerPrompt(t, tt, "第二会话问题")
+	waitForUI(t, tt, "第二会话完成回复", func() bool { return tt.HasText("第二会话回答") })
+
+	waitForUI(t, tt, "侧栏列出第一会话", func() bool { return tt.HasText("第一会话问题") })
+	if err := tt.Click("第一会话问题"); err != nil {
+		t.Fatalf("切回第一会话失败：%v", err)
+	}
+	waitForUI(t, tt, "切回第一会话显示原回复", func() bool {
+		return tt.HasText("第一会话回答") && !tt.HasText("第二会话回答")
+	})
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
+	waitForUI(t, tt, "Git 更改检查器列出真实改动", func() bool {
+		return tt.HasText("tracked.go") && tt.HasText("untracked_gui.txt")
+	})
+	tt.Key(ui.Cmd, ui.KeyK)
+	waitForUI(t, tt, "启动器列出历史会话", func() bool { return tt.HasText("第二会话问题") })
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	assertUIReactiveHealth(t, tt)
+}
+
+// 桌面 GUI 黑盒端到端测试：同工作树会话运行期间阻止切换分支、结束后允许真实切换，以及文件检查器打开真实文件。
+func TestGUIHeadlessBranchSwitchMutexAndFilePanelE2E(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-entered:
+		default:
+			close(entered)
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		writeGUISSEText(w, "运行已完成")
+	}))
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		server.Close()
+	})
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	initGUIGitRepo(t, homeDir)
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "分支选择器就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("main")
+	})
+
+	// 1. 会话运行期间尝试切换分支必须被拦下，Git HEAD 维持 main。
+	sendComposerPrompt(t, tt, "长时间任务")
+	<-entered
+	if err := tt.Click("main"); err != nil {
+		t.Fatalf("打开分支选择器失败：%v", err)
+	}
+	waitForUI(t, tt, "分支下拉列出 dev", func() bool { return tt.HasText("dev") })
+	if err := tt.Click("dev"); err != nil {
+		t.Fatalf("点击 dev 分支失败：%v", err)
+	}
+	tt.Advance(100 * time.Millisecond)
+	if head := runGUIGit(t, homeDir, "branch", "--show-current"); head != "main" {
+		t.Fatalf("运行期间不应切换分支，当前分支 = %q", head)
+	}
+
+	// 2. 运行结束后再次切换分支应真实切到 dev，且文件面板可打开工作区文件。
+	close(release)
+	waitForUI(t, tt, "会话回复完成", func() bool { return tt.HasText("运行已完成") })
+	if err := tt.Click("main"); err != nil {
+		t.Fatalf("运行结束后打开分支选择器失败：%v", err)
+	}
+	waitForUI(t, tt, "分支下拉再次列出 dev", func() bool { return tt.HasText("dev") })
+	if err := tt.Click("dev"); err != nil {
+		t.Fatalf("点击切换到 dev 失败：%v", err)
+	}
+	waitForUI(t, tt, "界面分支切换为 dev", func() bool { return tt.HasText("dev") && !tt.HasText("main") })
+	if head := runGUIGit(t, homeDir, "branch", "--show-current"); head != "dev" {
+		t.Fatalf("结束后未切换到 dev，当前分支 = %q", head)
+	}
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "文件检查器列出工作区文件", func() bool {
+		return tt.HasText("tracked.go") && !tt.HasText("关闭文件")
+	})
+	if err := tt.Click("tracked.go"); err != nil {
+		t.Fatalf("点击文件树条目失败：%v", err)
+	}
+	waitForUI(t, tt, "文件标签页打开", func() bool { return tt.HasText("关闭文件") })
+	assertUIReactiveHealth(t, tt)
+}
