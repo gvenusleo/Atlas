@@ -82,7 +82,7 @@ func (a *App) openWorktrees(ch *chat) {
 		ctx, cancel := context.WithTimeout(context.Background(), worktreeReadTimeout)
 		defer cancel()
 		list, err := readWorktrees(ctx, cwd)
-		a.win.Update(func() {
+		a.post(func() {
 			if !a.worktreePickerCurrent(d) {
 				return
 			}
@@ -112,7 +112,7 @@ func (a *App) useExistingWorktree(d *worktreePicker, entry worktreeEntry) {
 		ctx, cancel := context.WithTimeout(context.Background(), worktreeReadTimeout)
 		defer cancel()
 		err := checkWorktreeCwd(ctx, entry.cwd, entry.cwd, common)
-		a.win.Update(func() {
+		a.post(func() {
 			if !a.worktreePickerCurrent(d) || d.ch.fresh() != fresh {
 				return
 			}
@@ -172,7 +172,7 @@ func (a *App) createWorktree(d *worktreePicker) {
 		ctx, cancel := context.WithTimeout(context.Background(), worktreeWriteTimeout)
 		defer cancel()
 		target, err := createAtlasWorktree(ctx, cwd, dir, common, name, branch)
-		a.win.Update(func() { a.finishWorktreeCreate(d, target, fresh, err) })
+		a.post(func() { a.finishWorktreeCreate(d, target, fresh, err) })
 	}()
 }
 

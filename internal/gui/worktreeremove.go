@@ -231,7 +231,7 @@ func (a *App) inspectWorktreeRemoval(d *worktreePicker, entry worktreeEntry) {
 				ignoredCount, err = countIgnoredFiles(ctx, entry.cwd)
 			}
 		}
-		a.win.Update(func() {
+		a.post(func() {
 			if !a.worktreePickerCurrent(d) || d.removal != p {
 				return
 			}
@@ -290,7 +290,7 @@ func (a *App) removeWorktree(d *worktreePicker, p *worktreeRemoval) {
 					mygo.Shell.TrashItem)
 			}
 		}
-		a.win.Update(func() { a.finishWorktreeRemoval(record, saved, refs, err) })
+		a.post(func() { a.finishWorktreeRemoval(record, saved, refs, err) })
 	}()
 }
 

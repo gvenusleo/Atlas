@@ -14,15 +14,14 @@ type cliInstallState struct {
 }
 
 func (a *App) refreshCLIStatus(gen int) {
-	win := a.win
 	go func() {
 		state := detectCLIInstall()
-		win.Update(func() { a.finishCLIAction(gen, state) })
+		a.post(func() { a.finishCLIAction(gen, state) })
 	}()
 }
 
 func (a *App) toggleCLI() {
-	cli, gen, win := a.settings.cli, a.settings.gen, a.win
+	cli, gen := a.settings.cli, a.settings.gen
 	if cli.busy || !cli.loaded || cli.conflict || cli.external || cli.target == "" ||
 		(!cli.installed && cli.source == "") {
 		return
@@ -39,7 +38,7 @@ func (a *App) toggleCLI() {
 			}
 			next.err = action + "命令行工具失败：" + err.Error()
 		}
-		win.Update(func() { a.finishCLIAction(gen, next) })
+		a.post(func() { a.finishCLIAction(gen, next) })
 	}()
 }
 

@@ -194,7 +194,7 @@ func (a *App) restoreCwdWorktree(ch *chat, record worktreeRecovery) {
 		if err == nil {
 			err = restoreWorktreeSession(ctx, dir, id, cwd, record)
 		}
-		a.win.Update(func() {
+		a.post(func() {
 			a.wt.mutating = ""
 			if err == nil {
 				delete(a.wt.recoveries, id)

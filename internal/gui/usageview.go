@@ -650,7 +650,7 @@ func (a *App) markAgentQuotaDirty(agentID string) {
 }
 
 func (a *App) loadAgentQuota(agentID string, refresh bool) {
-	if agentID == "" || a.service == nil || a.win == nil {
+	if agentID == "" || a.service == nil || !a.canPost() {
 		return
 	}
 	if a.quotas == nil {
@@ -673,13 +673,13 @@ func (a *App) loadAgentQuota(agentID string, refresh bool) {
 	st.inFlightGen = st.gen
 	a.bumpQuota()
 	seq, startGen := st.seq, st.gen
-	svc, win := a.service, a.win
+	svc := a.service
 	go func() {
 		resp, err := svc.GetAgentQuota(context.Background(), protocol.GetAgentQuotaRequest{
 			AgentID: agentID,
 			Refresh: refresh,
 		})
-		win.Update(func() {
+		a.post(func() {
 			cur := a.quotas[agentID]
 			if cur != st || cur.seq != seq {
 				return

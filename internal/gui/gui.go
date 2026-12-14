@@ -159,12 +159,11 @@ func Run(
 	shellenv.Warm()
 	a := newApp()
 	mygo.Theme.SetSource(a.prefs.Theme) // 窗口创建之前定下主题，启动时不闪一下系统的
-	a.service = connect(a)
 	mygo.App.OnBeforeQuit(a.beforeQuit)
 	mygo.App.OnQuitCanceled(func() { a.quitting = false })
 	mygo.App.OnActivate(func(visible bool) { // 点 Dock 图标：窗口隐藏着就显示它
 		if !visible && a.win != nil {
-			a.win.Update(a.reveal)
+			a.post(a.reveal)
 		}
 	})
 	mygo.App.OnQuit(func() {
@@ -191,13 +190,15 @@ func Run(
 			Content:              ui.View(a.view),
 		})
 		a.installAppMenu()
-		a.mermaid.update = a.win.Update
+		a.mermaid.update = a.post
 		a.win.OnClose(a.closeWindow)
 		syncUpdate := func() {
 			a.hasUpdateSig.Set(updater.AvailableVersion() != "")
 		}
 		a.win.OnClosed(updater.OnChange(syncUpdate))
 		syncUpdate()
+		// 窗口就绪后再连接后端订阅，确保任何推送到达 Receive 时 a.win 已初始化完成。
+		a.service = connect(a)
 		a.refresh()
 		a.refreshAgents()
 		a.start(a.current)

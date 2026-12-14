@@ -58,20 +58,20 @@ func (a *App) newTerminalWith(ch *chat, command []string, extraEnv map[string]st
 		MinimumContrast:  termContrast,
 		ShellIntegration: true,
 		OnTitle: func(title string) {
-			a.win.Update(func() { sh.titleSig.Set(title) })
+			a.post(func() { sh.titleSig.Set(title) })
 		},
 		OnDirChange: func(dir string) {
-			a.win.Update(func() { sh.dirSig.Set(dir) })
+			a.post(func() { sh.dirSig.Set(dir) })
 		},
 		OnSearch: func(st terminal.SearchStatus) {
-			a.win.Update(func() {
+			a.post(func() {
 				sh.findTotal.Set(st.Total)
 				idx := max(st.Selected-1, 0)
 				sh.findSynced = idx
 				sh.findCurrent.Set(idx)
 			})
 		},
-		OnExit: func(int) { a.win.Update(ch.pruneTerms) },
+		OnExit: func(int) { a.post(ch.pruneTerms) },
 		// 1.0 中终端按键先于全局 Shortcut 派发给 PTY，须在 OnKey 中抢先拦截应用级快捷键。
 		OnKey: func(mods ui.Modifiers, key ui.Key) bool {
 			return a.handleTerminalKey(ch, sh, mods, key)

@@ -202,14 +202,13 @@ func taskThinkingChoices(choices []thinkingChoice, current string) []thinkingCho
 }
 
 func (a *App) pickTaskDirectory(f *taskForm) {
-	win := a.win
 	options := mygo.OpenDialogOptions{
-		Parent: win, Title: "选择工作目录", DefaultPath: f.cwd.Peek(), Directory: true,
+		Parent: a.win, Title: "选择工作目录", DefaultPath: f.cwd.Peek(), Directory: true,
 	}
 	go func() {
 		paths, err := mygo.Dialog.Open(options)
 		if err == nil && len(paths) > 0 {
-			win.Update(func() {
+			a.post(func() {
 				if a.tasks.form == f {
 					f.cwd.Set(paths[0])
 				}

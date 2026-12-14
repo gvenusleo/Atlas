@@ -157,7 +157,7 @@ func (a *App) confirmQuit(e *mygo.QuitEvent) {
 	}
 	if n := a.dirtyTabs(); n > 0 && !a.discardOK {
 		e.PreventDefault()
-		a.win.Update(func() {
+		a.post(func() {
 			a.setQuitDirty(n)
 			a.reveal()
 		})

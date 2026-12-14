@@ -78,7 +78,7 @@ func (a *App) startDecode(p *picture) {
 	data, edge := p.data, p.edge
 	go func() {
 		bitmap, raw, err := decodePictureWithRaw(data, edge)
-		a.win.Update(func() {
+		a.post(func() {
 			p.bitmap, p.raw, p.data = bitmap, raw, protocol.ContentBlock{}
 			if err != nil {
 				p.err = err.Error()
