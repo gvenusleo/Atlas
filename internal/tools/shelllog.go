@@ -14,7 +14,7 @@ const shellLogRetention = 7 * 24 * time.Hour
 
 var shellLogCleanup struct {
 	sync.Mutex
-	day string
+	lastKey string
 }
 
 func shellLogDir() (string, error) {
@@ -33,13 +33,13 @@ func PruneShellLogs(now time.Time) error {
 	}
 	shellLogCleanup.Lock()
 	defer shellLogCleanup.Unlock()
-	day := now.Format(time.DateOnly)
-	if shellLogCleanup.day == day {
+	key := dir + "\x00" + now.Format(time.DateOnly)
+	if shellLogCleanup.lastKey == key {
 		return nil
 	}
 	err = pruneShellLogs(dir, now)
 	if err == nil {
-		shellLogCleanup.day = day
+		shellLogCleanup.lastKey = key
 	}
 	return err
 }
