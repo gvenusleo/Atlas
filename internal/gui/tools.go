@@ -272,7 +272,7 @@ func (a *App) stepGroup(ch *chat, itemsSig *ui.Signal[[]*item]) {
 				diffPill(func() (int, int) {
 					st := summary.Get()
 					return st.added, st.removed
-				})
+				}).Style(stepPillAttr)
 			})
 		}, func() {
 			ui.Column().Style(
@@ -378,7 +378,7 @@ func (a *App) toolStep(ch *chat, it *item, card bool) {
 			diffPill(func() (int, int) {
 				st := info.Get()
 				return st.added, st.removed
-			})
+			}).Style(stepPillAttr)
 		})
 		ui.Show(func() bool { return info.Get().failed }, func() {
 			ui.Text("失败").Style(
@@ -627,10 +627,9 @@ func groupSummary(items []*item, running map[string]bool) (label string, added, 
 
 const badgeHeight = controlHeightSM - space1
 
-func diffPill(counts func() (added, removed int)) {
-	ui.Row().Style(
+func diffPill(counts func() (added, removed int)) ui.Element {
+	return ui.Row().Style(
 		s.Height(badgeHeight), s.NoShrink(true), s.Radius(radiusXS), s.Overflow(s.Clip),
-		stepPillAttr,
 	).Children(func() {
 		ui.Row().Style(
 			s.Height(badgeHeight), s.Align(s.Center), s.Padding(0, space1+2),
