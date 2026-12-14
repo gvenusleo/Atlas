@@ -491,12 +491,12 @@ func TestACPClientProtocolFlowAndAutoApprove(t *testing.T) {
 	if opened.LastSeq != 2 {
 		t.Fatalf("重放后 LastSeq 应为 2，实际 %d", opened.LastSeq)
 	}
-	hist, err := cli.ListHistory(created.SessionID, opened.LastSeq+1)
+	hist, err := cli.ListHistory(created.SessionID, opened.LastSeq+1, 200)
 	if err != nil || len(hist.Updates) != 2 || hist.Oldest != 0 {
 		t.Fatalf("重放历史不符合预期：err=%v len=%d oldest=%d", err, len(hist.Updates), hist.Oldest)
 	}
 	// 更早的边界（before=1）不包含序号 >= 1 的记录。
-	older, err := cli.ListHistory(created.SessionID, 1)
+	older, err := cli.ListHistory(created.SessionID, 1, 200)
 	if err != nil || len(older.Updates) != 0 {
 		t.Fatalf("边界前应无更早历史：err=%v len=%d", err, len(older.Updates))
 	}
@@ -927,5 +927,78 @@ func TestTranslateConfigOptionsPreferConfigOptionsOverLegacyModes(t *testing.T) 
 		fallback[0].Category != protocol.ConfigCategoryMode ||
 		fallback[0].CurrentValue != "high" {
 		t.Fatalf("未提供 configOptions 时应回退为虚拟模式项，实际：%+v", fallback)
+	}
+}
+
+func TestACPClientHistoryCompactionAndPaging(t *testing.T) {
+	cfg := config.AgentConfig{ID: "fake", Name: "Fake", Command: "fake", Enabled: true}
+	cli := New(cfg, Options{})
+	defer func() { _ = cli.Close(context.Background()) }()
+
+	s := &session{
+		client:      cli,
+		remoteID:    "r-hist",
+		compactions: make(map[string]*compactionState),
+	}
+	now := time.Now()
+	s.appendHistoryLocked(protocol.UserMessageChunk{
+		MessageID: "u1", Content: protocol.Text("第一"), At: now,
+	})
+	s.appendHistoryLocked(protocol.UserMessageChunk{
+		MessageID: "u1", Content: protocol.Text("问"), At: now,
+	})
+	s.appendHistoryLocked(protocol.AgentThoughtChunk{
+		MessageID: "a1", Content: protocol.Text("思"),
+	})
+	s.appendHistoryLocked(protocol.AgentThoughtChunk{
+		MessageID: "a1", Content: protocol.Text("考"),
+	})
+	s.appendHistoryLocked(protocol.AgentMessageChunk{
+		MessageID: "a1", Content: protocol.Text("第一"), At: now,
+	})
+	s.appendHistoryLocked(protocol.AgentMessageChunk{
+		MessageID: "a1", Content: protocol.Text("答"), At: now,
+	})
+	s.appendHistoryLocked(protocol.UserMessageChunk{
+		MessageID: "u2", Content: protocol.Text("第二问"), At: now,
+	})
+	s.appendHistoryLocked(protocol.AgentMessageChunk{
+		MessageID: "a2", Content: protocol.Text("第二答"), At: now,
+	})
+	cli.mu.Lock()
+	cli.sessions["r-hist"] = s
+	cli.mu.Unlock()
+
+	// 最新一页限制 2 条：只返回第二轮的问答，并给出 Oldest 供继续向前翻页。
+	page1, err := cli.ListHistory("r-hist", 0, 2)
+	if err != nil || len(page1.Updates) != 2 || page1.Oldest <= 1 {
+		t.Fatalf("第一页历史不符合预期：err=%v len=%d oldest=%d", err, len(page1.Updates), page1.Oldest)
+	}
+	u2, ok := page1.Updates[0].(protocol.UserMessageChunk)
+	if !ok || u2.Content.Text != "第二问" || u2.Seq != page1.Oldest {
+		t.Fatalf("第二轮用户消息异常：%+v", page1.Updates[0])
+	}
+
+	// 大纲接口在 Oldest 之前能查到第一轮合并后的提问与回复摘要。
+	outline, err := cli.ListUserMessages("r-hist", page1.Oldest)
+	if err != nil || len(outline.Messages) != 1 ||
+		outline.Messages[0].Text != "第一问" || outline.Messages[0].Reply != "第一答" {
+		t.Fatalf("大纲摘要不符合预期：err=%v msgs=%+v", err, outline.Messages)
+	}
+
+	// 向前翻页取第一轮，相邻文本/思考分片应已合并为 3 条，且已到历史开头（Oldest=0）。
+	page2, err := cli.ListHistory("r-hist", page1.Oldest, 10)
+	if err != nil || len(page2.Updates) != 3 || page2.Oldest != 0 {
+		t.Fatalf("第二页历史不符合预期：err=%v len=%d oldest=%d", err, len(page2.Updates), page2.Oldest)
+	}
+	u1, ok1 := page2.Updates[0].(protocol.UserMessageChunk)
+	th1, ok2 := page2.Updates[1].(protocol.AgentThoughtChunk)
+	a1, ok3 := page2.Updates[2].(protocol.AgentMessageChunk)
+	if !ok1 || u1.Content.Text != "第一问" || !ok2 || th1.Content.Text != "思考" ||
+		!ok3 || a1.Content.Text != "第一答" {
+		t.Fatalf("合并后的第一轮内容异常：%+v", page2.Updates)
+	}
+	if u1.Seq != outline.Messages[0].Seq {
+		t.Fatalf("用户消息序号与大纲不一致：hist=%d outline=%d", u1.Seq, outline.Messages[0].Seq)
 	}
 }
