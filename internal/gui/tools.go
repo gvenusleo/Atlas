@@ -3,6 +3,7 @@ package gui
 import (
 	"encoding/json/v2"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,9 +17,11 @@ import (
 )
 
 const (
-	bodyRunes   = 4000
-	outputRunes = 20000
-	panelHeight = 280
+	bodyRunes         = 4000
+	outputRunes       = 20000
+	panelHeight       = 280
+	stepRunEnterDelay = 80 * time.Millisecond
+	stepRunExitHold   = 180 * time.Millisecond
 )
 
 var codeFont = editor.Font{Family: monoFamily, Size: codeSize}
@@ -226,12 +229,14 @@ func (it *item) title() (verb, subject, tip string) {
 
 // stepGroup 构建一组连续的思考与工具调用；默认折叠，由用户手动展开或收起。
 func (a *App) stepGroup(ch *chat, itemsSig *ui.Signal[[]*item]) {
+	c := ui.Current()
 	ui.Show(func() bool { return len(itemsSig.Get()) > 1 }, func() {
 		items := itemsSig.Peek()
 		if len(items) == 0 {
 			return
 		}
 		first := items[0]
+		runningSig := stepRunState(c, ch, itemsSig)
 		summary := ui.NewMemo(func() struct {
 			label          string
 			added, removed int
@@ -240,7 +245,7 @@ func (a *App) stepGroup(ch *chat, itemsSig *ui.Signal[[]*item]) {
 			for _, it := range cur {
 				it.rev.Get()
 			}
-			l, ad, rm := groupSummary(cur)
+			l, ad, rm := groupSummary(cur, runningSig.Get())
 			return struct {
 				label          string
 				added, removed int
@@ -447,24 +452,122 @@ const (
 type tally struct {
 	key     string
 	n       int
-	running int
+	running bool
 	failed  int
 	files   []string
+}
+
+func stepGroupKey(it *item) string {
+	if it.kind == itemThinking {
+		return thinkingKey
+	}
+	key := it.verbKey()
+	if _, known := toolVerbs[key]; !known {
+		return otherKey
+	}
+	return key
+}
+
+// stepRunState 为步骤组各分组的进行态提供滞回防抖：进入延迟 stepRunEnterDelay 以过滤瞬时调用，
+// 退出保持 stepRunExitHold 以消除连续调用衔接间隙的闪切；整轮结束时立即结算。
+func stepRunState(
+	c *ui.Context, ch *chat, itemsSig *ui.Signal[[]*item],
+) *ui.Signal[map[string]bool] {
+	type pending struct {
+		target bool
+		cancel func()
+	}
+	type rawState struct {
+		chatRunning bool
+		running     map[string]bool
+	}
+	shown := ui.NewSignalFunc(stepRunningMap(itemsSig.Peek(), false), maps.Equal)
+	timers := make(map[string]pending)
+	cancelAll := func() {
+		for _, p := range timers {
+			p.cancel()
+		}
+		clear(timers)
+	}
+	ui.OnCleanup(cancelAll)
+
+	schedule := func(key string, want bool, delay time.Duration) {
+		if _, ok := timers[key]; ok {
+			return
+		}
+		timers[key] = pending{
+			target: want,
+			cancel: c.After(delay, func() {
+				delete(timers, key)
+				next := maps.Clone(shown.Peek())
+				if want {
+					next[key] = true
+				} else {
+					delete(next, key)
+				}
+				shown.Set(next)
+			}),
+		}
+	}
+
+	ui.WatchFunc(func() rawState {
+		chatRunning := ch == nil || ch.runSig == nil || ch.runSig.Get().Running
+		return rawState{chatRunning: chatRunning, running: stepRunningMap(itemsSig.Get(), true)}
+	}, func(st, _ rawState) {
+		if !st.chatRunning {
+			cancelAll()
+			shown.Set(maps.Clone(st.running))
+			return
+		}
+		cur := shown.Peek()
+		for k, p := range timers {
+			if st.running[k] == cur[k] || p.target != st.running[k] {
+				p.cancel()
+				delete(timers, k)
+			}
+		}
+		for k := range st.running {
+			if !cur[k] {
+				schedule(k, true, stepRunEnterDelay)
+			}
+		}
+		for k := range cur {
+			if !st.running[k] {
+				schedule(k, false, stepRunExitHold)
+			}
+		}
+	}, func(a, b rawState) bool {
+		return a.chatRunning == b.chatRunning && maps.Equal(a.running, b.running)
+	})
+	return shown
+}
+
+func stepRunningMap(items []*item, track bool) map[string]bool {
+	m := make(map[string]bool)
+	for _, it := range items {
+		if track {
+			it.rev.Get()
+		}
+		if !it.done {
+			m[stepGroupKey(it)] = true
+		}
+	}
+	return m
 }
 
 func (g tally) phrase() string {
 	verbs := toolVerbs[g.key]
 	verb := verbs[0]
-	if g.running > 0 {
+	if g.running {
 		verb = verbs[1]
 	}
 	var out string
 	switch {
-	case g.key == thinkingKey && g.running > 0:
+	case g.key == thinkingKey && g.running:
 		return "思考中"
 	case g.key == thinkingKey:
 		return "已思考"
-	case g.key == otherKey && g.running > 0:
+	case g.key == otherKey && g.running:
 		out = fmt.Sprintf("调用中 %d 个工具", g.n)
 	case g.key == otherKey:
 		out = fmt.Sprintf("已调用 %d 个工具", g.n)
@@ -481,28 +584,19 @@ func (g tally) phrase() string {
 	return out
 }
 
-func groupSummary(items []*item) (label string, added, removed int) {
+func groupSummary(items []*item, running map[string]bool) (label string, added, removed int) {
 	var tallies []tally
 	for _, it := range items {
 		a, r := it.stats()
 		added, removed = added+a, removed+r
-		key := it.verbKey()
-		if _, known := toolVerbs[key]; !known {
-			key = otherKey
-		}
-		if it.kind == itemThinking {
-			key = thinkingKey
-		}
+		key := stepGroupKey(it)
 		i := slices.IndexFunc(tallies, func(g tally) bool { return g.key == key })
 		if i < 0 {
-			tallies = append(tallies, tally{key: key})
+			tallies = append(tallies, tally{key: key, running: running[key]})
 			i = len(tallies) - 1
 		}
 		g := &tallies[i]
 		g.n++
-		if !it.done {
-			g.running++
-		}
 		if it.failed {
 			g.failed++
 		}
