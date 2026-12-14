@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 )
@@ -26,16 +27,20 @@ type editDiff struct {
 // 也能算），这里只把它找出的改动区间排成补丁里的行。
 func diffEdit(oldText, newText string) editDiff {
 	oldLines, newLines := textLines(oldText), textLines(newText)
-	d := editDiff{oldCount: len(oldLines), newCount: len(newLines),
-		shift: strings.Count(newText, "\n") - strings.Count(oldText, "\n")}
+	d := editDiff{
+		oldCount: len(oldLines), newCount: len(newLines),
+		shift: strings.Count(newText, "\n") - strings.Count(oldText, "\n"),
+	}
 	if len(newLines) == 0 {
 		// 删除：DiffView 把空文本当作一个空行，会算成新增，所以直接排。
 		d.removed = len(oldLines)
 		d.lines = prefixed(nil, "-", oldLines)
 		return d
 	}
-	state := &editor.DiffState{Old: editor.NewBuffer(strings.Join(oldLines, "\n")),
-		New: editor.NewBuffer(strings.Join(newLines, "\n"))}
+	state := &editor.DiffState{
+		Old: editor.NewBuffer(strings.Join(oldLines, "\n")),
+		New: editor.NewBuffer(strings.Join(newLines, "\n")),
+	}
 	d.added, d.removed = state.Stats()
 	pos := 0
 	for _, h := range state.Hunks() {
@@ -64,14 +69,14 @@ func deleteOnly(edits []editDiff) bool {
 }
 
 // diffBody 画写入与编辑的内容：写入是整份新增，编辑是各处替换的前后对比。
-func diffBody(c *ui.Context, t *ui.Theme, it *item, v *callView) {
+func diffBody(it *item, v *callView) {
 	edit := it.tool == "edit"
 	// 编辑的起始行在执行完附带的数据里，等到那时再建。
 	if edit && (!it.done || len(v.starts) != len(v.edits)) {
 		return
 	}
 	if edit && deleteOnly(v.edits) {
-		deletedRows(c, t, v.args, v.starts)
+		deletedRows(v.args, v.starts)
 		return
 	}
 	if v.diffs == nil {
@@ -80,50 +85,56 @@ func diffBody(c *ui.Context, t *ui.Theme, it *item, v *callView) {
 	if len(v.diffs) == 0 {
 		return
 	}
-	diffBox(c, t, v.diffs)
-	if note := truncatedNote(v.args.Content); !edit && note != "" {
-		ui.Text(c, note).FontSize(captionSize).TextColor(t.TextMuted)
+	diffBox(v.diffs)
+	if msg := truncatedNote(v.args.Content); !edit && msg != "" {
+		ui.Text(msg).Style(s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted))
 	}
 }
 
 // diffBox 把对比放进浅底的圆角框，超过 panelHeight 时在框内滚动。
-func diffBox(c *ui.Context, t *ui.Theme, ds []*editor.DiffState) {
-	boxed(c, t, func() {
+func diffBox(ds []*editor.DiffState) {
+	c := ui.Current()
+	ui.Effect(func() {
+		ct := codeTheme(c.Theme())
 		for _, d := range ds {
-			d.Theme, d.Font = codeTheme(t), codeFont
-			editor.DiffView(c, d).FillWidth()
+			d.Theme, d.Font = ct, codeFont
+			d.Refresh()
+		}
+	})
+	boxed(func() {
+		for _, d := range ds {
+			editor.DiffView(d).Style(s.Width(s.Fill))
 		}
 	})
 }
 
 // codeBox 把只读的代码视图放进同样的圆角框。
-func codeBox(c *ui.Context, t *ui.Theme, st *editor.State) {
-	st.Theme, st.Font = codeTheme(t), codeFont
-	boxed(c, t, func() {
-		ui.Column(c).Padding(8, 10).Children(func() { editor.View(c, st).FillWidth() })
+func codeBox(st *editor.State) {
+	c := ui.Current()
+	ui.Effect(func() {
+		st.Theme, st.Font = codeTheme(c.Theme()), codeFont
+		st.Refresh()
 	})
-}
-
-func boxed(c *ui.Context, t *ui.Theme, body func()) {
-	ui.Column(c).Children(func() {
-		ui.Column(c).Background(surfaceCode(t)).Radius(radiusMD).Clip().Children(func() {
-			scrolled(c, body)
+	boxed(func() {
+		ui.Column().Style(s.Padding(8, 10)).Children(func() {
+			editor.View(st).Style(s.Width(s.Fill))
 		})
-		roundCorners(c, t)
 	})
 }
 
-// roundCorners 在圆角框的四角盖上窗口的背景色，让圆角在 GPU 上也是圆的。
-func roundCorners(c *ui.Context, t *ui.Theme) {
-	ui.Box(c).Absolute().Top(-radiusMD).Right(-radiusMD).Bottom(-radiusMD).Left(-radiusMD).
-		Radius(2*radiusMD).Border(radiusMD, surfaceCanvas(t)).PassThrough()
+func boxed(body func()) {
+	ui.Column().Style(
+		surfaceCodeAttr(), s.Radius(radiusMD), s.Overflow(s.Clip),
+	).Children(func() {
+		scrolled(body)
+	})
 }
 
-func fileContent(c *ui.Context, t *ui.Theme, it *item, v *callView) {
+func fileContent(it *item, v *callView) {
 	w := v.window
 	if w.Start < 1 || w.End < w.Start {
 		if it.result != "" {
-			note(c, it.result, captionSize, t.TextMuted)
+			note(it.result, captionSize, s.Palette.TextMuted)
 		}
 		return
 	}
@@ -131,21 +142,21 @@ func fileContent(c *ui.Context, t *ui.Theme, it *item, v *callView) {
 		text := strings.TrimSuffix(headLines(it.result, w.End-w.Start+1), "\n")
 		v.code = readOnlyCode(text, editor.LanguageFor(v.args.Path), "文件内容")
 	}
-	codeBox(c, t, v.code)
+	codeBox(v.code)
 }
 
-func overwritten(c *ui.Context, t *ui.Theme, v *callView) {
+func overwritten(v *callView) {
 	if v.old != nil {
-		diffBox(c, t, v.diffs)
+		diffBox(v.diffs)
 		return
 	}
 	if v.code == nil {
 		head := strings.TrimSuffix(headLines(v.args.Content, diffLines), "\n")
 		v.code = readOnlyCode(head, editor.LanguageFor(v.args.Path), "写入的内容")
 	}
-	codeBox(c, t, v.code)
-	if note := truncatedNote(v.args.Content); note != "" {
-		ui.Text(c, note).FontSize(captionSize).TextColor(t.TextMuted)
+	codeBox(v.code)
+	if msg := truncatedNote(v.args.Content); msg != "" {
+		ui.Text(msg).Style(s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted))
 	}
 }
 
@@ -170,8 +181,10 @@ func buildDiffs(tool string, v *callView) []*editor.DiffState {
 
 // diffState 是对比的统一样式：上下合并，行首有 + 和 -，长行换行，与外层的滚动框配合。
 func diffState() *editor.DiffState {
-	return &editor.DiffState{Layout: editor.DiffUnified, Indicators: editor.DiffClassic,
-		ExpandUnchanged: true, Wrap: true, FitContent: true, Font: codeFont}
+	return &editor.DiffState{
+		Layout: editor.DiffUnified, Indicators: editor.DiffClassic,
+		ExpandUnchanged: true, Wrap: true, FitContent: true, Font: codeFont,
+	}
 }
 
 // fileDiff 对比文件前后的内容，行号从 1 数起：新建文件时 old 为空，整份都是新增；
@@ -219,47 +232,50 @@ func inFileOrder(starts []int) []int {
 
 // deletedRows 画只删除、没有新增的编辑：新文本为空时 DiffView 会多出一行空行，
 // 所以这种编辑自己画红色的删除行。
-func deletedRows(c *ui.Context, t *ui.Theme, a toolArgs, starts []int) {
-	mono := func(s string) ui.Element {
-		return ui.Text(c, s).Font(codeFont.Family).FontSize(codeFont.Size)
+func deletedRows(a toolArgs, starts []int) {
+	mono := func(text string, extra ...s.Attr) ui.Element {
+		return ui.Text(text).Style(
+			s.Font(func() string { return codeFont.Family }),
+			s.FontSize(codeFont.Size),
+			s.Of(extra...),
+		)
 	}
-	ui.Column(c).Children(func() {
-		ui.Column(c).Radius(radiusMD).Clip().Children(func() {
-			scrolled(c, func() {
-				for _, i := range inFileOrder(starts) {
-					for j, line := range textLines(a.Edits[i].OldText) {
-						ui.Row(c).MinHeight(18).Gap(space2).Padding(0, space2+2).
-							Background(bannerBg(t.Danger)).Children(func() {
-							mono(strconv.Itoa(starts[i] + j)).TextColor(t.Danger).Width(32).
-								TextAlign(ui.End)
-							mono("-").TextColor(t.Danger)
-							mono(line).Selectable().Grow(1)
-						})
-					}
+	ui.Column().Style(s.Radius(radiusMD), s.Overflow(s.Clip)).Children(func() {
+		scrolled(func() {
+			for _, i := range inFileOrder(starts) {
+				for j, line := range textLines(a.Edits[i].OldText) {
+					ui.Row().Style(
+						s.MinHeight(18), s.Gap(space2), s.Padding(0, space2+2),
+						s.Background(bannerBg(s.Palette.Danger)),
+					).Children(func() {
+						mono(strconv.Itoa(starts[i]+j),
+							s.TextColor(s.Palette.Danger), s.Width(32), s.TextAlign(s.End))
+						mono("-", s.TextColor(s.Palette.Danger))
+						mono(line, s.Grow(1)).Selectable()
+					})
 				}
-			})
+			}
 		})
-		roundCorners(c, t)
 	})
 }
 
 // textLines 把文本拆成行，末尾的换行不另算一行；空文本没有行。
-func textLines(s string) []string {
-	if s == "" {
+func textLines(str string) []string {
+	if str == "" {
 		return nil
 	}
-	return strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+	return strings.Split(strings.TrimSuffix(str, "\n"), "\n")
 }
 
 // headLines 返回文本的前 n 行。
-func headLines(s string, n int) string {
+func headLines(str string, n int) string {
 	end := 0
-	for line := range strings.Lines(s) {
+	for line := range strings.Lines(str) {
 		if n == 0 {
 			break
 		}
 		end += len(line)
 		n--
 	}
-	return s[:end]
+	return str[:end]
 }

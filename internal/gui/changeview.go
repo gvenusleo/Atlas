@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 )
@@ -21,186 +22,295 @@ const (
 	changeSectionHeadH   = controlHeightMD + space1
 )
 
+var (
+	scopeTriggerStyle = s.Of(
+		s.Height(controlHeightSM), s.Padding(0, space1+2), s.Radius(radiusSM),
+		s.Align(s.Center), s.Gap(space1/2), s.MinWidth(0), s.NoShrink(false), s.Shrink(1),
+		s.MaxWidth(scopeTriggerMaxW),
+		s.Hover(s.Background(tokenFillHover)),
+		s.Pressed(s.Background(tokenFillPressed)),
+	)
+	scopeRowHoverStyle = s.Of(
+		s.Align(s.Center), s.Gap(space1), s.Padding(0, space1, 0, 0), s.Radius(radiusSM),
+		s.Hover(s.Background(tokenFillHover)),
+	)
+	changeOptBtnStyle = s.Of(
+		s.Width(barButton), s.Height(barButton), s.Radius(radiusSM),
+		s.Align(s.Center), s.Justify(s.Center),
+		s.Hover(s.Background(tokenFillHover)),
+		s.Pressed(s.Background(tokenFillPressed)),
+	)
+)
+
 // changesCard 渲染检查器里的「更改」只读差异工作台正文。
-func (a *App) changesCard(c *ui.Context, t *ui.Theme, ch *chat, cardW float32) {
+func (a *App) changesCard(ch *chat, cardW func() float32) {
 	cp := ch.changes
 	if cp == nil {
 		return
 	}
-	contentW := cardW
-	if !cp.treeHidden {
-		maxTree := max(cardW*0.42, treeMin)
-		cp.treeWidth = min(max(cp.treeWidth, treeMin), maxTree)
-		contentW = max(cardW-cp.treeWidth-1, 0)
+
+	contentW := func() float32 {
+		cw := cardW()
+		if cp.treeHiddenSig.Get() {
+			return cw
+		}
+		maxTree := max(cw*0.42, treeMin)
+		tw := min(max(cp.treeWidthSig.Get(), treeMin), maxTree)
+		return max(cw-tw-1, 0)
 	}
-	effectiveSplit := cp.opts.split && contentW >= diffSplitMinWidth
-	hasPartialErr := cp.set.err != "" && len(cp.set.files) > 0
-	hasBanner := hasPartialErr || cp.set.truncated
-	ui.Column(c.Key("changes-card")).Grow(1).MinHeight(0).Focusable().Bind(&cp.focus).
-		Children(func() {
-			a.changeShortcuts(c, ch)
-			a.changeBar(c, t, ch, cardW, contentW, effectiveSplit)
-			if hasPartialErr {
-				ui.Row(c.Key("partial-err")).AlignItems(ui.Center).Padding(space1+2, space3).
-					Background(bannerBg(t.Danger)).BorderWidth(0, 0, 1, 0).BorderColor(t.Danger).
-					Children(func() {
-						ui.Text(c, cp.set.err).TextColor(t.Danger).FontSize(captionSize).
-							Selectable().Grow(1).MinWidth(0)
-					})
-			}
-			if cp.set.truncated {
-				ui.Row(c.Key("truncated-banner")).AlignItems(ui.Center).Gap(space2).
-					Padding(space1+2, space3).Background(bannerBg(t.Warning)).
-					BorderWidth(0, 0, 1, 0).BorderColor(t.Warning).
-					Children(func() {
-						ui.Text(c, fmt.Sprintf("更改文件过多，仅显示前 %d 个", changeLimit)).
-							FontSize(captionSize).TextColor(t.Text)
-					})
-			}
+	effectiveSplit := func() bool {
+		cp.rev.Get()
+		return cp.opts.split && contentW() >= diffSplitMinWidth
+	}
+	hasPartialErr := func() bool {
+		cp.rev.Get()
+		return cp.set.err != "" && len(cp.set.files) > 0
+	}
+	hasBanner := func() bool {
+		cp.rev.Get()
+		return hasPartialErr() || cp.set.truncated
+	}
+
+	root := ui.Column().Key("changes-card").Style(s.Grow(1), s.MinHeight(0)).
+		Focusable().Ref(&cp.focus)
+	a.bindChangeShortcuts(root, ch)
+	root.Children(func() {
+		a.changeBar(ch, cardW, contentW, effectiveSplit)
+		ui.Show(hasPartialErr, func() {
+			ui.Row().Key("partial-err").Style(
+				s.NoShrink(true), s.Align(s.Center), s.Padding(space1+2, space3),
+				s.Background(bannerBg(s.Palette.Danger)),
+				s.BorderColor(s.Palette.Danger), s.BorderWidth(0, 0, 1, 0),
+			).Children(func() {
+				ui.Text(func() string {
+					cp.rev.Get()
+					return cp.set.err
+				}).Style(
+					s.TextColor(s.Palette.Danger), s.FontSize(captionSize),
+					s.Grow(1), s.MinWidth(0),
+				).Selectable()
+			})
+		})
+		ui.Show(func() bool {
+			cp.rev.Get()
+			return cp.set.truncated
+		}, func() {
+			ui.Row().Key("truncated-banner").Style(
+				s.NoShrink(true), s.Align(s.Center), s.Gap(space2), s.Padding(space1+2, space3),
+				s.Background(bannerBg(s.Palette.Warning)),
+				s.BorderColor(s.Palette.Warning), s.BorderWidth(0, 0, 1, 0),
+			).Children(func() {
+				ui.Textf("更改文件过多，仅显示前 %d 个", changeLimit).Style(
+					s.FontSize(captionSize), s.TextColor(s.Palette.Text),
+				)
+			})
+		})
+
+		type bodyState int
+		const (
+			stateLoading bodyState = iota
+			stateError
+			stateEmpty
+			stateSplit
+		)
+		mode := func() bodyState {
+			cp.rev.Get()
 			switch {
 			case !cp.loaded:
-				panelLoading(c, t, "正在读取工作区更改…")
+				return stateLoading
 			case cp.set.err != "" && len(cp.set.files) == 0:
-				panelError(c, t, "无法读取更改", cp.set.err, "重试",
-					func() { a.refreshChanges(ch) })
+				return stateError
 			case len(cp.set.files) == 0:
-				a.changeEmptyState(c, t, ch)
-			case cp.treeHidden:
-				a.changeContent(c, t, ch, contentW, effectiveSplit, hasBanner)
+				return stateEmpty
 			default:
-				quietSplit(c, t, &cp.treeWidth, t.Border,
-					func() { a.changeSidebar(c, t, ch) },
-					func() { a.changeContent(c, t, ch, contentW, effectiveSplit, hasBanner) }).
-					SplitReset(treeDefault).Grow(1).MinHeight(0)
+				return stateSplit
+			}
+		}
+		ui.DynamicOn(mode, func(m bodyState) {
+			switch m {
+			case stateLoading:
+				panelLoading("正在读取工作区更改…")
+			case stateError:
+				panelError("无法读取更改", func() string {
+					cp.rev.Get()
+					return cp.set.err
+				}, "重试", func() { a.refreshChanges(ch) })
+			case stateEmpty:
+				a.changeEmptyState(ch)
+			case stateSplit:
+				sp := quietSplit(cp.treeWidthSig, func(t *ui.Theme) s.Color { return t.Border },
+					func() { a.changeSidebar(ch) },
+					func() { a.changeContent(ch, contentW, effectiveSplit, hasBanner) },
+				).Reset(treeDefault).Limits(ui.SplitLimits{FirstMin: treeMin}).Collapsed(cp.treeHiddenSig)
+				sp.Style(s.Grow(1), s.MinHeight(0))
+				ui.Watch(func() float32 { return max(cardW()*0.42, treeMin) }, func(maxW, _ float32) {
+					sp.Limits(ui.SplitLimits{FirstMin: treeMin, FirstMax: maxW})
+					if cp.treeWidthSig.Peek() > maxW {
+						cp.treeWidthSig.Set(maxW)
+					}
+				})
 			}
 		})
+	})
 }
 
-func (a *App) changeEmptyState(c *ui.Context, t *ui.Theme, ch *chat) {
+func (a *App) changeEmptyState(ch *chat) {
 	cp := ch.changes
-	title, hint := "没有更改", "工作目录与 HEAD 一致"
-	switch cp.scope.kind {
-	case scopeStaged:
-		title, hint = "没有已暂存更改", "暂存区与 HEAD 一致"
-	case scopeUnstaged:
-		title, hint = "没有未暂存更改", "工作区与暂存区一致"
-	case scopeBranch:
-		base := cmp.Or(cp.set.resolvedBase, "基准分支")
-		title, hint = "没有分支更改", fmt.Sprintf("当前工作区相对 %s 没有差异", base)
-	case scopeCommit:
-		title, hint = "此提交没有文件更改", "该提交在当前目录下未修改文件"
-	}
-	if cp.scope.kind != scopeUncommitted {
-		panelEmpty(c, t, diffIcon, title, hint, "查看未提交更改", func() {
-			a.setChangeScope(ch, changeScope{kind: scopeUncommitted})
-		})
-		return
-	}
-	panelEmpty(c, t, diffIcon, title, hint, "", nil)
+	ui.Dynamic(func() {
+		cp.rev.Get()
+		title, hint := "没有更改", "工作目录与 HEAD 一致"
+		switch cp.scope.kind {
+		case scopeStaged:
+			title, hint = "没有已暂存更改", "暂存区与 HEAD 一致"
+		case scopeUnstaged:
+			title, hint = "没有未暂存更改", "工作区与暂存区一致"
+		case scopeBranch:
+			base := cmp.Or(cp.set.resolvedBase, "基准分支")
+			title, hint = "没有分支更改", fmt.Sprintf("当前工作区相对 %s 没有差异", base)
+		case scopeCommit:
+			title, hint = "此提交没有文件更改", "该提交在当前目录下未修改文件"
+		}
+		if cp.scope.kind != scopeUncommitted {
+			panelEmpty(diffIcon, title, hint, "查看未提交更改", func() {
+				a.setChangeScope(ch, changeScope{kind: scopeUncommitted})
+			})
+			return
+		}
+		panelEmpty(diffIcon, title, hint, "", nil)
+	})
 }
 
-func (a *App) changeShortcuts(c *ui.Context, ch *chat) {
+func (a *App) bindChangeShortcuts(root ui.Element, ch *chat) {
 	cp := ch.changes
-	c.OnShortcut(ui.Cmd, ui.KeyBracketLeft, func() {
+	root.OnShortcut(ui.Cmd, ui.KeyBracketLeft, func() {
 		a.stepFile(ch, -1)
-		cp.focus.Focus(c)
-	})
-	c.OnShortcut(ui.Cmd, ui.KeyBracketRight, func() {
+		cp.focus.Focus()
+	}).OnShortcut(ui.Cmd, ui.KeyBracketRight, func() {
 		a.stepFile(ch, 1)
-		cp.focus.Focus(c)
-	})
-	v := cp.activeChangeView()
-	if v == nil || v.diff == nil {
-		return
-	}
-	c.OnShortcut(ui.Alt, ui.KeyUp, func() { v.navigateDiff(editor.PreviousHunk) })
-	c.OnShortcut(ui.Alt, ui.KeyDown, func() { v.navigateDiff(editor.NextHunk) })
-	c.OnShortcut(ui.Cmd, ui.KeyF, func() {
-		if !v.firstHunkPending && !v.diff.Comparing() {
+		cp.focus.Focus()
+	}).OnShortcut(ui.Alt, ui.KeyUp, func() {
+		if v := cp.activeChangeView(); v != nil && v.diff != nil {
+			v.navigateDiff(editor.PreviousHunk)
+		}
+	}).OnShortcut(ui.Alt, ui.KeyDown, func() {
+		if v := cp.activeChangeView(); v != nil && v.diff != nil {
+			v.navigateDiff(editor.NextHunk)
+		}
+	}).OnShortcut(ui.Cmd, ui.KeyF, func() {
+		if v := cp.activeChangeView(); v != nil && v.diff != nil && !v.firstHunkPending && !v.diff.Comparing() {
 			v.diff.Run(editor.Find)
 		}
+	}).OnShortcut(ui.Cmd, ui.KeyL, func() {
+		if cp.filterBox != nil && cp.filterBox.Focused() {
+			return
+		}
+		if v := cp.activeChangeView(); v != nil && v.diff != nil && !v.firstHunkPending && !v.diff.Comparing() {
+			a.quoteDiffToComposer(ch, v)
+		}
 	})
-	if !cp.filterBox.Focused(c) {
-		c.OnShortcut(ui.Cmd, ui.KeyL, func() {
-			if !v.firstHunkPending && !v.diff.Comparing() {
-				a.quoteDiffToComposer(ch, v)
-			}
-		})
-	}
 }
 
 func (a *App) changeBar(
-	c *ui.Context, t *ui.Theme, ch *chat, cardW, contentW float32, effectiveSplit bool,
+	ch *chat, cardW, contentW func() float32, effectiveSplit func() bool,
 ) {
 	cp := ch.changes
-	ui.Row(c).Height(tabBarHeight(c)).Shrink(0).AlignItems(ui.Center).Gap(barGap).
-		Padding(0, tabInset).DragWindow().
-		Children(func() {
-			treeToggle(c, t, &cp.treeHidden)
-			a.changeScopePicker(c, t, ch)
-			if n := len(cp.set.files); n > 0 {
-				ui.Row(c).Height(badgeHeight).Shrink(0).AlignItems(ui.Center).Padding(0, space1+2).
-					Radius(radiusXS).Background(fillSubtle(t)).Children(func() {
-					ui.Text(c, compactCount(n)).FontSize(captionSize).TextColor(t.TextMuted).
-						SingleLine()
-				})
-			}
-			if cp.set.totalAdded+cp.set.totalRemoved > 0 && cardW >= changeBarStatsMinW {
-				diffPill(c, t, cp.set.totalAdded, cp.set.totalRemoved)
-			}
-			ui.Box(c).Grow(1).MinWidth(0)
-			a.changeOptionsButton(c, t, ch, cardW, contentW, effectiveSplit)
-			a.inspectorActions(c, t, ch)
+	ui.Row().Style(
+		tabBarHeightAttr(), s.NoShrink(true), s.Align(s.Center),
+		s.Gap(barGap), s.Padding(0, tabInset),
+	).DragWindow().Children(func() {
+		treeToggle(cp.treeHiddenSig)
+		a.changeScopePicker(ch)
+		ui.Show(func() bool {
+			cp.rev.Get()
+			return len(cp.set.files) > 0
+		}, func() {
+			ui.Row().Style(
+				s.Height(badgeHeight), s.NoShrink(true), s.Align(s.Center),
+				s.Padding(0, space1+2), s.Radius(radiusXS), s.Background(tokenFillSubtle),
+			).Children(func() {
+				ui.Text(func() string {
+					cp.rev.Get()
+					return compactCount(len(cp.set.files))
+				}).Style(s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true)).
+					ContentTransition(ui.ContentTransition{Numeric: true})
+			})
 		})
+		ui.Show(func() bool {
+			cp.rev.Get()
+			return cp.set.totalAdded+cp.set.totalRemoved > 0 && cardW() >= changeBarStatsMinW
+		}, func() {
+			diffPill(func() (int, int) {
+				cp.rev.Get()
+				return cp.set.totalAdded, cp.set.totalRemoved
+			})
+		})
+		ui.Box().Style(s.Grow(1), s.MinWidth(0))
+		a.changeOptionsButton(ch, cardW, contentW, effectiveSplit)
+		a.inspectorActions(ch)
+	})
 }
 
 type scopePopoverState struct {
-	open         bool
-	pickingBase  bool
+	open         *ui.Signal[bool]
+	pickingBase  *ui.Signal[bool]
 	branchSelect selectSearchState
 }
 
-func (a *App) changeScopePicker(c *ui.Context, t *ui.Theme, ch *chat) {
+func (a *App) changeScopePicker(ch *chat) {
 	cp := ch.changes
-	if cp.set.multiRepo {
-		ui.Text(c, "更改").FontSize(uiSize).Padding(0, space1+2).SingleLine()
-		return
+	multiRepo := func() bool {
+		cp.rev.Get()
+		return cp.set.multiRepo
 	}
-	label, tip := changeScopeLabel(cp)
-	btn := ui.ButtonBase(c.Key("change-scope-picker"))
-	st := ui.Local(btn, "change-scope-state", func() scopePopoverState {
-		return scopePopoverState{branchSelect: selectSearchState{nav: listNav{pointer: noPointer}}}
-	})
-	btn.Height(controlHeightSM).Padding(0, space1+2).Radius(radiusSM).AlignItems(ui.Center).
-		Gap(space1 / 2).MinWidth(0).Shrink(1).MaxWidth(scopeTriggerMaxW).
-		Label("审阅范围：" + label).Tooltip(tip)
-	switch {
-	case st.open:
-		btn.Background(fillActive(t))
-	case btn.Pressed():
-		btn.Background(fillPressed(t))
-	case btn.Hovered():
-		btn.Background(fillHover(t))
-	}
-	btn.OnClick(func() {
-		st.open = !st.open
-		st.pickingBase = false
-	})
-	btn.Children(func() {
-		ui.Text(c, label).FontSize(uiSize).TextColor(t.Text).SingleLine().MinWidth(0).Shrink(1)
-		ui.Icon(c, chevronDownIcon).FontSize(iconXS).TextColor(t.TextMuted).Shrink(0)
-	})
-	if !st.open {
-		return
-	}
-	ui.PopoverBase(c.Key("change-scope-popover"), btn, &st.open, func(panel ui.Element) {
-		popupPanel(panel, t).MinWidth(scopeMenuMinW).MaxWidth(scopeMenuMaxW).
-			Margin(space1, 0, space1, 0)
-		if st.pickingBase {
-			a.drawBaseBranchPicker(c, t, ch, st)
-			return
+	ui.Show(multiRepo, func() {
+		ui.Text("更改").Style(s.FontSize(uiSize), s.Padding(0, space1+2), s.SingleLine(true))
+	}, func() {
+		st := &scopePopoverState{
+			open:         ui.NewSignal(false),
+			pickingBase:  ui.NewSignal(false),
+			branchSelect: newSelectSearchState(),
 		}
-		a.drawScopeMenu(c, t, ch, st)
+		labelFn := func() string {
+			cp.rev.Get()
+			l, _ := changeScopeLabel(cp)
+			return l
+		}
+		tipFn := func() string {
+			cp.rev.Get()
+			_, tip := changeScopeLabel(cp)
+			return tip
+		}
+		btn := ui.ButtonBase().Key("change-scope-picker").
+			Style(scopeTriggerStyle, activeFillWhen(st.open)).
+			Label(func() string { return "审阅范围：" + labelFn() }).
+			Tooltip(tipFn).
+			OnClick(func() {
+				st.open.Set(!st.open.Peek())
+				st.pickingBase.Set(false)
+			})
+		btn.Children(func() {
+			ui.Text(labelFn).Style(
+				s.FontSize(uiSize), s.TextColor(s.Palette.Text),
+				s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+			)
+			ui.Icon(chevronDownIcon).Style(
+				s.FontSize(iconXS), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+			)
+		})
+		ui.PopoverBase(btn, st.open, func(panel ui.Element) {
+			popupPanel(panel).Style(
+				s.MinWidth(scopeMenuMinW), s.MaxWidth(scopeMenuMaxW),
+			)
+			ui.Show(st.pickingBase, func() {
+				a.drawBaseBranchPicker(ch, st)
+			}, func() {
+				ui.Dynamic(func() {
+					cp.rev.Get()
+					ch.stateRev.Get()
+					a.drawScopeMenu(ch, st)
+				})
+			})
+		}, ui.Placement{Offset: space1})
 	})
 }
 
@@ -227,413 +337,459 @@ func changeScopeLabel(cp *changePanel) (label, tip string) {
 	}
 }
 
-func (a *App) drawScopeMenu(c *ui.Context, t *ui.Theme, ch *chat, st *scopePopoverState) {
+func (a *App) drawScopeMenu(ch *chat, st *scopePopoverState) {
 	cp := ch.changes
 	pick := func(scope changeScope) {
-		st.open = false
+		st.open.Set(false)
 		a.setChangeScope(ch, scope)
 	}
-	scopeMenuRow(c, t, "scope-uncommitted", "未提交的更改", "对比 HEAD 与工作区（含未跟踪文件）",
+	scopeMenuRow("scope-uncommitted", "未提交的更改", "对比 HEAD 与工作区（含未跟踪文件）",
 		cp.scope.kind == scopeUncommitted, func() {
 			pick(changeScope{kind: scopeUncommitted})
 		})
 	if cp.set.hasStaged {
-		scopeMenuRow(c, t, "scope-staged", "仅已暂存", "对比 HEAD 与暂存区",
+		scopeMenuRow("scope-staged", "仅已暂存", "对比 HEAD 与暂存区",
 			cp.scope.kind == scopeStaged, func() {
 				pick(changeScope{kind: scopeStaged})
 			})
-		scopeMenuRow(c, t, "scope-unstaged", "仅未暂存", "对比暂存区与工作区",
+		scopeMenuRow("scope-unstaged", "仅未暂存", "对比暂存区与工作区",
 			cp.scope.kind == scopeUnstaged, func() {
 				pick(changeScope{kind: scopeUnstaged})
 			})
 	}
 	if len(cp.set.commits) > 0 || cp.set.defaultBase != "" || cp.scope.kind == scopeBranch {
-		a.drawBranchScopeRow(c, t, ch, st, pick)
+		a.drawBranchScopeRow(ch, st, pick)
 	}
 	if len(cp.set.commits) > 0 {
-		a.drawRecentCommitsSection(c, t, cp, pick)
+		a.drawRecentCommitsSection(cp, pick)
 	}
 }
 
 func (a *App) drawBranchScopeRow(
-	c *ui.Context, t *ui.Theme, ch *chat, st *scopePopoverState, pick func(changeScope),
+	ch *chat, st *scopePopoverState, pick func(changeScope),
 ) {
 	cp := ch.changes
 	base := cmp.Or(cp.scope.baseRef, cp.set.defaultBase)
 	openBasePicker := func() {
-		st.pickingBase = true
-		st.branchSelect.query, st.branchSelect.lastQ = "", ""
-		st.branchSelect.nav = listNav{pointer: noPointer}
+		st.branchSelect.reset()
+		st.pickingBase.Set(true)
 	}
 	if base == "" {
-		scopeMenuRow(c, t, "scope-branch", "对比分支…", "选择基准分支并对比分支全部更改",
+		scopeMenuRow("scope-branch", "对比分支…", "选择基准分支并对比分支全部更改",
 			cp.scope.kind == scopeBranch, openBasePicker)
 		return
 	}
 	tip := fmt.Sprintf("对比 %s 分叉点与当前工作区（含已提交与未提交更改）", base)
-	row := ui.Row(c.Key("scope-branch-row")).AlignItems(ui.Center).Gap(space1).
-		Padding(0, space1, 0, 0).Radius(radiusSM).Tooltip(tip)
-	if row.Hovered() {
-		row.Background(fillHover(t))
-	}
-	row.Children(func() {
-		btn := ui.ButtonBase(c.Key("scope-branch")).Grow(1).MinWidth(0).Justify(ui.Start).
-			AlignItems(ui.Center).Gap(space2).Padding(space1+2, space1, space1+2, space2+2).
-			Radius(radiusSM).Label("相对 " + base).OnClick(func() {
+	ui.Row().Key("scope-branch-row").Style(scopeRowHoverStyle).Tooltip(tip).Children(func() {
+		ui.ButtonBase().Key("scope-branch").Style(
+			s.Grow(1), s.MinWidth(0), s.Justify(s.Start), s.Align(s.Center),
+			s.Gap(space2), s.Padding(space1+2, space1, space1+2, space2+2), s.Radius(radiusSM),
+		).Label("相对 " + base).OnClick(func() {
 			// 未手动指定过基准时保留空 baseRef，以便切分支后继续自动推导默认基准。
 			pick(changeScope{kind: scopeBranch, baseRef: cp.scope.baseRef})
-		})
-		btn.Children(func() {
-			checkSlot(c, t, cp.scope.kind == scopeBranch)
-			ui.Text(c, "相对 "+base).FontSize(uiSize).TextColor(t.Text).
-				SingleLine().Grow(1).MinWidth(0)
+		}).Children(func() {
+			checkSlot(cp.scope.kind == scopeBranch)
+			ui.Text("相对 "+base).Style(
+				s.FontSize(uiSize), s.TextColor(s.Palette.Text),
+				s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+			)
 		})
 		if len(ch.branch.list.options) > 0 {
-			iconButton(c.Key("pick-base-branch"), t, branchIcon, "切换基准分支",
-				barButton, openBasePicker)
+			iconButton(branchIcon, "切换基准分支", barButton, openBasePicker)
 		}
 	})
 }
 
-func (a *App) drawRecentCommitsSection(
-	c *ui.Context, t *ui.Theme, cp *changePanel, pick func(changeScope),
-) {
-	ui.Divider(c).Margin(space1, space1)
-	ui.Text(c, "最近提交").FontSize(captionSize).TextColor(t.TextMuted).
-		Padding(space1/2, space2+2).SingleLine()
-	ui.Scroll(c.Key("recent-commits-scroll")).MaxHeight(scopeCommitsMaxH).Children(func() {
+func (a *App) drawRecentCommitsSection(cp *changePanel, pick func(changeScope)) {
+	ui.Divider().Style(s.Margin(space1, space1))
+	ui.Text("最近提交").Style(
+		s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+		s.Padding(space1/2, space2+2), s.SingleLine(true),
+	)
+	ui.ScrollView().Key("recent-commits-scroll").Style(s.MaxHeight(scopeCommitsMaxH)).Children(func() {
 		for _, cm := range cp.set.commits {
-			selected := cp.scope.kind == scopeCommit && cp.scope.commit == cm.hash
-			a.commitMenuRow(c, t, cm, selected, func() {
+			c := cm
+			selected := cp.scope.kind == scopeCommit && cp.scope.commit == c.hash
+			a.commitMenuRow(c, selected, func() {
 				pick(changeScope{
 					kind:    scopeCommit,
-					commit:  cm.hash,
-					short:   cm.short,
-					subject: cm.subject,
+					commit:  c.hash,
+					short:   c.short,
+					subject: c.subject,
 				})
 			})
 		}
 	})
 }
 
-func (a *App) drawBaseBranchPicker(
-	c *ui.Context, t *ui.Theme, ch *chat, st *scopePopoverState,
-) {
+func (a *App) drawBaseBranchPicker(ch *chat, st *scopePopoverState) {
 	cp := ch.changes
-	options := ch.branch.list.options
-	ui.Row(c).AlignItems(ui.Center).Gap(space1).Padding(0, space1).Children(func() {
-		iconButton(c.Key("back-to-scope"), t, chevronLeftIcon, "返回审阅范围", barButton, func() {
-			st.pickingBase = false
+	ui.Row().Style(s.Align(s.Center), s.Gap(space1), s.Padding(0, space1)).Children(func() {
+		iconButton(chevronLeftIcon, "返回审阅范围", barButton, func() {
+			st.pickingBase.Set(false)
 		})
-		ui.Text(c, "选择基准分支").FontSize(uiSize).TextColor(t.Text).SingleLine()
+		ui.Text("选择基准分支").Style(
+			s.FontSize(uiSize), s.TextColor(s.Palette.Text), s.SingleLine(true),
+		)
 	})
-	ui.Divider(c).Margin(space1, space1)
-	if st.branchSelect.query != st.branchSelect.lastQ {
-		st.branchSelect.nav.index, st.branchSelect.lastQ = 0, st.branchSelect.query
-	}
-	filtered := filterSelectOptions(options, st.branchSelect.query, branchOptionLabel)
-	targetName := cmp.Or(cp.scope.baseRef, cp.set.defaultBase)
-	current := branchOption{name: targetName}
-	for _, opt := range options {
-		if opt.name == targetName {
-			current = opt
-			break
+	ui.Divider().Style(s.Margin(space1, space1))
+	filtered := ui.NewMemoFunc(func() []branchOption {
+		ch.stateRev.Get()
+		return filterSelectOptions(ch.branch.list.options, st.branchSelect.query.Get(), branchOptionLabel)
+	}, nil)
+	current := ui.NewMemo(func() branchOption {
+		ch.stateRev.Get()
+		cp.rev.Get()
+		targetName := cmp.Or(cp.scope.baseRef, cp.set.defaultBase)
+		for _, opt := range ch.branch.list.options {
+			if opt.name == targetName {
+				return opt
+			}
 		}
+		return branchOption{name: targetName}
+	})
+	var keyNav bool
+	ui.Watch(st.branchSelect.query.Get, func(_, _ string) {
+		keyNav = false
+		st.branchSelect.selIdx.Set(0)
+	})
+	pick := func(opt branchOption) {
+		st.open.Set(false)
+		st.pickingBase.Set(false)
+		a.setChangeScope(ch, changeScope{kind: scopeBranch, baseRef: opt.name})
 	}
-	pick := func(option branchOption) {
-		st.open = false
-		st.pickingBase = false
-		a.setChangeScope(ch, changeScope{kind: scopeBranch, baseRef: option.name})
-	}
-	ui.Row(c).AlignItems(ui.Center).Gap(space2).Padding(space1, space2).Children(func() {
-		ui.Icon(c, searchIcon).FontSize(iconSM).TextColor(t.TextMuted).Shrink(0)
-		ui.TextInputBase(c.Key("base-branch-search"), &st.branchSelect.query).AutoFocus().
-			Grow(1).MinWidth(0).Placeholder("搜索基准分支…").
+	ui.Row().Style(s.Align(s.Center), s.Gap(space2), s.Padding(space1, space2)).Children(func() {
+		ui.Icon(searchIcon).Style(
+			s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+		)
+		in := ui.TextInputBase(st.branchSelect.query).
+			Placeholder("搜索基准分支…").
 			OnTextKey(func(k ui.TextKey) bool {
 				if k.Key == ui.KeyEscape && k.Mods == 0 {
-					st.pickingBase = false
+					st.pickingBase.Set(false)
 					return true
 				}
-				return handleSearchSelectKey(k, &st.branchSelect, filtered, pick)
+				return handleSearchSelectKey(k, st.open, st.branchSelect.selIdx, &keyNav, filtered.Peek(), pick)
 			})
+		in.Key("base-branch-search").AutoFocus().Style(s.Grow(1), s.MinWidth(0))
 	})
-	ui.Divider(c).Margin(space1, space1)
-	renderSearchableOptions(c, t, &st.branchSelect, filtered, current, branchOptionLabel,
+	ui.Divider().Style(s.Margin(space1, space1))
+	renderSearchableOptions(st.branchSelect.scroll, filtered, st.branchSelect.selIdx, &keyNav,
+		current, branchOptionLabel,
 		func(previous, next branchOption) bool {
 			return previous.kind != remoteBranch && next.kind == remoteBranch
 		}, pick)
 }
 
-func scopeMenuRow(
-	c *ui.Context, t *ui.Theme, key, title, tip string, selected bool, click func(),
-) {
-	item := popupItem(ui.ButtonBase(c.Key(key)), t).Justify(ui.Start).AlignItems(ui.Center).
-		Gap(space2).Label(title).Tooltip(tip).OnClick(click)
-	if item.Hovered() {
-		item.Background(fillHover(t))
-	}
-	item.Children(func() {
-		checkSlot(c, t, selected)
-		ui.Text(c, title).FontSize(uiSize).TextColor(t.Text).SingleLine().Grow(1).MinWidth(0)
+func scopeMenuRow(key, title, tip string, selected bool, click func()) {
+	popupHoverItem(ui.ButtonBase().Key(key)).Style(
+		s.Justify(s.Start), s.Align(s.Center), s.Gap(space2),
+	).Label(title).Tooltip(tip).OnClick(click).Children(func() {
+		checkSlot(selected)
+		ui.Text(title).Style(
+			s.FontSize(uiSize), s.TextColor(s.Palette.Text),
+			s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+		)
 	})
 }
 
-func (a *App) commitMenuRow(
-	c *ui.Context, t *ui.Theme, cm commitSummary, selected bool, click func(),
-) {
+func (a *App) commitMenuRow(cm commitSummary, selected bool, click func()) {
 	tip := cm.short + " · " + cm.subject
-	item := popupItem(ui.ButtonBase(c.Key("commit-"+cm.hash)), t).Justify(ui.Start).
-		AlignItems(ui.Center).Gap(space2).Label(cm.subject).Tooltip(tip).OnClick(click)
-	if item.Hovered() {
-		item.Background(fillHover(t))
-	}
-	item.Children(func() {
-		checkSlot(c, t, selected)
-		ui.Text(c, cm.subject).FontSize(uiSize).TextColor(t.Text).SingleLine().Grow(1).MinWidth(0)
-		ui.Text(c, ago(cm.at)).FontSize(captionSize).TextColor(t.TextMuted).SingleLine().Shrink(0)
+	popupHoverItem(ui.ButtonBase().Key("commit-"+cm.hash)).Style(
+		s.Justify(s.Start), s.Align(s.Center), s.Gap(space2),
+	).Label(cm.subject).Tooltip(tip).OnClick(click).Children(func() {
+		checkSlot(selected)
+		ui.Text(cm.subject).Style(
+			s.FontSize(uiSize), s.TextColor(s.Palette.Text),
+			s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+		)
+		ui.Text(ago(cm.at)).Style(
+			s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+			s.SingleLine(true), s.NoShrink(true),
+		)
 	})
 }
 
-func checkSlot(c *ui.Context, t *ui.Theme, checked bool) {
-	ui.Box(c).Size(iconSM, iconSM).Shrink(0).Center().Children(func() {
+func checkSlot(checked bool) {
+	ui.Box().Style(
+		s.Width(iconSM), s.Height(iconSM), s.NoShrink(true),
+		s.Align(s.Center), s.Justify(s.Center),
+	).Children(func() {
 		if checked {
-			ui.Icon(c, checkIcon).FontSize(iconSM).TextColor(accentFg(t))
+			ui.Icon(checkIcon).Style(s.FontSize(iconSM), accentFgAttr())
 		}
 	})
 }
 
 func (a *App) changeOptionsButton(
-	c *ui.Context, t *ui.Theme, ch *chat, cardW, contentW float32, effectiveSplit bool,
+	ch *chat, cardW, contentW func() float32, effectiveSplit func() bool,
 ) {
-	btn := ui.ButtonBase(c.Key("change-options-btn"))
-	open := ui.Local(btn, "change-options-open", func() bool { return false })
-	btn.Size(barButton, barButton).Radius(radiusSM).Center().Label("视图选项").Tooltip("视图选项")
-	switch {
-	case *open:
-		btn.Background(fillActive(t))
-	case btn.Pressed():
-		btn.Background(fillPressed(t))
-	case btn.Hovered():
-		btn.Background(fillHover(t))
-	}
-	btn.OnClick(func() { *open = !*open })
+	c := ui.Current()
+	open := ui.NewSignal(false)
+	btn := ui.ButtonBase().Key("change-options-btn").
+		Style(changeOptBtnStyle, activeFillWhen(open)).
+		Label("视图选项").Tooltip("视图选项").
+		OnClick(func() { open.Set(!open.Peek()) })
 	btn.Children(func() {
-		color := t.TextMuted
-		if *open {
-			color = accentFg(t)
-		}
-		ui.Icon(c, moreIcon).FontSize(iconMD).TextColor(color)
+		ui.Icon(moreIcon).Style(s.FontSize(iconMD), s.TextColor(func() s.Color {
+			if open.Get() {
+				return accentFg(c.Theme())
+			}
+			return s.Palette.TextMuted
+		}))
 	})
-	if !*open {
-		return
-	}
-	ui.PopoverBase(c.Key("change-options-popover"), btn, open, func(panel ui.Element) {
-		popupPanel(panel, t).Margin(space1, 0, space1, 0)
-		a.drawChangeOptionsMenu(c, t, ch, open, cardW, contentW, effectiveSplit)
-	})
+	ui.PopoverBase(btn, open, func(panel ui.Element) {
+		popupPanel(panel)
+		ui.Dynamic(func() {
+			ch.changes.rev.Get()
+			a.drawChangeOptionsMenu(ch, open, cardW, contentW, effectiveSplit)
+		})
+	}, ui.Placement{Offset: space1})
 }
 
 func (a *App) drawChangeOptionsMenu(
-	c *ui.Context, t *ui.Theme, ch *chat, open *bool, cardW, contentW float32, effectiveSplit bool,
+	ch *chat, open *ui.Signal[bool],
+	cardW, contentW func() float32, effectiveSplit func() bool,
 ) {
 	cp := ch.changes
 	splitHint := ""
-	if cp.opts.split && !effectiveSplit {
+	if cp.opts.split && !effectiveSplit() {
 		splitHint = "较窄，已自动合并"
 	}
-	a.optionToggleRow(c, t, "opt-split", "并排对比", splitHint, cp.opts.split, func() {
+	a.optionToggleRow("opt-split", "并排对比", splitHint, cp.opts.split, func() {
 		if cp.opts.split {
 			cp.opts.split = false
+			cp.bump()
 			return
 		}
 		cp.opts.split = true
 		// 仅当收起文件树后足以展示并排时才自动收起，避免窄卡白白关闭文件树。
-		if !cp.treeHidden && contentW < diffSplitMinWidth && cardW >= diffSplitMinWidth {
-			cp.treeHidden = true
+		if !cp.treeHiddenSig.Peek() && contentW() < diffSplitMinWidth && cardW() >= diffSplitMinWidth {
+			cp.treeHiddenSig.Set(true)
 		}
+		cp.bump()
 	})
-	a.optionToggleRow(c, t, "opt-wrap", "自动换行", "", !cp.opts.noWrap, func() {
+	a.optionToggleRow("opt-wrap", "自动换行", "", !cp.opts.noWrap, func() {
 		cp.opts.noWrap = !cp.opts.noWrap
 		a.applyDiffOptionChange(ch, false)
 	})
-	a.optionToggleRow(c, t, "opt-ws", "忽略空白差异", "", cp.opts.ignoreWhitespace, func() {
+	a.optionToggleRow("opt-ws", "忽略空白差异", "", cp.opts.ignoreWhitespace, func() {
 		cp.opts.ignoreWhitespace = !cp.opts.ignoreWhitespace
 		a.applyDiffOptionChange(ch, true)
 	})
-	ui.Divider(c).Margin(space1, space1)
-	a.optionToggleRow(c, t, "opt-all", "全部文件连续视图", "", cp.opts.allFiles, func() {
+	ui.Divider().Style(s.Margin(space1, space1))
+	a.optionToggleRow("opt-all", "全部文件连续视图", "", cp.opts.allFiles, func() {
 		cp.opts.allFiles = !cp.opts.allFiles
 		a.applyDiffOptionChange(ch, false)
 	})
-	a.optionToggleRow(c, t, "opt-flat", "平铺文件列表", "", cp.opts.flatList, func() {
+	a.optionToggleRow("opt-flat", "平铺文件列表", "", cp.opts.flatList, func() {
 		cp.opts.flatList = !cp.opts.flatList
+		cp.bump()
 	})
-	ui.Divider(c).Margin(space1, space1)
-	a.optionActionRow(c, t, "opt-refresh", rotateCCWIcon, "刷新更改", func() {
-		*open = false
+	ui.Divider().Style(s.Margin(space1, space1))
+	a.optionActionRow("opt-refresh", rotateCCWIcon, "刷新更改", func() {
+		open.Set(false)
 		a.refreshChanges(ch)
 	})
 }
 
-func (a *App) optionToggleRow(
-	c *ui.Context, t *ui.Theme, key, label, hint string, checked bool, toggle func(),
-) {
-	item := popupItem(ui.ButtonBase(c.Key(key)), t).Justify(ui.Start).AlignItems(ui.Center).
-		Gap(space2).Label(label).OnClick(toggle)
-	if item.Hovered() {
-		item.Background(fillHover(t))
-	}
-	item.Children(func() {
-		checkSlot(c, t, checked)
-		ui.Column(c).Children(func() {
-			ui.Text(c, label).FontSize(uiSize).TextColor(t.Text).SingleLine()
+func (a *App) optionToggleRow(key, label, hint string, checked bool, toggle func()) {
+	popupHoverItem(ui.ButtonBase().Key(key)).Style(
+		s.Justify(s.Start), s.Align(s.Center), s.Gap(space2),
+	).Label(label).OnClick(toggle).Children(func() {
+		checkSlot(checked)
+		ui.Column().Children(func() {
+			ui.Text(label).Style(s.FontSize(uiSize), s.TextColor(s.Palette.Text), s.SingleLine(true))
 			if hint != "" {
-				ui.Text(c, hint).FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
+				ui.Text(hint).Style(
+					s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+				)
 			}
 		})
 	})
 }
 
-func (a *App) optionActionRow(
-	c *ui.Context, t *ui.Theme, key string, glyph *ui.SVG, label string, click func(),
-) {
-	item := popupItem(ui.ButtonBase(c.Key(key)), t).Justify(ui.Start).AlignItems(ui.Center).
-		Gap(space2).Label(label).OnClick(click)
-	if item.Hovered() {
-		item.Background(fillHover(t))
-	}
-	item.Children(func() {
-		ui.Box(c).Size(iconSM, iconSM).Shrink(0).Center().Children(func() {
-			ui.Icon(c, glyph).FontSize(iconSM).TextColor(t.TextMuted)
+func (a *App) optionActionRow(key string, glyph *ui.SVG, label string, click func()) {
+	popupHoverItem(ui.ButtonBase().Key(key)).Style(
+		s.Justify(s.Start), s.Align(s.Center), s.Gap(space2),
+	).Label(label).OnClick(click).Children(func() {
+		ui.Box().Style(
+			s.Width(iconSM), s.Height(iconSM), s.NoShrink(true),
+			s.Align(s.Center), s.Justify(s.Center),
+		).Children(func() {
+			ui.Icon(glyph).Style(s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted))
 		})
-		ui.Text(c, label).FontSize(uiSize).TextColor(t.Text).SingleLine()
+		ui.Text(label).Style(s.FontSize(uiSize), s.TextColor(s.Palette.Text), s.SingleLine(true))
 	})
 }
 
-func (a *App) changeSidebar(c *ui.Context, t *ui.Theme, ch *chat) {
+func (a *App) changeSidebar(ch *chat) {
 	cp := ch.changes
-	ui.Column(c).Fill().Children(func() {
-		ui.SearchField(c.Key("change-filter"), &cp.filter).Bind(&cp.filterBox).
-			Placeholder("筛选更改…").Label("筛选更改").FontSize(captionSize).
-			Background(ui.Transparent).Padding(space1, space2).Margin(space2, space2, space1).
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		sf := ui.SearchField(cp.filterSig).
+			Placeholder("筛选更改…").
 			OnChange(func() { a.onChangeFilterChanged(ch) })
-		if len(cp.paths) == 0 {
-			panelEmpty(c, t, searchIcon, "没有匹配的更改", "", "清除筛选", func() {
-				cp.filter = ""
-				a.onChangeFilterChanged(ch)
-			})
-			return
-		}
-		if cp.opts.flatList {
-			a.changeFlatList(c, t, ch)
-			return
-		}
-		a.changeOutline(c, t, ch)
-	})
-}
+		cp.filterBox = sf
+		sf.Key("change-filter").Label("筛选更改").Style(
+			s.FontSize(captionSize), s.Background(s.Transparent),
+			s.PaddingY(space1), s.Margin(space2, space2, space1, space2),
+		)
 
-func (a *App) changeOutline(c *ui.Context, t *ui.Theme, ch *chat) {
-	cp := ch.changes
-	var clicked string
-	var prefix ui.Element
-	cp.tree.Prefix = func(r ui.OutlineRow) { prefix = filePrefix(c, t, r) }
-	outlineTree(c, t, &cp.tree, &cp.chosen, cp.roots, cp.children, func(item string) {
-		prefix.ContextMenu(a.changeMenu(ch, item))
-		a.changeItem(c, t, ch, item, &clicked)
-	}).OnChange(func() { a.showChosen(ch) }).OnSubmit(func() {
-		a.activateChangeTreeSelection(ch)
-	})
-	cp.tree.Prefix = nil
-	if cp.reveal {
-		for i := range cp.tree.Rows() {
-			if cp.tree.Item(i) == cp.selected {
-				cp.tree.List.ScrollIntoView(i)
-				cp.reveal = false
-				break
+		type listMode int
+		const (
+			listEmpty listMode = iota
+			listFlat
+			listTree
+		)
+		mode := func() listMode {
+			cp.rev.Get()
+			if len(cp.paths) == 0 {
+				return listEmpty
 			}
-		}
-	}
-	if clicked != "" {
-		chooseDir(&cp.chosen, &cp.tree.Open, clicked)
-	}
-}
-
-func (a *App) activateChangeTreeSelection(ch *chat) {
-	cp := ch.changes
-	for item := range cp.chosen.All() {
-		if isDirNode(item) {
-			chooseDir(&cp.chosen, &cp.tree.Open, item)
-			return
-		}
-		if _, ok := cp.files[item]; ok {
-			a.selectChangeFile(ch, item, true)
-			if v := cp.views[item]; v != nil && v.diff != nil {
-				v.diff.Focus()
+			if cp.opts.flatList {
+				return listFlat
 			}
-			return
+			return listTree
 		}
-	}
-}
-
-func (a *App) changeFlatList(c *ui.Context, t *ui.Theme, ch *chat) {
-	cp := ch.changes
-	cp.flatList.Key = func(i int) any { return cp.paths[i] }
-	cp.flatList.Selection = &cp.chosen
-	cp.flatList.MenuKeepsSelection = true
-	quietRows(c, t, func() {
-		ui.List(c.Key("change-flat-list"), &cp.flatList, len(cp.paths), func(i int) {
-			rel := cp.paths[i]
-			chg := cp.files[rel]
-			dir, name := path.Split(rel)
-			row := ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(space1+2).
-				Padding(space1, space2).Tooltip(changeItemTooltip(chg)).
-				ContextMenu(a.changeMenu(ch, rel))
-			row.Children(func() {
-				renderFileIcon(c, t, fileIcon(rel))
-				ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-					ui.Text(c, name).FontSize(uiSize).TextColor(t.Text).SingleLine()
-					if dir != "" {
-						ui.Text(c, strings.TrimSuffix(dir, "/")).FontSize(captionSize).
-							TextColor(t.TextMuted).SingleLine()
-					}
+		ui.DynamicOn(mode, func(m listMode) {
+			switch m {
+			case listEmpty:
+				panelEmpty(searchIcon, "没有匹配的更改", "", "清除筛选", func() {
+					cp.filterSig.Set("")
+					a.onChangeFilterChanged(ch)
 				})
-				changeStatusTag(c, t, chg)
-			})
-		}).Grow(1).Padding(space1, space2, space2).
-			OnChange(func() { a.showChosen(ch) }).
-			OnSubmit(func() { a.activateChangeTreeSelection(ch) })
+			case listFlat:
+				a.changeFlatList(ch)
+			case listTree:
+				a.changeOutline(ch)
+			}
+		})
 	})
-	if cp.reveal {
-		if idx := slices.Index(cp.paths, cp.selected); idx >= 0 {
-			cp.flatList.ScrollIntoView(idx)
+}
+
+func (a *App) changeOutline(ch *chat) {
+	cp := ch.changes
+	roots := func() []string {
+		cp.rev.Get()
+		return cp.roots
+	}
+	tree := outlineTree(roots, cp.openDirs, cp.chosenSig, cp.children, func(item string, r ui.TreeRow) {
+		el := r.Element()
+		el.ContextMenu(a.changeMenu(ch, item))
+		if isDirNode(item) {
+			el.OnPointer(func(ev ui.PointerEvent) {
+				if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks == 1 {
+					chooseDir(cp.chosenSig, cp.openDirs, item)
+				}
+			})
+		}
+		a.changeItem(ch, item)
+	})
+	tree.OnActivate(func(item string) { a.activateChangeItem(ch, item) }).
+		OnChange(func() { a.showChosen(ch) })
+	ui.Effect(func() {
+		cp.rev.Get()
+		if !cp.reveal {
+			return
+		}
+		if idx := treeRowIndex(cp.roots, cp.openDirs, cp.children, cp.selected); idx >= 0 {
+			tree.ScrollTo(idx, s.Center)
 		}
 		cp.reveal = false
+	})
+}
+
+func (a *App) activateChangeItem(ch *chat, item string) {
+	cp := ch.changes
+	if isDirNode(item) {
+		chooseDir(cp.chosenSig, cp.openDirs, item)
+		return
+	}
+	if _, ok := cp.files[item]; ok {
+		a.selectChangeFile(ch, item, true)
+		if v := cp.views[item]; v != nil && v.diff != nil {
+			v.diff.Focus()
+		}
 	}
 }
 
-func (a *App) changeItem(c *ui.Context, t *ui.Theme, ch *chat, item string, clicked *string) {
+func (a *App) changeFlatList(ch *chat) {
+	cp := ch.changes
+	paths := func() []string {
+		cp.rev.Get()
+		return cp.paths
+	}
+	list := ui.List(paths, func(rel string) string { return rel }, func(rel string, r ui.ListRow) {
+		dir, name := path.Split(rel)
+		r.Element().ContextMenu(a.changeMenu(ch, rel))
+		chgFn := func() fileChange {
+			cp.rev.Get()
+			return cp.files[rel]
+		}
+		ui.Row().Style(
+			s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(space1+2), s.Padding(space1, space2),
+		).Tooltip(func() string { return changeItemTooltip(chgFn()) }).Children(func() {
+			renderFileIcon(fileIcon(rel))
+			ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+				ui.Text(name).Style(
+					s.FontSize(uiSize), s.TextColor(s.Palette.Text), s.SingleLine(true),
+				)
+				if dir != "" {
+					ui.Text(strings.TrimSuffix(dir, "/")).Style(
+						s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+					)
+				}
+			})
+			changeStatusTagReactive(chgFn)
+		})
+	}).Select(cp.chosenSig).MenuKeepsSelection().
+		SelectionColor(tokenFillSelected).SelectionTextColor(s.Palette.Text).
+		RowStyle(quietListRowStyle).
+		OnActivate(func(rel string) { a.activateChangeItem(ch, rel) })
+	list.Key("change-flat-list").Style(s.Grow(1), s.Padding(space1, space2, space2, space2)).
+		OnChange(func() { a.showChosen(ch) })
+
+	ui.Effect(func() {
+		cp.rev.Get()
+		if !cp.reveal {
+			return
+		}
+		if idx := slices.Index(cp.paths, cp.selected); idx >= 0 {
+			list.ScrollTo(idx, s.Center)
+		}
+		cp.reveal = false
+	})
+}
+
+func (a *App) changeItem(ch *chat, item string) {
 	cp := ch.changes
 	isFile := !isDirNode(item)
-	chg := cp.files[item]
-	row := treeItem(c, t, isFile).Padding(space1, space2, space1, 0).
-		ContextMenu(a.changeMenu(ch, item))
+	row := treeItem(isFile).Style(s.Padding(space1, space2, space1, 0))
+	chgFn := func() fileChange {
+		cp.rev.Get()
+		return cp.files[item]
+	}
 	row.Children(func() {
 		if isFile {
-			renderFileIcon(c, t, fileIcon(item))
+			renderFileIcon(fileIcon(item))
 		}
-		label := cp.nodeLabel(item)
-		tip := strings.TrimSuffix(item, "/")
-		if isFile {
-			tip = changeItemTooltip(chg)
+		label := func() string {
+			cp.rev.Get()
+			return cp.nodeLabel(item)
 		}
-		ui.Text(c, label).FontSize(uiSize).SingleLine().Grow(1).MinWidth(0).Tooltip(tip)
+		tip := func() string {
+			if isFile {
+				return changeItemTooltip(chgFn())
+			}
+			return strings.TrimSuffix(item, "/")
+		}
+		ui.Text(label).Style(
+			s.FontSize(uiSize), s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+		).Tooltip(tip)
 		if isFile {
-			changeStatusTag(c, t, chg)
+			changeStatusTagReactive(chgFn)
 		}
 	})
-	if !isFile && row.Clicked() {
-		*clicked = item
-	}
 }
 
 func changeItemTooltip(chg fileChange) string {
@@ -650,31 +806,38 @@ func changeItemTooltip(chg fileChange) string {
 func (a *App) changeMenu(ch *chat, item string) func(*ui.Menu) {
 	isFile := !isDirNode(item)
 	rel := strings.TrimSuffix(item, "/")
-	chg := ch.changes.files[item]
-	exists := !isFile || chg.worktreeExists
 	return func(m *ui.Menu) {
+		chg := ch.changes.files[item]
+		exists := !isFile || chg.worktreeExists
 		if isFile {
-			if m.Item("在文件面板打开").Disabled(!canOpenChangeFile(chg)).Chosen() {
+			m.Item("在文件面板打开").Disabled(!canOpenChangeFile(chg)).OnClick(func() {
 				a.openChangeFile(ch, item)
-			}
-			if m.Item("引用路径到对话").Chosen() {
+			})
+			m.Item("引用路径到对话").OnClick(func() {
 				a.quotePathToComposer(ch, item)
-			}
+			})
 			m.Separator()
 		}
 		pathItems(m, ch.cwd, rel, exists)
 	}
 }
 
-func changeStatusTag(c *ui.Context, t *ui.Theme, chg fileChange) {
-	color := t.Warning
-	switch chg.kind {
-	case changeAdded:
-		color = t.Success
-	case changeDeleted, changeConflict:
-		color = t.Danger
-	case changeRenamed:
-		color = accentFg(t)
-	}
-	ui.Text(c, chg.kind.letter()).FontSize(captionSize).TextColor(color).SingleLine().Shrink(0)
+func changeStatusTagReactive(chgFn func() fileChange) {
+	c := ui.Current()
+	ui.Text(func() string { return chgFn().kind.letter() }).Style(
+		s.FontSize(captionSize),
+		s.TextColor(func() s.Color {
+			switch chgFn().kind {
+			case changeAdded:
+				return s.Palette.Success
+			case changeDeleted, changeConflict:
+				return s.Palette.Danger
+			case changeRenamed:
+				return accentFg(c.Theme())
+			default:
+				return s.Palette.Warning
+			}
+		}),
+		s.SingleLine(true), s.NoShrink(true),
+	)
 }

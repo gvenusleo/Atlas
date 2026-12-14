@@ -10,177 +10,260 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/config"
 )
 
-func (a *App) drawModelSettingsTitle(c *ui.Context) {
-	p := &a.settings.models
-	path := []string{"模型服务"}
-	tip := ""
-	if p.provider != "" {
-		fitted := fitBreadcrumb(c, p.provider, settingsBreadcrumbRoom(c))
-		if fitted != p.provider {
-			tip = p.provider
-		}
-		path = append(path, fitted)
-	}
-	switch {
-	case p.modelForm != nil:
-		path = append(path, p.modelForm.title())
-	case p.providerForm != nil:
-		path = append(path, p.providerForm.title())
-	}
-	settingsSubTitle(c, "models-title", "模型服务路径", path, tip, &p.crumb, func() {
-		provider := ""
-		if p.crumb == 1 {
-			provider = p.provider
-		}
-		a.leaveModelSettings(categoryModels, provider)
-	})
+var modelSettingsRowStyle = s.Of(
+	s.Justify(s.Start), s.Align(s.Center), s.Padding(space3, space4),
+	s.Gap(space2), s.MinHeight(formRowMinHeight),
+	s.Hover(s.Background(tokenFillHover)),
+	s.Pressed(s.Background(tokenFillPressed)),
+)
+
+type modelViewKey struct {
+	hasCfg       bool
+	providerForm *providerSettingsForm
+	modelForm    *modelSettingsForm
+	provider     string
+	empty        bool
 }
 
-func (a *App) drawModelSettings(c *ui.Context, t *ui.Theme) {
+func (a *App) drawModelSettingsTitle() {
+	c := ui.Current()
 	p := &a.settings.models
-	if p.providerForm != nil || p.modelForm != nil || p.provider != "" {
-		c.OnWindowShortcut(0, ui.KeyEscape, func() {
-			if !a.settingsDialogOpen() {
-				a.goBackModelSettings()
+	settingsSubTitle("models-title", "模型服务路径",
+		func() []string {
+			_ = a.settingsRev.Get()
+			path := []string{"模型服务"}
+			if p.provider != "" {
+				path = append(path, fitBreadcrumb(c, p.provider, settingsBreadcrumbRoom(c)))
 			}
-		})
-	}
-	switch {
-	case p.cfg == nil:
-		panelError(c, t, "无法读取模型配置", p.loadErr, "重新读取", a.loadModels)
-		ui.Row(c).Justify(ui.Center).Padding(0, settingsPad, settingsPad).Children(func() {
-			uiButton(c.Key("reveal-config"), t, btnSecondary, folderIcon, revealLabel(), false,
-				func() {
+			switch {
+			case p.modelForm != nil:
+				path = append(path, p.modelForm.title())
+			case p.providerForm != nil:
+				path = append(path, p.providerForm.title())
+			}
+			return path
+		},
+		func() string {
+			_ = a.settingsRev.Get()
+			if p.provider != "" && fitBreadcrumb(c, p.provider, settingsBreadcrumbRoom(c)) != p.provider {
+				return p.provider
+			}
+			return ""
+		},
+		func(crumb int) {
+			provider := ""
+			if crumb == 1 {
+				provider = p.provider
+			}
+			a.leaveModelSettings(categoryModels, provider)
+		},
+	)
+}
+
+func (a *App) drawModelSettings() {
+	p := &a.settings.models
+	ui.Shortcut(0, ui.KeyEscape, func() {
+		if a.settingsDialogOpen() {
+			return
+		}
+		if p.providerForm != nil || p.modelForm != nil || p.provider != "" {
+			a.goBackModelSettings()
+		}
+	})
+	ui.DynamicOn(func() modelViewKey {
+		_ = a.settingsRev.Get()
+		return modelViewKey{
+			hasCfg:       p.cfg != nil,
+			providerForm: p.providerForm,
+			modelForm:    p.modelForm,
+			provider:     p.provider,
+			empty:        p.cfg != nil && len(p.cfg.Providers) == 0 && p.pickModel == "",
+		}
+	}, func(k modelViewKey) {
+		switch {
+		case !k.hasCfg:
+			panelError("无法读取模型配置", func() string {
+				_ = a.settingsRev.Get()
+				return p.loadErr
+			}, "重新读取", a.loadModels)
+			ui.Row().Style(s.Justify(s.Center), s.Padding(0, settingsPad, settingsPad)).Children(func() {
+				uiButton(btnSecondary, folderIcon, revealLabel(), false, func() {
 					if dir, err := config.Dir(); err == nil {
 						mygo.Shell.ShowItemInFolder(filepath.Join(dir, "settings.json"))
 					}
 				})
-		})
-	case p.providerForm != nil:
-		a.drawProviderForm(c.Key(p.providerForm), t, p.providerForm)
-	case p.modelForm != nil:
-		a.drawModelForm(c.Key(p.modelForm), t, p.modelForm)
-	case p.provider != "":
-		a.drawProviderDetails(c.Key(p.provider), t, p)
-	default:
-		a.drawProviderList(c.Key("providers"), t, p)
-	}
+			})
+		case k.providerForm != nil:
+			a.drawProviderForm(k.providerForm)
+		case k.modelForm != nil:
+			a.drawModelForm(k.modelForm)
+		case k.provider != "":
+			a.drawProviderDetails(p)
+		default:
+			a.drawProviderList(p, k.empty)
+		}
+	})
 }
 
-func (a *App) drawProviderList(c *ui.Context, t *ui.Theme, p *modelsPage) {
-	if len(p.cfg.Providers) == 0 && p.pickModel == "" {
-		ui.Column(c).Grow(1).MinHeight(0).Children(func() {
-			panelEmptyActions(c, t, packageIcon, "尚未添加模型服务",
+func (a *App) drawProviderList(p *modelsPage, empty bool) {
+	if empty {
+		ui.Column().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+			panelEmptyActions(packageIcon, "尚未添加模型服务",
 				"添加服务后即可配置模型", func() {
-					uiButton(c.Key("add-first-service"), t, btnPrimary, plusIcon, "添加服务…",
+					uiButton(btnPrimary, plusIcon, "添加服务…",
 						false, func() { a.editProvider("") })
 				})
-			if p.saveErr != "" || p.refreshErr != "" {
-				ui.Row(c).Justify(ui.Center).Padding(0, settingsPad, settingsPad).Children(func() {
-					ui.Column(c).Grow(1).MinWidth(0).MaxWidth(settingsContentMaxW).Gap(space2).
-						Children(func() { a.drawModelSettingsErrors(c, t) })
+			ui.Show(func() bool {
+				_ = a.settingsRev.Get()
+				return p.saveErr != "" || p.refreshErr != ""
+			}, func() {
+				ui.Row().Style(s.Justify(s.Center), s.Padding(0, settingsPad, settingsPad)).Children(func() {
+					ui.Column().Style(
+						s.Grow(1), s.MinWidth(0), s.MaxWidth(settingsContentMaxW), s.Gap(space2),
+					).Children(func() { a.drawModelSettingsErrors() })
 				})
-			}
+			})
 		})
 		return
 	}
-	settingsScroll(c, &p.serviceScroll, func() {
-		a.drawDefaultModelSection(c, t, p)
-		names := p.providerNames()
-		settingSectionWith(c.Key("service-list"), t, "服务", func() {
-			uiButton(c.Key("add"), t, btnSecondary, plusIcon, "添加服务…", false,
-				func() { a.editProvider("") })
+	settingsScroll(p.serviceScroll, func() {
+		a.drawDefaultModelSection(p)
+		settingSectionWith("服务", func() {
+			uiButton(btnSecondary, plusIcon, "添加服务…", false, func() { a.editProvider("") })
 		}, func() {
-			if len(names) == 0 {
-				settingCard(c, t, func() {
-					ui.Text(c, "尚未添加模型服务").FontSize(uiSize).TextColor(t.TextMuted).
-						Padding(space3, space4)
-				})
-				return
-			}
-			settingCardList(c, t, len(names), func(i int) any { return names[i] }, func(i int) {
-				a.drawProviderRow(c, t, p, names[i])
-			})
-		})
-		a.drawModelAdvancedSection(c, t, p)
-		a.drawModelSettingsErrors(c, t)
-	})
-}
-
-func (a *App) drawDefaultModelSection(c *ui.Context, t *ui.Theme, p *modelsPage) {
-	choices := p.defaultModelChoices()
-	level := p.effectiveDefaultThinking(p.pickModel, p.pickThinking)
-	settingSection(c.Key("default-model-section"), t, "默认配置", func() {
-		settingCard(c.Key("default-model-card"), t, func() {
-			settingItem(c, t, "默认模型", "", func() {
-				if len(choices) == 1 {
-					ui.Text(c, "尚无模型").FontSize(uiSize).TextColor(t.TextMuted)
+			ui.Dynamic(func() {
+				_ = a.settingsRev.Get()
+				names := p.providerNames()
+				if len(names) == 0 {
+					settingCard(func() {
+						ui.Text("尚未添加模型服务").Style(
+							s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted),
+							s.Padding(space3, space4),
+						)
+					})
 					return
 				}
-				summary := summarizeModelChoice(choices, p.pickModel, "自动", level)
-				modelThinkingPicker(c, t, "settings-default-model", "默认模型", summary,
-					true, false, choices, p.pickModel, level, a.chooseDefaultModel)
-			})
-		})
-	})
-}
-
-func (a *App) drawModelAdvancedSection(c *ui.Context, t *ui.Theme, p *modelsPage) {
-	ttlOptions := p.cacheTTLOptions()
-	settingSection(c.Key("model-advanced-section"), t, "高级", func() {
-		settingCard(c.Key("cache-ttl-card"), t, func() {
-			settingItem(c, t, "提示词缓存有效期", "空闲超时后自动折叠旧工具输出", func() {
-				fieldSelect(c, t, "settings-cache-ttl", "提示词缓存有效期", &p.pickCacheTTL,
-					ttlOptions, formatCacheTTL, false, a.chooseCacheTTL)
-			})
-		})
-	})
-}
-
-func (a *App) drawProviderRow(c *ui.Context, t *ui.Theme, p *modelsPage, name string) {
-	prov := p.cfg.Providers[name]
-	row := modelSettingsRow(c.Key(name), t, name, func() { p.openProvider(name) })
-	if p.focusService == name {
-		row.Focus().ScrollIntoView()
-		p.focusService = ""
-	}
-	subtitle := providerSummary(prov)
-	row.Children(func() {
-		drawModelRowTitle(c, name, subtitle)
-		if issue := p.providerIssue(name); issue != "" {
-			ui.Text(c, issue).FontSize(captionSize).TextColor(t.Warning).SingleLine().MinWidth(0)
-		}
-		drawModelRowTrail(c, t, fmt.Sprintf("%d 个模型", len(prov.Models)))
-	})
-}
-
-func (a *App) drawProviderDetails(c *ui.Context, t *ui.Theme, p *modelsPage) {
-	name := p.provider
-	prov := p.cfg.Providers[name]
-	settingsScroll(c, &p.modelScroll, func() {
-		settingSection(c.Key("connection-section"), t, "连接", func() {
-			settingCard(c.Key("connection-card"), t, func() {
-				row := modelSettingsRow(c.Key("connection"), t, "连接设置",
-					func() { a.editProvider(name) })
-				issue := p.providerIssue(name)
-				subtitle := providerSummary(prov)
-				row.Children(func() {
-					drawModelRowTitle(c, "连接设置", subtitle)
-					if issue != "" {
-						ui.Text(c, issue).FontSize(captionSize).TextColor(t.Warning).
-							SingleLine().MinWidth(0)
-					}
-					drawModelRowTrail(c, t, "")
+				settingCardList(len(names), func(i int) any { return names[i] }, func(i int) {
+					a.drawProviderRow(p, names[i])
 				})
 			})
 		})
-		a.drawProviderModels(c, t, p, prov)
-		a.drawModelSettingsErrors(c, t)
+		a.drawModelAdvancedSection(p)
+		a.drawModelSettingsErrors()
+	})
+}
+
+func (a *App) drawDefaultModelSection(p *modelsPage) {
+	settingSection("默认配置", func() {
+		settingCard(func() {
+			settingItem("默认模型", "", func() {
+				hasModels := func() bool {
+					_ = a.settingsRev.Get()
+					return len(p.defaultModelChoices()) > 1
+				}
+				ui.Show(func() bool { return !hasModels() }, func() {
+					ui.Text("尚无模型").Style(
+						s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted),
+					)
+				}, func() {
+					choices := func() []modelChoice {
+						_ = a.settingsRev.Get()
+						return p.defaultModelChoices()
+					}
+					level := func() string {
+						_ = a.settingsRev.Get()
+						return p.effectiveDefaultThinking(p.pickModel, p.pickThinking)
+					}
+					summary := func() string {
+						return summarizeModelChoice(choices(), p.pickModel, "自动", level())
+					}
+					modelThinkingPicker("settings-default-model", "默认模型", summary,
+						true, false,
+						choices,
+						func() string { return p.pickModel },
+						level,
+						a.chooseDefaultModel)
+				})
+			})
+		})
+	})
+}
+
+func (a *App) drawModelAdvancedSection(p *modelsPage) {
+	settingSection("高级", func() {
+		settingCard(func() {
+			settingItem("提示词缓存有效期", "空闲超时后自动折叠旧工具输出", func() {
+				fieldSelect("settings-cache-ttl", "提示词缓存有效期", p.pickCacheTTL,
+					func() []int {
+						_ = a.settingsRev.Get()
+						return p.cacheTTLOptions()
+					},
+					formatCacheTTL, false, a.chooseCacheTTL)
+			})
+		})
+	})
+}
+
+func (a *App) drawProviderRow(p *modelsPage, name string) {
+	c := ui.Current()
+	prov := p.cfg.Providers[name]
+	row := modelSettingsRow(name, func() { a.openProvider(name) })
+	ui.Effect(func() {
+		_ = a.settingsRev.Get()
+		if p.focusService == name {
+			p.focusService = ""
+			c.Post(func() {
+				row.Focus()
+				row.ScrollIntoView(ui.ScrollIntoViewOptions{})
+			})
+		}
+	})
+	subtitle := providerSummary(prov)
+	issue := p.providerIssue(name)
+	row.Children(func() {
+		drawModelRowTitle(name, subtitle)
+		if issue != "" {
+			ui.Text(issue).Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.Warning),
+				s.SingleLine(true), s.MinWidth(0),
+			)
+		}
+		drawModelRowTrail(fmt.Sprintf("%d 个模型", len(prov.Models)))
+	})
+}
+
+func (a *App) drawProviderDetails(p *modelsPage) {
+	name := p.provider
+	settingsScroll(p.modelScroll, func() {
+		settingSection("连接", func() {
+			settingCard(func() {
+				ui.Dynamic(func() {
+					_ = a.settingsRev.Get()
+					prov := p.cfg.Providers[name]
+					row := modelSettingsRow("连接设置", func() { a.editProvider(name) })
+					issue := p.providerIssue(name)
+					subtitle := providerSummary(prov)
+					row.Children(func() {
+						drawModelRowTitle("连接设置", subtitle)
+						if issue != "" {
+							ui.Text(issue).Style(
+								s.FontSize(captionSize), s.TextColor(s.Palette.Warning),
+								s.SingleLine(true), s.MinWidth(0),
+							)
+						}
+						drawModelRowTrail("")
+					})
+				})
+			})
+		})
+		a.drawProviderModels(p, name)
+		a.drawModelSettingsErrors()
 	})
 }
 
@@ -195,40 +278,53 @@ func providerSummary(prov config.Provider) string {
 	return strings.Join(parts, " · ")
 }
 
-func (a *App) drawProviderModels(c *ui.Context, t *ui.Theme, p *modelsPage, prov config.Provider) {
+func (a *App) drawProviderModels(p *modelsPage, provider string) {
+	c := ui.Current()
 	var add ui.Element
-	settingSectionWith(c.Key("model-list"), t, "模型", func() {
-		add = uiButton(c.Key("add"), t, btnSecondary, plusIcon, "添加模型…", false,
-			func() { a.editModel("") })
+	settingSectionWith("模型", func() {
+		add = uiButton(btnSecondary, plusIcon, "添加模型…", false, func() { a.editModel("") })
 	}, func() {
-		if len(prov.Models) == 0 {
-			settingCard(c, t, func() {
-				ui.Text(c, "此服务还没有模型").
-					FontSize(uiSize).TextColor(t.TextMuted).Padding(space3, space4)
+		ui.Dynamic(func() {
+			_ = a.settingsRev.Get()
+			prov := p.cfg.Providers[provider]
+			if len(prov.Models) == 0 {
+				settingCard(func() {
+					ui.Text("此服务还没有模型").Style(
+						s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted),
+						s.Padding(space3, space4),
+					)
+				})
+				return
+			}
+			names := make(map[string]int, len(prov.Models))
+			for id, model := range prov.Models {
+				names[cmp.Or(model.Name, id)]++
+			}
+			ids := slices.Sorted(maps.Keys(prov.Models))
+			settingCardList(len(ids), func(i int) any { return ids[i] }, func(i int) {
+				id := ids[i]
+				m := prov.Models[id]
+				title := cmp.Or(m.Name, id)
+				a.drawProviderModelRow(p, id, title, m, names[title] > 1)
 			})
-			return
-		}
-		names := make(map[string]int, len(prov.Models))
-		for id, model := range prov.Models {
-			names[cmp.Or(model.Name, id)]++
-		}
-		ids := slices.Sorted(maps.Keys(prov.Models))
-		settingCardList(c, t, len(ids), func(i int) any { return ids[i] }, func(i int) {
-			id := ids[i]
-			m := prov.Models[id]
-			title := cmp.Or(m.Name, id)
-			a.drawProviderModelRow(c, t, p, id, title, m, names[title] > 1)
 		})
 	})
-	if p.focusAddModel && add.Valid() {
-		add.Focus().ScrollIntoView()
-		p.focusAddModel = false
-	}
+	ui.Effect(func() {
+		_ = a.settingsRev.Get()
+		if p.focusAddModel && add.Valid() {
+			p.focusAddModel = false
+			c.Post(func() {
+				add.Focus()
+				add.ScrollIntoView(ui.ScrollIntoViewOptions{})
+			})
+		}
+	})
 }
 
 func (a *App) drawProviderModelRow(
-	c *ui.Context, t *ui.Theme, p *modelsPage, id, title string, m config.Model, showID bool,
+	p *modelsPage, id, title string, m config.Model, showID bool,
 ) {
+	c := ui.Current()
 	label, subtitle := title, modelCapabilitySummary(m)
 	if showID {
 		label = title + " · " + id
@@ -238,66 +334,83 @@ func (a *App) drawProviderModelRow(
 			subtitle = id
 		}
 	}
-	row := modelSettingsRow(c.Key(id), t, label, func() { a.editModel(id) })
-	if p.focusModel == id {
-		row.Focus().ScrollIntoView()
-		p.focusModel = ""
-	}
-	row.Children(func() {
-		drawModelRowTitle(c, title, subtitle)
-		if p.pickModel == p.provider+"/"+id {
-			ui.Text(c, "默认").FontSize(captionSize).TextColor(accentFg(t)).
-				Padding(space1/2, space2).Radius(radiusXS).Background(fillActive(t)).
-				SingleLine().Shrink(0)
+	row := modelSettingsRow(label, func() { a.editModel(id) })
+	ui.Effect(func() {
+		_ = a.settingsRev.Get()
+		if p.focusModel == id {
+			p.focusModel = ""
+			c.Post(func() {
+				row.Focus()
+				row.ScrollIntoView(ui.ScrollIntoViewOptions{})
+			})
 		}
-		drawModelRowTrail(c, t, "")
+	})
+	row.Children(func() {
+		drawModelRowTitle(title, subtitle)
+		if p.pickModel == p.provider+"/"+id {
+			ui.Text("默认").Style(
+				s.FontSize(captionSize),
+				s.Dynamic(func() s.Attr { return s.TextColor(accentFg(c.Theme())) }),
+				s.Padding(space1/2, space2), s.Radius(radiusXS),
+				s.Background(tokenFillActive), s.SingleLine(true), s.NoShrink(true),
+			)
+		}
+		drawModelRowTrail("")
 	})
 }
 
 // modelSettingsRow 画卡片内全宽可点击行，无内圆角以交由外层 settingCardList 统一裁切。
-func modelSettingsRow(c *ui.Context, t *ui.Theme, label string, action func()) ui.Element {
-	btn := ui.ButtonBase(c).Justify(ui.Start).AlignItems(ui.Center).
-		Padding(space3, space4).Gap(space2).MinHeight(formRowMinHeight).
-		Label(label).Tooltip(label)
-	switch {
-	case btn.Pressed():
-		btn.Background(fillPressed(t))
-	case btn.Hovered():
-		btn.Background(fillHover(t))
-	}
-	btn.OnClick(action)
-	return btn
+func modelSettingsRow(label string, action func()) ui.Element {
+	return ui.ButtonBase().Style(modelSettingsRowStyle).
+		Label(label).Tooltip(label).OnClick(action)
 }
 
-func drawModelRowTitle(c *ui.Context, title, subtitle string) {
-	ui.Column(c).Grow(1).MinWidth(0).Gap(space1 / 2).Children(func() {
-		ui.Text(c, title).FontSize(uiSize).SingleLine()
+func drawModelRowTitle(title, subtitle string) {
+	ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(space1/2)).Children(func() {
+		ui.Text(title).Style(s.FontSize(uiSize), s.SingleLine(true))
 		if subtitle != "" {
-			ui.Text(c, subtitle).FontSize(captionSize).TextColor(c.Theme().TextMuted).SingleLine()
+			ui.Text(subtitle).Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+			)
 		}
 	})
 }
 
-func drawModelRowTrail(c *ui.Context, t *ui.Theme, label string) {
+func drawModelRowTrail(label string) {
 	if label != "" {
-		ui.Text(c, label).FontSize(captionSize).TextColor(t.TextMuted).SingleLine().MinWidth(0)
+		ui.Text(label).Style(
+			s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+			s.SingleLine(true), s.MinWidth(0),
+		)
 	}
-	ui.Icon(c, chevronIcon).FontSize(iconSM).TextColor(t.TextMuted).Shrink(0)
+	ui.Icon(chevronIcon).Style(
+		s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+	)
 }
 
-func (a *App) drawModelSettingsErrors(c *ui.Context, t *ui.Theme) {
+func (a *App) drawModelSettingsErrors() {
 	p := &a.settings.models
-	if p.saveErr != "" {
-		ui.Text(c, p.saveErr).FontSize(captionSize).TextColor(t.Danger).Selectable()
-	}
-	if p.refreshErr != "" {
-		ui.Row(c).AlignItems(ui.Center).Gap(space2).Children(func() {
-			ui.Text(c, p.refreshErr).Grow(1).MinWidth(0).
-				FontSize(captionSize).TextColor(t.Warning)
-			uiButton(c.Key("retry-models"), t, btnSecondary, rotateCCWIcon, "重试", false,
-				a.refreshOptions)
+	ui.Show(func() bool {
+		_ = a.settingsRev.Get()
+		return p.saveErr != ""
+	}, func() {
+		ui.Text(func() string {
+			_ = a.settingsRev.Get()
+			return p.saveErr
+		}).Style(s.FontSize(captionSize), s.TextColor(s.Palette.Danger)).Selectable()
+	})
+	ui.Show(func() bool {
+		_ = a.settingsRev.Get()
+		return p.refreshErr != ""
+	}, func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(space2)).Children(func() {
+			ui.Text(func() string {
+				_ = a.settingsRev.Get()
+				return p.refreshErr
+			}).Style(s.Grow(1), s.MinWidth(0), s.FontSize(captionSize), s.TextColor(s.Palette.Warning))
+			uiButton(btnSecondary, rotateCCWIcon, "重试", false, a.refreshOptions)
 		})
-	}
+	})
 }
 
 func (p *modelsPage) providerIssue(name string) string {

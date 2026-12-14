@@ -25,6 +25,7 @@ func (a *App) saveTab(ch *chat, tb *fileTab, then func(string)) {
 	for pending := range a.fileWrites {
 		if insideWorktree(pending, path) {
 			tb.err = "已有文件操作正在处理此路径，请稍后保存"
+			tb.bump()
 			if then != nil {
 				then(tb.err)
 			}
@@ -33,6 +34,7 @@ func (a *App) saveTab(ch *chat, tb *fileTab, then func(string)) {
 	}
 	if a.wt.recoveries[ch.id].Root != "" || !a.beginFileWrite(path) {
 		tb.err = "工作树不可用，请稍后再试或先恢复工作树"
+		tb.bump()
 		if then != nil {
 			then(tb.err)
 		}
@@ -41,11 +43,13 @@ func (a *App) saveTab(ch *chat, tb *fileTab, then func(string)) {
 	buf, stat, win := tb.ed.Buffer, tb.stat, a.win
 	snap := buf.Snapshot()
 	tb.saving, tb.err = true, ""
+	tb.bump()
 	go func() {
 		st, err := writeFile(path, snap, stat)
 		win.Update(func() {
 			a.endFileWrite(path)
 			message := tb.finishSave(buf, snap.Version(), st, err)
+			ch.bump()
 			if then != nil {
 				then(message)
 			}
@@ -136,6 +140,7 @@ func fileModeForWrite(p string, stat fileStat, strict bool) (fs.FileMode, error)
 // finishSave 只有在写入的仍是当前缓冲区的当前版本时才标为已保存。
 func (tb *fileTab) finishSave(buf *editor.Buffer, version uint64, st fileStat, err error) string {
 	tb.saving = false
+	defer tb.bump()
 	switch {
 	case errors.Is(err, errChanged):
 		tb.changed = true
@@ -168,11 +173,16 @@ func (a *App) syncTab(tb *fileTab) {
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		tb.gone = true
+		tb.bump()
 	case err != nil: // 暂时看不了（权限、网络盘等）：等下一次核对
 	case tb.stat.same(info):
-		tb.gone = false
+		if tb.gone {
+			tb.gone = false
+			tb.bump()
+		}
 	case tb.dirty():
 		tb.changed, tb.gone = true, false
+		tb.bump()
 	default:
 		tb.gone = false
 		a.reloadTab(tb, false)
@@ -185,6 +195,7 @@ func (a *App) reloadTab(tb *fileTab, force bool) {
 		return
 	}
 	tb.reloading = true
+	tb.bump()
 	p := tb.path
 	go func() {
 		content := readTab(p)
@@ -218,6 +229,7 @@ func (tb *fileTab) reload(content tabContent, force bool) bool {
 		tb.changed, tb.gone = false, false
 	}
 	tb.applyFileLocation()
+	tb.bump()
 	return true
 }
 
@@ -227,4 +239,5 @@ func (tb *fileTab) keep() {
 		tb.stat = fileStat{info.ModTime(), info.Size()}
 	}
 	tb.changed = false
+	tb.bump()
 }

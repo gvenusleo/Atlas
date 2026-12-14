@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
@@ -21,296 +22,511 @@ const (
 )
 
 // filesCard 渲染检查器中的「文件」面板正文：顶部文件标签栏、左侧文件树、右侧文件内容。
-func (a *App) filesCard(c *ui.Context, t *ui.Theme, ch *chat, cardW float32) {
+func (a *App) filesCard(ch *chat, cardW func() float32) {
 	fp := ch.files
-	ui.Column(c.Key("files-card")).Grow(1).MinHeight(0).Focusable().Bind(&fp.focus).
-		Children(func() {
-			a.fileShortcuts(c, ch)
-			a.fileTabs(c, t, ch)
-			if fp.treeHidden {
-				a.fileContent(c, t, ch)
-				return
-			}
-			maxTree := max(cardW*0.45, treeMin)
-			fp.treeWidth = min(max(fp.treeWidth, treeMin), maxTree)
-			quietSplit(c, t, &fp.treeWidth, t.Border, func() { a.fileTree(c, t, ch) },
-				func() { a.fileContent(c, t, ch) }).SplitReset(treeDefault).Grow(1).MinHeight(0)
-		})
-}
-
-func (a *App) fileShortcuts(c *ui.Context, ch *chat) {
-	fp := ch.files
-	c.OnShortcut(ui.Cmd, ui.KeyW, func() {
-		if len(fp.tabs) > 0 && a.unsaved.ch == nil {
-			a.closeFileTab(ch, fp.tabs[fp.active])
-			if !a.unsaved.open {
-				fp.focus.Focus(c)
-			}
-		}
-	})
-	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyBracketLeft, func() { a.stepFileTab(ch, -1) })
-	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyBracketRight, func() { a.stepFileTab(ch, 1) })
-}
-
-func (a *App) fileTabs(c *ui.Context, t *ui.Theme, ch *chat) {
-	fp := ch.files
-	busy := a.unsaved.ch != nil
-	labels := fp.tabLabels()
-	items := make([]tabItem, len(fp.tabs))
-	for i, tb := range fp.tabs {
-		if tb.preview && tb.dirty() {
-			tb.preview = false
-		}
-		items[i] = tabItem{
-			id: tb.id, icon: fileIcon(tb.path), label: labels[i],
-			dirty: tb.dirty(), preview: tb.preview, closeLabel: "关闭文件",
-			pick: func() {
-				fp.active, fp.bar.reveal = i, tb.id
-				a.syncTab(tb)
-			},
-			pin:  func() { tb.preview = false },
-			menu: func(m *ui.Menu) func() { return a.fileTabMenu(m, ch, tb, busy) },
-		}
-		if !busy {
-			items[i].close = func() { a.closeFileTab(ch, tb) }
-		}
-	}
-	ui.Row(c).Height(tabBarHeight(c)).Shrink(0).AlignItems(ui.Center).Gap(space1/2).
-		Padding(0, tabInset).DragWindow().
-		Children(func() {
-			treeToggle(c, t, &fp.treeHidden)
-			if len(items) == 0 {
-				ui.Text(c, "文件").FontSize(uiSize).TextColor(t.Text).
-					Padding(0, space1+2).SingleLine()
-			}
-			a.tabStrip(c.Key(&fp.bar), t, "file", items, fp.active, &fp.bar, func(from, gap int) {
-				fp.moveTab(fp.tabs[from], gap)
-			})
-			ui.Box(c).Grow(1).MinWidth(0)
-			a.inspectorActions(c, t, ch)
-		})
-}
-
-func (a *App) fileTabMenu(m *ui.Menu, ch *chat, tb *fileTab, busy bool) func() {
-	switch {
-	case m.Item("固定页签").Disabled(!tb.preview).Chosen():
-		return func() { tb.preview = false }
-	case m.Item("关闭").Shortcut(ui.Cmd, ui.KeyW).Disabled(busy).Chosen():
-		return func() { a.closeFileTab(ch, tb) }
-	case m.Item("关闭其他标签页").Disabled(busy || len(ch.files.tabs) < 2).Chosen():
-		return func() { a.closeFileTabs(ch, func(tab *fileTab) bool { return tab != tb }) }
-	case m.Item("关闭全部标签页").Disabled(busy).Chosen():
-		return func() { a.closeFileTabs(ch, func(*fileTab) bool { return true }) }
-	}
-	return nil
-}
-
-func (a *App) fileContent(c *ui.Context, t *ui.Theme, ch *chat) {
-	fp := ch.files
-	ui.Column(c).Grow(1).MinWidth(0).MinHeight(0).Children(func() {
-		if len(fp.tabs) == 0 {
-			panelEmpty(c, t, folderIcon, "打开的文件显示在这里", "请在左侧文件树中选择一个文件", "", nil)
-			return
-		}
-		tb := fp.tabs[fp.active]
-		ui.Column(c.Key("file-" + strconv.Itoa(tb.id))).Grow(1).MinHeight(0).Children(func() {
-			a.fileHeader(c, t, ch, relOrAbs(ch.cwd, tb.path), tb)
-			a.fileBanner(c, t, ch, tb)
-			a.fileBody(c, t, ch, tb)
-		})
-	})
-}
-
-func (a *App) fileHeader(c *ui.Context, t *ui.Theme, ch *chat, rel string, tb *fileTab) {
-	ui.Row(c).Height(controlHeightMD+space1).AlignItems(ui.Center).Gap(space1).
-		Padding(0, space2, 0, space3).
-		BorderWidth(0, 0, 1, 0).BorderColor(borderSubtle(t)).Children(func() {
-		pathLabel(c, t, filepath.ToSlash(rel))
-		if tb.ed != nil && !tb.render && !tb.gone {
-			if start, end, hasSel := tb.selectedLines(); hasSel {
-				textButton(c.Key("quote-file"), t, quoteLinesLabel(start, end),
-					"引用选中行到对话 (⌘L)", func() { a.quoteFileToComposer(ch, tb) })
-			}
-		}
-		if tb.ed != nil && a.worktreeBlocked(tb.path) {
-			ui.Text(c, "只读").FontSize(captionSize).TextColor(t.TextMuted).
-				Padding(1, space1+2).Radius(radiusXS).Background(fillSubtle(t)).SingleLine()
-		}
-		if tb.dirty() {
-			uiTextButton(c, t, "放弃", "放弃未保存修改并重新载入", tb.saving || tb.reloading, func() {
-				a.reloadTab(tb, true)
-			})
-			uiButton(c, t, btnPrimary, nil, "保存", tb.saving || tb.reloading, func() {
-				a.saveTab(ch, tb, nil)
-			}).Height(controlHeightSM)
-		}
-		renderToggle(c, t, tb)
-	})
-}
-
-func renderToggle(c *ui.Context, t *ui.Theme, tb *fileTab) {
-	if tb.ed == nil || !(isMarkdown(tb.path) || isSVG(tb.path) || isCSV(tb.path)) {
+	if fp == nil {
 		return
 	}
-	glyph, label := codeIcon, "查看源码"
-	if !tb.render {
-		glyph, label = eyeIcon, "预览"
-		if isCSV(tb.path) {
-			label = "查看表格"
+
+	activeTab := func() *fileTab {
+		if fp.active >= 0 && fp.active < len(fp.tabs) {
+			return fp.tabs[fp.active]
 		}
+		return nil
 	}
-	iconButton(c, t, glyph, label, barButton, func() { tb.render = !tb.render })
+	card := ui.Column().Key("files-card").Style(s.Grow(1), s.MinHeight(0)).
+		Focusable().Ref(&fp.focus)
+	card.OnShortcut(ui.Cmd, ui.KeyW, func() {
+		if tb := activeTab(); tb != nil && a.unsaved.ch == nil {
+			a.closeFileTab(ch, tb)
+			if a.unsaved.open == nil || !a.unsaved.open.Peek() {
+				fp.focus.Focus()
+			}
+		}
+	}).OnShortcut(ui.Cmd|ui.Shift, ui.KeyBracketLeft, func() { a.stepFileTab(ch, -1) }).
+		OnShortcut(ui.Cmd|ui.Shift, ui.KeyBracketRight, func() { a.stepFileTab(ch, 1) }).
+		OnShortcut(ui.Cmd, ui.KeyF, func() {
+			if tb := activeTab(); tb != nil && tb.ed != nil && peekSig(tb.renderSig) &&
+				(isMarkdown(tb.path) || isCSV(tb.path)) {
+				tb.findOpen.Set(true)
+			}
+		}).
+		OnShortcut(ui.Cmd, ui.KeyZ, func() {
+			if tb := activeTab(); tb != nil && tb.ed != nil && peekSig(tb.renderSig) &&
+				isMarkdown(tb.path) && a.canEditMarkdown(ch, tb) {
+				tb.ed.Buffer.Undo()
+				tb.bump()
+			}
+		}).
+		OnShortcut(ui.Cmd|ui.Shift, ui.KeyZ, func() {
+			if tb := activeTab(); tb != nil && tb.ed != nil && peekSig(tb.renderSig) &&
+				isMarkdown(tb.path) && a.canEditMarkdown(ch, tb) {
+				tb.ed.Buffer.Redo()
+				tb.bump()
+			}
+		}).
+		OnShortcut(ui.Cmd, ui.KeyS, func() {
+			if tb := activeTab(); tb != nil && tb.ed != nil && peekSig(tb.renderSig) &&
+				isMarkdown(tb.path) && tb.dirty() && a.canEditMarkdown(ch, tb) {
+				tb.onSave()
+			}
+		})
+
+	card.Children(func() {
+		a.fileTabs(ch)
+		sp := quietSplit(fp.treeWidthSig, func(t *ui.Theme) s.Color { return t.Border },
+			func() { a.fileTree(ch) },
+			func() { a.fileContent(ch) },
+		).Reset(treeDefault).Limits(ui.SplitLimits{FirstMin: treeMin}).Collapsed(fp.treeHiddenSig)
+		sp.Style(s.Grow(1), s.MinHeight(0))
+		ui.Watch(func() float32 { return max(cardW()*0.45, treeMin) }, func(maxW, _ float32) {
+			sp.Limits(ui.SplitLimits{FirstMin: treeMin, FirstMax: maxW})
+			if fp.treeWidthSig.Peek() > maxW {
+				fp.treeWidthSig.Set(maxW)
+			}
+		})
+	})
+}
+
+func (a *App) fileTabs(ch *chat) {
+	fp := ch.files
+	labels := ui.NewMemoFunc(func() map[int]string {
+		fp.tabsSig.Get()
+		fp.rev.Get()
+		return fp.tabLabels()
+	}, nil)
+
+	ui.Row().Style(
+		tabBarHeightAttr(), s.NoShrink(true), s.Align(s.Center),
+		s.Gap(space1/2), s.Padding(0, tabInset),
+	).DragWindow().Children(func() {
+		treeToggle(fp.treeHiddenSig)
+		ui.Show(func() bool { return len(fp.tabsSig.Get()) == 0 }, func() {
+			ui.Text("文件").Style(
+				s.FontSize(uiSize), s.TextColor(s.Palette.Text),
+				s.Padding(0, space1+2), s.SingleLine(true),
+			)
+		})
+		tabStrip("file", fp.tabsSig, fp.activeSig, tabSpec[*fileTab]{
+			id: func(tb *fileTab) int { return tb.id },
+			icon: func(tb *fileTab) *ui.SVG {
+				tb.rev.Get()
+				return fileIcon(tb.path)
+			},
+			label: func(tb *fileTab) string {
+				if lbl, ok := labels.Get()[tb.id]; ok {
+					return lbl
+				}
+				return filepath.Base(tb.path)
+			},
+			dirty: func(tb *fileTab) bool {
+				return tb.dirtyReactive()
+			},
+			preview: func(tb *fileTab) bool {
+				tb.rev.Get()
+				return tb.preview && !tb.dirtyReactive()
+			},
+			closeLabel: "关闭文件",
+			onPick: func(idx int) {
+				if idx >= 0 && idx < len(fp.tabs) {
+					fp.active = idx
+					a.syncTab(fp.tabs[idx])
+					fp.bump()
+				}
+			},
+			onPin: func(tb *fileTab) {
+				if tb.preview {
+					tb.preview = false
+					tb.bump()
+				}
+			},
+			onClose: func(idx int) {
+				if a.unsaved.ch == nil && idx >= 0 && idx < len(fp.tabs) {
+					a.closeFileTab(ch, fp.tabs[idx])
+				}
+			},
+			onReorder: fp.moveTab,
+			menu: func(tb *fileTab) func(*ui.Menu) {
+				return func(m *ui.Menu) { a.fileTabMenu(m, ch, tb) }
+			},
+		})
+		ui.Box().Style(s.Grow(1), s.MinWidth(0))
+		a.inspectorActions(ch)
+	})
+}
+
+func (a *App) fileTabMenu(m *ui.Menu, ch *chat, tb *fileTab) {
+	busy := a.unsaved.ch != nil
+	m.Item("固定页签").Disabled(!tb.preview).OnClick(func() {
+		tb.preview = false
+		tb.bump()
+	})
+	m.Item("关闭").Shortcut(ui.Cmd, ui.KeyW).Disabled(busy).OnClick(func() {
+		a.closeFileTab(ch, tb)
+	})
+	m.Item("关闭其他标签页").Disabled(busy || len(ch.files.tabs) < 2).OnClick(func() {
+		a.closeFileTabs(ch, func(tab *fileTab) bool { return tab != tb })
+	})
+	m.Item("关闭全部标签页").Disabled(busy).OnClick(func() {
+		a.closeFileTabs(ch, func(*fileTab) bool { return true })
+	})
+}
+
+func (a *App) fileContent(ch *chat) {
+	fp := ch.files
+	activeTab := func() *fileTab {
+		tabs := fp.tabsSig.Get()
+		idx := fp.activeSig.Get()
+		if idx >= 0 && idx < len(tabs) {
+			return tabs[idx]
+		}
+		return nil
+	}
+	ui.Column().Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0)).Children(func() {
+		ui.DynamicOn(activeTab, func(tb *fileTab) {
+			if tb == nil {
+				panelEmpty(folderIcon, "打开的文件显示在这里", "请在左侧文件树中选择一个文件", "", nil)
+				return
+			}
+			// 用户修改预览页签时自动固定，防止被下次单击覆盖。
+			ui.Watch(tb.dirtyReactive, func(dirty, _ bool) {
+				if dirty && tb.preview {
+					tb.preview = false
+					tb.bump()
+				}
+				ch.bump()
+			})
+			ui.Column().Key("file-"+strconv.Itoa(tb.id)).Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+				a.fileHeader(ch, tb)
+				a.fileBanner(ch, tb)
+				a.fileBody(ch, tb)
+			})
+		})
+	})
+}
+
+func (a *App) fileHeader(ch *chat, tb *fileTab) {
+	ui.Row().Style(
+		s.Height(controlHeightMD+space1), s.NoShrink(true), s.Align(s.Center), s.Gap(space1),
+		s.Padding(0, space2, 0, space3),
+		s.BorderColor(tokenBorderSubtle), s.BorderWidth(0, 0, 1, 0),
+	).Children(func() {
+		ui.Dynamic(func() {
+			tb.rev.Get()
+			pathLabel(filepath.ToSlash(relOrAbs(ch.cwd, tb.path)))
+		})
+		hasSel := func() bool {
+			tb.rev.Get()
+			if tb.ed == nil || tb.renderSig.Get() || tb.gone {
+				return false
+			}
+			_, _, ok := tb.selectedLines()
+			return ok
+		}
+		ui.Show(hasSel, func() {
+			textButton(func() string {
+				start, end, _ := tb.selectedLines()
+				return quoteLinesLabel(start, end)
+			}, "引用选中行到对话 (⌘L)", func() { a.quoteFileToComposer(ch, tb) })
+		})
+		ui.Show(func() bool {
+			tb.rev.Get()
+			a.wtRev.Get()
+			return tb.ed != nil && a.worktreeBlocked(tb.path)
+		}, func() {
+			ui.Text("只读").Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+				s.Padding(1, space1+2), s.Radius(radiusXS),
+				s.Background(tokenFillSubtle), s.SingleLine(true),
+			)
+		})
+		ui.Show(tb.dirtyReactive, func() {
+			busy := func() bool {
+				tb.rev.Get()
+				return tb.saving || tb.reloading
+			}
+			uiTextButton("放弃", "放弃未保存修改并重新载入", busy, func() {
+				a.reloadTab(tb, true)
+			})
+			uiButton(btnPrimary, nil, "保存", busy, func() {
+				a.saveTab(ch, tb, nil)
+			}).Style(s.Height(controlHeightSM))
+		})
+		renderToggle(tb)
+	})
+}
+
+func renderToggle(tb *fileTab) {
+	canPreview := func() bool {
+		tb.rev.Get()
+		return tb.ed != nil && (isMarkdown(tb.path) || isSVG(tb.path) || isCSV(tb.path))
+	}
+	ui.Show(canPreview, func() {
+		glyph := func() *ui.SVG {
+			if tb.renderSig.Get() {
+				return codeIcon
+			}
+			return eyeIcon
+		}
+		label := func() string {
+			if tb.renderSig.Get() {
+				return "查看源码"
+			}
+			if isCSV(tb.path) {
+				return "查看表格"
+			}
+			return "预览"
+		}
+		iconButton(glyph, label, barButton, func() {
+			tb.setRender(!peekSig(tb.renderSig))
+		})
+	})
 }
 
 // pathLabel 画文件路径：目录在左可收缩省略，文件名在末尾保持完整可见。
-func pathLabel(c *ui.Context, t *ui.Theme, rel string) {
+func pathLabel(rel string) {
 	dir, name := path.Split(rel)
 	dir = strings.ReplaceAll(strings.TrimSuffix(dir, "/"), "/", " / ")
-	ui.Row(c).Grow(1).MinWidth(0).Gap(space1).AlignItems(ui.Center).ClipX().Children(func() {
+	ui.Row().Style(
+		s.Grow(1), s.MinWidth(0), s.Gap(space1), s.Align(s.Center), s.Overflow(s.ClipX),
+	).Children(func() {
 		if dir != "" {
-			ui.Text(c, dir+" /").FontSize(captionSize).TextColor(t.TextMuted).
-				SingleLine().MinWidth(0).Shrink(1)
-		}
-		ui.Text(c, name).FontSize(captionSize).SingleLine().Shrink(0)
-	})
-}
-
-func (a *App) fileBanner(c *ui.Context, t *ui.Theme, ch *chat, tb *fileTab) {
-	msg, color := "", t.Warning
-	switch {
-	case tb.err != "":
-		msg, color = tb.err, t.Danger
-	case tb.changed:
-		msg = "文件已在磁盘上更改"
-	case tb.gone:
-		msg = "文件已被删除，保存会重新创建它"
-	default:
-		return
-	}
-	ui.Column(c).Gap(space1+2).Padding(space2, space3).Background(bannerBg(color)).
-		BorderWidth(0, 0, 1, 0).BorderColor(color).Children(func() {
-		ui.Text(c, msg).FontSize(captionSize)
-		if tb.changed && tb.err == "" {
-			ui.Row(c).Gap(space2).Children(func() {
-				uiButton(c, t, btnSecondary, nil, "重新加载", tb.reloading, func() {
-					a.reloadTab(tb, true)
-				})
-				uiButton(c, t, btnPrimary, nil, "覆盖保存", tb.saving || tb.reloading, func() {
-					tb.keep()
-					a.saveTab(ch, tb, nil)
-				})
-			})
-		}
-	})
-}
-
-func (a *App) fileBody(c *ui.Context, t *ui.Theme, ch *chat, tb *fileTab) {
-	switch {
-	case tb.loading:
-		panelLoading(c, t, "正在读取文件…")
-	case tb.img != nil:
-		imagePreview(c, t, tb, tb.img)
-	case tb.ed == nil:
-		panelEmpty(c, t, folderIcon, "无法内置预览", tb.note, "在默认应用中打开", func() {
-			if tb.gone {
-				return
-			}
-			if err := mygo.Shell.OpenPath(tb.path); err != nil {
-				a.toast = "打开失败：" + err.Error()
-			}
-		})
-	case tb.render && isCSV(tb.path):
-		a.fileTable(c, t, tb)
-	case tb.render && isSVG(tb.path):
-		a.svgPreview(c, t, tb)
-	case tb.render:
-		a.markdownFile(c, ch, tb)
-	default:
-		theme := codeTheme(t)
-		theme.Background = surfaceCanvas(t)
-		tb.ed.Theme = theme
-		tb.ed.Font = codeFont
-		tb.ed.ReadOnly = a.worktreeBlocked(tb.path)
-		if tb.gone {
-			tb.ed.ContextMenu = nil
-		} else {
-			tb.ed.ContextMenu = func(m *ui.Menu) {
-				label := "引用当前行到对话"
-				if _, _, hasSel := tb.selectedLines(); hasSel {
-					label = "引用选中行到对话"
-				}
-				if m.Item(label).Shortcut(ui.Cmd, ui.KeyL).Chosen() {
-					a.quoteFileToComposer(ch, tb)
-				}
-			}
-		}
-		editor.View(c, tb.ed).Grow(1).MinHeight(0)
-	}
-}
-
-func (a *App) markdownFile(c *ui.Context, ch *chat, tb *fileTab) {
-	scroll := ui.Scroll(c).TrackScroll(&tb.scroll).Grow(1).MinHeight(0)
-	o := &a.mdFile
-	o.OnTask = nil
-	if a.canEditMarkdown(ch, tb) {
-		buf := tb.ed.Buffer
-		version := buf.Version()
-		ext := o.Extensions
-		o.OnTask = func(line int, checked bool) {
-			a.win.Update(func() {
-				if a.canEditMarkdown(ch, tb) && tb.ed.Buffer == buf && buf.Version() == version {
-					editMarkdownTask(buf, ext, line, checked)
-				}
-			})
-		}
-		scroll.OnShortcut(ui.Cmd, ui.KeyZ, func() {
-			if a.canEditMarkdown(ch, tb) {
-				buf.Undo()
-			}
-		}).OnShortcut(ui.Cmd|ui.Shift, ui.KeyZ, func() {
-			if a.canEditMarkdown(ch, tb) {
-				buf.Redo()
-			}
-		})
-	}
-	scroll.OnShortcut(ui.Cmd, ui.KeyS, func() {
-		if tb.dirty() && a.canEditMarkdown(ch, tb) {
-			tb.onSave()
-		}
-	})
-	scroll.Children(func() {
-		ui.Column(c).Padding(space1, space6+space1, space6+space1).Children(func() {
-			doc := tb.previewMarkdown()
-			a.useMarkdown(
-				o, &tb.mdImages, &tb.anchor, filepath.Dir(tb.path),
-				&doc.diagrams, &tb.scroll,
+			ui.Text(dir+" /").Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+				s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
 			)
-			if o.Anchor != "" {
-				tb.anchorVersion++
+		}
+		ui.Text(name).Style(s.FontSize(captionSize), s.SingleLine(true), s.NoShrink(true))
+	})
+}
+
+func (a *App) fileBanner(ch *chat, tb *fileTab) {
+	ui.Dynamic(func() {
+		tb.rev.Get()
+		msg, color := "", s.Palette.Warning
+		switch {
+		case tb.err != "":
+			msg, color = tb.err, s.Palette.Danger
+		case tb.changed:
+			msg = "文件已在磁盘上更改"
+		case tb.gone:
+			msg = "文件已被删除，保存会重新创建它"
+		default:
+			return
+		}
+		ui.Column().Style(
+			s.NoShrink(true), s.Gap(space1+2), s.Padding(space2, space3),
+			s.Background(bannerBg(color)), s.BorderColor(color), s.BorderWidth(0, 0, 1, 0),
+		).Children(func() {
+			ui.Text(msg).Style(s.FontSize(captionSize))
+			if tb.changed && tb.err == "" {
+				ui.Row().Style(s.Gap(space2)).Children(func() {
+					uiButton(btnSecondary, nil, "重新加载", tb.reloading, func() {
+						a.reloadTab(tb, true)
+					})
+					uiButton(btnPrimary, nil, "覆盖保存", tb.saving || tb.reloading, func() {
+						tb.keep()
+						a.saveTab(ch, tb, nil)
+					})
+				})
 			}
-			o.AnchorVersion = tb.anchorVersion
-			markdown.View(c, doc.text, o)
 		})
 	})
 }
 
-func imagePreview(c *ui.Context, t *ui.Theme, tb *fileTab, src ui.ImageSource) {
+func (a *App) fileBody(ch *chat, tb *fileTab) {
+	c := ui.Current()
+	type bodyKind int
+	const (
+		bodyLoading bodyKind = iota
+		bodyImage
+		bodyNote
+		bodyCSV
+		bodySVG
+		bodyMarkdown
+		bodyEditor
+	)
+	kindFn := func() bodyKind {
+		tb.rev.Get()
+		render := tb.renderSig.Get()
+		switch {
+		case tb.loading:
+			return bodyLoading
+		case tb.img != nil:
+			return bodyImage
+		case tb.ed == nil:
+			return bodyNote
+		case render && isCSV(tb.path):
+			return bodyCSV
+		case render && isSVG(tb.path):
+			return bodySVG
+		case render:
+			return bodyMarkdown
+		default:
+			return bodyEditor
+		}
+	}
+	ui.DynamicOn(kindFn, func(k bodyKind) {
+		switch k {
+		case bodyLoading:
+			panelLoading("正在读取文件…")
+		case bodyImage:
+			imagePreview(tb, tb.img)
+		case bodyNote:
+			panelEmpty(folderIcon, "无法内置预览", tb.note, "在默认应用中打开", func() {
+				if tb.gone {
+					return
+				}
+				if err := mygo.Shell.OpenPath(tb.path); err != nil {
+					a.showToast("打开失败：" + err.Error())
+				}
+			})
+		case bodyCSV:
+			a.fileTable(tb)
+		case bodySVG:
+			a.svgPreview(tb)
+		case bodyMarkdown:
+			a.markdownFile(ch, tb)
+		case bodyEditor:
+			ui.Effect(func() {
+				a.themeCfg.Get()
+				t := c.Theme()
+				theme := codeTheme(t)
+				theme.Background = surfaceCanvas(t)
+				tb.ed.Theme = theme
+				tb.ed.Font = codeFont
+				tb.ed.Refresh()
+			})
+			ui.Effect(func() {
+				a.wtRev.Get()
+				tb.rev.Get()
+				tb.ed.ReadOnly = a.worktreeBlocked(tb.path)
+				if tb.gone {
+					tb.ed.ContextMenu = nil
+				} else {
+					tb.ed.ContextMenu = func(m *ui.Menu) {
+						label := "引用当前行到对话"
+						if _, _, hasSel := tb.selectedLines(); hasSel {
+							label = "引用选中行到对话"
+						}
+						m.Item(label).Shortcut(ui.Cmd, ui.KeyL).OnClick(func() {
+							a.quoteFileToComposer(ch, tb)
+						})
+					}
+				}
+				tb.ed.Refresh()
+			})
+			editor.View(tb.ed).Style(s.Grow(1), s.MinHeight(0))
+		}
+	})
+}
+
+// markdownFile 渲染 Markdown 预览，并内置 ⌘F 页内查找条与任务清单勾选回写。
+func (a *App) markdownFile(ch *chat, tb *fileTab) {
+	findOpen := tb.findOpen
+	findQuery := ui.NewSignal("")
+	findCurrent := ui.NewSignal(0)
+	ui.Watch(findQuery.Get, func(_, _ string) { findCurrent.Set(0) })
+
+	docMemo := ui.NewMemo(func() *markdownPreview {
+		return tb.previewMarkdown()
+	})
+	found := &ui.TextHighlight{
+		Terms: func() []string {
+			if !findOpen.Get() {
+				return nil
+			}
+			if q := strings.TrimSpace(findQuery.Get()); q != "" {
+				return []string{q}
+			}
+			return nil
+		},
+		Current: func() int {
+			if !findOpen.Get() {
+				return -1
+			}
+			return findCurrent.Get()
+		},
+	}
+
+	editable := func() bool {
+		a.wtRev.Get()
+		tb.rev.Get()
+		return a.canEditMarkdown(ch, tb)
+	}
+
+	root := ui.Column().Style(s.Grow(1), s.MinHeight(0)).Focusable()
+	root.OnPointer(func(ev ui.PointerEvent) {
+		if ev.Kind == ui.PointerPress {
+			root.Focus()
+		}
+	})
+	root.Children(func() {
+		atlasFindBar(findOpen, findQuery, found.Count, findCurrent)
+
+		var scrollEl ui.Element
+		ui.ScrollView().Ref(&scrollEl).TrackScroll(tb.scroll).Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+			ui.Column().Style(
+				s.Padding(space1, space6+space1, space6+space1, space6+space1),
+			).Children(func() {
+				ui.DynamicOn(editable, func(canEdit bool) {
+					var view *markdown.ViewElement
+					opts := a.makeMarkdownOptions(
+						&a.mdFile, &tb.mdImages, tb.anchorSig, filepath.Dir(tb.path),
+						&tb.diagrams, tb.scroll, &scrollEl, func() *markdown.ViewElement { return view },
+					)
+					if canEdit {
+						opts.OnTask = func(line int, checked bool) {
+							buf := tb.ed.Buffer
+							version := buf.Version()
+							ext := opts.Extensions
+							a.win.Update(func() {
+								if a.canEditMarkdown(ch, tb) && tb.ed.Buffer == buf && buf.Version() == version {
+									editMarkdownTask(buf, ext, line, checked)
+									tb.bump()
+								}
+							})
+						}
+					}
+					view = markdown.View(func() string {
+						return docMemo.Get().text
+					}, opts)
+					view.HighlightText(found)
+					tb.mdView = view
+					ui.OnCleanup(func() {
+						if tb.mdView == view {
+							tb.mdView = nil
+						}
+					})
+				})
+			})
+		})
+	})
+}
+
+func imagePreview(tb *fileTab, src ui.ImageSource) {
+	c := ui.Current()
 	w, _ := ui.ImageSize(src)
-	light, dark := checkerLight(t), checkerDark(t)
-	ui.Scroll(c).TrackScroll(&tb.scroll).Grow(1).MinHeight(0).Children(func() {
-		ui.Column(c).Padding(imageInset).AlignItems(ui.Center).Children(func() {
-			frame := ui.Column(c).Radius(radiusMD).Border(1, borderDefault(t)).Clip()
+	releaseBitmapFromPath(c, src, tb.path, imageEdge)
+	ui.ScrollView().TrackScroll(tb.scroll).Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+		ui.Column().Style(s.Padding(imageInset), s.Align(s.Center)).Children(func() {
+			frame := ui.Column().Style(
+				s.Radius(radiusMD), s.BorderWidth(1),
+				s.BorderColor(s.Palette.Border), s.Overflow(s.Clip),
+			)
 			frame.Draw(func(p *ui.Painter, r ui.Rect) {
-				drawCheckerboard(p, r, checkerCell, light, dark)
+				t := p.Theme()
+				drawCheckerboard(p, r, checkerCell, checkerLight(t), checkerDark(t))
 			})
 			frame.Children(func() {
-				ui.Image(c, src).FillWidth().MaxWidth(w).Label(filepath.Base(tb.path))
+				ui.Image(func() ui.ImageSource { return src }).
+					Style(s.Width(s.Fill), s.MaxWidth(w)).Label(filepath.Base(tb.path))
 			})
 		})
 	})
 }
 
-func drawCheckerboard(p *ui.Painter, r ui.Rect, cell float32, light, dark ui.Color) {
+func drawCheckerboard(p *ui.Painter, r ui.Rect, cell float32, light, dark s.Color) {
 	p.Fill(r, light, 0)
 	cols := int(r.W/cell) + 1
 	rows := int(r.H/cell) + 1
@@ -329,60 +545,139 @@ func drawCheckerboard(p *ui.Painter, r ui.Rect, cell float32, light, dark ui.Col
 	}
 }
 
-func (a *App) svgPreview(c *ui.Context, t *ui.Theme, tb *fileTab) {
-	img := tb.svg.get(tb.ed.Buffer.Version(), func() svgImage {
-		return parseSVG(tb.ed.Buffer.String())
+func (a *App) svgPreview(tb *fileTab) {
+	ui.Dynamic(func() {
+		ver := tb.ed.Version()
+		img := tb.svg.get(ver, func() svgImage {
+			return parseSVG(tb.ed.Buffer.String())
+		})
+		if img.note != "" {
+			ui.Text(img.note).Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+				s.Padding(space2, space3),
+			)
+			return
+		}
+		imagePreview(tb, img.src)
 	})
-	if img.note != "" {
-		ui.Text(c, img.note).FontSize(captionSize).TextColor(t.TextMuted).Padding(space2, space3)
-		return
-	}
-	imagePreview(c, t, tb, img.src)
 }
 
-func (a *App) fileTable(c *ui.Context, t *ui.Theme, tb *fileTab) {
-	table := tb.csv.get(tb.ed.Buffer.Version(), func() csvTable {
-		return parseCSV(tb.ed.Buffer.String(), csvComma(tb.path))
+// fileTable 渲染 CSV/TSV 表格预览，并内置 ⌘F 查找条定位匹配行。
+func (a *App) fileTable(tb *fileTab) {
+	c := ui.Current()
+	findOpen := tb.findOpen
+	findQuery := ui.NewSignal("")
+	findCurrent := ui.NewSignal(0)
+	ui.Watch(findQuery.Get, func(_, _ string) { findCurrent.Set(0) })
+
+	activeQuery := ui.NewMemo(func() string {
+		if !findOpen.Get() {
+			return ""
+		}
+		return strings.ToLower(strings.TrimSpace(findQuery.Get()))
 	})
-	tb.table.Sort = &tb.sort
-	if tb.sorted != tb.sort {
-		tb.sorted = tb.sort
-		tb.table.ScrollTo(0, ui.Start)
-	}
-	key := orderKey{
-		version:    tb.ed.Buffer.Version(),
-		column:     tb.sort.Column,
-		descending: tb.sort.Descending,
-	}
-	order := tb.order.get(key, func() []int {
-		col, err := strconv.Atoi(tb.sort.Column)
+	tableMemo := ui.NewMemoFunc(func() csvTable {
+		ver := tb.ed.Version()
+		return tb.csv.get(ver, func() csvTable {
+			return parseCSV(tb.ed.Buffer.String(), csvComma(tb.path))
+		})
+	}, nil)
+	orderMemo := ui.NewMemoFunc(func() []int {
+		tbl := tableMemo.Get()
+		ord := tb.sortSig.Get()
+		col, err := strconv.Atoi(ord.Column)
 		if err != nil {
 			col = -1
 		}
-		return table.order(col, tb.sort.Descending)
+		return tbl.order(col, ord.Descending)
+	}, nil)
+	matchRows := ui.NewMemoFunc(func() []int {
+		q := activeQuery.Get()
+		if q == "" {
+			return nil
+		}
+		tbl := tableMemo.Get()
+		ord := orderMemo.Get()
+		cols := tbl.width()
+		var rows []int
+		for i, rowIdx := range ord {
+			for col := range cols {
+				if strings.Contains(strings.ToLower(tbl.cell(rowIdx, col)), q) {
+					rows = append(rows, i)
+					break
+				}
+			}
+		}
+		return rows
+	}, nil)
+
+	root := ui.Column().Style(s.Grow(1), s.MinHeight(0)).Focusable()
+	root.OnPointer(func(ev ui.PointerEvent) {
+		if ev.Kind == ui.PointerPress {
+			root.Focus()
+		}
 	})
-	tb.table.Key = func(row int) any { return order[row] }
-	ui.Column(c).Grow(1).MinHeight(0).Children(func() {
-		note := table.note()
-		if note != "" {
-			ui.Text(c, note).FontSize(captionSize).TextColor(t.TextMuted).Padding(space1+2, space3)
-		}
-		if len(table.head) == 0 {
-			if note == "" {
-				panelEmpty(c, t, folderIcon, "文件是空的", "", "", nil)
+	root.Children(func() {
+		atlasFindBar(findOpen, findQuery, func() int {
+			return len(matchRows.Get())
+		}, findCurrent)
+
+		ui.Show(func() bool { return tableMemo.Get().note() != "" }, func() {
+			ui.Text(func() string { return tableMemo.Get().note() }).Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+				s.Padding(space1+2, space3),
+			)
+		})
+		ui.Dynamic(func() {
+			tbl := tableMemo.Get()
+			if len(tbl.head) == 0 {
+				if tbl.note() == "" {
+					panelEmpty(folderIcon, "文件是空的", "", "", nil)
+				}
+				return
 			}
-			return
-		}
-		cols := tableColumns(table)
-		tb.table.VirtualColumns = len(cols) >= csvVirtualMinCols
-		if tb.table.VirtualColumns {
-			for i := range cols {
-				cols[i].Width = csvColumnWidth
+			cols := tableColumns(tbl)
+			virtual := len(cols) >= csvVirtualMinCols
+			if virtual {
+				for i := range cols {
+					cols[i].Width = csvColumnWidth
+				}
 			}
-		}
-		ui.Table(c, &tb.table, cols, len(order), func(row, col int) {
-			ui.Text(c, table.cell(order[row], col)).FontSize(uiSize).SingleLine()
-		}).Grow(1).MinHeight(0).BorderWidth(1, 0, 0, 0).BorderColor(borderDefault(t))
+			tableEl := ui.Table(orderMemo, func(rowIdx int) int { return rowIdx }, cols,
+				func(rowIdx, col int) {
+					text := tbl.cell(rowIdx, col)
+					lower := strings.ToLower(text)
+					ui.Text(text).Style(
+						s.FontSize(uiSize), s.SingleLine(true),
+						s.Dynamic(func() s.Attr {
+							q := activeQuery.Get()
+							if q != "" && strings.Contains(lower, q) {
+								return s.TextColor(accentFg(c.Theme()))
+							}
+							return s.Attr{}
+						}),
+					)
+				}).Sort(tb.sortSig)
+			if virtual {
+				tableEl.VirtualColumns()
+			}
+			tableEl.Style(
+				s.Grow(1), s.MinHeight(0),
+				s.BorderColor(s.Palette.Border), s.BorderWidth(1, 0, 0, 0),
+			)
+			ui.Watch(tb.sortSig.Get, func(_, _ ui.SortOrder) {
+				tableEl.Rows.ScrollTo(0, s.Start)
+			})
+			ui.Watch(func() [2]any {
+				return [2]any{activeQuery.Get(), findCurrent.Get()}
+			}, func(_, _ [2]any) {
+				rows := matchRows.Peek()
+				idx := findCurrent.Peek()
+				if len(rows) > 0 && idx >= 0 && idx < len(rows) {
+					tableEl.Rows.ScrollTo(rows[idx], s.Center, ui.Smooth)
+				}
+			})
+		})
 	})
 }
 

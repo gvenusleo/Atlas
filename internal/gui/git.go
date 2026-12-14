@@ -68,7 +68,10 @@ func (a *App) hasRepos(ch *chat) bool {
 	cwd := ch.cwd
 	go func() {
 		found := len(findRepos(cwd)) > 0
-		a.win.Update(func() { ch.subs = repoCheck{cwd: cwd, at: time.Now(), ok: found} })
+		a.win.Update(func() {
+			ch.subs = repoCheck{cwd: cwd, at: time.Now(), ok: found}
+			ch.bump()
+		})
 	}()
 	return ok
 }

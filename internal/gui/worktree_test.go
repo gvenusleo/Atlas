@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
@@ -208,7 +209,9 @@ func TestWorktreeRemovalStopsOrRollsBackOnFailure(t *testing.T) {
 func TestWorktreeCreateResultAfterSessionChange(t *testing.T) {
 	original := &chat{cwd: "/repo", starts: 1}
 	current := &chat{cwd: "/other"}
-	d := &worktreePicker{ch: original, starts: 1, cwd: original.cwd, createOpen: true}
+	d := &worktreePicker{
+		ch: original, starts: 1, cwd: original.cwd, createOpen: ui.NewSignal(true),
+	}
 	a := &App{current: current, wt: worktreeState{picker: d, creating: true}}
 	a.finishWorktreeCreate(d, "/worktree", true, nil)
 	if a.current != current || original.cwd != "/repo" || a.wt.creating ||

@@ -16,7 +16,6 @@ import (
 	"github.com/egoist/mygo"
 	_ "github.com/egoist/mygo/locales/zh-Hans"
 	"github.com/egoist/mygo/plugins/updater"
-	"github.com/egoist/mygo/plugins/updater/native"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
@@ -34,11 +33,36 @@ const (
 	closeTimeout = 5 * time.Second
 )
 
+// bump 递增版本号信号，通知订阅该模块的绑定刷新。
+func bump(sig *ui.Signal[int]) {
+	if sig != nil {
+		sig.Set(sig.Peek() + 1)
+	}
+}
+
+// setSig 安全写入信号，兼容测试中直接构造的零值结构体。
+func setSig[T any](sig *ui.Signal[T], v T) {
+	if sig != nil {
+		sig.Set(v)
+	}
+}
+
+// peekSig 安全读取信号当前值，信号未初始化时返回零值。
+func peekSig[T any](sig *ui.Signal[T]) T {
+	if sig == nil {
+		var zero T
+		return zero
+	}
+	return sig.Peek()
+}
+
 // App 持有桌面端的全部界面状态。
 type App struct {
 	service        protocol.Service
 	win            *mygo.Window
 	settingsWin    *mygo.Window
+	mainCtx        *ui.Context
+	settingsCtx    *ui.Context
 	nav            sidebarState
 	optionsRefresh int
 	chats          map[string]*chat // 已打开的会话，按会话 ID
@@ -47,57 +71,64 @@ type App struct {
 	viewCache      map[string]sessionViewMemo // 已回收会话的轻量界面视图状态
 	sessionOps     map[string]chan struct{}   // 同一会话的打开与关闭按发起顺序串行
 	current        *chat
+	currentSig     *ui.Signal[*chat]
 	newCwd         string // 新建页选择的工作目录
 	newAgent       string // 新建页选择的外部 Agent，空表示内置 Atlas
 	newAgentPicked bool   // 用户在本次运行中是否手动切换过新建页 Agent
 	agents         []protocol.AgentInfo
 	agentsLoaded   bool
+	agentsRev      *ui.Signal[int]
 	quotas         map[string]*agentQuotaState // 外部 Agent 账号级订阅额度缓存，按 agentID
-	newModel       string                      // 新建页选择的模型，未选择时由核心决定
-	newThinking    string                      // 新建页选择的思考深度
-	cwd            string                      // 定时任务表单的默认工作目录
+	quotaRev       *ui.Signal[int]
+	newModel       string // 新建页选择的模型，未选择时由核心决定
+	newThinking    string // 新建页选择的思考深度
+	cwd            string // 定时任务表单的默认工作目录
 	keys           int
 	md             markdown.Options
 	mdNote         markdown.Options // 思考详情、压缩摘要与技能正文使用较小的字号
 	mdFile         markdown.Options // 文件面板里的 Markdown 预览
 	mermaid        mermaidRenderer
-	code           *editor.Theme // 代码高亮，内容不变时沿用同一个指针，Markdown 才不会每帧重算
+	code           *editor.Theme // 代码高亮，内容不变时沿用同一个指针
 	prefs          prefs
+	themeCfg       *ui.Signal[themeConfig]
+	clockTick      *ui.Signal[int] // 每分钟递增一次，驱动侧栏与消息相对时间更新
 	settings       settingsPage
+	settingsRev    *ui.Signal[int]
 	tasks          tasksPage
+	tasksRev       *ui.Signal[int]
 	showTasks      bool // 主区显示定时任务视图，而不是当前会话
-	fromTasks      bool // 当前会话是从定时任务视图打开的：标题栏的面包屑通向视图
-	crumb          int  // 面包屑上刚点的一项
+	showTasksSig   *ui.Signal[bool]
+	fromTasksSig   *ui.Signal[bool]
 	launch         launcher
-	sideWidth      float32   // 右侧检查器槽宽度（含右缘空隙）
-	mainBox        ui.Handle // 主区容器标识，用于读取精确可用宽度
-	sideFocus      ui.Handle // 右侧检查器焦点容器
-	sideFocused    bool      // 当前焦点是否位于右侧检查器内
+	sideWidthSig   *ui.Signal[float32] // 右侧检查器槽宽度（含右缘空隙）
+	mainBox        ui.Element          // 主区容器元素，用于读取精确可用宽度
+	sideFocus      ui.Element          // 右侧检查器焦点容器
 	menuChanges    *mygo.MenuItem
 	menuOutline    *mygo.MenuItem
 	shells         int // 已创建的终端数，用作终端标签的标识
-	hasUpdate      bool
-	err            string
-	toast          string     // 待显示的一次性提示，下一帧弹出后清空
-	pendingToasts  []ui.Toast // 主窗口待显示的操作提示（如带撤销）
-	settingsToasts []ui.Toast // 设置窗口待显示的操作提示
-	lightbox       *imageLightbox
+	hasUpdateSig   *ui.Signal[bool]
+	errSig         *ui.Signal[string]
+	toast          string // 无窗口测试时保留最近一条提示
+	lightbox       *ui.Signal[*imageLightbox]
 
 	dialog sessionDialogs
 
-	wt worktreeState
+	wt    worktreeState
+	wtRev *ui.Signal[int]
 
 	openingSessions map[string]int // 工作目录对应尚未完成的核心会话打开请求
 
 	fileCreate   *fileCreateForm
 	fileDelete   *fileDeleteAsk
 	fileRename   *fileRenameForm
+	fileDlgRev   *ui.Signal[int]
 	fileWrites   map[string]int // 文件或目录尚在写入，标签或表单关闭后仍需保留
 	branchCreate *branchCreateForm
+	branchRev    *ui.Signal[int]
 
-	unsaved   unsavedAsk // 关闭有未保存修改的文件标签时的确认
-	quitDirty int        // 等待确认退出时，有未保存修改的文件标签数
-	discardOK bool       // 用户确认了丢弃未保存的修改，再退出一次就不再问
+	unsaved      unsavedAsk      // 关闭有未保存修改的文件标签时的确认
+	quitDirtySig *ui.Signal[int] // 等待确认退出时，有未保存修改的文件标签数
+	discardOK    bool            // 用户确认了丢弃未保存的修改，再退出一次就不再问
 
 	tray     *mygo.Tray // 托盘图标；偏好为不显示、或建不起来时为空
 	quitting bool       // 退出已经确认，窗口接着关闭；退出被取消时清除
@@ -109,7 +140,7 @@ func Run(
 ) error {
 	// 界面是中文的：控件自带的文字（搜索框、编辑菜单等）也用中文。
 	mygo.App.SetLanguages("zh-Hans")
-	mygo.Use(native.Plugin)
+	mygo.Use(updater.Plugin)
 	shellenv.Warm()
 	a := newApp()
 	mygo.Theme.SetSource(a.prefs.Theme) // 窗口创建之前定下主题，启动时不闪一下系统的
@@ -148,8 +179,7 @@ func Run(
 		a.mermaid.update = a.win.Update
 		a.win.OnClose(a.closeWindow)
 		syncUpdate := func() {
-			a.hasUpdate = updater.AvailableVersion() != ""
-			a.win.Invalidate()
+			a.hasUpdateSig.Set(updater.AvailableVersion() != "")
 		}
 		a.win.OnClosed(updater.OnChange(syncUpdate))
 		syncUpdate()
@@ -164,16 +194,44 @@ func Run(
 // newApp 创建应用状态，打开一个空白的新会话。
 func newApp() *App {
 	a := &App{
-		chats:     map[string]*chat{},
-		badges:    map[string]sessionBadge{},
-		viewCache: map[string]sessionViewMemo{},
-		nav:       sidebarState{width: sidebarDefault, shown: 1, more: map[string]bool{}},
-		sideWidth: sideSlotDefault,
+		chats:        map[string]*chat{},
+		badges:       map[string]sessionBadge{},
+		viewCache:    map[string]sessionViewMemo{},
+		currentSig:   ui.NewSignal[*chat](nil),
+		agentsRev:    ui.NewSignal(0),
+		quotaRev:     ui.NewSignal(0),
+		themeCfg:     ui.NewSignal(themeConfig{}),
+		clockTick:    ui.NewSignal(0),
+		settingsRev:  ui.NewSignal(0),
+		tasksRev:     ui.NewSignal(0),
+		showTasksSig: ui.NewSignal(false),
+		fromTasksSig: ui.NewSignal(false),
+		sideWidthSig: ui.NewSignal[float32](sideSlotDefault),
+		hasUpdateSig: ui.NewSignal(false),
+		errSig:       ui.NewSignal(""),
+		lightbox:     ui.NewSignal[*imageLightbox](nil),
+		dialog:       newSessionDialogs(),
+		wtRev:        ui.NewSignal(0),
+		fileDlgRev:   ui.NewSignal(0),
+		branchRev:    ui.NewSignal(0),
+		unsaved:      newUnsavedAsk(),
+		quitDirtySig: ui.NewSignal(0),
+		settings: settingsPage{
+			models: newModelsPage(),
+			agents: newAgentsPage(),
+		},
+		launch: newLauncher(),
+		nav:    newSidebarState(),
+		mermaid: mermaidRenderer{
+			queueRev: ui.NewSignal(0),
+			preview:  ui.NewSignal[*mermaidPreview](nil),
+		},
 	}
 	a.initMarkdown()
 	a.prefs = loadAppPrefs()
 	useScheme(a.prefs.Palette)
 	a.applyFonts()
+	a.syncThemeConfig()
 	a.loadTasks()
 	a.loadWorktreeRecovery()
 	a.cwd, _ = os.UserHomeDir()
@@ -182,22 +240,131 @@ func newApp() *App {
 	return a
 }
 
+// syncThemeConfig 在配色或字体偏好变更后发布新配置，驱动所有窗口更新主题与代码字体。
+func (a *App) syncThemeConfig() {
+	setSig(a.themeCfg, themeConfig{
+		palette:  a.prefs.Palette,
+		uiFont:   a.prefs.uiFamily(),
+		codeFont: a.prefs.codeFamily(),
+	})
+}
+
+func (a *App) setCurrent(ch *chat) {
+	a.current = ch
+	setSig(a.currentSig, ch)
+	a.syncSelectedSession()
+}
+
+func (a *App) setShowTasks(v bool) {
+	a.showTasks = v
+	setSig(a.showTasksSig, v)
+	a.syncSelectedSession()
+}
+
+func (a *App) syncSelectedSession() {
+	sel := ""
+	if !a.showTasks && a.current != nil {
+		sel = a.current.id
+	}
+	setSig(a.nav.selectedSig, sel)
+}
+
+func (a *App) bumpNav()      { bump(a.nav.rev) }
+func (a *App) bumpAgents()   { bump(a.agentsRev) }
+func (a *App) bumpQuota()    { bump(a.quotaRev) }
+func (a *App) bumpTasks()    { bump(a.tasksRev) }
+func (a *App) bumpSettings() { bump(a.settingsRev) }
+func (a *App) bumpWorktree() { bump(a.wtRev) }
+func (a *App) bumpFileDlg()  { bump(a.fileDlgRev) }
+func (a *App) bumpBranch()   { bump(a.branchRev) }
+
+// showToast 在主窗口弹出轻量提示；无窗口测试时留在 a.toast 供断言检查。
+func (a *App) showToast(msg string) {
+	if a.mainCtx != nil {
+		a.mainCtx.Toast(msg)
+		a.toast = ""
+		return
+	}
+	a.toast = msg
+}
+
 // toastUndo 在主窗口弹出带撤销操作的操作提示。
 func (a *App) toastUndo(title string, undo func()) {
-	a.pendingToasts = append(a.pendingToasts, ui.Toast{
-		ID: title, Title: title, Timeout: 8 * time.Second, Action: "撤销", OnAction: undo,
-	})
+	if a.mainCtx != nil {
+		a.mainCtx.AddToast(ui.Toast{
+			ID: title, Title: title, Timeout: 8 * time.Second, Action: "撤销", OnAction: undo,
+		})
+	}
 }
 
 // toastSettingsUndo 在设置窗口弹出带撤销操作的操作提示。
 func (a *App) toastSettingsUndo(title string, undo func()) {
-	a.settingsToasts = append(a.settingsToasts, ui.Toast{
-		ID: title, Title: title, Timeout: 8 * time.Second, Action: "撤销", OnAction: undo,
-	})
+	if a.settingsCtx != nil {
+		a.settingsCtx.AddToast(ui.Toast{
+			ID: title, Title: title, Timeout: 8 * time.Second, Action: "撤销", OnAction: undo,
+		})
+	}
+}
+
+// refreshOpenEditorsAndTerminals 在主题或代码字体变化后同步已打开编辑器、diff 与终端外观。
+func (a *App) refreshOpenEditorsAndTerminals(t *ui.Theme) {
+	ct := codeTheme(t)
+	canvasTheme := *ct
+	canvasTheme.Background = surfaceCanvas(t)
+	lightTerm := termTheme(activeScheme.light, activeScheme.lightANSI)
+	darkTerm := termTheme(activeScheme.dark, activeScheme.darkANSI)
+	for _, ch := range a.allOpenChats() {
+		if ch.files != nil {
+			for _, tb := range ch.files.tabs {
+				if tb.ed != nil {
+					th := canvasTheme
+					tb.ed.Theme, tb.ed.Font = &th, codeFont
+					tb.ed.Refresh()
+				}
+			}
+		}
+		if ch.changes != nil {
+			for _, entry := range ch.changes.views {
+				if entry.diff != nil {
+					th := canvasTheme
+					entry.diff.Theme, entry.diff.Font = &th, codeFont
+					entry.diff.Refresh()
+				}
+			}
+		}
+		for _, sh := range ch.terms {
+			if sh.term != nil {
+				sh.term.SetTheme(lightTerm, darkTerm)
+				sh.term.SetFont(termFont)
+			}
+		}
+		for _, it := range ch.items {
+			if it.call == nil {
+				continue
+			}
+			if it.call.code != nil {
+				it.call.code.Theme, it.call.code.Font = ct, codeFont
+				it.call.code.Refresh()
+			}
+			for _, d := range it.call.diffs {
+				d.Theme, d.Font = ct, codeFont
+				d.Refresh()
+			}
+		}
+	}
+	if a.mermaid.preview != nil {
+		if p := a.mermaid.preview.Peek(); p != nil && p.source != nil {
+			p.source.Theme, p.source.Font = ct, codeFont
+			p.source.Refresh()
+		}
+	}
 }
 
 // Receive 接收后端推来的更新，交给主线程应用到对应的会话或全局 Agent 状态。
 func (a *App) Receive(n protocol.Notification) {
+	if a.win == nil {
+		return
+	}
 	a.win.Update(func() {
 		if u, ok := n.Update.(protocol.AgentStateUpdate); ok {
 			a.applyAgentStateUpdate(u)
@@ -232,6 +399,7 @@ func (a *App) applyAgentStateUpdate(u protocol.AgentStateUpdate) {
 			ch.agentError = u.Error
 			ch.agentStderr = u.Stderr
 			ch.auth = u.Auth
+			ch.bump()
 		}
 	}
 	if a.current != nil && a.current.agentID == u.AgentID {
@@ -239,10 +407,10 @@ func (a *App) applyAgentStateUpdate(u protocol.AgentStateUpdate) {
 		a.current.agentError = u.Error
 		a.current.agentStderr = u.Stderr
 		a.current.auth = u.Auth
+		a.current.bump()
 	}
-	if a.settingsWin != nil {
-		a.settingsWin.Invalidate()
-	}
+	a.bumpAgents()
+	a.bumpSettings()
 	if u.Status == protocol.AgentReady {
 		a.onAgentReadyForQuota(u.AgentID)
 	}
@@ -275,6 +443,7 @@ func (a *App) applyNotification(ch *chat, n protocol.Notification) {
 			return
 		}
 		ch.apply(u)
+		a.bumpNav()
 		if u.Invalidated {
 			ch.recoverQueue()
 			a.askReopen(ch)
@@ -332,26 +501,24 @@ func (a *App) openNewChat(cwd, agentID string, userPicked, lazy bool) bool {
 		a.newAgentPicked = true
 	}
 	a.wt.picker = nil
+	a.bumpWorktree()
 	a.dialog.clearTransient()
-	a.showTasks, a.fromTasks = false, false
+	a.setShowTasks(false)
+	setSig(a.fromTasksSig, false)
 	a.keys++
-	a.current = &chat{
-		key:          "chat-" + strconv.Itoa(a.keys),
-		cwd:          cwd,
-		agentID:      agentID,
-		agentName:    a.agentDisplayName(agentID),
-		inspectorTab: changesPanel,
-	}
-	a.touchChat(a.current)
+	ch := newChat("chat-"+strconv.Itoa(a.keys), "", cwd, agentID, a.agentDisplayName(agentID))
+	a.setCurrent(ch)
+	a.touchChat(ch)
 	a.evictIdleChats()
-	a.startSession(a.current, lazy)
+	a.startSession(ch, lazy)
 	return true
 }
 
 // toggleSidebar 显示或隐藏侧栏。
 func (a *App) toggleSidebar() {
-	a.nav.hidden = !a.nav.hidden
-	if a.nav.hidden && a.endGroupDrag() {
+	next := !a.nav.hiddenSig.Peek()
+	a.nav.hiddenSig.Set(next)
+	if next && a.endGroupDrag() {
 		a.saveSessionGroups()
 	}
 }

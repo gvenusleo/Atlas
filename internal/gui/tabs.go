@@ -1,200 +1,233 @@
 package gui
 
 import (
-	"slices"
 	"strconv"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-func tabBarHeight(c *ui.Context) float32 {
-	return titleBarHeight(c) - 2*edge - 2
-}
-
-type tabItem struct {
-	id         int
-	icon       *ui.SVG
-	label      string
-	note       string
-	dirty      bool
-	preview    bool
-	closeLabel string
-	pick       func()
-	pin        func()
-	close      func()
-	menu       func(*ui.Menu) func()
+func tabBarHeightAttr() s.Attr {
+	c := ui.Current()
+	return s.Height(func() float32 { return titleBarHeight(c) - 2*edge - 2 })
 }
 
 const (
-	tabFade = space6
-	tabGap  = space1 / 2
+	tabFade      = space6
+	tabGap       = space1 / 2
+	tabCloseSize = 18
 )
 
-type tabDragValue struct {
-	bar *tabBar
-	id  int
+var (
+	tabStripListStyle = s.Of(
+		s.Direction(s.Horizontal), s.Overflow(s.ScrollX),
+		s.NoShrink(false), s.Shrink(1), s.MinWidth(0),
+		s.Gap(tabGap), s.Align(s.Center),
+	)
+	tabRowBaseStyle = s.Of(
+		s.Height(tabHeight), s.Align(s.Center), s.Gap(space1), s.NoShrink(true),
+		s.Radius(radiusSM), s.Padding(0, space1, 0, space2),
+	)
+	tabRowHoverStyle  = s.Hover(s.Background(tokenFillHover))
+	tabRowActiveStyle = s.Of(
+		s.Background(tokenFillSelected),
+		s.Hover(s.Background(tokenFillSelected)),
+	)
+	tabRowDragStyle = s.Of(
+		s.Opacity(0.35),
+		s.Background(tokenFillPressed),
+		s.Hover(s.Background(tokenFillPressed)),
+	)
+	tabCloseBtnStyle = s.Of(
+		s.Width(tabCloseSize), s.Height(tabCloseSize), s.Radius(radiusSM),
+		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+		s.Hover(s.Background(tokenFillHover)),
+		s.Pressed(s.Background(tokenFillPressed)),
+	)
+	tabDirtyDotStyle = s.Of(
+		s.Width(space1+2), s.Height(space1+2), s.Radius(radiusXS),
+		s.GroupHover(s.Opacity(0)),
+	)
+	tabDirtyCloseWrapStyle = s.Of(
+		s.Position(s.Absolute), s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+		s.Align(s.Center), s.Justify(s.Center),
+		s.Opacity(0),
+		s.GroupHover(s.Opacity(1)),
+	)
+)
+
+type tabSpec[T any] struct {
+	id         func(T) int
+	icon       func(T) *ui.SVG
+	label      func(T) string
+	dirty      func(T) bool
+	preview    func(T) bool
+	closeLabel string
+	onPick     func(int)
+	onPin      func(T)
+	onClose    func(int)
+	onReorder  func(from, to int)
+	menu       func(T) func(*ui.Menu)
 }
 
-type tabBar struct {
-	reveal int
-	scroll ui.ScrollState
-}
-
-func (a *App) tabStrip(
-	c *ui.Context, t *ui.Theme, prefix string, items []tabItem, active int, bar *tabBar,
-	move func(from, gap int),
+// tabStrip 用 MyGo 1.0 原生 TabsBase 构建可横向滚动、可拖拽重排、可关闭的标签条。
+func tabStrip[T any](
+	prefix string, items ui.Reader[[]T], active *ui.Signal[int], spec tabSpec[T],
 ) {
-	strip := ui.ScrollHorizontal(c).TrackScroll(&bar.scroll).Scrollbars(false).
-		Shrink(1).MinWidth(0).Gap(tabGap).AlignItems(ui.Center)
-	strip.HandleInput(func(ev ui.InputEvent) bool { return scrollSideways(&bar.scroll, ev) })
-	if fade, ok := tabFadeMask(c, &bar.scroll); ok {
-		strip.MaskLinearGradient(fade)
+	scroll := ui.NewScrollState()
+	tabs := ui.TabsBase(active)
+	if spec.onReorder != nil {
+		tabs.Reorder(spec.onReorder)
 	}
-	canDrag := move != nil && len(items) > 1
-	from := -1
-	var drag orderDrag
-	if canDrag {
-		axis := dragAcross
-		if c.Direction() == ui.RightToLeft {
-			axis = dragAcrossRTL
-		}
-		var source tabDragValue
-		source, drag = trackOrderDrag(c, strip, axis, &bar.scroll,
-			func(value tabDragValue) bool { return value.bar == bar })
-		if source.id != 0 {
-			from = slices.IndexFunc(items, func(it tabItem) bool { return it.id == source.id })
-		}
-	}
-	var rows []ui.Element
-	if from >= 0 {
-		rows = make([]ui.Element, 0, len(items))
-	}
-	var menuAction func()
-	strip.Children(func() {
-		for i, it := range items {
-			isActive := i == active
-			row := ui.Row(c.Key("tab-"+prefix+strconv.Itoa(it.id))).Height(tabHeight).
-				AlignItems(ui.Center).Gap(space1).Shrink(0).Radius(radiusSM).
-				Padding(0, space1, 0, space2)
-			// 只有一个标签时无从区分，不加选中底色。
-			if isActive && len(items) > 1 {
-				row.Background(fillSelected(t))
+	listEl := tabs.List.Key("tabs-" + prefix).Style(tabStripListStyle).
+		TrackScroll(scroll).Scrollbars(false).
+		OnScroll(func(ev ui.ScrollEvent) bool {
+			if ev.DY*ev.DY <= ev.DX*ev.DX {
+				return false
 			}
-			if bar.reveal == it.id {
-				row.ScrollIntoView()
-				if a.win != nil {
-					a.win.Update(func() {
-						if bar.reveal == it.id {
-							bar.reveal = 0
-						}
-					})
-				} else {
-					bar.reveal = 0
-				}
+			scroll.ScrollTo(min(max(scroll.X()+ev.DY, 0), scroll.MaxX()), 0)
+			return true
+		}).
+		OnChange(func() {
+			if spec.onPick != nil {
+				spec.onPick(active.Peek())
 			}
-			if it.menu != nil {
-				row.ContextMenu(func(m *ui.Menu) { menuAction = it.menu(m) })
-			}
-			hovered := it.dirty && row.Hovered()
-			var payload tabDragValue
-			if canDrag {
-				payload = tabDragValue{bar, it.id}
-			}
-			row.Children(func() {
-				if tabBody(c, t, it, isActive, hovered, payload) {
-					row.Background(fillHover(t))
-				}
-			})
-			if rows != nil {
-				rows = append(rows, row)
-			}
-		}
-	})
-	if menuAction != nil {
-		menuAction()
-	} else if rows != nil {
-		if drag.dropped {
-			move(from, drag.gap(rows))
-		} else {
-			drag.preview(rows, from, tabGap)
-		}
-	}
-}
+		})
 
-func scrollSideways(s *ui.ScrollState, ev ui.InputEvent) bool {
-	if ev.Kind != ui.InputScroll || ev.DY*ev.DY <= ev.DX*ev.DX {
-		return false
-	}
-	s.X = min(max(s.X+ev.DY, 0), s.MaxX)
-	return true
-}
-
-func tabFadeMask(c *ui.Context, s *ui.ScrollState) (ui.LinearGradient, bool) {
-	w := s.Bounds(c).W
-	start, end := s.X > 0.5, s.X < s.MaxX-0.5
-	if w <= 0 || !start && !end {
-		return ui.LinearGradient{}, false
-	}
-	f := min(tabFade/w, 0.5)
-	stop := func(at float32, fades bool) ui.GradientStop {
-		if fades {
-			return ui.GradientStop{Color: ui.Transparent, At: at}
-		}
-		return ui.GradientStop{Color: maskOpaqueColor(), At: at}
-	}
-	stops := []ui.GradientStop{stop(0, start), stop(f, false), stop(1-f, false), stop(1, end)}
-	return ui.LinearGradient{Angle: 90, Stops: stops}, true
-}
-
-func tabBody(
-	c *ui.Context, t *ui.Theme, it tabItem, isActive, hovered bool, drag tabDragValue,
-) bool {
-	pick := ui.ButtonBase(c).Gap(space1 + 2).AlignItems(ui.Center).Label(it.label)
-	var dragging bool
-	if drag.id != 0 {
-		pick.Drag(drag)
-		dragging = pick.Dragging()
-		if dragging {
-			pick.Background(fillPressed(t)).Radius(radiusSM).Opacity(0)
-		}
-	}
-	if it.dirty {
-		pick.Description("有未保存的修改")
-	}
-	pick.OnClick(it.pick)
-	if it.pin != nil && pick.DoubleClicked() {
-		it.pin()
-	}
-	labelColor := t.TextMuted
-	if isActive {
-		labelColor = t.Text
-	}
-	pick.Children(func() {
-		if it.icon != nil {
-			renderFileIcon(c, t, it.icon)
-		}
-		lbl := ui.Text(c, it.label).FontSize(uiSize).SingleLine().TextColor(labelColor)
-		if it.preview {
-			lbl.Italic()
-		}
-		if it.note != "" {
-			ui.Text(c, truncate(it.note, 16)).FontSize(captionSize).
-				TextColor(t.TextMuted).SingleLine()
-		}
-	})
-	const closeSize = 18
-	closeButton := quietButton(c.Key("close"), t, it.closeLabel, it.close).
-		Size(closeSize, closeSize).Tooltip(it.closeLabel).Disabled(it.close == nil)
-	if dragging {
-		closeButton.Opacity(0)
-	}
-	showDot := it.dirty && !hovered && !closeButton.Focused()
-	closeButton.Children(func() {
-		if showDot {
-			ui.Box(c).Size(space1+2, space1+2).Radius(radiusXS).Background(accentFg(t))
+	// 左右超出滚动范围时施加渐隐遮罩。
+	ui.Effect(func() {
+		w := listEl.Size().Get().Width
+		sx, maxX := scroll.X(), scroll.MaxX()
+		start, end := sx > 0.5, sx < maxX-0.5
+		if w <= 0 || (!start && !end) {
+			listEl.Mask()
 			return
 		}
-		ui.Icon(c, closeIcon).FontSize(iconXS).TextColor(t.TextMuted)
+		f := min(tabFade/w, 0.5)
+		stop := func(at float32, fades bool) ui.GradientStop {
+			if fades {
+				return ui.GradientStop{Color: s.Transparent, At: at}
+			}
+			return ui.GradientStop{Color: maskOpaqueColor(), At: at}
+		}
+		listEl.Mask(ui.Mask{Image: ui.LinearGradient{
+			Angle: 90,
+			Stops: []ui.GradientStop{stop(0, start), stop(f, false), stop(1-f, false), stop(1, end)},
+		}})
 	})
-	return dragging
+
+	listEl.Children(func() {
+		ui.For(items.Get, spec.id, func(item T) {
+			id := spec.id(item)
+			indexOf := func() int {
+				list := items.Peek()
+				for i, it := range list {
+					if spec.id(it) == id {
+						return i
+					}
+				}
+				return -1
+			}
+			isActive := func() bool {
+				list := items.Get()
+				idx := active.Get()
+				return idx >= 0 && idx < len(list) && spec.id(list[idx]) == id
+			}
+			multi := func() bool { return len(items.Get()) > 1 }
+			dragging := ui.NewSignal(false)
+
+			tab := tabs.Tab().Key("tab-" + prefix + strconv.Itoa(id)).Group().
+				Style(tabRowBaseStyle).
+				Style(s.Dynamic(func() s.Attr {
+					if dragging.Get() {
+						return tabRowDragStyle
+					}
+					if !multi() {
+						return s.Attr{}
+					}
+					if isActive() {
+						return tabRowActiveStyle
+					}
+					return tabRowHoverStyle
+				})).
+				Label(func() string { return spec.label(item) }).
+				OnDragging(func(d bool) { dragging.Set(d) })
+			if spec.dirty != nil {
+				tab.Description(func() string {
+					if spec.dirty(item) {
+						return "有未保存的修改"
+					}
+					return ""
+				})
+			}
+
+			if spec.menu != nil {
+				tab.ContextMenu(spec.menu(item))
+			}
+			tab.OnPointer(func(ev ui.PointerEvent) {
+				if ev.Kind != ui.PointerPress || ev.Button != 0 {
+					return
+				}
+				if ev.Clicks >= 2 && spec.onPin != nil {
+					spec.onPin(item)
+					return
+				}
+				if ev.Clicks == 1 && spec.onPick != nil {
+					if idx := indexOf(); idx >= 0 && active.Peek() == idx {
+						spec.onPick(idx)
+					}
+				}
+			})
+			ui.Watch(active.Get, func(idx, _ int) {
+				list := items.Peek()
+				if idx >= 0 && idx < len(list) && spec.id(list[idx]) == id {
+					tab.ScrollIntoView(ui.ScrollIntoViewOptions{})
+				}
+			})
+
+			tab.Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(space1+2)).Children(func() {
+					if spec.icon != nil {
+						ui.DynamicOn(func() *ui.SVG { return spec.icon(item) }, renderFileIcon)
+					}
+					lbl := ui.Text(func() string { return spec.label(item) }).Style(
+						s.FontSize(uiSize), s.SingleLine(true),
+						s.TextColor(func() s.Color {
+							if isActive() {
+								return s.Palette.Text
+							}
+							return s.Palette.TextMuted
+						}),
+					)
+					if spec.preview != nil {
+						lbl.Style(s.When(func() bool { return spec.preview(item) }, s.Italic(true)))
+					}
+				})
+				closeBtn := ui.ButtonBase().Key("close").TabStop(false).KeepFocus().
+					Style(tabCloseBtnStyle).Label(spec.closeLabel).Tooltip(spec.closeLabel).
+					Disabled(spec.onClose == nil)
+				if spec.onClose != nil {
+					closeBtn.OnClick(func() {
+						if idx := indexOf(); idx >= 0 {
+							spec.onClose(idx)
+						}
+					})
+				}
+				closeBtn.Children(func() {
+					if spec.dirty != nil {
+						ui.Show(func() bool { return spec.dirty(item) }, func() {
+							ui.Box().Style(tabDirtyDotStyle, accentFgBgAttr())
+							ui.Row().Style(tabDirtyCloseWrapStyle).Children(func() {
+								ui.Icon(closeIcon).Style(s.FontSize(iconXS), s.TextColor(s.Palette.TextMuted))
+							})
+						}, func() {
+							ui.Icon(closeIcon).Style(s.FontSize(iconXS), s.TextColor(s.Palette.TextMuted))
+						})
+					} else {
+						ui.Icon(closeIcon).Style(s.FontSize(iconXS), s.TextColor(s.Palette.TextMuted))
+					}
+				})
+			})
+		})
+	})
 }

@@ -2,11 +2,13 @@ package gui
 
 import (
 	"cmp"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/protocol"
@@ -24,6 +26,37 @@ var taskTabs = []string{"任务", "历史"}
 
 const taskPanelInfoWidth = 260
 
+var (
+	taskCardStyle = s.Of(
+		s.Align(s.Start), s.Gap(space2), s.Padding(space3, space3+2),
+		s.Radius(radiusMD), s.BorderWidth(1), s.BorderColor(tokenBorderSubtle),
+		s.Hover(s.Background(tokenFillSubtle)),
+	)
+	taskMoreBtnStyle = s.Of(
+		s.Width(barButton), s.Height(barButton), s.NoShrink(true),
+		s.Radius(radiusSM), s.Justify(s.Center), s.Align(s.Center),
+		s.Hover(s.Background(tokenFillHover)),
+		s.Pressed(s.Background(tokenFillPressed)),
+	)
+	taskPanelMoreBtnStyle = s.Of(
+		s.Width(controlHeightMD), s.Height(controlHeightMD), s.NoShrink(true),
+		s.Radius(radiusSM), s.Justify(s.Center), s.Align(s.Center),
+		s.Background(tokenFillSubtle),
+		s.Hover(s.Background(tokenFillHover)),
+		s.Pressed(s.Background(tokenFillPressed)),
+	)
+	historyRowStyle = s.Of(
+		s.Justify(s.Start), s.Align(s.Center), s.Gap(space2),
+		s.Padding(space1, space2), s.Radius(radiusSM),
+		s.Hover(s.Background(tokenFillHover)),
+		s.Focused(s.Background(tokenFillHover)),
+	)
+	showMoreBtnStyle = s.Of(
+		s.Justify(s.Start), s.Padding(space1, space2), s.Radius(radiusSM),
+		s.Hover(s.Background(tokenFillHover)),
+	)
+)
+
 func (a *App) openedTask() (task schedule.Task, ok bool) {
 	p := &a.tasks
 	i := slices.IndexFunc(p.list, func(t schedule.Task) bool { return t.ID == p.detail })
@@ -33,225 +66,333 @@ func (a *App) openedTask() (task schedule.Task, ok bool) {
 	return p.list[i], true
 }
 
-func (a *App) tasksView(c *ui.Context, t *ui.Theme) {
-	task, open := a.openedTask()
-	ui.Column(c.Key("tasks")).Fill().Background(surfaceCanvas(t)).Children(func() {
-		a.tasksBar(c, t, open)
-		if !open {
-			column(c, 0, func() { a.tasksHeader(c, t) })
-		}
-		ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
-			column(c, 0, func() {
-				switch {
-				case open:
-					a.taskPanel(c, t, task)
-				case a.tasks.tab == 0:
-					a.taskCards(c, t)
-				default:
-					a.history(c, t)
+func (a *App) tasksView(navShown *ui.Animated) {
+	p := &a.tasks
+	hasDetail := func() bool {
+		_ = a.tasksRev.Get()
+		_, open := a.openedTask()
+		return open
+	}
+	ui.Column().Key("tasks").Style(
+		s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background),
+	).Children(func() {
+		a.tasksBar(navShown)
+		ui.Show(func() bool { return !hasDetail() }, func() {
+			column(0, func() { a.tasksHeader() })
+		})
+		ui.ScrollView().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+			column(0, func() {
+				mode := func() struct {
+					detail string
+					tab    int
+				} {
+					_ = a.tasksRev.Get()
+					return struct {
+						detail string
+						tab    int
+					}{p.detail, p.tab.Get()}
 				}
+				ui.DynamicOn(mode, func(st struct {
+					detail string
+					tab    int
+				}) {
+					if st.detail != "" {
+						ui.Dynamic(func() {
+							_ = a.tasksRev.Get()
+							if task, open := a.openedTask(); open {
+								a.taskPanel(task)
+							}
+						})
+						return
+					}
+					if st.tab == 0 {
+						a.taskCards()
+					} else {
+						ui.Dynamic(func() {
+							_ = a.tasksRev.Get()
+							a.history()
+						})
+					}
+				})
 			})
 		})
 	})
 }
 
-func (a *App) tasksBar(c *ui.Context, t *ui.Theme, open bool) {
+func (a *App) tasksBar(navShown *ui.Animated) {
+	c := ui.Current()
 	bar := c.TitleBar()
-	left := gutter + (1-a.nav.shown)*max(bar.Left+40-gutter, 0)
-	ui.Row(c).Height(titleBarHeight(c)).AlignItems(ui.Center).
-		Padding(0, bar.Right+barInset, 0, left).DragWindow().Children(func() {
-		if !open {
-			return
-		}
-		task, _ := a.openedTask()
-		if a.crumbs(c, "定时任务", task.Name) == 0 {
-			a.closeTask()
-		}
+	ui.Row().Style(
+		titleBarHeightAttr(), s.Align(s.Center),
+		s.Dynamic(func() s.Attr {
+			b := bar.Get()
+			left := gutter + (1-navShown.Get())*max(b.Left+40-gutter, 0)
+			return s.Padding(0, b.Right+barInset, 0, left)
+		}),
+	).DragWindow().Children(func() {
+		ui.Dynamic(func() {
+			_ = a.tasksRev.Get()
+			task, open := a.openedTask()
+			if !open {
+				return
+			}
+			ui.Breadcrumbs([]string{"定时任务", task.Name}, func(i int) {
+				if i == 0 {
+					a.closeTask()
+				}
+			}).Label("路径")
+		})
 	})
 }
 
-func (a *App) runCrumbs(c *ui.Context, title string) {
-	path := []string{"定时任务"}
-	if task, ok := a.openedTask(); ok {
-		path = append(path, task.Name)
-	}
-	path = append(path, cmp.Or(title, "任务会话"))
-	switch a.crumbs(c, path...) {
-	case 0:
-		if a.current != nil {
-			a.current.usageOpen = false
+func (a *App) runCrumbs(ch *chat) {
+	ui.Breadcrumbs(func() []string {
+		_ = a.tasksRev.Get()
+		path := []string{"定时任务"}
+		if task, ok := a.openedTask(); ok {
+			path = append(path, task.Name)
 		}
-		a.showTasks, a.fromTasks = true, false
-		a.closeTask()
-	case 1:
-		if a.current != nil {
-			a.current.usageOpen = false
+		title := ""
+		if ch != nil {
+			title = ch.titleSig.Get()
 		}
-		a.showTasks, a.fromTasks = true, false
-		a.refreshHistory()
-	}
+		path = append(path, cmp.Or(title, "任务会话"))
+		return path
+	}, func(i int) {
+		switch i {
+		case 0:
+			if a.current != nil {
+				setSig(a.current.usageOpen, false)
+			}
+			a.setShowTasks(true)
+			setSig(a.fromTasksSig, false)
+			a.closeTask()
+		case 1:
+			if a.current != nil {
+				setSig(a.current.usageOpen, false)
+			}
+			a.setShowTasks(true)
+			setSig(a.fromTasksSig, false)
+			a.refreshHistory()
+		}
+	}).Label("路径")
 }
 
-func (a *App) crumbs(c *ui.Context, path ...string) int {
-	if ui.Breadcrumbs(c, path, &a.crumb).Label("路径").Changed() {
-		return a.crumb
-	}
-	return -1
-}
-
-func (a *App) tasksHeader(c *ui.Context, t *ui.Theme) {
+func (a *App) tasksHeader() {
 	p := &a.tasks
-	ui.Column(c).Gap(space4).Padding(space3, 0, 0).Children(func() {
-		ui.Text(c, "定时任务").FontSize(titleSize)
-		ui.Row(c).AlignItems(ui.Center).Children(func() {
-			segmented(c, t, "tasks-tab", "定时任务", &p.tab, len(taskTabs), 0, func() {},
-				func(i int, color ui.Color) {
-					ui.Text(c, taskTabs[i]).FontSize(uiSize).TextColor(color)
+	ui.Column().Style(s.Gap(space4), s.Padding(space3, 0, 0)).Children(func() {
+		ui.Text("定时任务").Style(s.FontSize(titleSize))
+		ui.Row().Style(s.Align(s.Center)).Children(func() {
+			segmented("tasks-tab", "定时任务", p.tab, len(taskTabs), 0, nil,
+				func(i int) {
+					ui.Text(taskTabs[i]).Style(s.FontSize(uiSize))
 				},
 				func(i int) string { return taskTabs[i] })
-			ui.Box(c).Grow(1)
-			uiButton(c, t, btnSecondary, plusIcon, "新建任务", false, func() {
+			ui.Box().Style(s.Grow(1))
+			uiButton(btnSecondary, plusIcon, "新建任务", false, func() {
 				a.openTaskForm(newTaskForm(a.cwd, time.Now()))
 			})
 		})
 	})
 }
 
-func (a *App) taskCards(c *ui.Context, t *ui.Theme) {
+func (a *App) taskCards() {
 	p := &a.tasks
-	if len(p.list) == 0 {
-		panelEmpty(c, t, clockIcon, "还没有定时任务", "到点自动新建会话，发出你写好的消息", "", nil)
-		return
-	}
-	now := time.Now()
-	ui.Column(c).Gap(space2+2).Padding(space4, 0, space6+space2).Children(func() {
-		for _, task := range p.list {
-			a.taskCard(c, t, task, now)
+	ids := ui.NewMemoFunc(func() []string {
+		_ = a.tasksRev.Get()
+		out := make([]string, len(p.list))
+		for i, task := range p.list {
+			out[i] = task.ID
 		}
+		return out
+	}, nil)
+	ui.Show(func() bool { return len(ids.Get()) == 0 }, func() {
+		panelEmpty(clockIcon, "还没有定时任务", "到点自动新建会话，发出你写好的消息", "", nil)
+	}, func() {
+		ui.Column().Style(s.Gap(space2+2), s.Padding(space4, 0, space6+space2)).Children(func() {
+			ui.For(ids, func(id string) string { return id }, func(id string) {
+				a.taskCardByID(id)
+			})
+		})
 	})
 }
 
-func (a *App) taskCard(c *ui.Context, t *ui.Theme, task schedule.Task, now time.Time) {
-	nameColor := t.Text
-	if !task.Enabled {
-		nameColor = t.TextMuted
+func (a *App) taskCardByID(id string) {
+	find := func() (schedule.Task, bool) {
+		for _, task := range a.tasks.list {
+			if task.ID == id {
+				return task, true
+			}
+		}
+		return schedule.Task{}, false
 	}
-	row := ui.Row(c.Key(task.ID)).AlignItems(ui.Start).Gap(space2).
-		Padding(space3, space3+2).Radius(radiusMD).Border(1, borderSubtle(t))
-	if row.Hovered() {
-		row.Background(fillSubtle(t))
+	initTask, ok := find()
+	if !ok {
+		return
 	}
-	row.Children(func() {
-		btn := ui.ButtonBase(c.Key("open")).Grow(1).MinWidth(0).Justify(ui.Start).
-			AlignItems(ui.Start).Label(task.Name).OnClick(func() { a.openTask(task.ID) })
+	enabled := ui.NewSignal(initTask.Enabled)
+	ui.Watch(func() bool {
+		_ = a.tasksRev.Get()
+		cur, ok := find()
+		return ok && cur.Enabled
+	}, func(v, _ bool) {
+		if enabled.Peek() != v {
+			enabled.Set(v)
+		}
+	})
+	ui.Row().Key(id).Style(taskCardStyle).Children(func() {
+		btn := ui.ButtonBase().Key("open").Style(
+			s.Grow(1), s.NoShrink(false), s.Shrink(1), s.MinWidth(0), s.Justify(s.Start), s.Align(s.Start),
+		).Label(func() string {
+			_ = a.tasksRev.Get()
+			t, _ := find()
+			return t.Name
+		}).OnClick(func() { a.openTask(id) })
 		btn.Children(func() {
-			ui.Column(c).Grow(1).MinWidth(0).Gap(space1).Children(func() {
-				ui.Text(c, task.Name).FontSize(bodySize).TextColor(nameColor).SingleLine()
-				first, _, _ := strings.Cut(strings.TrimSpace(task.Prompt), "\n")
-				ui.Text(c, first).FontSize(uiSize).TextColor(t.TextMuted).SingleLine()
-				var parts []string
-				if next, ok := task.Next(now); ok && task.Enabled {
-					parts = append(parts, "下次运行："+whenText(next, now))
-				} else if task.Rule.Kind == schedule.Once && !task.LastRun.IsZero() {
-					parts = append(parts, "已完成")
+			ui.Dynamic(func() {
+				_ = a.tasksRev.Get()
+				task, ok := find()
+				if !ok {
+					return
 				}
-				parts = append(parts, ruleText(task.Rule, now), shortPath(task.Cwd))
-				ui.Text(c, strings.Join(parts, " · ")).FontSize(captionSize).
-					TextColor(t.TextMuted).SingleLine()
-				if text, color := a.taskAlert(t, task, now); text != "" {
-					ui.Text(c, text).FontSize(captionSize).TextColor(color).SingleLine()
+				now := time.Now()
+				nameColor := s.Palette.Text
+				if !task.Enabled {
+					nameColor = s.Palette.TextMuted
+				}
+				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(space1)).Children(func() {
+					ui.Text(task.Name).Style(
+						s.FontSize(bodySize), s.TextColor(nameColor), s.SingleLine(true),
+					)
+					first, _, _ := strings.Cut(strings.TrimSpace(task.Prompt), "\n")
+					ui.Text(first).Style(
+						s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+					)
+					ui.Text(func() string {
+						a.clockTick.Get()
+						now := time.Now()
+						var parts []string
+						if next, ok := task.Next(now); ok && task.Enabled {
+							parts = append(parts, "下次运行："+whenText(next, now))
+						} else if task.Rule.Kind == schedule.Once && !task.LastRun.IsZero() {
+							parts = append(parts, "已完成")
+						}
+						parts = append(parts, ruleText(task.Rule, now), shortPath(task.Cwd))
+						return strings.Join(parts, " · ")
+					}).Style(
+						s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+					)
+					if text, color := a.taskAlert(task, now); text != "" {
+						ui.Text(text).Style(
+							s.FontSize(captionSize), s.TextColor(color), s.SingleLine(true),
+						)
+					}
+				})
+			})
+		})
+		ui.Row().Style(s.Align(s.Center), s.Gap(space2), s.NoShrink(true)).Children(func() {
+			ui.Switch(enabled, "").Key("enabled").Label(func() string {
+				_ = a.tasksRev.Get()
+				t, _ := find()
+				return "启用 " + t.Name
+			}).OnChange(func() { a.setEnabled(id, enabled.Peek()) })
+			ui.Dynamic(func() {
+				_ = a.tasksRev.Get()
+				if task, ok := find(); ok {
+					a.taskMenu(task, false)
 				}
 			})
 		})
-		enabled := task.Enabled
-		ui.Row(c).AlignItems(ui.Center).Gap(space2).Shrink(0).Children(func() {
-			ui.Switch(c.Key("enabled"), &enabled).Label("启用 " + task.Name).
-				OnClick(func() { a.setEnabled(task.ID, enabled) })
-			a.taskMenu(c, t, task, false)
-		})
 	})
 }
 
-func (a *App) taskMenu(c *ui.Context, t *ui.Theme, task schedule.Task, panel bool) {
+func (a *App) taskMenu(task schedule.Task, panel bool) {
 	p := &a.tasks
-	more := ui.ButtonBase(c.Key("more-"+task.ID)).Size(barButton, barButton).Shrink(0).
-		Radius(radiusSM).Justify(ui.Center).AlignItems(ui.Center).Label("更多")
+	st := taskMoreBtnStyle
 	if panel {
-		more.Size(controlHeightMD, controlHeightMD).Background(fillSubtle(t))
+		st = taskPanelMoreBtnStyle
 	}
-	switch {
-	case more.Pressed():
-		more.Background(fillPressed(t))
-	case more.Hovered():
-		more.Background(fillHover(t))
-	}
+	more := ui.ButtonBase().Key("more-" + task.ID).Style(st).Label("更多")
 	more.Menu(func(m *ui.Menu) {
 		if !panel {
-			if m.Item("立即运行").Chosen() {
+			m.Item("立即运行").OnClick(func() {
 				a.runTaskNow(task)
-			}
-			if m.Item("编辑…").Chosen() {
+			})
+			m.Item("编辑…").OnClick(func() {
 				a.openTaskForm(formOf(task, time.Now()))
-			}
+			})
 		}
 		toggle := "停用"
 		if !task.Enabled {
 			toggle = "启用"
 		}
-		if m.Item(toggle).Chosen() {
+		m.Item(toggle).OnClick(func() {
 			a.setEnabled(task.ID, !task.Enabled)
-		}
+		})
 		m.Separator()
-		if m.Item("删除…").Chosen() {
-			p.deleteID, p.deleteOpen = task.ID, true
-		}
+		m.Item("删除…").OnClick(func() {
+			p.deleteID = task.ID
+			p.deleteOpen.Set(true)
+			a.bumpTasks()
+		})
 	})
-	more.Children(func() { ui.Icon(c, moreIcon).FontSize(iconMD).TextColor(t.TextMuted) })
+	more.Children(func() {
+		ui.Icon(moreIcon).Style(s.FontSize(iconMD), s.TextColor(s.Palette.TextMuted))
+	})
 }
 
-func (a *App) taskPanel(c *ui.Context, t *ui.Theme, task schedule.Task) {
+func (a *App) taskPanel(task schedule.Task) {
 	now := time.Now()
-	ui.Column(c).Gap(space4).Padding(space3, 0, space6+space2).Children(func() {
-		ui.Column(c).Gap(space1 + 2).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Gap(space2).Children(func() {
-				ui.Text(c, task.Name).FontSize(titleSize).SingleLine().Grow(1).MinWidth(0)
-				uiButton(c, t, btnSecondary, nil, "立即运行", false, func() { a.runTaskNow(task) })
-				uiButton(c, t, btnSecondary, nil, "编辑…", false, func() {
+	ui.Column().Style(s.Gap(space4), s.Padding(space3, 0, space6+space2)).Children(func() {
+		ui.Column().Style(s.Gap(space1 + 2)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(space2)).Children(func() {
+				ui.Text(task.Name).Style(
+					s.FontSize(titleSize), s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+				)
+				uiButton(btnSecondary, nil, "立即运行", false, func() { a.runTaskNow(task) })
+				uiButton(btnSecondary, nil, "编辑…", false, func() {
 					a.openTaskForm(formOf(task, time.Now()))
 				})
-				a.taskMenu(c, t, task, true)
+				a.taskMenu(task, true)
 			})
-			ui.Text(c, taskSummary(task, now)).FontSize(uiSize).TextColor(t.TextMuted)
-			if text, color := a.taskAlert(t, task, now); text != "" {
-				ui.Text(c, text).FontSize(uiSize).TextColor(color)
+			ui.Text(func() string {
+				a.clockTick.Get()
+				return taskSummary(task, time.Now())
+			}).Style(
+				s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted),
+			)
+			if text, color := a.taskAlert(task, now); text != "" {
+				ui.Text(text).Style(s.FontSize(uiSize), s.TextColor(color))
 			}
 		})
-		ui.Divider(c)
-		ui.Row(c).Gap(space6 + space4).AlignItems(ui.Start).Children(func() {
-			ui.Column(c).Grow(1).MinWidth(0).Gap(space2 + 2).Children(func() {
-				ui.Text(c, "历史记录").FontSize(bodySize).Bold()
+		ui.Divider()
+		ui.Row().Style(s.Gap(space6+space4), s.Align(s.Start)).Children(func() {
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(space2+2)).Children(func() {
+				ui.Text("历史记录").Style(s.FontSize(bodySize), s.FontWeight(s.Bold))
 				switch {
 				case a.tasks.historyLoading && len(a.tasks.history) == 0:
-					panelLoading(c, t, "正在读取运行记录…")
+					panelLoading("正在读取运行记录…")
 				case len(a.tasks.history) == 0:
-					ui.Text(c, "还没有运行记录").FontSize(uiSize).TextColor(t.TextMuted)
+					ui.Text("还没有运行记录").Style(
+						s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted),
+					)
 				default:
-					a.historyRows(c, t, false)
+					a.historyRows(false)
 				}
 			})
-			a.taskInfo(c, t, task, now)
+			a.taskInfo(task, now)
 		})
 	})
 }
 
-func (a *App) taskInfo(c *ui.Context, t *ui.Theme, task schedule.Task, now time.Time) {
+func (a *App) taskInfo(task schedule.Task, now time.Time) {
 	section := func(title, text string) {
-		ui.Column(c).Gap(space1).Children(func() {
-			ui.Text(c, title).FontSize(uiSize).Bold()
-			ui.Text(c, text).FontSize(uiSize).TextColor(t.TextMuted).Selectable()
+		ui.Column().Style(s.Gap(space1)).Children(func() {
+			ui.Text(title).Style(s.FontSize(uiSize), s.FontWeight(s.Bold))
+			ui.Text(text).Style(s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted)).Selectable()
 		})
 	}
-	ui.Column(c).Width(taskPanelInfoWidth).Shrink(0).Gap(space5).Children(func() {
+	ui.Column().Style(s.Width(taskPanelInfoWidth), s.NoShrink(true), s.Gap(space5)).Children(func() {
 		section("发送内容", task.Prompt)
 		section("工作目录", shortPath(task.Cwd))
 		section("触发方式", ruleText(task.Rule, now))
@@ -260,55 +401,65 @@ func (a *App) taskInfo(c *ui.Context, t *ui.Theme, task schedule.Task, now time.
 	})
 }
 
-func (a *App) history(c *ui.Context, t *ui.Theme) {
+func (a *App) history() {
 	if a.tasks.historyLoading && len(a.tasks.history) == 0 {
-		panelLoading(c, t, "正在读取运行记录…")
+		panelLoading("正在读取运行记录…")
 		return
 	}
 	if len(a.tasks.history) == 0 {
-		panelEmpty(c, t, clockIcon, "还没有运行记录", "任务到点运行之后，会话会出现在这里", "", nil)
+		panelEmpty(clockIcon, "还没有运行记录", "任务到点运行之后，会话会出现在这里", "", nil)
 		return
 	}
-	ui.Column(c).Padding(space4, 0, space6+space2).Children(func() { a.historyRows(c, t, true) })
+	ui.Column().Style(s.Padding(space4, 0, space6+space2)).Children(func() {
+		a.historyRows(true)
+	})
 }
 
-func (a *App) historyRows(c *ui.Context, t *ui.Theme, showTask bool) {
+func (a *App) historyRows(showTask bool) {
 	p := &a.tasks
 	shown := p.history[:min(len(p.history), p.historyShown)]
-	ui.Column(c).Gap(space1 / 2).Children(func() {
+	ui.Column().Style(s.Gap(space1 / 2)).Children(func() {
 		for _, info := range shown {
-			a.historyRow(c, t, info, showTask)
+			a.historyRow(info, showTask)
 		}
 		if hidden := len(p.history) - len(shown); hidden > 0 || p.historyNext != "" {
-			showMore(c, t, hidden, false, a.showMoreHistory)
+			showMoreHistoryButton(hidden, a.showMoreHistory)
 		}
 	})
 }
 
-func (a *App) historyRow(c *ui.Context, t *ui.Theme, info protocol.SessionInfo, showTask bool) {
-	when := cmp.Or(info.Title, "任务会话")
-	ch := a.chats[info.SessionID]
-	row := ui.ButtonBase(c.Key(info.SessionID)).Justify(ui.Start).AlignItems(ui.Center).
-		Gap(space2).Padding(space1, space2).Radius(radiusSM).Label(when)
-	hovered := row.Hovered() || row.Focused()
-	if hovered {
-		row.Background(fillHover(t))
+func showMoreHistoryButton(hidden int, click func()) {
+	text := "显示更多"
+	if hidden > 0 {
+		text = fmt.Sprintf("显示更多（%d）", hidden)
 	}
-	row.OnClick(func() { a.openRun(info) })
+	ui.ButtonBase().Style(showMoreBtnStyle).Label(text).OnClick(click).Children(func() {
+		ui.Text(text).Style(s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted))
+	})
+}
+
+func (a *App) historyRow(info protocol.SessionInfo, showTask bool) {
+	when := cmp.Or(info.Title, "任务会话")
+	row := ui.ButtonBase().Key(info.SessionID).Group().Style(historyRowStyle).
+		Label(when).OnClick(func() { a.openRun(info) })
 	menu := func(m *ui.Menu) {
-		if m.Item("删除…").Chosen() {
+		m.Item("删除…").OnClick(func() {
 			a.askDeleteSession(info.SessionID, false)
-		}
+		})
 	}
 	row.Children(func() {
 		if showTask {
-			ui.Text(c, a.taskName(info.OwnerID)).FontSize(uiSize).SingleLine()
-			ui.Text(c, when).FontSize(captionSize).TextColor(t.TextMuted).SingleLine().Grow(1).
-				MinWidth(0)
+			ui.Text(a.taskName(info.OwnerID)).Style(s.FontSize(uiSize), s.SingleLine(true))
+			ui.Text(when).Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+				s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+			)
 		} else {
-			ui.Text(c, when).FontSize(uiSize).SingleLine().Grow(1).MinWidth(0)
+			ui.Text(when).Style(
+				s.FontSize(uiSize), s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+			)
 		}
-		a.trail(c, t, info.SessionID, info.UpdatedAt, ch, hovered, menu)
+		a.trail(info.SessionID, func() time.Time { return info.UpdatedAt }, menu)
 	})
 }
 
@@ -338,14 +489,14 @@ func taskSummary(task schedule.Task, now time.Time) string {
 	return state
 }
 
-func (a *App) taskAlert(t *ui.Theme, task schedule.Task, now time.Time) (string, ui.Color) {
+func (a *App) taskAlert(task schedule.Task, now time.Time) (string, s.Color) {
 	if reason := a.tasks.errs[task.ID]; reason != "" {
-		return "触发失败：" + reason, t.Danger
+		return "触发失败：" + reason, s.Palette.Danger
 	}
 	if at, fire := task.Due(now); !at.IsZero() && !fire {
-		return "错过了 " + whenText(at, now), t.Warning
+		return "错过了 " + whenText(at, now), s.Palette.Warning
 	}
-	return "", t.TextMuted
+	return "", s.Palette.TextMuted
 }
 
 func ruleText(r schedule.Rule, now time.Time) string {
@@ -384,15 +535,22 @@ func sameDay(a, b time.Time) bool {
 	return ay == by && am == bm && ad == bd
 }
 
-func (a *App) taskDialogs(c *ui.Context) {
+func (a *App) taskDialogs() {
 	p := &a.tasks
 	const message = "删除后无法恢复，它的任务会话也会一起删除"
-	if confirmDialog(c, "delete-task", &p.deleteOpen,
-		"删除这个定时任务？", message, "删除任务", true) {
-		id := p.deleteID
-		p.deleteID = ""
-		a.removeTask(id)
-	} else if !p.deleteOpen {
-		p.deleteID = ""
-	}
+	ui.Watch(p.deleteOpen.Get, func(open, prev bool) {
+		if prev && !open {
+			p.deleteID = ""
+		}
+	})
+	confirmDialog("delete-task", p.deleteOpen,
+		"删除这个定时任务？", message, "删除任务", true,
+		func() {
+			id := p.deleteID
+			p.deleteID = ""
+			if id != "" {
+				a.removeTask(id)
+			}
+		},
+	)
 }

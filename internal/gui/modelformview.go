@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+
+	"github.com/gvenusleo/atlas/internal/config"
 )
 
 func (f *providerSettingsForm) title() string {
@@ -22,19 +25,25 @@ func (f *modelSettingsForm) title() string {
 	return "编辑模型"
 }
 
-func (a *App) drawProviderForm(c *ui.Context, t *ui.Theme, f *providerSettingsForm) {
-	saveDisabled := f.orig != "" && !f.dirty()
-	if !a.settingsDialogOpen() && !saveDisabled {
-		c.OnWindowShortcut(ui.Cmd, ui.KeyS, a.saveProvider)
-		c.OnWindowShortcut(ui.Cmd, ui.KeyEnter, a.saveProvider)
+func (a *App) drawProviderForm(f *providerSettingsForm) {
+	saveDisabled := func() bool { return f.orig != "" && !f.dirty() }
+	trySave := func() {
+		if !a.settingsDialogOpen() && !saveDisabled() {
+			a.saveProvider()
+		}
 	}
-	ui.Column(c).Grow(1).MinHeight(0).Children(func() {
-		settingsScroll(c.Key("fields"), &a.settings.models.formScroll, func() {
-			a.drawProviderFields(c, t, f)
-			if f.orig != "" && f.orig != strings.TrimSpace(f.name) &&
-				a.countModelTasks(f.orig, "") > 0 {
-				drawModelFormMessage(c, t.Warning, "修改服务名称后，引用此服务的定时任务需重新选择模型")
-			}
+	ui.Shortcut(ui.Cmd, ui.KeyS, trySave)
+	ui.Shortcut(ui.Cmd, ui.KeyEnter, trySave)
+
+	ui.Column().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+		settingsScroll(a.settings.models.formScroll, func() {
+			a.drawProviderFields(f)
+			ui.Show(func() bool {
+				return f.orig != "" && f.orig != strings.TrimSpace(f.name.Get()) &&
+					a.countModelTasks(f.orig, "") > 0
+			}, func() {
+				drawModelFormMessage(s.Palette.Warning, "修改服务名称后，引用此服务的定时任务需重新选择模型")
+			})
 		})
 		var remove func()
 		if f.orig != "" {
@@ -44,204 +53,271 @@ func (a *App) drawProviderForm(c *ui.Context, t *ui.Theme, f *providerSettingsFo
 		if f.orig == "" {
 			label = "添加服务"
 		}
-		settingsFormActions(c, t, label, "删除服务…", cmp.Or(f.err, a.settings.models.saveErr),
-			saveDisabled, remove, a.goBackModelSettings, a.saveProvider)
+		settingsFormActions(label, "删除服务…", func() string {
+			_ = f.rev.Get()
+			_ = a.settingsRev.Get()
+			return cmp.Or(f.err, a.settings.models.saveErr)
+		}, saveDisabled, remove, a.goBackModelSettings, a.saveProvider)
 	})
 }
 
-func (a *App) drawProviderFields(c *ui.Context, t *ui.Theme, f *providerSettingsForm) {
+func (a *App) drawProviderFields(f *providerSettingsForm) {
 	clearErr := func(fieldErr *string) func() {
 		return func() {
 			if fieldErr != nil {
 				*fieldErr = ""
 			}
 			f.err, a.settings.models.saveErr = "", ""
+			bump(f.rev)
 		}
 	}
-	settingCard(c.Key("provider-fields"), t, func() {
-		ui.Column(c).Gap(space3).Padding(space3, space4).Children(func() {
-			settingFormField(c, t, "服务名称", f.nameErr, func() {
-				uiTextField(c, t, "provider-name", &f.name, "例如：OpenAI", f.nameErr != "").
-					Label("服务名称").AutoFocus().Grow(1).MinWidth(0).
+	settingCard(func() {
+		ui.Column().Style(s.Gap(space3), s.Padding(space3, space4)).Children(func() {
+			settingFormField("服务名称", func() string {
+				_ = f.rev.Get()
+				return f.nameErr
+			}, func() {
+				uiTextField("provider-name", f.name, "例如：OpenAI", func() bool {
+					_ = f.rev.Get()
+					return f.nameErr != ""
+				}).Label("服务名称").AutoFocus().Style(s.Grow(1), s.MinWidth(0)).
 					OnChange(clearErr(&f.nameErr))
 			})
 			if len(f.apis) > 1 {
-				uiFormRow(c, "接口协议", func() {
-					fieldSelect(c, t, "provider-api", "接口协议", &f.api, f.apis,
+				uiFormRow("接口协议", func() {
+					fieldSelect("provider-api", "接口协议", f.api,
+						func() []config.WireAPI { return f.apis },
 						wireAPIName, false, clearErr(nil))
 				})
 			}
-			settingFormField(c, t, "接口地址", f.urlErr, func() {
-				uiTextField(c, t, "provider-url", &f.baseURL, wireAPIDefaultURL(f.api),
-					f.urlErr != "").Label("接口地址").Grow(1).MinWidth(0).
+			settingFormField("接口地址", func() string {
+				_ = f.rev.Get()
+				return f.urlErr
+			}, func() {
+				uiTextField("provider-url", f.baseURL, "", func() bool {
+					_ = f.rev.Get()
+					return f.urlErr != ""
+				}).Placeholder(func() string {
+					return wireAPIDefaultURL(f.api.Get())
+				}).Label("接口地址").Style(s.Grow(1), s.MinWidth(0)).
 					OnChange(clearErr(&f.urlErr))
 			})
-			settingFormField(c, t, "API Key", f.keyErr, func() {
-				drawProviderKey(c, t, f, clearErr(&f.keyErr))
+			settingFormField("API Key", func() string {
+				_ = f.rev.Get()
+				return f.keyErr
+			}, func() {
+				drawProviderKey(f, clearErr(&f.keyErr))
 			})
 		})
 	})
 }
 
-func drawProviderKey(c *ui.Context, t *ui.Theme, f *providerSettingsForm, onChange func()) {
-	ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(space1).Children(func() {
-		input := uiTextField(c, t, "provider-key", &f.key, "输入 API Key", f.keyErr != "").
-			Label("API Key").Grow(1).MinWidth(0).OnChange(onChange)
-		if !f.showKey {
-			input.Password()
-		}
-		label, glyph := "显示 API Key", eyeIcon
-		if f.showKey {
-			label, glyph = "隐藏 API Key", eyeOffIcon
-		}
-		uiIconButton(c.Key("toggle-key"), t, glyph, label, controlHeightMD, f.showKey, false,
-			func() { f.showKey = !f.showKey }).Shrink(0)
+func drawProviderKey(f *providerSettingsForm, onChange func()) {
+	ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(space1)).Children(func() {
+		uiTextField("provider-key", f.key, "输入 API Key", func() bool {
+			_ = f.rev.Get()
+			return f.keyErr != ""
+		}).Password(func() bool { return !f.showKey.Get() }).
+			Label("API Key").Style(s.Grow(1), s.MinWidth(0)).OnChange(onChange)
+		uiIconButton(
+			func() *ui.SVG {
+				if f.showKey.Get() {
+					return eyeOffIcon
+				}
+				return eyeIcon
+			},
+			func() string {
+				if f.showKey.Get() {
+					return "隐藏 API Key"
+				}
+				return "显示 API Key"
+			},
+			controlHeightMD, f.showKey, false,
+			func() { f.showKey.Set(!f.showKey.Peek()) },
+		).Style(s.NoShrink(true))
 	})
 }
 
-func (a *App) drawModelForm(c *ui.Context, t *ui.Theme, f *modelSettingsForm) {
-	saveDisabled := f.origID != "" && !f.dirty()
-	if !a.settingsDialogOpen() && !saveDisabled {
-		c.OnWindowShortcut(ui.Cmd, ui.KeyS, a.saveModel)
-		c.OnWindowShortcut(ui.Cmd, ui.KeyEnter, a.saveModel)
+func (a *App) drawModelForm(f *modelSettingsForm) {
+	saveDisabled := func() bool { return f.origID != "" && !f.dirty() }
+	trySave := func() {
+		if !a.settingsDialogOpen() && !saveDisabled() {
+			a.saveModel()
+		}
 	}
+	ui.Shortcut(ui.Cmd, ui.KeyS, trySave)
+	ui.Shortcut(ui.Cmd, ui.KeyEnter, trySave)
+
 	clearErr := func(fieldErr *string) func() {
 		return func() {
 			if fieldErr != nil {
 				*fieldErr = ""
 			}
 			f.err, a.settings.models.saveErr = "", ""
+			bump(f.rev)
 		}
 	}
-	ui.Column(c).Grow(1).MinHeight(0).Children(func() {
-		settingsScroll(c.Key("fields"), &a.settings.models.formScroll, func() {
-			drawModelIdentityFields(c, t, f, clearErr)
-			drawModelCapabilities(c, t, f, clearErr)
-			if f.origID != "" && f.origID != strings.TrimSpace(f.id) &&
-				a.countModelTasks(f.provider, f.origID) > 0 {
-				drawModelFormMessage(c, t.Warning, "修改模型 ID 后，引用此模型的定时任务需重新选择模型")
-			}
+	ui.Column().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+		settingsScroll(a.settings.models.formScroll, func() {
+			drawModelIdentityFields(f, clearErr)
+			drawModelCapabilities(f, clearErr)
+			ui.Show(func() bool {
+				return f.origID != "" && f.origID != strings.TrimSpace(f.id.Get()) &&
+					a.countModelTasks(f.provider, f.origID) > 0
+			}, func() {
+				drawModelFormMessage(s.Palette.Warning, "修改模型 ID 后，引用此模型的定时任务需重新选择模型")
+			})
 		})
 		var remove func()
-		deleteLabel := "删除模型"
 		if f.origID != "" {
 			remove = a.requestModelDeletion
-			if a.modelDeletionImpact(f.provider, f.origID) != "" || f.dirty() {
-				deleteLabel = "删除模型…"
+		}
+		deleteLabel := func() string {
+			if f.origID != "" && (a.modelDeletionImpact(f.provider, f.origID) != "" || f.dirty()) {
+				return "删除模型…"
 			}
+			return "删除模型"
 		}
 		label := "保存"
 		if f.origID == "" {
 			label = "添加模型"
 		}
-		settingsFormActions(c, t, label, deleteLabel, cmp.Or(f.err, a.settings.models.saveErr),
-			saveDisabled, remove, a.goBackModelSettings, a.saveModel)
+		settingsFormActions(label, deleteLabel, func() string {
+			_ = f.rev.Get()
+			_ = a.settingsRev.Get()
+			return cmp.Or(f.err, a.settings.models.saveErr)
+		}, saveDisabled, remove, a.goBackModelSettings, a.saveModel)
 	})
 }
 
 func drawModelIdentityFields(
-	c *ui.Context, t *ui.Theme, f *modelSettingsForm, clearErr func(*string) func(),
+	f *modelSettingsForm, clearErr func(*string) func(),
 ) {
-	settingCard(c.Key("model-identity"), t, func() {
-		ui.Column(c).Gap(space3).Padding(space3, space4).Children(func() {
-			settingFormField(c, t, "模型 ID", f.idErr, func() {
-				uiTextField(c, t, "model-id", &f.id, "例如：gpt-5", f.idErr != "").
-					Label("模型 ID").AutoFocus().Grow(1).MinWidth(0).OnChange(clearErr(&f.idErr))
+	settingCard(func() {
+		ui.Column().Style(s.Gap(space3), s.Padding(space3, space4)).Children(func() {
+			settingFormField("模型 ID", func() string {
+				_ = f.rev.Get()
+				return f.idErr
+			}, func() {
+				uiTextField("model-id", f.id, "例如：gpt-5", func() bool {
+					_ = f.rev.Get()
+					return f.idErr != ""
+				}).Label("模型 ID").AutoFocus().Style(s.Grow(1), s.MinWidth(0)).
+					OnChange(clearErr(&f.idErr))
 			})
-			uiFormRow(c, "显示名称", func() {
-				uiTextField(c, t, "model-name", &f.name, "留空则使用模型 ID", false).
-					Label("显示名称").Grow(1).MinWidth(0).OnChange(clearErr(nil))
+			uiFormRow("显示名称", func() {
+				uiTextField("model-name", f.name, "留空则使用模型 ID", false).
+					Label("显示名称").Style(s.Grow(1), s.MinWidth(0)).OnChange(clearErr(nil))
 			})
 		})
 	})
 }
 
 func drawModelCapabilities(
-	c *ui.Context, t *ui.Theme, f *modelSettingsForm, clearErr func(*string) func(),
+	f *modelSettingsForm, clearErr func(*string) func(),
 ) {
-	settingCollapsibleCard(c, t, "capabilities", &f.capabilitiesOpen,
-		"模型能力", f.capabilitiesSummary(), func() {
-			uiFormRow(c, "图片输入", func() {
-				ui.Switch(c.Key("model-images"), &f.images).Label("图片输入").
+	settingCollapsibleCard("capabilities", f.capabilitiesOpen,
+		"模型能力", f.capabilitiesSummary, func() {
+			uiFormRow("图片输入", func() {
+				ui.Switch(f.images, "").Key("model-images").Label("图片输入").
 					OnChange(clearErr(nil))
 			})
-			drawThinkingFields(c, t, f, clearErr)
-			drawTokenField(c, t, "model-context", "上下文窗口", "留空则不预设窗口",
-				&f.contextErr, &f.context, clearErr(&f.contextErr))
-			drawTokenField(c, t, "model-output", "输出上限", "留空则由服务端决定",
-				&f.outputErr, &f.output, clearErr(&f.outputErr))
+			drawThinkingFields(f, clearErr)
+			drawTokenField("model-context", "上下文窗口", "留空则不预设窗口",
+				f.rev, &f.contextErr, f.context, clearErr(&f.contextErr))
+			drawTokenField("model-output", "输出上限", "留空则由服务端决定",
+				f.rev, &f.outputErr, f.output, clearErr(&f.outputErr))
 		})
 }
 
 func drawThinkingFields(
-	c *ui.Context, t *ui.Theme, f *modelSettingsForm, clearErr func(*string) func(),
+	f *modelSettingsForm, clearErr func(*string) func(),
 ) {
-	uiFormRow(c, "思考控制", func() {
-		segmented(c, t, "model-thinking", "思考控制", &f.kind, len(thinkingKinds), 0,
+	uiFormRow("思考控制", func() {
+		segmented("model-thinking", "思考控制", f.kind, len(thinkingKinds), 0,
 			clearErr(&f.levelsErr),
-			func(i int, color ui.Color) {
-				ui.Text(c, thinkingKindName(thinkingKinds[i])).FontSize(uiSize).
-					TextColor(color).SingleLine()
+			func(i int) {
+				ui.Text(thinkingKindName(thinkingKinds[i])).Style(s.FontSize(uiSize), s.SingleLine(true))
 			},
 			func(i int) string { return thinkingKindName(thinkingKinds[i]) })
 	})
-	if f.kind != thinkingEffort {
-		return
-	}
-	settingFormField(c, t, "思考档位", f.levelsErr, func() {
-		toggleGroup(c, t, "thinking-levels", "思考档位", f.levels,
-			clearErr(&f.levelsErr),
-			func(i int) string { return thinkingDisplayName(thinkingLevels[i]) })
+	ui.Show(func() bool { return f.kind.Get() == thinkingEffort }, func() {
+		settingFormField("思考档位", func() string {
+			_ = f.rev.Get()
+			return f.levelsErr
+		}, func() {
+			toggleGroup("thinking-levels", "思考档位", f.levels,
+				clearErr(&f.levelsErr),
+				func(i int) string { return thinkingDisplayName(thinkingLevels[i]) })
+		})
 	})
 }
 
 func drawTokenField(
-	c *ui.Context, t *ui.Theme, key, label, hint string, errMsg, value *string, onChange func(),
+	key, label, hint string, rev *ui.Signal[int], errMsg *string, value *ui.Signal[string],
+	onChange func(),
 ) {
-	settingFormField(c, t, label, *errMsg, func() {
-		uiTextField(c, t, key, value, hint, *errMsg != "").
-			Label(label).Grow(1).MinWidth(0).OnChange(onChange)
+	settingFormField(label, func() string {
+		_ = rev.Get()
+		return *errMsg
+	}, func() {
+		uiTextField(key, value, hint, func() bool {
+			_ = rev.Get()
+			return *errMsg != ""
+		}).Label(label).Style(s.Grow(1), s.MinWidth(0)).OnChange(onChange)
 	})
 }
 
-func drawModelFormMessage(c *ui.Context, color ui.Color, message string) {
-	ui.Text(c, message).FontSize(captionSize).TextColor(color).Selectable()
+func drawModelFormMessage(color s.Color, message string) {
+	ui.Text(message).Style(s.FontSize(captionSize), s.TextColor(color)).Selectable()
 }
 
-func (a *App) confirmModelSettingsAction(c *ui.Context) {
+func (a *App) confirmModelSettingsAction() {
 	p := &a.settings.models
-	if a.settings.category != categoryModels || a.settings.closeConfirmOpen {
-		return
-	}
-	if p.leaveOpen {
-		if confirmDialog(c, "leave-model-form", &p.leaveOpen, "放弃未保存的更改？",
-			"离开此页会丢弃当前表单的修改", "放弃更改", true) {
-			a.finishLeavingModelSettings(p.nextCategory, p.nextProvider)
-		}
-		return
-	}
-	if !p.deleteOpen {
-		return
-	}
-	if f := p.providerForm; f != nil {
-		a.confirmProviderDeletion(c, p, f)
-	} else if f := p.modelForm; f != nil {
-		title := "删除模型“" + cmp.Or(f.orig.Name, f.origID) + "”？"
-		var details []string
-		if impact := a.modelDeletionImpact(f.provider, f.origID); impact != "" {
-			details = append(details, impact)
-		}
-		if f.dirty() {
-			details = append(details, "当前表单中未保存的修改也将一并丢弃")
-		}
-		if confirmDialog(c, "delete-model", &p.deleteOpen, title,
-			strings.Join(details, "。"), "删除模型", true) {
-			a.deleteModel(f.provider, f.origID)
-		}
-	}
+	confirmDialog("leave-model-form", p.leaveOpen,
+		"放弃未保存的更改？", "离开此页会丢弃当前表单的修改", "放弃更改", true,
+		func() { a.finishLeavingModelSettings(p.nextCategory, p.nextProvider) },
+	)
+	confirmDialog("delete-model-or-service", p.deleteOpen,
+		func() string {
+			_ = a.settingsRev.Get()
+			if f := p.providerForm; f != nil {
+				return "删除服务“" + f.orig + "”？"
+			}
+			if f := p.modelForm; f != nil {
+				return "删除模型“" + cmp.Or(f.orig.Name, f.origID) + "”？"
+			}
+			return ""
+		},
+		func() string {
+			_ = a.settingsRev.Get()
+			if f := p.providerForm; f != nil {
+				return a.providerDeletionMessage(p, f)
+			}
+			if f := p.modelForm; f != nil {
+				return a.modelDeletionMessage(f)
+			}
+			return ""
+		},
+		func() string {
+			_ = a.settingsRev.Get()
+			if p.providerForm != nil {
+				return "删除服务"
+			}
+			return "删除模型"
+		},
+		true,
+		func() {
+			if f := p.providerForm; f != nil {
+				a.deleteProvider(f)
+			} else if f := p.modelForm; f != nil {
+				a.deleteModel(f.provider, f.origID)
+			}
+		},
+	)
 }
 
-func (a *App) confirmProviderDeletion(c *ui.Context, p *modelsPage, f *providerSettingsForm) {
+func (a *App) providerDeletionMessage(p *modelsPage, f *providerSettingsForm) string {
 	prov := p.cfg.Providers[f.orig]
 	message := fmt.Sprintf("此服务下的 %d 个模型将一并删除", len(prov.Models))
 	if _, stored := f.keys[f.orig]; stored || prov.APIKey != "" {
@@ -250,8 +326,16 @@ func (a *App) confirmProviderDeletion(c *ui.Context, p *modelsPage, f *providerS
 	if impact := a.modelDeletionImpact(f.orig, ""); impact != "" {
 		message += "。" + impact
 	}
-	if confirmDialog(c, "delete-service", &p.deleteOpen, "删除服务“"+f.orig+"”？",
-		message, "删除服务", true) {
-		a.deleteProvider(f)
+	return message
+}
+
+func (a *App) modelDeletionMessage(f *modelSettingsForm) string {
+	var details []string
+	if impact := a.modelDeletionImpact(f.provider, f.origID); impact != "" {
+		details = append(details, impact)
 	}
+	if f.dirty() {
+		details = append(details, "当前表单中未保存的修改也将一并丢弃")
+	}
+	return strings.Join(details, "。")
 }

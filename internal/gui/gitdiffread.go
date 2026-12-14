@@ -32,6 +32,7 @@ type changeImage struct {
 	src           ui.ImageSource
 	width, height int
 	size          int64
+	restorePath   string // 工作区侧记录原文件路径，用于显示后释放 CPU 像素缓冲
 }
 
 // changeData 是 readChange 返回的结构化结果，供 changeView 直接消费。
@@ -200,6 +201,7 @@ func loadSideImage(
 ) (*changeImage, string) {
 	var data []byte
 	var err error
+	var restorePath string
 	if ref == refWorktree {
 		p := filepath.Join(cwd, rel)
 		info, statErr := os.Lstat(p)
@@ -213,6 +215,7 @@ func loadSideImage(
 			return nil, fmt.Sprintf("图片大小超过 %d MiB 限制", imageMaxBytes>>20)
 		}
 		data, err = os.ReadFile(p)
+		restorePath = p
 	} else {
 		if sz, ok := gitRefSize(ctx, repoDir, ref, repoPath); ok && sz > imageMaxBytes {
 			return nil, fmt.Sprintf("图片大小超过 %d MiB 限制", imageMaxBytes>>20)
@@ -240,10 +243,11 @@ func loadSideImage(
 		}
 	}
 	return &changeImage{
-		src:    ui.NewBitmap(bmp),
-		width:  w,
-		height: h,
-		size:   int64(len(data)),
+		src:         ui.NewBitmap(bmp),
+		width:       w,
+		height:      h,
+		size:        int64(len(data)),
+		restorePath: restorePath,
 	}, ""
 }
 

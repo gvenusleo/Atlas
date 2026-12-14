@@ -2,152 +2,176 @@ package gui
 
 import (
 	"cmp"
-	"time"
 
+	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
-	"github.com/firede/limu/limumygo"
 	"github.com/firede/limu/style"
+
+	"github.com/gvenusleo/atlas/internal/limuui"
+)
+
+var diagramActionStyle = s.Of(
+	s.Width(barButton), s.Height(barButton),
+	s.Opacity(0),
+	s.GroupHover(s.Opacity(1)),
+	s.GroupFocusWithin(s.Opacity(1)),
 )
 
 func (m *mermaidRenderer) useCodeBlocks(
-	o *markdown.Options, layouts *mermaidLayouts, scroll *ui.ScrollState,
+	o *markdown.Options, layouts *mermaidLayouts, scroll *ui.ScrollState, scrollEl *ui.Element,
 ) {
-	o.Code = map[string]func(*ui.Context, *markdown.CodeBlockView){
-		"mermaid": func(c *ui.Context, b *markdown.CodeBlockView) {
-			m.showCodeBlock(c, b, layouts, scroll)
+	o.Code = map[string]func(*markdown.CodeBlockView){
+		"mermaid": func(b *markdown.CodeBlockView) {
+			m.showCodeBlock(b, layouts, scroll, scrollEl)
 		},
 	}
 }
 
 func (m *mermaidRenderer) showCodeBlock(
-	c *ui.Context, b *markdown.CodeBlockView, layouts *mermaidLayouts, scroll *ui.ScrollState,
+	b *markdown.CodeBlockView, layouts *mermaidLayouts, scroll *ui.ScrollState, scrollEl *ui.Element,
 ) {
-	box := ui.Column(c.Key("mermaid")).AlignSelf(ui.Stretch).MinWidth(0)
-	var job *mermaidLayout
-	if b.Open {
-		delete(*layouts, b.Index)
-	} else {
-		t := c.Theme()
-		job = m.layoutDiagram(layouts, b.Index, b.Code(), t.Font, codeFont.Family,
-			float64(t.FontSize))
-	}
-	if job != nil && job.scene != nil && m.showInlineDiagram(c, box, scroll, job) {
+	c := ui.Current()
+	line := b.SourceLine()
+
+	box := ui.Column().Key("mermaid").Style(s.AlignSelf(s.Stretch), s.MinWidth(0))
+	box.Children(func() {
+		ui.Dynamic(func() {
+			open := b.Open()
+			code := b.Code()
+			var job *mermaidLayout
+			if open {
+				delete(*layouts, line)
+			} else {
+				t := c.Theme()
+				job = m.layoutDiagram(layouts, line, code, t.Font, codeFont.Family, float64(t.FontSize))
+				if job == nil {
+					m.queueRev.Get()
+				}
+			}
+			if job != nil {
+				job.rev.Get()
+			}
+			if job != nil && job.scene != nil {
+				if scroll != nil && scrollEl != nil && !job.shown {
+					compensateMermaidScroll(c, box, scroll, *scrollEl, job)
+				}
+				m.showInlineDiagram(job)
+				return
+			}
+			if job != nil && job.err != "" {
+				ui.Row().Key("mermaid-err").Style(
+					s.Align(s.Center), s.Gap(space2), s.Padding(space1+1, space2+2),
+					s.Margin(0, 0, space1, 0), s.Radius(radiusSM),
+					s.Background(bannerBg(s.Palette.Warning)),
+					s.BorderWidth(1), s.BorderColor(s.Palette.Warning),
+				).Children(func() {
+					ui.Text("图表渲染失败，已回退为源码："+job.err).Style(
+						s.FontSize(captionSize), s.TextColor(s.Palette.Text), s.SingleLine(true),
+					)
+				})
+			}
+			markdown.DefaultCodeBlock(b)
+		})
+	})
+}
+
+// compensateMermaidScroll 在视口上方的 Mermaid 源码被图表替换后补偿滚动位置，防止正文跳动。
+func compensateMermaidScroll(
+	c *ui.Context, box ui.Element, scroll *ui.ScrollState, scrollEl ui.Element, job *mermaidLayout,
+) {
+	job.shown = true
+	old := box.LayoutBounds()
+	viewport := scrollEl.LayoutBounds()
+	if old.H <= 0 || viewport.H <= 0 || old.Y >= viewport.Y {
 		return
 	}
-	box.Children(func() {
-		if job != nil && job.err != "" {
-			ui.Row(c.Key("mermaid-err")).AlignItems(ui.Center).Gap(space2).
-				Padding(space1+1, space2+2).Margin(0, 0, space1, 0).Radius(radiusSM).
-				Background(bannerBg(c.Theme().Warning)).Border(1, c.Theme().Warning).
-				Children(func() {
-					ui.Text(c, "图表渲染失败，已回退为源码："+job.err).
-						FontSize(captionSize).TextColor(c.Theme().Text).SingleLine()
-				})
-		}
-		markdown.DefaultCodeBlock(c, b)
-	})
+	sc := job.scene
+	ratio := float32(sc.Width / sc.Height)
+	winH := c.Size().Peek().Height
+	maxW := min(float32(sc.Width), min(mermaidMaxHeight, winH*0.45)*ratio)
+	height := max(barButton, min(old.W, maxW)/ratio)
+	above := viewport.Y - old.Y
+	if above >= old.H || above > height {
+		c.Post(func() {
+			if y := scroll.Y(); y > 0 {
+				scroll.ScrollTo(scroll.X(), max(0, y+height-min(above, old.H)))
+			}
+		})
+	}
 }
 
 // mermaidMaxHeight 限制内联图表在高窗口中的占用，单位为 DIP。
 const mermaidMaxHeight = 320
 
-func (m *mermaidRenderer) showInlineDiagram(
-	c *ui.Context, box ui.Element, scroll *ui.ScrollState, job *mermaidLayout,
-) bool {
-	_, windowHeight := c.Size()
-	maxHeight := min(mermaidMaxHeight, windowHeight*0.45)
+func (m *mermaidRenderer) showInlineDiagram(job *mermaidLayout) {
+	c := ui.Current()
 	sc := job.scene
 	ratio := float32(sc.Width / sc.Height)
-	// 先把高度上限折算进宽度，再让布局按实际可用宽度等比收缩。
-	maxWidth := min(float32(sc.Width), maxHeight*ratio)
-	if scroll != nil && !prepareMermaidScroll(c, box, scroll, job, maxWidth, ratio) {
-		return false
+	maxWidth := func() float32 {
+		winH := c.Size().Get().Height
+		maxH := min(mermaidMaxHeight, winH*0.45)
+		return min(float32(sc.Width), maxH*ratio)
 	}
-	box.Children(func() { m.showDiagram(c, job, maxWidth, ratio) })
-	return true
+	m.showDiagram(job, maxWidth, ratio)
 }
 
-func prepareMermaidScroll(
-	c *ui.Context, box ui.Element, scroll *ui.ScrollState, job *mermaidLayout,
-	maxWidth, ratio float32,
-) bool {
-	if job.shown || scroll.Y <= 0 {
-		job.shown = true
-		return true
-	}
-	old := box.LayoutBounds()
-	if old.H <= 0 {
-		// 返回预览时先恢复源码的尺寸。MyGo 在尺寸提交后会重建视图。
-		box.InView()
-		return false
-	}
-	job.shown = true
-	viewport := scroll.Bounds(c)
-	if viewport.H <= 0 || old.Y >= viewport.Y {
-		return true
-	}
-	height := max(barButton, min(old.W, maxWidth)/ratio)
-	// 视口起点在源码内时，只补偿起点上方被折叠的部分。
-	above := viewport.Y - old.Y
-	if above >= old.H || above > height {
-		scroll.Y = max(0, scroll.Y+height-min(above, old.H))
-	}
-	return true
-}
-
-func (m *mermaidRenderer) showDiagram(c *ui.Context, job *mermaidLayout, maxWidth, ratio float32) {
-	t := c.Theme()
-	block := ui.Column(c.Key("inline-diagram")).AlignSelf(ui.Stretch).AlignItems(ui.Center).
-		Justify(ui.Center).MinHeight(barButton)
-	hovered := block.Hovered()
-	block.Children(func() {
-		box := ui.Box(c.Key("diagram")).Width(maxWidth).MaxWidthPercent(100).AspectRatio(ratio)
-		drawMermaid(box, t, job, func(r ui.Rect) (float32, float32, float64) {
+func (m *mermaidRenderer) showDiagram(job *mermaidLayout, maxWidth func() float32, ratio float32) {
+	ui.Column().Key("inline-diagram").Group().Style(
+		s.AlignSelf(s.Stretch), s.Align(s.Center), s.Justify(s.Center), s.MinHeight(barButton),
+	).Children(func() {
+		box := ui.Box().Key("diagram").Style(
+			s.Width(maxWidth), s.MaxWidth(s.Percent(100)), s.AspectRatio(ratio),
+		)
+		drawMermaid(box, job, func(r ui.Rect) (float32, float32, float64) {
 			return r.X, r.Y, fitMermaid(r, job)
 		})
-		ui.Row(c.Key(job)).Gap(2).Absolute().Top(0).Right(0).Children(func() {
-			m.showDiagramActions(c, t, job, hovered)
+		ui.Row().Key(job).Style(
+			s.Gap(2), s.Position(s.Absolute), s.Top(0), s.Right(0),
+		).Children(func() {
+			m.showDiagramActions(job)
 		})
 	})
 }
 
-func (m *mermaidRenderer) showDiagramActions(
-	c *ui.Context, t *ui.Theme, job *mermaidLayout, hovered bool,
-) {
-	copyButton := quietButton(c.Key("copy-mermaid"), t, "复制源码", nil).
-		Size(barButton, barButton)
-	copiedAt := ui.Local(copyButton, "copied-at", func() time.Time { return time.Time{} })
-	now, services := c.Now(), c.Services()
-	copyButton.OnClick(func() {
-		services.WriteClipboard(job.source)
-		*copiedAt = now
+func (m *mermaidRenderer) showDiagramActions(job *mermaidLayout) {
+	c := ui.Current()
+	copied := ui.NewSignal(false)
+	var cancel func()
+	ui.OnCleanup(func() {
+		if cancel != nil {
+			cancel()
+		}
 	})
-	glyph, tip := copyIcon, "复制源码"
-	if left := copiedFor - now.Sub(*copiedAt); left > 0 {
-		glyph, tip = checkIcon, "已复制"
-		c.After(left)
+	copyGlyph := func() *ui.SVG {
+		if copied.Get() {
+			return checkIcon
+		}
+		return copyIcon
 	}
-	showDiagramAction(c, t, copyButton, glyph, tip, hovered)
-
-	expand := quietButton(c.Key("expand-mermaid"), t, "展开图表", func() {
-		m.preview = &mermaidPreview{layout: job}
-	}).Size(barButton, barButton)
-	showDiagramAction(c, t, expand, expandIcon, "展开图表", hovered)
-}
-
-func showDiagramAction(
-	c *ui.Context, t *ui.Theme, button ui.Element, glyph *ui.SVG, tip string, hovered bool,
-) {
-	focused := button.FocusWithin()
-	if hovered || focused && button.FocusVisible() {
-		button.Tooltip(tip).Children(func() {
-			ui.Icon(c, glyph).FontSize(iconSM).TextColor(t.TextMuted)
-		})
-	} else {
-		// 保留 Tab 顺序，隐藏时允许指针落在图表上。
-		button.Opacity(0).PassThrough()
+	copyTip := func() string {
+		if copied.Get() {
+			return "已复制"
+		}
+		return "复制源码"
 	}
+	quietButton("复制源码", func() {
+		mygo.Clipboard.WriteText(job.source)
+		copied.Set(true)
+		if cancel != nil {
+			cancel()
+		}
+		cancel = c.After(copiedFor, func() { copied.Set(false) })
+	}).Style(diagramActionStyle).Tooltip(copyTip).Children(func() {
+		ui.Icon(copyGlyph).Style(s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted))
+	})
+
+	quietButton("展开图表", func() {
+		m.preview.Set(newMermaidPreview(job))
+	}).Style(diagramActionStyle).Tooltip("展开图表").Children(func() {
+		ui.Icon(expandIcon).Style(s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted))
+	})
 }
 
 func fitMermaid(r ui.Rect, job *mermaidLayout) float64 {
@@ -156,17 +180,16 @@ func fitMermaid(r ui.Rect, job *mermaidLayout) float64 {
 }
 
 func drawMermaid(
-	el ui.Element, t *ui.Theme, job *mermaidLayout,
+	el ui.Element, job *mermaidLayout,
 	place func(ui.Rect) (x, y float32, scale float64),
 ) {
 	sc := job.scene
-	look := mermaidLook(t)
 	el.Role(ui.RoleImage).Label(cmp.Or(sc.Title, "Mermaid 图表")).Description(sc.Desc).
 		Draw(func(p *ui.Painter, r ui.Rect) {
 			x, y, scale := place(r)
 			if scale > 0 {
-				opts := limumygo.Options{Look: look, Fonts: job.fonts, Scale: scale}
-				p.Clip(r, 0, func() { limumygo.Paint(p, sc, x, y, &opts) })
+				opts := limuui.Options{Look: mermaidLook(p.Theme()), Fonts: job.fonts, Scale: scale}
+				p.Clip(r, 0, func() { limuui.Paint(p, sc, x, y, &opts) })
 			}
 		})
 }
@@ -177,7 +200,7 @@ func mermaidLook(t *ui.Theme) style.Look {
 	if t.Dark {
 		tokens = activeScheme.darkTokens
 	}
-	color := func(c ui.Color) style.Color { return style.Color{R: c.R, G: c.G, B: c.B, A: c.A} }
+	color := func(c s.Color) style.Color { return style.Color{R: c.R, G: c.G, B: c.B, A: c.A} }
 	return style.Look{Theme: &style.Theme{
 		Bg:         color(t.Background),
 		Fg:         color(t.Text),
@@ -185,7 +208,7 @@ func mermaidLook(t *ui.Theme) style.Look {
 		Line:       color(t.TextMuted),
 		Surface:    color(surfaceSidebar(t)),
 		SurfaceAlt: color(fillHover(t)),
-		Border:     color(borderDefault(t)),
+		Border:     color(t.Border),
 		Accent:     color(accent),
 		Critical:   color(t.Danger),
 		Series: [8]style.Color{

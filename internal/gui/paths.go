@@ -52,6 +52,9 @@ func (a *App) loadPaths(ch *chat) {
 				ix.paths = list
 				ix.loading = false
 				ix.version++
+				ch.bump()
+				bump(ch.menu.rev)
+				a.launch.bump()
 			}
 		})
 	}()

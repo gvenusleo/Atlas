@@ -3,6 +3,7 @@ package gui
 import (
 	"errors"
 	"fmt"
+	"image"
 	"io"
 	"os"
 	"path/filepath"
@@ -110,6 +111,39 @@ func readImageData(r io.Reader) ([]byte, error) {
 		return nil, errImageTooBig
 	}
 	return data, err
+}
+
+// decodeImagePath 从磁盘重新读取并缩放解码位图，供 ReleasePixelsWith 按需恢复像素。
+func decodeImagePath(p string, edge int) (image.Image, error) {
+	file, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := readImageData(file)
+	if err != nil {
+		return nil, err
+	}
+	return imaging.Decode(data, edge)
+}
+
+// releaseBitmapAfterShow 在首帧绘制完成上传纹理后释放位图 CPU 侧像素缓冲，降低内存常驻。
+func releaseBitmapAfterShow(c *ui.Context, src ui.ImageSource, restore func() (image.Image, error)) {
+	bmp, ok := src.(*ui.Bitmap)
+	if !ok || bmp == nil || restore == nil {
+		return
+	}
+	c.Post(func() { bmp.ReleasePixelsWith(restore) })
+}
+
+// releaseBitmapFromPath 为来自磁盘路径的位图安排首帧显示后的像素释放。
+func releaseBitmapFromPath(c *ui.Context, src ui.ImageSource, p string, edge int) {
+	if p == "" {
+		return
+	}
+	releaseBitmapAfterShow(c, src, func() (image.Image, error) {
+		return decodeImagePath(p, edge)
+	})
 }
 
 // noteOf 把错误里的完整路径换成文件名，内容区里放不下完整路径。

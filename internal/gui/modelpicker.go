@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/config"
@@ -131,64 +132,70 @@ func modelMenuProviders(choices []modelChoice) []string {
 }
 
 // modelThinkingPicker 构建模型与思考深度合并的两级级联选择器，供底栏与表单复用。
-func modelThinkingPicker(
-	c *ui.Context, t *ui.Theme, key, label, triggerText string, boxed, disabled bool,
-	choices []modelChoice, selectedModel, selectedThinking string,
+func modelThinkingPicker[L, V ui.StringValue, D ui.BoolValue](
+	key string, label L, triggerText V, boxed bool, disabled D,
+	choices func() []modelChoice, selectedModel, selectedThinking func() string,
 	onPick func(model, thinking string),
 ) {
-	host := ui.Box(c.Key(key)).MinWidth(0).Shrink(1)
-	open := ui.Local(host, "open", func() bool { return false })
-	if disabled {
-		*open = false
-	}
-	host.Children(func() {
-		m := ui.MenuBase(c, open)
-		styleSelectTrigger(c, t, m.Trigger, label, nil, triggerText, boxed, disabled)
-		if disabled {
-			return
-		}
-		m.Popup(func(panel ui.Element) {
-			minW := float32(cascadeMenuMinWidth)
-			if boxed {
-				minW = min(max(m.Trigger.Bounds().W, cascadeMenuMinWidth), cascadeMenuMaxWidth)
+	open := ui.NewSignal(false)
+	if _, isConst := any(disabled).(bool); !isConst {
+		ui.Watch(func() bool { return evalBool(disabled) }, func(off, _ bool) {
+			if off {
+				open.Set(false)
 			}
-			popupPanel(panel, t).Margin(space1, 0, 0, 0).
-				MinWidth(minW).MaxWidth(cascadeMenuMaxWidth).MaxHeight(dropdownMaxHeight)
-			renderModelMenuItems(c, t, m, choices, selectedModel, selectedThinking, onPick)
+		})
+	}
+	ui.Box().Key(key).Style(s.MinWidth(0), s.Shrink(1)).Children(func() {
+		m := ui.MenuBase(open)
+		styleSelectTrigger(m.Trigger, label, nil, triggerText, boxed, disabled)
+		trigSize := m.Trigger.Size()
+		m.Popup(func(panel ui.Element) {
+			popupPanel(panel).Style(
+				s.MinWidth(func() s.Length {
+					if !boxed {
+						return s.Px(cascadeMenuMinWidth)
+					}
+					return s.Px(min(max(trigSize.Get().Width, cascadeMenuMinWidth), cascadeMenuMaxWidth))
+				}),
+				s.MaxWidth(cascadeMenuMaxWidth),
+			)
+			ui.ScrollView().Style(s.MaxHeight(dropdownMaxHeight)).Children(func() {
+				renderModelMenuItems(m, choices(), selectedModel(), selectedThinking(), onPick)
+			})
 		})
 	})
 }
 
 func renderModelMenuItems(
-	c *ui.Context, t *ui.Theme, m ui.MenuParts, choices []modelChoice,
+	m *ui.MenuParts, choices []modelChoice,
 	selectedModel, selectedThinking string, onPick func(model, thinking string),
 ) {
 	providers := modelMenuProviders(choices)
 	hasAuto := len(choices) > 0 && choices[0].value == ""
 	start := 0
 	if len(providers) <= 1 {
-		modelMenuHeader(c, t, "模型")
+		modelMenuHeader("模型")
 		for i, ch := range choices {
 			if i == 1 && hasAuto {
-				ui.Divider(c.Key("default-sep")).Margin(space1, space2)
+				ui.Divider().Style(s.Margin(space1, space2))
 			}
-			modelMenuChoice(c, t, m, ch, ch.value == selectedModel, selectedThinking, onPick)
+			modelMenuChoice(m, ch, ch.value == selectedModel, selectedThinking, onPick)
 		}
 		return
 	}
 	if hasAuto {
-		modelMenuChoice(c, t, m, choices[0], selectedModel == "", selectedThinking, onPick)
-		ui.Divider(c.Key("default-sep")).Margin(space1, space2)
+		modelMenuChoice(m, choices[0], selectedModel == "", selectedThinking, onPick)
+		ui.Divider().Style(s.Margin(space1, space2))
 		start = 1
 	}
 	for i, prov := range providers {
 		if i > 0 {
-			ui.Divider(c.Key("prov-sep-"+prov)).Margin(space1, space2)
+			ui.Divider().Style(s.Margin(space1, space2))
 		}
-		modelMenuHeader(c, t, prov)
+		modelMenuHeader(prov)
 		for _, ch := range choices[start:] {
 			if modelProvider(ch.value) == prov {
-				modelMenuChoice(c, t, m, ch, ch.value == selectedModel, selectedThinking, onPick)
+				modelMenuChoice(m, ch, ch.value == selectedModel, selectedThinking, onPick)
 			}
 		}
 	}
@@ -198,35 +205,38 @@ func renderModelMenuItems(
 			continue
 		}
 		if !otherStarted {
-			ui.Divider(c.Key("other-sep")).Margin(space1, space2)
+			ui.Divider().Style(s.Margin(space1, space2))
 			otherStarted = true
 		}
-		modelMenuChoice(c, t, m, ch, ch.value == selectedModel, selectedThinking, onPick)
+		modelMenuChoice(m, ch, ch.value == selectedModel, selectedThinking, onPick)
 	}
 }
 
-func modelMenuHeader(c *ui.Context, t *ui.Theme, title string) {
-	ui.Text(c, title).FontSize(captionSize).TextColor(t.TextMuted).Padding(space1, space2)
+func modelMenuHeader(title string) {
+	ui.Text(title).Style(
+		s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.Padding(space1, space2),
+	)
 }
 
 func modelMenuChoice(
-	c *ui.Context, t *ui.Theme, m ui.MenuParts, ch modelChoice,
+	m *ui.MenuParts, ch modelChoice,
 	isSelected bool, selectedThinking string, onPick func(model, thinking string),
 ) {
-	c.Key(ch.value)
 	if len(ch.thinking) == 0 {
-		row := popupItem(m.RadioItem(isSelected), t).AlignItems(ui.Center).
-			Gap(space2).Label(ch.label)
-		if row.Clicked() && onPick != nil {
-			onPick(ch.value, "")
+		row := popupItem(m.Item()).Key(ch.value).Role(ui.RoleMenuItemRadio).
+			Style(s.Align(s.Center), s.Gap(space2)).Label(ch.label).Checked(isSelected)
+		if onPick != nil {
+			row.OnClick(func() { onPick(ch.value, "") })
 		}
 		row.Children(func() {
-			menuChoiceText(c, t, ch.label, isSelected)
-			menuCheckSlot(c, t, isSelected)
+			menuChoiceText(ch.label, isSelected)
+			menuCheckSlot(isSelected)
 		})
 		return
 	}
-	row := popupItem(m.SubmenuItem(), t).AlignItems(ui.Center).Gap(space2).Label(ch.label)
+	sub := m.Submenu()
+	row := popupItem(sub.Trigger).Key(ch.value).
+		Style(s.Align(s.Center), s.Gap(space2)).Label(ch.label)
 	currentThinking := ""
 	if isSelected {
 		if i := slices.IndexFunc(ch.thinking, func(th thinkingChoice) bool {
@@ -236,50 +246,63 @@ func modelMenuChoice(
 		}
 	}
 	row.Children(func() {
-		ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(space1 + 2).Children(func() {
-			txt := ui.Text(c, ch.label).FontSize(uiSize).SingleLine().MinWidth(0).Shrink(1)
+		ui.Row().Style(
+			s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(space1+2),
+		).Children(func() {
+			txt := ui.Text(ch.label).Style(
+				s.FontSize(uiSize), s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+			)
 			if isSelected {
-				txt.TextColor(accentFg(t))
+				txt.Style(accentFgAttr())
 			}
 			if currentThinking != "" {
-				ui.Text(c, currentThinking).FontSize(captionSize).TextColor(t.TextMuted).
-					SingleLine().Shrink(0)
+				ui.Text(currentThinking).Style(
+					s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+					s.SingleLine(true), s.NoShrink(true),
+				)
 			}
 		})
-		ui.Icon(c, chevronIcon).FontSize(iconSM).TextColor(t.TextMuted).Shrink(0)
+		ui.Icon(chevronIcon).Style(
+			s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+		)
 	})
-	m.Submenu(row, func(sub ui.Element) {
-		// 抵消父面板单侧 padding(space1) 与 1px 边框，使左右展开时面板外缘间均留出 space1 缝隙。
-		submenuPanel(sub, t).Margin(0, 0, 0, space2+1).MinWidth(cascadeSubmenuMinWidth).
-			MaxHeight(dropdownMaxHeight)
-		modelMenuHeader(c, t, "思考深度")
-		for _, th := range ch.thinking {
-			c.Key(th.value)
-			checked := isSelected && th.value == selectedThinking
-			subRow := popupItem(m.RadioItem(checked), t).AlignItems(ui.Center).
-				Gap(space2).Label(th.label)
-			if subRow.Clicked() && onPick != nil {
-				onPick(ch.value, th.value)
+	sub.Popup(func(panel ui.Element) {
+		submenuPanel(panel).Style(s.MinWidth(cascadeSubmenuMinWidth))
+		ui.ScrollView().Style(s.MaxHeight(dropdownMaxHeight)).Children(func() {
+			modelMenuHeader("思考深度")
+			for _, th := range ch.thinking {
+				checked := isSelected && th.value == selectedThinking
+				subRow := popupItem(sub.Item()).Key(th.value).Role(ui.RoleMenuItemRadio).
+					Style(s.Align(s.Center), s.Gap(space2)).Label(th.label).Checked(checked)
+				if onPick != nil {
+					subRow.OnClick(func() { onPick(ch.value, th.value) })
+				}
+				subRow.Children(func() {
+					menuChoiceText(th.label, checked)
+					menuCheckSlot(checked)
+				})
 			}
-			subRow.Children(func() {
-				menuChoiceText(c, t, th.label, checked)
-				menuCheckSlot(c, t, checked)
-			})
-		}
+		})
+	}, ui.Placement{Side: ui.SideRight, Offset: space2 + 1})
+}
+
+func menuChoiceText[A ui.BoolValue](text string, active A) {
+	c := ui.Current()
+	ui.Text(text).Style(
+		s.FontSize(uiSize), s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+		s.Dynamic(func() s.Attr {
+			if evalBool(active) {
+				return s.TextColor(accentFg(c.Theme()))
+			}
+			return s.Attr{}
+		}),
+	)
+}
+
+func menuCheckSlot[C ui.BoolValue](checked C) {
+	ui.Show(checked, func() {
+		ui.Icon(checkIcon).Style(s.FontSize(iconSM), accentFgAttr(), s.NoShrink(true))
+	}, func() {
+		ui.Box().Style(s.Width(iconSM), s.Height(iconSM), s.NoShrink(true))
 	})
-}
-
-func menuChoiceText(c *ui.Context, t *ui.Theme, text string, active bool) {
-	txt := ui.Text(c, text).FontSize(uiSize).SingleLine().Grow(1).MinWidth(0)
-	if active {
-		txt.TextColor(accentFg(t))
-	}
-}
-
-func menuCheckSlot(c *ui.Context, t *ui.Theme, checked bool) {
-	if checked {
-		ui.Icon(c, checkIcon).FontSize(iconSM).TextColor(accentFg(t)).Shrink(0)
-		return
-	}
-	ui.Box(c).Size(iconSM, iconSM).Shrink(0)
 }

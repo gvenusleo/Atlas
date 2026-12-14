@@ -7,386 +7,598 @@ import (
 	"slices"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 )
 
+var sectionToggleStyle = s.Of(
+	s.Width(barButton), s.Height(barButton), s.Radius(radiusSM),
+	s.Align(s.Center), s.Justify(s.Center),
+	s.Hover(s.Background(tokenFillHover)),
+)
+
 func (a *App) changeContent(
-	c *ui.Context, t *ui.Theme, ch *chat, contentW float32, effectiveSplit, hasBanner bool,
+	ch *chat, contentW func() float32, effectiveSplit, hasBanner func() bool,
 ) {
-	if ch.changes.opts.allFiles {
-		a.changeAllFilesContent(c, t, ch, effectiveSplit, hasBanner)
-		return
+	cp := ch.changes
+	isAll := func() bool {
+		cp.rev.Get()
+		return cp.opts.allFiles
 	}
-	a.changeSingleContent(c, t, ch, contentW, effectiveSplit)
+	ui.Show(isAll, func() {
+		a.changeAllFilesContent(ch, effectiveSplit, hasBanner)
+	}, func() {
+		a.changeSingleContent(ch, contentW, effectiveSplit)
+	})
 }
 
 func (a *App) changeSingleContent(
-	c *ui.Context, t *ui.Theme, ch *chat, contentW float32, effectiveSplit bool,
+	ch *chat, contentW func() float32, effectiveSplit func() bool,
 ) {
 	cp := ch.changes
-	ui.Column(c).Grow(1).MinWidth(0).MinHeight(0).Children(func() {
-		if len(cp.paths) == 0 && cp.filter != "" {
-			panelEmpty(c, t, searchIcon, "没有匹配的更改", "", "清除筛选", func() {
-				cp.filter = ""
-				a.onChangeFilterChanged(ch)
-			})
-			return
+	ui.Column().Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0)).Children(func() {
+		curKey := func() string {
+			cp.rev.Get()
+			if len(cp.paths) == 0 && peekSig(cp.filterSig) != "" {
+				return "__empty_filter__"
+			}
+			if cp.view == nil {
+				return "__none__"
+			}
+			return cp.view.path
 		}
-		v := cp.view
-		if v == nil {
-			panelEmpty(c, t, diffIcon, "未选择文件", "从左侧更改列表选择一个文件查看对比", "", nil)
-			return
-		}
-		chg := cp.files[v.path]
-		ui.Column(c.Key("change-" + v.path)).Grow(1).MinHeight(0).Children(func() {
-			a.changeHeader(c, t, ch, v, chg, contentW)
-			a.changeViewBody(c, t, ch, v, chg, effectiveSplit, false)
+		ui.DynamicOn(curKey, func(key string) {
+			switch key {
+			case "__empty_filter__":
+				panelEmpty(searchIcon, "没有匹配的更改", "", "清除筛选", func() {
+					cp.filterSig.Set("")
+					a.onChangeFilterChanged(ch)
+				})
+			case "__none__":
+				panelEmpty(diffIcon, "未选择文件", "从左侧更改列表选择一个文件查看对比", "", nil)
+			default:
+				v := cp.view
+				if v == nil {
+					return
+				}
+				chgFn := func() fileChange {
+					cp.rev.Get()
+					return cp.files[v.path]
+				}
+				ui.Column().Key("change-"+v.path).Style(s.Grow(1), s.MinHeight(0)).Children(func() {
+					a.changeHeader(ch, v, chgFn, contentW)
+					a.changeViewBody(ch, v, chgFn, effectiveSplit, false)
+				})
+			}
 		})
 	})
 }
 
 func (a *App) changeAllFilesContent(
-	c *ui.Context, t *ui.Theme, ch *chat, effectiveSplit, hasBanner bool,
+	ch *chat, effectiveSplit, hasBanner func() bool,
 ) {
 	cp := ch.changes
-	ui.Column(c.Key("change-all-files")).Grow(1).MinWidth(0).MinHeight(0).Children(func() {
-		if len(cp.paths) == 0 {
-			panelEmpty(c, t, searchIcon, "没有匹配的更改", "", "清除筛选", func() {
-				cp.filter = ""
-				a.onChangeFilterChanged(ch)
+	ui.Column().Key("change-all-files").Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0)).Children(func() {
+		hasPaths := func() bool {
+			cp.rev.Get()
+			return len(cp.paths) > 0
+		}
+		ui.Show(hasPaths, func() {
+			scroll := ui.ScrollView().Key("change-all-scroll").TrackScroll(cp.allScroll).Style(
+				s.Grow(1), s.MinHeight(0),
+				s.When(func() bool { return !hasBanner() }, topSubtleBorderStyle),
+			)
+			scroll.Children(func() {
+				ui.Column().Children(func() {
+					ui.For(func() []string {
+						cp.rev.Get()
+						return cp.paths
+					}, func(rel string) string { return rel }, func(rel string) {
+						a.changeFileSection(ch, rel, effectiveSplit)
+					})
+				})
 			})
-			return
-		}
-		scroll := ui.Scroll(c.Key("change-all-scroll")).TrackScroll(&cp.allScroll).
-			Grow(1).MinHeight(0)
-		if !hasBanner {
-			scroll.BorderWidth(1, 0, 0, 0).BorderColor(borderSubtle(t))
-		}
-		scroll.Children(func() {
-			ui.Column(c).Children(func() {
-				for _, rel := range cp.paths {
-					a.changeFileSection(c, t, ch, rel, effectiveSplit)
-				}
+		}, func() {
+			panelEmpty(searchIcon, "没有匹配的更改", "", "清除筛选", func() {
+				cp.filterSig.Set("")
+				a.onChangeFilterChanged(ch)
 			})
 		})
 	})
 }
 
-func (a *App) changeFileSection(
-	c *ui.Context, t *ui.Theme, ch *chat, rel string, effectiveSplit bool,
-) {
+func (a *App) changeFileSection(ch *chat, rel string, effectiveSplit func() bool) {
 	cp := ch.changes
-	chg := cp.files[rel]
-	open := cp.expanded[rel]
-	v := cp.views[rel]
-	section := ui.Column(c.Key("all-section-" + rel)).Background(surfaceCanvas(t))
-	if open {
-		section.BorderWidth(0, 0, 1, 0).BorderColor(borderSubtle(t))
+	isOpen := func() bool {
+		cp.rev.Get()
+		return cp.expanded[rel]
 	}
-	if cp.scrollTo == rel {
-		section.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollStart})
-		cp.scrollTo = ""
-	}
-	section.Children(func() {
-		a.changeSectionHeader(c, t, ch, rel, chg, v, open)
-		if open {
-			if v == nil {
-				panelLoading(c, t, "正在读取对比…")
-			} else {
-				a.changeViewBody(c, t, ch, v, chg, effectiveSplit, true)
+	section := ui.Column().Key("all-section-"+rel).Style(
+		s.Background(s.Palette.Background),
+		s.Dynamic(func() s.Attr {
+			if isOpen() {
+				return s.Of(s.BorderWidth(0, 0, 1, 0), s.BorderColor(tokenBorderSubtle))
 			}
+			return s.Attr{}
+		}),
+	)
+	ui.Effect(func() {
+		cp.rev.Get()
+		if cp.scrollTo == rel {
+			section.ScrollIntoView(ui.ScrollIntoViewOptions{Align: s.Start})
+			cp.scrollTo = ""
 		}
+	})
+	section.Children(func() {
+		a.changeSectionHeader(ch, rel, isOpen)
+		ui.Show(isOpen, func() {
+			chgFn := func() fileChange {
+				cp.rev.Get()
+				return cp.files[rel]
+			}
+			ui.DynamicOn(func() *changeView {
+				cp.rev.Get()
+				return cp.views[rel]
+			}, func(v *changeView) {
+				if v == nil {
+					panelLoading("正在读取对比…")
+					return
+				}
+				a.changeViewBody(ch, v, chgFn, effectiveSplit, true)
+			})
+		})
 	})
 }
 
-func (a *App) changeSectionHeader(
-	c *ui.Context, t *ui.Theme, ch *chat, rel string, chg fileChange, v *changeView, open bool,
-) {
+func (a *App) changeSectionHeader(ch *chat, rel string, isOpen func() bool) {
 	cp := ch.changes
-	bar := ui.Row(c.Key("sec-head-"+rel)).Height(changeSectionHeadH).AlignItems(ui.Center).
-		Gap(space1).Padding(0, space2).Background(surfaceSidebar(t)).
-		BorderWidth(0, 0, 1, 0).BorderColor(borderSubtle(t)).
-		Sticky().Top(0)
-	bar.Children(func() {
-		turn := float32(0)
-		if open {
-			turn = 90
-		}
-		toggle := ui.ButtonBase(c.Key("toggle-"+rel)).Size(barButton, barButton).Radius(radiusSM).
-			Center().Label("展开或折叠文件对比").OnClick(func() {
-			cp.expanded[rel] = !open
+	chgFn := func() fileChange {
+		cp.rev.Get()
+		return cp.files[rel]
+	}
+	ui.Row().Key("sec-head-"+rel).Style(
+		s.Height(changeSectionHeadH), s.NoShrink(true), s.Align(s.Center), s.Gap(space1), s.Padding(0, space2),
+		s.Background(s.Palette.Surface), s.BorderColor(tokenBorderSubtle),
+		s.Position(s.Sticky), s.Top(0), s.BorderWidth(0, 0, 1, 0),
+	).Children(func() {
+		ui.ButtonBase().Key("toggle-" + rel).Style(sectionToggleStyle).
+			Label("展开或折叠文件对比").OnClick(func() {
+			next := !cp.expanded[rel]
+			cp.expanded[rel] = next
 			cp.expandInit[rel] = true
-			if !open {
+			if next {
 				cp.selected = rel
 				cp.choose(rel)
 				a.loadDiffFor(ch, rel, false)
 			} else if cp.view != nil && cp.view.path == rel {
 				cp.view = nil
 			}
+			cp.bump()
+		}).Children(func() {
+			ui.Icon(chevronIcon).Style(
+				s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted), chevronAnimAttr,
+				s.Rotate(func() float32 {
+					if isOpen() {
+						return 90
+					}
+					return 0
+				}),
+			)
 		})
-		if toggle.Hovered() {
-			toggle.Background(fillHover(t))
-		}
-		toggle.Children(func() {
-			ui.Icon(c, chevronIcon).FontSize(iconSM).TextColor(t.TextMuted).Rotate(turn)
+		renderFileIcon(fileIcon(rel))
+		ui.Dynamic(func() {
+			changePathTitle(chgFn())
 		})
-		renderFileIcon(c, t, fileIcon(rel))
-		changePathTitle(c, t, chg)
-		if chg.added+chg.removed > 0 {
-			diffPill(c, t, chg.added, chg.removed)
+		ui.Show(func() bool {
+			chg := chgFn()
+			return chg.added+chg.removed > 0
+		}, func() {
+			diffPill(func() (int, int) {
+				chg := chgFn()
+				return chg.added, chg.removed
+			})
+		})
+		changeStatusTagReactive(chgFn)
+		type secActKey struct {
+			v       *changeView
+			open    bool
+			canOpen bool
 		}
-		changeStatusTag(c, t, chg)
-		if v != nil && open {
-			a.changeActions(c, t, ch, v, chg, false)
-		} else {
-			changeButton(c.Key("open-sec-"+rel), t, openFileIcon, "在文件面板打开",
-				!canOpenChangeFile(chg), func() { a.openChangeFile(ch, rel) })
-		}
+		ui.DynamicOn(func() secActKey {
+			cp.rev.Get()
+			return secActKey{
+				v:       cp.views[rel],
+				open:    cp.expanded[rel],
+				canOpen: canOpenChangeFile(cp.files[rel]),
+			}
+		}, func(k secActKey) {
+			if k.v != nil && k.open {
+				a.changeActions(ch, k.v, chgFn, false)
+			} else {
+				changeButton(openFileIcon, "在文件面板打开",
+					!k.canOpen, func() { a.openChangeFile(ch, rel) })
+			}
+		})
 	})
 }
 
 func (a *App) changeHeader(
-	c *ui.Context, t *ui.Theme, ch *chat, v *changeView, chg fileChange, contentW float32,
+	ch *chat, v *changeView, chgFn func() fileChange, contentW func() float32,
 ) {
-	compact := contentW < changeHeaderCompactW
-	ui.Row(c).Height(changeSectionHeadH).AlignItems(ui.Center).Gap(space1).
-		Padding(0, space2).BorderWidth(0, 0, 1, 0).BorderColor(borderSubtle(t)).
-		Children(func() {
-			a.changeFiles(c, t, ch)
-			changePathTitle(c, t, chg)
-			a.changeStats(c, t, v, compact)
-			a.changeActions(c, t, ch, v, chg, !compact)
+	compact := func() bool { return contentW() < changeHeaderCompactW }
+	ui.Row().Style(
+		s.Height(changeSectionHeadH), s.NoShrink(true), s.Align(s.Center), s.Gap(space1), s.Padding(0, space2),
+		s.BorderColor(tokenBorderSubtle), s.BorderWidth(0, 0, 1, 0),
+	).Children(func() {
+		a.changeFiles(ch)
+		ui.Dynamic(func() {
+			changePathTitle(chgFn())
 		})
-}
-
-// changePathTitle 使用左端省略路径展示当前文件，重命名时同时标明源路径。
-func changePathTitle(c *ui.Context, t *ui.Theme, chg fileChange) {
-	if chg.kind == changeRenamed && chg.origRel != "" && chg.origRel != chg.path {
-		tip := chg.origRel + " → " + chg.path
-		ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(space1).ClipX().Tooltip(tip).
-			Children(func() {
-				ui.Text(c, path.Base(chg.origRel)).FontSize(captionSize).TextColor(t.TextMuted).
-					SingleLine().MinWidth(0).Shrink(1)
-				ui.Text(c, "→").FontSize(captionSize).TextColor(t.TextMuted).SingleLine().Shrink(0)
-				pathLabel(c, t, chg.path)
-			})
-		return
-	}
-	ui.Box(c).Grow(1).MinWidth(0).Tooltip(chg.path).Children(func() {
-		pathLabel(c, t, chg.path)
+		a.changeStats(v, compact)
+		ui.DynamicOn(compact, func(isCompact bool) {
+			a.changeActions(ch, v, chgFn, !isCompact)
+		})
 	})
 }
 
-func (a *App) changeFiles(c *ui.Context, t *ui.Theme, ch *chat) {
-	cp := ch.changes
-	index := slices.Index(cp.paths, cp.selected)
-	changeButton(c.Key("previous-file"), t, chevronLeftIcon, "上一个文件 (⌘[)", index <= 0,
-		func() {
-			a.stepFile(ch, -1)
-			cp.focus.Focus(c)
+// changePathTitle 使用左端省略路径展示当前文件，重命名时同时标明源路径。
+func changePathTitle(chg fileChange) {
+	if chg.kind == changeRenamed && chg.origRel != "" && chg.origRel != chg.path {
+		tip := chg.origRel + " → " + chg.path
+		ui.Row().Style(
+			s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(space1), s.Overflow(s.ClipX),
+		).Tooltip(tip).Children(func() {
+			ui.Text(path.Base(chg.origRel)).Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+				s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+			)
+			ui.Text("→").Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+				s.SingleLine(true), s.NoShrink(true),
+			)
+			pathLabel(chg.path)
 		})
-	ui.Text(c, fmt.Sprintf("%d/%d", index+1, len(cp.paths))).
-		FontSize(captionSize).TextColor(t.TextMuted).SingleLine().Shrink(0)
-	changeButton(c.Key("next-file"), t, chevronIcon, "下一个文件 (⌘])", index+1 >= len(cp.paths),
-		func() {
-			a.stepFile(ch, 1)
-			cp.focus.Focus(c)
-		})
+		return
+	}
+	ui.Box().Style(s.Grow(1), s.MinWidth(0)).Tooltip(chg.path).Children(func() {
+		pathLabel(chg.path)
+	})
 }
 
-func (a *App) changeStats(c *ui.Context, t *ui.Theme, v *changeView, compact bool) {
-	d := v.diff
-	if d == nil {
-		return
+func (a *App) changeFiles(ch *chat) {
+	cp := ch.changes
+	indexFn := func() (int, int) {
+		cp.rev.Get()
+		return slices.Index(cp.paths, cp.selected), len(cp.paths)
 	}
-	if v.firstHunkPending || d.Comparing() {
-		ui.Text(c, "正在比较…").FontSize(captionSize).TextColor(t.TextMuted).SingleLine().Shrink(0)
-		return
+	uiIconButton(chevronLeftIcon, "上一个文件 (⌘[)", barButton, false, func() bool {
+		idx, _ := indexFn()
+		return idx <= 0
+	}, func() {
+		a.stepFile(ch, -1)
+		cp.focus.Focus()
+	})
+	ui.Text(func() string {
+		idx, n := indexFn()
+		return fmt.Sprintf("%d/%d", idx+1, n)
+	}).Style(
+		s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+		s.SingleLine(true), s.NoShrink(true),
+	).ContentTransition(ui.ContentTransition{Numeric: true})
+	uiIconButton(chevronIcon, "下一个文件 (⌘])", barButton, false, func() bool {
+		idx, n := indexFn()
+		return idx+1 >= n
+	}, func() {
+		a.stepFile(ch, 1)
+		cp.focus.Focus()
+	})
+}
+
+func (a *App) changeStats(v *changeView, compact func() bool) {
+	comparing := func() bool {
+		v.rev.Get()
+		return v.diff != nil && (v.firstHunkPending || v.diff.Comparing())
 	}
-	if !compact {
-		if added, removed := d.Stats(); added+removed > 0 {
-			diffPill(c, t, added, removed)
+	ready := func() bool {
+		v.rev.Get()
+		return v.diff != nil && !v.firstHunkPending && !v.diff.Comparing()
+	}
+	ui.Show(comparing, func() {
+		ui.Text("正在比较…").Style(
+			s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+			s.SingleLine(true), s.NoShrink(true),
+		)
+	})
+	ui.Show(ready, func() {
+		ui.Show(func() bool {
+			v.rev.Get()
+			if compact() || v.diff == nil {
+				return false
+			}
+			added, removed := v.diff.Stats()
+			return added+removed > 0
+		}, func() {
+			diffPill(func() (int, int) {
+				v.rev.Get()
+				if v.diff == nil {
+					return 0, 0
+				}
+				return v.diff.Stats()
+			})
+		})
+		hasHunks := func() bool {
+			v.rev.Get()
+			return v.diff != nil && len(v.diff.Hunks()) > 0
 		}
-	}
-	hunks := d.Hunks()
-	if len(hunks) == 0 {
-		return
-	}
-	if !compact {
-		hunkText := fmt.Sprintf("共 %d 处改动", len(hunks))
-		if i, inside := d.CurrentHunk(); inside {
-			hunkText = fmt.Sprintf("%d/%d", i+1, len(hunks))
-		}
-		ui.Text(c, hunkText).FontSize(captionSize).TextColor(t.TextMuted).
-			SingleLine().Shrink(0)
-	}
-	changeButton(c.Key("previous-hunk"), t, arrowUpIcon, "上一处改动 (⌥↑)", false,
-		func() { v.navigateDiff(editor.PreviousHunk) })
-	changeButton(c.Key("next-hunk"), t, arrowDownIcon, "下一处改动 (⌥↓)", false,
-		func() { v.navigateDiff(editor.NextHunk) })
+		ui.Show(hasHunks, func() {
+			ui.Show(func() bool { return !compact() }, func() {
+				ui.Text(func() string {
+					v.rev.Get()
+					v.hunkRev.Get()
+					if v.diff == nil {
+						return ""
+					}
+					hunks := v.diff.Hunks()
+					if i, inside := v.diff.CurrentHunk(); inside {
+						return fmt.Sprintf("%d/%d", i+1, len(hunks))
+					}
+					return fmt.Sprintf("共 %d 处改动", len(hunks))
+				}).Style(
+					s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+					s.SingleLine(true), s.NoShrink(true),
+				).ContentTransition(ui.ContentTransition{Numeric: true})
+			})
+			changeButton(arrowUpIcon, "上一处改动 (⌥↑)", false,
+				func() { v.navigateDiff(editor.PreviousHunk) })
+			changeButton(arrowDownIcon, "下一处改动 (⌥↓)", false,
+				func() { v.navigateDiff(editor.NextHunk) })
+		})
+	})
 }
 
 func (a *App) changeActions(
-	c *ui.Context, t *ui.Theme, ch *chat, v *changeView, chg fileChange, showFind bool,
+	ch *chat, v *changeView, chgFn func() fileChange, showFind bool,
 ) {
-	if v.diff != nil && !v.firstHunkPending && !v.diff.Comparing() {
-		if selection, hasSel := v.diff.SelectedLines(); hasSel {
-			start, end := v.mapLine(selection.Side, selection.Start)+1,
-				v.mapLine(selection.Side, selection.End)+1
-			if end < start {
-				start, end = end, start
+	ui.Dynamic(func() {
+		v.rev.Get()
+		chg := chgFn()
+		if v.diff != nil && !v.firstHunkPending && !v.diff.Comparing() {
+			if selection, hasSel := v.diff.SelectedLines(); hasSel {
+				start, end := v.mapLine(selection.Side, selection.Start)+1,
+					v.mapLine(selection.Side, selection.End)+1
+				if end < start {
+					start, end = end, start
+				}
+				switch {
+				case selection.Side == editor.DiffOld:
+					label := quoteOldLinesLabel(start, end)
+					textButton(label, "引用旧版选中行到对话 (⌘L)",
+						func() { a.quoteDiffToComposer(ch, v) })
+				case chg.kind != changeDeleted:
+					label := quoteLinesLabel(start, end)
+					textButton(label, "引用选中行到对话 (⌘L)",
+						func() { a.quoteDiffToComposer(ch, v) })
+				}
 			}
-			switch {
-			case selection.Side == editor.DiffOld:
-				label := quoteOldLinesLabel(start, end)
-				textButton(c.Key("quote-diff-old-"+v.path), t, label, "引用旧版选中行到对话 (⌘L)",
-					func() { a.quoteDiffToComposer(ch, v) })
-			case chg.kind != changeDeleted:
-				label := quoteLinesLabel(start, end)
-				textButton(c.Key("quote-diff-"+v.path), t, label, "引用选中行到对话 (⌘L)",
-					func() { a.quoteDiffToComposer(ch, v) })
+			if showFind {
+				changeButton(searchIcon, "在文件中查找 (⌘F)", false,
+					func() { v.diff.Run(editor.Find) })
 			}
 		}
-		if showFind {
-			changeButton(c.Key("find-in-diff"), t, searchIcon, "在文件中查找 (⌘F)", false,
-				func() { v.diff.Run(editor.Find) })
-		}
-	}
-	changeButton(c.Key("open-change-file-"+v.path), t, openFileIcon, "在文件面板打开",
-		!canOpenChangeFile(chg), func() { a.openChangeFile(ch, v.path) })
+		changeButton(openFileIcon, "在文件面板打开",
+			!canOpenChangeFile(chg), func() { a.openChangeFile(ch, v.path) })
+	})
 }
 
 func (a *App) changeViewBody(
-	c *ui.Context, t *ui.Theme, ch *chat, v *changeView, chg fileChange,
-	effectiveSplit, fitContent bool,
+	ch *chat, v *changeView, chgFn func() fileChange,
+	effectiveSplit func() bool, fitContent bool,
 ) {
-	switch {
-	case !v.loaded && v.loading:
-		panelLoading(c, t, "正在读取对比…")
-	case v.kind == diffViewImage:
-		changeImageCompare(c, t, v, effectiveSplit, fitContent)
-	case v.kind == diffViewInfo:
-		a.changeInfoCard(c, t, ch, v, chg)
-	case v.kind == diffViewNote:
-		a.changeNoteCard(c, t, ch, v, chg)
-	case v.diff == nil:
-		panelLoading(c, t, "正在读取对比…")
-	default:
-		a.renderTextDiff(c, t, ch.changes.opts, v, effectiveSplit, fitContent)
+	type bodyKey struct {
+		mode uint8 // 0=loading, 1=image, 2=info, 3=note, 4=text
+		diff *editor.DiffState
 	}
+	keyFn := func() bodyKey {
+		v.rev.Get()
+		switch {
+		case !v.loaded && v.loading:
+			return bodyKey{mode: 0}
+		case v.kind == diffViewImage:
+			return bodyKey{mode: 1}
+		case v.kind == diffViewInfo:
+			return bodyKey{mode: 2}
+		case v.kind == diffViewNote:
+			return bodyKey{mode: 3}
+		case v.diff == nil:
+			return bodyKey{mode: 0}
+		default:
+			return bodyKey{mode: 4, diff: v.diff}
+		}
+	}
+	ui.DynamicOn(keyFn, func(k bodyKey) {
+		switch k.mode {
+		case 0:
+			panelLoading("正在读取对比…")
+		case 1:
+			type imgKey struct {
+				rev   int
+				split bool
+			}
+			ui.DynamicOn(func() imgKey {
+				return imgKey{rev: v.rev.Get(), split: effectiveSplit()}
+			}, func(ik imgKey) {
+				changeImageCompare(v, ik.split, fitContent)
+			})
+		case 2:
+			ui.Dynamic(func() {
+				v.rev.Get()
+				a.changeInfoCard(ch, v, chgFn())
+			})
+		case 3:
+			ui.Dynamic(func() {
+				v.rev.Get()
+				a.changeNoteCard(ch, v, chgFn())
+			})
+		case 4:
+			a.renderTextDiff(ch.changes, v, effectiveSplit, fitContent)
+		}
+	})
 }
 
 func (a *App) renderTextDiff(
-	c *ui.Context, t *ui.Theme, opts changeOptions, v *changeView, effectiveSplit, fitContent bool,
+	cp *changePanel, v *changeView, effectiveSplit func() bool, fitContent bool,
 ) {
-	theme := codeTheme(t)
-	theme.Background = surfaceCanvas(t)
-	v.diff.Theme = theme
-	v.diff.Font = codeFont
-	v.diff.Wrap = !opts.noWrap
-	v.diff.FitContent = fitContent
-	v.diff.ScrollPastEnd = !fitContent
-	v.diff.Layout = editor.DiffUnified
-	if effectiveSplit {
-		v.diff.Layout = editor.DiffSplit
-	}
-	if fitContent {
-		// 全部文件连续视图下让内嵌查找条与跳行条避开吸顶文件头，避免遮挡与点击被拦截。
-		v.diff.RenderFindBar = func(c *ui.Context, bar ui.Element, f *editor.FindBar) {
-			bar.Top(changeSectionHeadH + space1)
-			editor.DefaultFindBar(c, bar, f)
+	c := ui.Current()
+	layoutFn := func() editor.DiffLayout {
+		if effectiveSplit() {
+			return editor.DiffSplit
 		}
-		v.diff.RenderGoToLine = func(c *ui.Context, bar ui.Element, g *editor.GoToLineBar) {
-			bar.Top(changeSectionHeadH + space1)
-			editor.DefaultGoToLine(c, bar, g)
-		}
-	} else {
-		v.diff.RenderFindBar = nil
-		v.diff.RenderGoToLine = nil
+		return editor.DiffUnified
 	}
-	el := editor.DiffView(c, v.diff).FillWidth()
-	if !fitContent {
-		el.Grow(1)
-	}
-	if !v.diff.Comparing() {
-		if v.hasPendingScroll {
-			v.hasPendingScroll = false
-			v.firstHunkPending = false
-			v.diff.SetScrollY(v.pendingScrollY)
-			c.Invalidate()
-		} else if v.firstHunkPending {
-			v.firstHunkPending = false
-			if !fitContent {
-				v.diff.GoToHunk(0)
-				c.Invalidate()
+	// DiffLayout 切换（并排 ↔ 合并）需要重新挂载 DiffView。
+	ui.DynamicOn(layoutFn, func(layout editor.DiffLayout) {
+		v.diff.Wrap = !cp.opts.noWrap
+		v.diff.FitContent = fitContent
+		v.diff.ScrollPastEnd = !fitContent
+		v.diff.Layout = layout
+		if fitContent {
+			// 全部文件连续视图下让内嵌查找条与跳行条避开吸顶文件头，避免遮挡与点击被拦截。
+			v.diff.RenderFindBar = func(bar ui.Element, f *editor.FindBar) {
+				bar.Style(s.Top(changeSectionHeadH + space1))
+				editor.DefaultFindBar(bar, f)
 			}
+			v.diff.RenderGoToLine = func(bar ui.Element, g *editor.GoToLineBar) {
+				bar.Style(s.Top(changeSectionHeadH + space1))
+				editor.DefaultGoToLine(bar, g)
+			}
+		} else {
+			v.diff.RenderFindBar = nil
+			v.diff.RenderGoToLine = nil
 		}
-	}
+		ui.Effect(func() {
+			a.themeCfg.Get()
+			t := c.Theme()
+			theme := codeTheme(t)
+			theme.Background = surfaceCanvas(t)
+			v.diff.Theme = theme
+			v.diff.Font = codeFont
+			v.diff.Refresh()
+		})
+		el := editor.DiffView(v.diff).Style(s.Width(s.Fill))
+		if !fitContent {
+			el.Style(s.Grow(1), s.MinHeight(0))
+		}
+		el.OnPointer(func(ev ui.PointerEvent) {
+			if ev.Kind == ui.PointerRelease {
+				c.Post(v.bumpHunk)
+			}
+		}).OnKey(func(ui.KeyEvent) bool {
+			c.Post(v.bumpHunk)
+			return false
+		})
+		ui.Watch(func() bool {
+			return !v.diff.Comparing()
+		}, func(ready, _ bool) {
+			if !ready {
+				return
+			}
+			if v.hasPendingScroll {
+				v.hasPendingScroll = false
+				v.firstHunkPending = false
+				v.diff.SetScrollY(v.pendingScrollY)
+				v.bump()
+			} else if v.firstHunkPending {
+				v.firstHunkPending = false
+				if !fitContent {
+					v.diff.GoToHunk(0)
+				}
+				v.bump()
+			}
+		})
+		// 同步完成的比较在挂载后直接定位到首个改动块或恢复滚动位置。
+		if v.hasPendingScroll || v.firstHunkPending {
+			c.Post(func() {
+				if v.diff == nil || v.diff.Comparing() {
+					return
+				}
+				if v.hasPendingScroll {
+					v.hasPendingScroll = false
+					v.firstHunkPending = false
+					v.diff.SetScrollY(v.pendingScrollY)
+					v.bump()
+				} else if v.firstHunkPending {
+					v.firstHunkPending = false
+					if !fitContent {
+						v.diff.GoToHunk(0)
+					}
+					v.bump()
+				}
+			})
+		}
+	})
 }
 
-func (a *App) changeInfoCard(c *ui.Context, t *ui.Theme, ch *chat, v *changeView, chg fileChange) {
-	panelEmptyActions(c, t, diffIcon, v.title, v.detail, func() {
+func (a *App) changeInfoCard(ch *chat, v *changeView, chg fileChange) {
+	panelEmptyActions(diffIcon, v.title, v.detail, func() {
 		if v.wsNoDiff {
-			uiButton(c.Key("show-ws-diff"), t, btnSecondary, nil, "显示空白差异", false, func() {
+			uiButton(btnSecondary, nil, "显示空白差异", false, func() {
 				ch.changes.opts.ignoreWhitespace = false
 				a.applyDiffOptionChange(ch, true)
 			})
 		}
 		if canOpenChangeFile(chg) {
-			uiButton(c.Key("info-open-file"), t, btnSecondary, nil, "在文件面板打开", false, func() {
+			uiButton(btnSecondary, nil, "在文件面板打开", false, func() {
 				a.openChangeFile(ch, v.path)
 			})
 		}
 	})
 }
 
-func (a *App) changeNoteCard(c *ui.Context, t *ui.Theme, ch *chat, v *changeView, chg fileChange) {
-	panelEmptyActions(c, t, diffIcon, v.title, v.detail, func() {
+func (a *App) changeNoteCard(ch *chat, v *changeView, chg fileChange) {
+	panelEmptyActions(diffIcon, v.title, v.detail, func() {
 		if v.canForce {
-			uiButton(c.Key("force-load-diff"), t, btnPrimary, nil, "仍然加载对比", false, func() {
+			uiButton(btnPrimary, nil, "仍然加载对比", false, func() {
 				a.loadDiffFor(ch, v.path, true)
 			})
 		}
 		if canOpenChangeFile(chg) {
-			uiButton(c.Key("note-open-file"), t, btnSecondary, nil, "在文件面板打开", false, func() {
+			uiButton(btnSecondary, nil, "在文件面板打开", false, func() {
 				a.openChangeFile(ch, v.path)
 			})
 		}
 		if chg.worktreeExists {
-			uiButton(c.Key("note-reveal-file"), t, btnSecondary, nil, revealLabel(), false, func() {
+			uiButton(btnSecondary, nil, revealLabel(), false, func() {
 				mygo.Shell.ShowItemInFolder(filepath.Join(ch.cwd, v.path))
 			})
 		}
 	})
 }
 
-func changeImageCompare(
-	c *ui.Context, t *ui.Theme, v *changeView, sideBySide, fitContent bool,
-) {
+func changeImageCompare(v *changeView, sideBySide, fitContent bool) {
 	body := func() {
 		both := v.oldImg != nil && v.newImg != nil
 		if both && sideBySide {
-			ui.Row(c).Gap(space4).Padding(space4).AlignItems(ui.Start).Children(func() {
-				imageDiffPane(c, t, "变更前", v.path, v.oldImg, true)
-				imageDiffPane(c, t, "变更后", v.path, v.newImg, true)
+			ui.Row().Style(s.Gap(space4), s.Padding(space4), s.Align(s.Start)).Children(func() {
+				imageDiffPane("变更前", v.path, v.oldImg, true)
+				imageDiffPane("变更后", v.path, v.newImg, true)
 			})
 			return
 		}
-		ui.Column(c).Gap(space4).Padding(space4).AlignItems(ui.Center).Children(func() {
+		ui.Column().Style(s.Gap(space4), s.Padding(space4), s.Align(s.Center)).Children(func() {
 			if v.oldImg != nil {
 				label := "变更前"
 				if v.newImg == nil {
 					label = "已删除"
 				}
-				imageDiffPane(c, t, label, v.path, v.oldImg, false)
+				imageDiffPane(label, v.path, v.oldImg, false)
 			}
 			if v.newImg != nil {
 				label := "变更后"
 				if v.oldImg == nil {
 					label = "新增图片"
 				}
-				imageDiffPane(c, t, label, v.path, v.newImg, false)
+				imageDiffPane(label, v.path, v.newImg, false)
 			}
 		})
 	}
@@ -394,36 +606,42 @@ func changeImageCompare(
 		body()
 		return
 	}
-	ui.Scroll(c.Key("img-diff-scroll-" + v.path)).Grow(1).MinHeight(0).Children(body)
+	ui.ScrollView().Key("img-diff-scroll-"+v.path).Style(s.Grow(1), s.MinHeight(0)).Children(body)
 }
 
-func imageDiffPane(
-	c *ui.Context, t *ui.Theme, title, rel string, img *changeImage, grow bool,
-) {
-	col := ui.Column(c.Key("img-pane-" + title)).Gap(space2).AlignItems(ui.Center)
+func imageDiffPane(title, rel string, img *changeImage, grow bool) {
+	c := ui.Current()
+	releaseBitmapFromPath(c, img.src, img.restorePath, imageEdge)
+	col := ui.Column().Key("img-pane-"+title).Style(s.Gap(space2), s.Align(s.Center))
 	if grow {
-		col.Grow(1).Basis(0).MinWidth(0)
+		col.Style(s.Grow(1), s.Basis(0), s.MinWidth(0))
 	}
-	light, dark := checkerLight(t), checkerDark(t)
 	w, _ := ui.ImageSize(img.src)
 	col.Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(space2).Children(func() {
-			ui.Text(c, title).FontSize(captionSize).TextColor(t.Text).SingleLine()
+		ui.Row().Style(s.Align(s.Center), s.Gap(space2)).Children(func() {
+			ui.Text(title).Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.Text), s.SingleLine(true),
+			)
 			meta := fmt.Sprintf("%d × %d · %s", img.width, img.height, formatBytes(img.size))
-			ui.Text(c, meta).FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
+			ui.Text(meta).Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+			)
 		})
-		frame := ui.Column(c).Radius(radiusMD).Border(1, borderDefault(t)).Clip()
+		frame := ui.Column().Style(
+			s.Radius(radiusMD), s.BorderWidth(1),
+			s.BorderColor(s.Palette.Border), s.Overflow(s.Clip),
+		)
 		frame.Draw(func(p *ui.Painter, r ui.Rect) {
-			drawCheckerboard(p, r, checkerCell, light, dark)
+			t := p.Theme()
+			drawCheckerboard(p, r, checkerCell, checkerLight(t), checkerDark(t))
 		})
 		frame.Children(func() {
-			ui.Image(c, img.src).FillWidth().MaxWidth(w).Label(path.Base(rel))
+			ui.Image(func() ui.ImageSource { return img.src }).
+				Style(s.Width(s.Fill), s.MaxWidth(w)).Label(path.Base(rel))
 		})
 	})
 }
 
-func changeButton(
-	c *ui.Context, t *ui.Theme, glyph *ui.SVG, label string, disabled bool, click func(),
-) ui.Element {
-	return uiIconButton(c, t, glyph, label, barButton, false, disabled, click)
+func changeButton(glyph *ui.SVG, label string, disabled bool, click func()) ui.Element {
+	return uiIconButton(glyph, label, barButton, false, disabled, click)
 }

@@ -1,18 +1,18 @@
 package gui
 
 import (
-	"cmp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-// 补全列表的尺寸：menuHeight 是最大高度，选项多时在里面滚动；menuRows 是它大约能放下的
-// 行数；menuNameMax 是名称一列的最大宽度，过长的文件名省略，不挤掉后面的内容。
+// 补全列表的尺寸：menuHeight 是最大高度，选项多时在里面滚动；
+// menuNameMax 是名称一列的最大宽度，过长的文件名省略，不挤掉后面的内容。
 const (
 	menuHeight  = 240
-	menuRows    = 10
 	menuNameMax = 280
 )
 
@@ -34,42 +34,40 @@ type completion struct {
 // menuState 是输入框上方补全列表的状态。
 type menuState struct {
 	listNav
-	closed    string                  // 被 Esc 关掉或刚补全完时的输入框文本
-	closedAt  int                     // 被关闭的词在 closed 中的位置
-	nameWidth float32                 // 上一帧视野内最长的名称的宽度，没有时为 0
-	caretAt   int                     // 补全之后光标该在的位置，rune 偏移
-	caretDue  bool                    // 下一帧要把输入框的光标放到 caretAt
-	cur       completion              // 上一帧列出的候选，按键作用于它
-	mention   memo[rankKey, []option] // @ 补全按查询排好的候选
+	closed   string // 被 Esc 关掉或刚补全完时的输入框文本
+	closedAt int    // 被关闭的词在 closed 中的位置
+	cur      completion
+	mention  memo[rankKey, []option] // @ 补全按查询排好的候选
+	rev      *ui.Signal[int]
+	selIdx   *ui.Signal[int]
 }
 
-// apply 把选中的项换进输入框里正在补全的词，返回此后输入框里的文本。换了文本，光标
-// 还留在原处，所以记下它该在的位置，下一帧放到换进去的文本后面；这段文本也不再列出。
-func (m *menuState) apply(cur completion, opt option) string {
+func newMenuState() menuState {
+	return menuState{
+		rev:    ui.NewSignal(0),
+		selIdx: ui.NewSignal(0),
+	}
+}
+
+// apply 把选中的项换进输入框里正在补全的词，返回新文本与新光标位置。
+func (m *menuState) apply(cur completion, opt option) (string, int) {
 	runes := []rune(cur.text)
 	text := string(runes[:cur.from]) + opt.insert + string(runes[cur.to:])
-	m.caretAt, m.caretDue = cur.from+utf8.RuneCountInString(opt.insert), true
+	caret := cur.from + utf8.RuneCountInString(opt.insert)
 	m.closed, m.closedAt = text, cur.from
-	return text
-}
-
-// placeCaret 在补全之后的下一帧，把输入框的光标放到该在的位置。
-func (m *menuState) placeCaret(input ui.Element) {
-	if m.caretDue {
-		input.SetTextSelection(m.caretAt, m.caretAt)
-		m.caretDue = false
-	}
+	return text, caret
 }
 
 // findCompletion 按光标处的词补全斜杠命令或 @ 文件引用。
-func (a *App) findCompletion(ch *chat, input ui.Element) completion {
-	if ch.loading {
+func (a *App) findCompletion(ch *chat, input *ui.TextAreaElement) completion {
+	if ch.loading || input == nil {
 		return completion{}
 	}
+	text := ch.inputText()
 	caret, end := input.TextSelection()
-	cur := ch.findCommandCompletion(ch.input, caret, end)
+	cur := ch.findCommandCompletion(text, caret, end)
 	if cur.text == "" {
-		cur = a.mentionCompletion(ch, input)
+		cur = a.mentionCompletion(ch, text, caret, end)
 	}
 	if cur.text == ch.menu.closed && cur.from == ch.menu.closedAt {
 		return completion{}
@@ -89,122 +87,164 @@ func (a *App) completionKey(ch *chat, k ui.TextKey) bool {
 	switch {
 	case k.Mods == 0 && k.Key == ui.KeyUp, k.Mods == ui.Ctrl && k.Key == ui.KeyP:
 		m.index, m.moved = (i+n-1)%n, true
+		if m.selIdx != nil {
+			m.selIdx.Set(m.index)
+		}
 	case k.Mods == 0 && k.Key == ui.KeyDown, k.Mods == ui.Ctrl && k.Key == ui.KeyN:
 		m.index, m.moved = (i+1)%n, true
+		if m.selIdx != nil {
+			m.selIdx.Set(m.index)
+		}
 	case k.Mods == 0 && (k.Key == ui.KeyTab || k.Key == ui.KeyEnter):
 		if !cur.options[i].disabled {
-			k.SetText(m.apply(cur, cur.options[i]))
+			next, caret := m.apply(cur, cur.options[i])
+			k.SetText(next)
+			ch.setInput(next)
+			if a.mainCtx != nil && ch.composerEl != nil {
+				el := ch.composerEl
+				a.mainCtx.Post(func() { el.SetTextSelection(caret, caret) })
+			}
+			bump(m.rev)
 		}
 	case k.Mods == 0 && k.Key == ui.KeyEscape:
 		m.closed, m.closedAt = text, cur.from
+		bump(m.rev)
 	default:
 		return false
 	}
 	return true
 }
 
-// completionMenu 在输入框上方列出补全的候选。选项不抢走输入框的焦点，所以点选之后
-// 还能接着输入。
-func (a *App) completionMenu(c *ui.Context, t *ui.Theme, ch *chat, card, input ui.Element) {
-	m := &ch.menu
-	// 文本离开了被 Esc 关掉时的样子，就不再算关掉：再输入同样的内容要重新列出。
-	if ch.input != m.closed {
-		m.closed = ""
-	}
-	cur := a.findCompletion(ch, input)
-	if len(cur.options) == 0 || !input.Focused() {
-		m.cur, m.pointer = completion{}, noPointer
-		return
-	}
-	if cur.text != m.cur.text || cur.from != m.cur.from {
-		m.index = 0
-	}
-	m.cur = cur
-	// 名称后面的内容在视野内左对齐：名称一列的宽度取上一帧视野内最长的名称；
-	// 还没有上一帧时，取列表顶端一屏的。
-	nameW := m.nameWidth
-	if nameW == 0 {
-		for _, opt := range cur.options[:min(len(cur.options), menuRows)] {
-			nameW = max(nameW, measureName(c, opt.name))
-		}
-	}
-	rows, visibleW := a.menuPanel(c, t, ch, card, nameW)
-	selected := m.row(len(cur.options))
-	if selected < len(rows) && !cur.options[selected].disabled {
-		rows[selected].Background(fillHover(t))
-		if m.moved {
-			rows[selected].ScrollIntoView()
-		}
-	}
-	// 视野变了、名称一列该换宽度时，再画一帧。
-	if visibleW != 0 && visibleW != nameW {
-		c.After(0)
-	}
-	m.nameWidth, m.moved = visibleW, false
+func equalCompletion(a, b completion) bool {
+	return a.text == b.text && a.from == b.from && a.to == b.to &&
+		slices.Equal(a.options, b.options)
 }
 
-// menuPanel 画贴在 card 上沿的补全列表，返回各行，以及视野内最长的名称的宽度。
-func (a *App) menuPanel(
-	c *ui.Context, t *ui.Theme, ch *chat, card ui.Element, nameW float32,
-) ([]ui.Element, float32) {
+// completionMenu 在输入框上方列出补全的候选。选项不抢走输入框的焦点，所以点选之后还能接着输入。
+func (a *App) completionMenu(ch *chat, card ui.Element) {
 	m := &ch.menu
-	var rows []ui.Element
-	var visibleW float32
-	ui.Overlay(c, func() {
-		panel := ui.Column(c.Key("completion-menu")).Width(card.Bounds().W).
-			AttachTo(card, ui.AnchorTopStart, ui.AnchorBottomStart).KeepFocus()
-		upwardPopupPanel(panel, t).Margin(0, 0, space1+2, 0)
-		panel.Children(func() {
-			ui.Scroll(c).MaxHeight(menuHeight).Children(func() {
-				for i, opt := range m.cur.options {
-					pick := func() {
-						if !opt.disabled {
-							ch.input = m.apply(m.cur, opt)
+
+	curMemo := ui.NewMemoFunc(func() completion {
+		m.rev.Get()
+		ch.stateRev.Get()
+		text := ch.inputSig.Get()
+		if text != m.closed {
+			m.closed = ""
+		}
+		input := ch.composerEl
+		if input == nil || !input.Focused() {
+			return completion{}
+		}
+		return a.findCompletion(ch, input)
+	}, equalCompletion)
+
+	ui.WatchFunc(curMemo.Get, func(cur, prev completion) {
+		m.cur = cur
+		if len(cur.options) == 0 {
+			m.pointer = noPointer
+			return
+		}
+		if cur.text != prev.text || cur.from != prev.from {
+			m.index = 0
+			m.selIdx.Set(0)
+		} else if idx := m.row(len(cur.options)); idx != m.selIdx.Peek() {
+			m.selIdx.Set(idx)
+		}
+	}, equalCompletion)
+
+	ui.Show(func() bool { return len(curMemo.Get().options) > 0 }, func() {
+		ui.AttachTo(card, ui.Placement{
+			Side: ui.SideTop, Align: s.Start, Offset: space1 + 2, MatchWidth: true,
+		}, func(panel ui.Element) {
+			upwardPopupPanel(panel).Key("completion-menu").KeepFocus().Children(func() {
+				ui.ScrollView().Style(s.MaxHeight(menuHeight)).Children(func() {
+					ui.Dynamic(func() {
+						cur := curMemo.Get()
+						if len(cur.options) == 0 {
+							return
 						}
-					}
-					row := completionRow(c.Key(cmp.Or(opt.insert, opt.name)), t, opt, nameW, pick)
-					rows = append(rows, row)
-					if x, y, over := row.PointerPosition(); over {
-						b := row.Bounds()
-						m.pointerTo([2]float32{b.X + x, b.Y + y}, i)
-					}
-					if row.InView() {
-						visibleW = max(visibleW, measureName(c, opt.name))
-					}
-				}
+						var nameW float32
+						for _, opt := range cur.options {
+							nameW = max(nameW, measureName(opt.name))
+						}
+						sel := ui.NewSelector(m.selIdx)
+						for i, opt := range cur.options {
+							a.completionRow(ch, cur, i, opt, nameW, sel)
+						}
+					})
+				})
 			})
 		})
 	})
-	return rows, visibleW
 }
 
-func completionRow(
-	c *ui.Context, t *ui.Theme, opt option, nameW float32, pick func(),
-) ui.Element {
-	row := popupItem(ui.ButtonBase(c), t).Justify(ui.Start).AlignItems(ui.Center).
-		Gap(space2 + 2).Label(opt.name).Disabled(opt.disabled)
+func (a *App) completionRow(
+	ch *chat, cur completion, idx int, opt option, nameW float32, sel *ui.Selector[int],
+) {
+	m := &ch.menu
+	var row ui.Element
+	pick := func() {
+		if opt.disabled {
+			return
+		}
+		next, caret := m.apply(cur, opt)
+		ch.setInput(next)
+		bump(m.rev)
+		if ch.composerEl != nil {
+			ui.Flush()
+			ch.composerEl.SetTextSelection(caret, caret)
+			ch.composerEl.Focus()
+		}
+	}
+	row = ui.ButtonBase().Key(idx).Style(
+		popupRowBaseStyle,
+		s.Justify(s.Start), s.Align(s.Center), s.Gap(space2+2),
+		s.When(func() bool { return !opt.disabled && sel.Is(idx) }, s.Background(tokenFillHover)),
+	).Label(opt.name).Disabled(opt.disabled)
 	if !opt.disabled {
 		row.OnClick(pick)
 	}
+	row.OnPointerMove(func(x, y float32) {
+		b := row.Bounds()
+		prev := m.index
+		m.pointerTo([2]float32{b.X + x, b.Y + y}, idx)
+		if m.index != prev {
+			m.selIdx.Set(m.index)
+		}
+	})
+	ui.Effect(func() {
+		if !opt.disabled && sel.Is(idx) && m.moved {
+			m.moved = false
+			row.ScrollIntoView(ui.ScrollIntoViewOptions{})
+		}
+	})
 	row.Children(func() {
 		if opt.icon != nil {
-			renderFileIcon(c, t, opt.icon)
+			renderFileIcon(opt.icon)
 		}
-		nameEl := ui.Text(c, opt.name).FontSize(uiSize).SingleLine().Width(nameW).Shrink(0)
+		nameColor := s.Palette.Text
 		if opt.disabled {
-			nameEl.TextColor(t.TextMuted)
+			nameColor = s.Palette.TextMuted
 		}
+		ui.Text(opt.name).Style(
+			s.FontSize(uiSize), s.SingleLine(true), s.Width(nameW),
+			s.NoShrink(true), s.TextColor(nameColor),
+		)
 		if opt.tag != "" {
-			ui.Text(c, "["+opt.tag+"]").FontSize(captionSize).TextColor(accentFg(t)).
-				SingleLine().Shrink(0)
+			ui.Text("["+opt.tag+"]").Style(
+				s.FontSize(captionSize), accentFgAttr(),
+				s.SingleLine(true), s.NoShrink(true),
+			)
 		}
 		hint := strings.Join(strings.Fields(opt.hint), " ")
-		ui.Text(c, hint).FontSize(captionSize).TextColor(t.TextMuted).SingleLine().MinWidth(0)
+		ui.Text(hint).Style(
+			s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+			s.SingleLine(true), s.MinWidth(0),
+		)
 	})
-	return row
 }
 
-func measureName(c *ui.Context, name string) float32 {
-	w, _ := c.MeasureText(1e6, ui.Span{Text: name, Size: uiSize})
+func measureName(name string) float32 {
+	w := ui.ShapeText(name, s.FontSize(uiSize), 0).Width
 	return min(w+1, menuNameMax)
 }

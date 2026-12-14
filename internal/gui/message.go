@@ -2,21 +2,22 @@ package gui
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/loading"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
+
+	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
 // copiedFor 是点复制后，按钮显示“已复制”的时长。
 const copiedFor = 1500 * time.Millisecond
 
-var (
-	actionFadeIn  = ui.Animation{Duration: 150 * time.Millisecond, NonMotion: true}
-	actionFadeOut = ui.Animation{Duration: 100 * time.Millisecond, NonMotion: true}
-)
+var actionFadeIn = ui.Animation{Duration: 150 * time.Millisecond, NonMotion: true}
 
 const (
 	userTop       = space3 + 2
@@ -26,342 +27,521 @@ const (
 	userFade      = 28
 )
 
-// block 构建一组显示项：用户消息（含其触发的技能）为靠右气泡，系统事件独立渲染，
+var (
+	hoverActionsStyle = s.Of(
+		s.Height(barButton), s.Align(s.Center), s.Gap(space1/2),
+		ui.Animate(&ui.Transition{Animation: actionFadeIn}),
+		s.Opacity(0), s.GroupHover(s.Opacity(1)), s.GroupFocusWithin(s.Opacity(1)),
+	)
+	skillPillStyle = s.Of(
+		s.Height(controlHeightSM), s.Padding(0, space1+2), s.Radius(radiusSM),
+		s.Align(s.Center), s.Justify(s.Center), s.Gap(space1),
+		s.Hover(s.Background(tokenFillHover)),
+	)
+)
+
+// blockView 构建一组显示项：用户消息（含其触发的技能）为靠右气泡，系统事件独立渲染，
 // 其余是一次 run 的输出。
-func (a *App) block(c *ui.Context, t *ui.Theme, b block, hideActions bool) {
-	if it := b.items[0]; it.kind == itemUser {
-		a.userMessage(c, t, it, b.items[1:])
+func (a *App) blockView(ch *chat, cb *chatBlock, hideActions func() bool) {
+	items := cb.itemsSig.Peek()
+	if len(items) == 0 {
 		return
 	}
-	if !b.isReply() {
-		a.part(c, t, b.items)
+	if items[0].kind == itemUser {
+		a.userMessage(ch, cb)
 		return
 	}
-	a.reply(c, t, b.items, hideActions)
+	if !cb.isReply {
+		a.part(ch, cb.itemsSig)
+		return
+	}
+	a.reply(ch, cb, hideActions)
+}
+
+// replyGroup 是一次回复中连续步骤或单个正文项的稳定分组句柄；
+// 追加新步骤时只更新组内 itemsSig，避免重建已展开的工具卡片。
+type replyGroup struct {
+	id       int
+	itemsSig *ui.Signal[[]*item]
 }
 
 // reply 构建一次 run 的全部输出；当运行态尾项接管槽位时暂不画操作栏，
-// 结束后悬停在回复上时淡入显示时间与复制操作。
-func (a *App) reply(c *ui.Context, t *ui.Theme, items []*item, hideActions bool) {
-	col := ui.Column(c)
-	hovered := !hideActions && col.Hovered()
-	col.Children(func() {
-		ui.Column(c).Gap(space2 + 2).Children(func() {
-			for _, p := range parts(items) {
-				a.showReplyPart(c, t, p)
+// 结束后悬停在回复上时显示时间与复制操作。
+func (a *App) reply(ch *chat, cb *chatBlock, hideActions func() bool) {
+	byID := map[int]*replyGroup{}
+	var order []*replyGroup
+	buildGroups := func(items []*item) ([]*replyGroup, bool) {
+		raw := parts(items)
+		next := make([]*replyGroup, len(raw))
+		seen := make(map[int]bool, len(raw))
+		for i, p := range raw {
+			id := p[0].id
+			seen[id] = true
+			g := byID[id]
+			if g == nil {
+				g = &replyGroup{id: id, itemsSig: ui.NewSignalFunc(p, nil)}
+				byID[id] = g
+			} else {
+				g.itemsSig.Set(p)
 			}
-		})
-		if !hideActions {
-			a.assistantActions(c, t, items, hovered)
+			next[i] = g
 		}
+		for id := range byID {
+			if !seen[id] {
+				delete(byID, id)
+			}
+		}
+		if slices.Equal(order, next) {
+			return order, false
+		}
+		order = next
+		return next, true
+	}
+	initial, _ := buildGroups(cb.itemsSig.Peek())
+	groupList := ui.NewSignalFunc(initial, nil)
+	ui.WatchFunc(cb.itemsSig.Get, func(items, _ []*item) {
+		if next, changed := buildGroups(items); changed {
+			groupList.Set(next)
+		}
+	}, nil)
+
+	ui.Column().Group().Children(func() {
+		ui.Column().Style(s.Gap(space2 + 2)).Children(func() {
+			ui.For(groupList, func(g *replyGroup) int { return g.id }, func(g *replyGroup) {
+				ui.Column().Key(g.id).Children(func() {
+					a.part(ch, g.itemsSig)
+				})
+			})
+		})
+		ui.Show(func() bool { return !hideActions() }, func() {
+			a.assistantActions(cb)
+		})
 	})
 }
 
-func (a *App) showReplyPart(c *ui.Context, t *ui.Theme, items []*item) {
-	it := items[0]
-	row := ui.Column(c.Key(it.id))
-	if it.kind == itemAssistant && !it.done {
-		// MyGo 的逐字显示进度随视图销毁，重建时只跳过已有正文的动画。
-		resume := ui.Local(row, "resume", func() bool { return it.streamRendered })
-		it.streamRendered = true
-		if *resume {
-			*resume = false
-			reveal := a.md.Reveal
-			a.md.Reveal = &markdown.Reveal{Unit: markdown.AtOnce}
-			defer func() { a.md.Reveal = reveal }()
-		}
+func (a *App) part(ch *chat, itemsSig *ui.Signal[[]*item]) {
+	items := itemsSig.Peek()
+	if len(items) == 0 {
+		return
 	}
-	row.Children(func() { a.part(c, t, items) })
-}
-
-func (a *App) part(c *ui.Context, t *ui.Theme, items []*item) {
 	it := items[0]
 	switch it.kind {
 	case itemAssistant:
-		a.showItemMarkdown(c, it)
+		a.showItemMarkdown(ch, it)
 	case itemThinking, itemTool:
-		a.stepGroup(c, t, items)
+		a.stepGroup(ch, itemsSig)
 	case itemNotice:
-		ui.Text(c, it.text).FontSize(uiSize).TextColor(t.TextMuted).Selectable()
+		ui.Text(it.textSig).Style(s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted)).Selectable()
 	case itemCompaction:
-		a.compaction(c, t, it)
+		a.compaction(ch, it)
 	case itemSkill:
-		a.skillRow(c, t, it)
+		a.skillRow(ch, it)
 	}
 }
 
-func (a *App) showItemMarkdown(c *ui.Context, it *item) {
-	ch := a.current
-	o := &a.mdNote
+func (a *App) showItemMarkdown(ch *chat, it *item) {
+	base := &a.mdNote
 	if it.kind == itemAssistant {
-		o = &a.md
+		base = &a.md
 	}
-	a.useMarkdown(o, &ch.mdImages, &it.anchor, ch.cwd, &it.mermaid, nil)
-	if it.done {
-		markdown.View(c, it.text, o)
-	} else {
-		markdown.Stream(c, it.text, o)
+	var view *markdown.ViewElement
+	opts := a.makeMarkdownOptions(base, &ch.mdImages, it.anchorSig, ch.cwd, &it.mermaid, nil, nil,
+		func() *markdown.ViewElement { return view })
+	if it.kind == itemAssistant && !it.doneSig.Peek() {
+		if it.streamRendered {
+			opts.Reveal = &markdown.Reveal{Unit: markdown.AtOnce}
+		}
+		it.streamRendered = true
 	}
+	view = markdown.Stream(it.textSig, it.doneSig, opts)
 }
 
 // compaction 画上下文压缩：进行中是滑动加载指示器，完成后是居中分割线（可展开摘要）。
-func (a *App) compaction(c *ui.Context, t *ui.Theme, it *item) {
-	if !it.done {
-		ui.Row(c).Justify(ui.Center).AlignItems(ui.Center).Gap(space2).Padding(space2, 0).
-			Children(func() {
-				loading.Slide(c, loading.Options{Size: iconSM, Color: t.TextMuted}).Shrink(0)
-				ui.Text(c, "正在压缩上下文").FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
-			})
-		return
-	}
-	p := ui.CollapsibleBase(c, &it.open)
-	p.Trigger.Justify(ui.Center).AlignItems(ui.Center).Gap(space2).Padding(space2, 0).
-		Label("已压缩较早的对话").Children(func() {
-		ui.Box(c).Grow(1).Height(1).Background(borderSubtle(t))
-		ui.Text(c, "已压缩较早的对话").FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
-		ui.Icon(c, chevronIcon).FontSize(iconSM).TextColor(t.TextMuted).Rotate(90 * p.Progress())
-		ui.Box(c).Grow(1).Height(1).Background(borderSubtle(t))
+func (a *App) compaction(ch *chat, it *item) {
+	ui.Show(func() bool { return !it.doneSig.Get() }, func() {
+		ui.Row().Style(
+			s.Justify(s.Center), s.Align(s.Center), s.Gap(space2), s.Padding(space2, 0),
+		).Children(func() {
+			loading.Slide(loading.Options{Size: iconSM, Color: s.Palette.TextMuted}).
+				Style(s.NoShrink(true))
+			ui.Text("正在压缩上下文").Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+			)
+		})
 	})
-	p.Panel(func() {
-		scrolledPanelBody(c, t, false, func() { a.showItemMarkdown(c, it) })
-	})
-}
-
-func (a *App) skillRow(c *ui.Context, t *ui.Theme, it *item) {
-	expandable(c, t, &it.open, "已载入技能 "+it.skill, false, func() {
-		ui.Text(c, "已载入技能").FontSize(uiSize).TextColor(t.TextMuted).SingleLine()
-		ui.Text(c, it.skill).FontSize(uiSize).SingleLine()
-	}, func() {
-		scrolledPanelBody(c, t, false, func() { a.showItemMarkdown(c, it) })
-	})
-}
-
-func (a *App) userMessage(c *ui.Context, t *ui.Theme, it *item, skills []*item) {
-	ui.Column(c).Padding(userTop, 0, 0).Children(func() {
-		col := ui.Column(c).AlignItems(ui.End).Gap(space1 + 2)
-		hovered := col.Hovered()
-		col.Children(func() {
-			if len(it.pictures) > 0 {
-				ui.Row(c).Wrap().Gap(space2).Justify(ui.End).MaxWidth(bubbleWidth).Children(func() {
-					for _, p := range it.pictures {
-						a.userPicture(c, t, p)
-					}
-				})
+	ui.Show(it.doneSig, func() {
+		p := ui.CollapsibleBase(it.openSig)
+		p.Trigger.Style(
+			s.Justify(s.Center), s.Align(s.Center), s.Gap(space2), s.Padding(space2, 0),
+		).Label("已压缩较早的对话").OnChange(func() {
+			if ch.listEl != nil {
+				ch.listEl.HoldPlace()
 			}
-			if it.text != "" {
-				userBubble(c, t, it)
-			}
-			if len(skills) > 0 {
-				panels := make([]ui.CollapsibleParts, len(skills))
-				ui.Row(c).Wrap().Gap(space1).Justify(ui.End).MaxWidth(bubbleWidth).Children(func() {
-					for i, sk := range skills {
-						panels[i] = a.skillPill(c, t, sk)
+		}).Children(func() {
+			ui.Box().Style(s.Grow(1), s.Height(1), s.Background(tokenBorderSubtle))
+			ui.Text("已压缩较早的对话").Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+			)
+			ui.Icon(chevronIcon).Style(
+				s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted), chevronAnimAttr,
+				s.Rotate(func() float32 {
+					if it.openSig.Get() {
+						return 90
 					}
-				})
-				for i, sk := range skills {
-					p := panels[i]
-					if sk.open || p.Progress() > 0 {
-						ui.Column(c.Key(sk.id)).MaxWidth(bubbleWidth).Children(func() {
-							p.Panel(func() {
-								scrolledPanelBody(c, t, false, func() { a.showItemMarkdown(c, sk) })
-							})
-						})
-					}
-				}
-			}
-			a.userActions(c, t, it, hovered && it.done)
+					return 0
+				}),
+			)
+			ui.Box().Style(s.Grow(1), s.Height(1), s.Background(tokenBorderSubtle))
+		})
+		p.Panel(func(panel ui.Element) {
+			panel.Style(collapsiblePanelAttr)
+			scrolledPanelBody(false, func() { a.showItemMarkdown(ch, it) })
 		})
 	})
 }
 
-func (a *App) skillPill(c *ui.Context, t *ui.Theme, sk *item) ui.CollapsibleParts {
-	p := ui.CollapsibleBase(c.Key(sk.id), &sk.open)
-	trigger := p.Trigger.Height(controlHeightSM).
-		Padding(0, space1+2).Radius(radiusSM).
-		Center().Gap(space1).
-		Label("已载入技能 /" + sk.skill).Tooltip("查看已载入的技能内容")
-	switch {
-	case sk.open:
-		trigger.Background(fillSubtle(t))
-	case trigger.Hovered():
-		trigger.Background(fillHover(t))
-	}
-	trigger.Children(func() {
-		ui.Text(c, "已载入技能 /"+sk.skill).FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
-		ui.Icon(c, chevronIcon).FontSize(iconSM).TextColor(t.TextMuted).Rotate(90 * p.Progress())
+func (a *App) skillRow(ch *chat, it *item) {
+	expandable(ch, it.openSig, "已载入技能 "+it.skill, false, func() {
+		ui.Text("已载入技能").Style(
+			s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+		)
+		ui.Text(it.skill).Style(s.FontSize(uiSize), s.SingleLine(true))
+	}, func() {
+		scrolledPanelBody(false, func() { a.showItemMarkdown(ch, it) })
 	})
-	return p
+}
+
+func (a *App) userMessage(ch *chat, cb *chatBlock) {
+	items := cb.itemsSig.Peek()
+	it := items[0]
+	skills := ui.NewMemoFunc(func() []*item {
+		all := cb.itemsSig.Get()
+		if len(all) <= 1 {
+			return nil
+		}
+		return all[1:]
+	}, nil)
+	ui.Column().Style(s.Padding(userTop, 0, 0, 0)).Children(func() {
+		ui.Column().Group().Style(s.Align(s.End), s.Gap(space1+2)).Children(func() {
+			ui.Show(func() bool {
+				it.rev.Get()
+				return len(it.pictures) > 0
+			}, func() {
+				ui.Row().Style(
+					s.Wrap(true), s.Gap(space2), s.Justify(s.End), s.MaxWidth(bubbleWidth),
+				).Children(func() {
+					ui.Dynamic(func() {
+						it.rev.Get()
+						for _, p := range it.pictures {
+							a.userPicture(p)
+						}
+					})
+				})
+			})
+			ui.Show(func() bool { return it.textSig.Get() != "" }, func() {
+				userBubble(ch, it)
+			})
+			ui.Show(func() bool { return len(skills.Get()) > 0 }, func() {
+				ui.Row().Style(
+					s.Wrap(true), s.Gap(space1), s.Justify(s.End), s.MaxWidth(bubbleWidth),
+				).Children(func() {
+					ui.For(skills, func(sk *item) int { return sk.id }, func(sk *item) {
+						a.skillPillTrigger(ch, sk)
+					})
+				})
+				ui.For(skills, func(sk *item) int { return sk.id }, func(sk *item) {
+					ui.Show(sk.openSig, func() {
+						ui.Column().Key(sk.id).Style(
+							s.MaxWidth(bubbleWidth), s.NoShrink(true), collapsiblePanelAttr,
+						).Children(func() {
+							scrolledPanelBody(false, func() { a.showItemMarkdown(ch, sk) })
+						})
+					})
+				})
+			})
+			a.userActions(ch, it)
+		})
+	})
+}
+
+func (a *App) skillPillTrigger(ch *chat, sk *item) {
+	ui.ButtonBase().Key(sk.id).Style(skillPillStyle, s.When(sk.openSig, s.Background(tokenFillSubtle))).
+		Label("已载入技能 /" + sk.skill).Tooltip("查看已载入的技能内容").
+		OnClick(func() {
+			if ch.listEl != nil {
+				ch.listEl.HoldPlace()
+			}
+			sk.openSig.Set(!sk.openSig.Peek())
+		}).Children(func() {
+		ui.Text("已载入技能 /"+sk.skill).Style(
+			s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+		)
+		ui.Icon(chevronIcon).Style(
+			s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted), chevronAnimAttr,
+			s.Rotate(func() float32 {
+				if sk.openSig.Get() {
+					return 90
+				}
+				return 0
+			}),
+		)
+	})
 }
 
 // userBubble 画用户消息的文字气泡：超过 userFolded 字或 userFoldLines 行时折叠并底部渐隐。
-func userBubble(c *ui.Context, t *ui.Theme, it *item) {
-	fill := fillSubtle(t).Over(surfaceCanvas(t))
-	bubble := ui.Column(c).Gap(space1+2).Padding(space2+2, userBubblePad).
-		Radius(radiusLG).Background(fill).MaxWidth(bubbleWidth)
-	bubble.Children(func() {
-		tooLong := len([]rune(it.text)) > userFolded || lineCount(it.text) > userFoldLines
-		if !tooLong {
-			ui.Text(c, it.text).Selectable().FontSize(bodySize)
-			return
-		}
-		text, label, tip := it.text, "收起", "收起这条消息"
-		if !it.open {
-			text, label, tip = foldText(it.text, userFolded, userFoldLines), "显示更多", "展开这条消息"
-		}
-		textBox := ui.Column(c)
-		textBox.Children(func() {
-			ui.Text(c, text).Selectable().FontSize(bodySize)
-			if !it.open {
-				fade := ui.Box(c).Absolute().Left(-userBubblePad).Right(-userBubblePad).
-					Bottom(0).Height(userFade).PassThrough()
-				fade.LinearGradient(ui.LinearGradient{Angle: 180, Stops: []ui.GradientStop{
-					{Color: transparentOf(fill), At: 0},
-					{Color: fill, At: 1},
-				}})
+func userBubble(ch *chat, it *item) {
+	c := ui.Current()
+	bubbleFill := func() s.Color {
+		t := c.Theme()
+		return fillSubtle(t).Over(surfaceCanvas(t))
+	}
+	tooLong := func() bool {
+		txt := it.textSig.Get()
+		return len([]rune(txt)) > userFolded || lineCount(txt) > userFoldLines
+	}
+	ui.Column().Style(
+		s.Gap(space1+2), s.Padding(space2+2, userBubblePad),
+		s.Radius(radiusLG), s.Background(bubbleFill), s.MaxWidth(bubbleWidth),
+	).Children(func() {
+		ui.Show(tooLong, func() {
+			display := func() string {
+				txt := it.textSig.Get()
+				if it.openSig.Get() {
+					return txt
+				}
+				return foldText(txt, userFolded, userFoldLines)
 			}
+			label := func() string {
+				if it.openSig.Get() {
+					return "收起"
+				}
+				return "显示更多"
+			}
+			tip := func() string {
+				if it.openSig.Get() {
+					return "收起这条消息"
+				}
+				return "展开这条消息"
+			}
+			ui.Column().Children(func() {
+				ui.Text(display).Selectable().Style(s.FontSize(bodySize))
+				ui.Show(func() bool { return !it.openSig.Get() }, func() {
+					ui.Box().Style(
+						s.Position(s.Absolute), s.Left(-userBubblePad), s.Right(-userBubblePad),
+						s.Bottom(0), s.Height(userFade),
+						s.Dynamic(func() s.Attr {
+							fill := bubbleFill()
+							return ui.GradientFill(ui.LinearGradient{Angle: 180, Stops: []ui.GradientStop{
+								{Color: fill.Alpha(0), At: 0},
+								{Color: fill, At: 1},
+							}})
+						}),
+					).PassThrough(true)
+				})
+			})
+			textButton(label, tip, func() {
+				if ch.listEl != nil {
+					ch.listEl.HoldPlace()
+				}
+				it.openSig.Set(!it.openSig.Peek())
+			}).Style(s.AlignSelf(s.Start))
+		}, func() {
+			ui.Text(it.textSig).Selectable().Style(s.FontSize(bodySize))
 		})
-		textButton(c, t, label, tip, func() { it.open = !it.open }).AlignSelf(ui.Start)
 	})
 }
 
-func foldText(s string, maxRunes, maxLines int) string {
-	lines := stringsLimitLines(s, maxLines)
+func foldText(str string, maxRunes, maxLines int) string {
+	lines := stringsLimitLines(str, maxLines)
 	return truncate(lines, maxRunes)
 }
 
-func stringsLimitLines(s string, maxLines int) string {
-	out := s
+func stringsLimitLines(str string, maxLines int) string {
+	out := str
 	count := 0
-	for i := range s {
-		if s[i] == '\n' {
+	for i := range str {
+		if str[i] == '\n' {
 			count++
 			if count >= maxLines {
-				return s[:i] + "…"
+				return str[:i] + "…"
 			}
 		}
 	}
 	return out
 }
 
-func (a *App) userActions(c *ui.Context, t *ui.Theme, it *item, shown bool) {
-	ui.Row(c).Height(barButton).AlignItems(ui.Center).Gap(space1 / 2).Children(func() {
-		if !shown {
-			return
-		}
-		if !it.at.IsZero() {
-			ui.Text(c, since(it.at)).FontSize(captionSize).TextColor(t.TextMuted).SingleLine().
-				Padding(0, space1, 0, 0).Tooltip(it.at.Local().Format("2006-01-02 15:04:05"))
-		}
-		if it.text == "" {
-			return
-		}
-		copyActionButton(c, t, it, it.text)
-		iconButton(c.Key("reuse"), t, pencilIcon, "填入输入框", actionButton, func() {
-			a.current.input = it.text
-			a.current.focusInput = true
+func (a *App) userActions(ch *chat, it *item) {
+	ui.Row().Style(hoverActionsStyle).Children(func() {
+		ui.Show(it.doneSig, func() {
+			if !it.at.IsZero() {
+				ui.Text(func() string {
+					a.clockTick.Get()
+					return since(it.at)
+				}).Style(
+					s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+					s.SingleLine(true), s.Padding(0, space1, 0, 0),
+				).Tooltip(it.at.Local().Format("2006-01-02 15:04:05"))
+			}
+			ui.Show(func() bool { return it.textSig.Get() != "" }, func() {
+				copyActionButton(func() string { return it.textSig.Peek() })
+				iconButton(pencilIcon, "填入输入框", actionButton, func() {
+					ch.setInput(it.textSig.Peek())
+					ch.focusComposerNow()
+				}).Key("refill-input")
+			})
 		})
 	})
 }
 
-func (a *App) assistantActions(c *ui.Context, t *ui.Theme, items []*item, shown bool) {
-	target, anim := float32(0), actionFadeOut
-	if shown {
-		target, anim = 1, actionFadeIn
-	}
-	row := ui.Row(c.Key("assistant-actions")).Height(barButton).
-		AlignItems(ui.Center).Gap(space1 / 2)
-	init := ui.Local(row, "init", func() bool { return false })
-	if !*init {
-		*init = true
-		row.Jump("shown", 0)
-	}
-	alpha := row.AnimateTo("shown", target, anim)
-	if alpha <= 0 {
-		return
-	}
-	if !shown {
-		row.IgnoreInput(true)
-	}
-	text, at := replyText(items)
-	row.Opacity(alpha).Children(func() {
-		if !at.IsZero() {
-			ui.Text(c, since(at)).FontSize(captionSize).TextColor(t.TextMuted).SingleLine().
-				Padding(0, space1, 0, 0).Tooltip(at.Local().Format("2006-01-02 15:04:05"))
-		}
-		if text != "" {
-			copyActionButton(c, t, items[0], text)
-		}
+func (a *App) assistantActions(cb *chatBlock) {
+	ui.Row().Key("assistant-actions").Style(hoverActionsStyle).Children(func() {
+		info := ui.NewMemo(func() struct {
+			hasText bool
+			at      time.Time
+		} {
+			items := cb.itemsSig.Get()
+			for _, it := range items {
+				if it.kind == itemAssistant {
+					it.textSig.Get()
+					it.rev.Get()
+				}
+			}
+			text, at := replyText(items)
+			return struct {
+				hasText bool
+				at      time.Time
+			}{text != "", at}
+		})
+		ui.Show(func() bool { return !info.Get().at.IsZero() }, func() {
+			ui.Text(func() string {
+				a.clockTick.Get()
+				return since(info.Get().at)
+			}).Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+				s.SingleLine(true), s.Padding(0, space1, 0, 0),
+			).Tooltip(func() string { return info.Get().at.Local().Format("2006-01-02 15:04:05") })
+		})
+		ui.Show(func() bool { return info.Get().hasText }, func() {
+			copyActionButton(func() string {
+				text, _ := replyText(cb.itemsSig.Peek())
+				return text
+			})
+		})
 	})
 }
 
 // runStatus 作为列表统一尾项渲染加载动画与运行时长，与回复操作栏同高以便淡出后无缝交接。
-// 运行中时间每秒变一次，所以在下一个整秒再画一帧；淡出期间保留最后一次时长文案。
-func (a *App) runStatus(c *ui.Context, t *ui.Theme, ch *chat, alpha float32) {
-	var text string
-	if ch.run.Running {
-		if !ch.run.Since.IsZero() {
-			d := max(time.Since(ch.run.Since), 0)
-			c.After(time.Second - d%time.Second)
-			ch.lastRunText = runTime(d)
-			text = ch.lastRunText
-		} else {
+// 运行中每秒更新一次时长（配合数字滚动过渡），淡出期间保留最后一次时长文案。
+func (a *App) runStatus(ch *chat, alpha *ui.Animated) {
+	c := ui.Current()
+	elapsedText := ui.NewSignal(ch.lastRunText)
+
+	ui.Watch(ch.runSig.Get, func(r, _ protocol.RunStateUpdate) {
+		if r.Running && r.Since.IsZero() {
 			ch.lastRunText = ""
+			elapsedText.Set("")
+		} else if r.Running && !r.Since.IsZero() {
+			txt := runTime(max(time.Since(r.Since), 0))
+			ch.lastRunText = txt
+			elapsedText.Set(txt)
 		}
-	} else {
-		text = ch.lastRunText
-	}
-	row := ui.Row(c.Key("run-status")).Height(barButton).AlignItems(ui.Center).Gap(space2).
-		Opacity(alpha)
-	if !ch.run.Running {
-		row.IgnoreInput(true)
-	}
-	row.Children(func() {
-		dots := loading.Options{Size: iconXS, Color: t.TextMuted}
-		spinner := loading.Eclipse(c, dots)
-		if ch.run.Running {
-			spinner.Label("运行中")
+	})
+	ui.Effect(func() {
+		r := ch.runSig.Get()
+		if !r.Running || r.Since.IsZero() {
+			return
 		}
-		if text != "" {
-			ui.Text(c, text).FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
+		var cancel func()
+		var tick func()
+		tick = func() {
+			d := max(time.Since(r.Since), 0)
+			txt := runTime(d)
+			ch.lastRunText = txt
+			elapsedText.Set(txt)
+			cancel = c.After(time.Second-d%time.Second, tick)
 		}
+		d := max(time.Since(r.Since), 0)
+		cancel = c.After(time.Second-d%time.Second, tick)
+		ui.OnCleanup(func() {
+			if cancel != nil {
+				cancel()
+			}
+		})
+	})
+
+	ui.Row().Key("run-status").Style(
+		s.Height(barButton), s.Align(s.Center), s.Gap(space2),
+		ui.LiveOpacity(alpha),
+	).IgnoreInput(func() bool { return !ch.runSig.Get().Running }).Children(func() {
+		spinner := loading.Eclipse(loading.Options{Size: iconXS, Color: s.Palette.TextMuted})
+		spinner.Label(func() string {
+			if ch.runSig.Get().Running {
+				return "运行中"
+			}
+			return ""
+		})
+		ui.Show(func() bool { return elapsedText.Get() != "" }, func() {
+			ui.Text(elapsedText).ContentTransition(ui.ContentTransition{Numeric: true}).Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+			)
+		})
 	})
 }
 
 func runTime(d time.Duration) string {
-	switch s := int(d.Seconds()); {
-	case s < 60:
-		return fmt.Sprintf("%d 秒", s)
-	case s < 3600:
-		return fmt.Sprintf("%d 分 %02d 秒", s/60, s%60)
+	switch sec := int(d.Seconds()); {
+	case sec < 60:
+		return fmt.Sprintf("%d 秒", sec)
+	case sec < 3600:
+		return fmt.Sprintf("%d 分 %02d 秒", sec/60, sec%60)
 	default:
-		return fmt.Sprintf("%d 小时 %02d 分", s/3600, s%3600/60)
+		return fmt.Sprintf("%d 小时 %02d 分", sec/3600, sec%3600/60)
 	}
 }
 
-func copyActionButton(c *ui.Context, t *ui.Theme, it *item, text string) {
-	glyph, label := copyIcon, "复制"
-	if left := copiedFor - time.Since(it.copiedAt); left > 0 {
-		glyph, label = checkIcon, "已复制"
-		c.After(left)
-	}
-	iconButton(c.Key("copy"), t, glyph, label, actionButton, func() {
-		mygo.Clipboard.WriteText(text)
-		it.copiedAt = time.Now()
+func copyActionButton(getText func() string) {
+	c := ui.Current()
+	copied := ui.NewSignal(false)
+	var cancel func()
+	ui.OnCleanup(func() {
+		if cancel != nil {
+			cancel()
+		}
 	})
+	glyph := func() *ui.SVG {
+		if copied.Get() {
+			return checkIcon
+		}
+		return copyIcon
+	}
+	label := func() string {
+		if copied.Get() {
+			return "已复制"
+		}
+		return "复制"
+	}
+	iconButton(glyph, label, actionButton, func() {
+		mygo.Clipboard.WriteText(getText())
+		copied.Set(true)
+		if cancel != nil {
+			cancel()
+		}
+		cancel = c.After(copiedFor, func() { copied.Set(false) })
+	}).Key("copy-action")
 }
 
 func since(at time.Time) string {
-	s := ago(at)
-	if s == "刚刚" {
-		return s
+	str := ago(at)
+	if str == "刚刚" {
+		return str
 	}
-	return s + "前"
+	return str + "前"
 }
 
-func truncate(s string, n int) string {
-	runes := []rune(s)
+func truncate(str string, n int) string {
+	runes := []rune(str)
 	if len(runes) <= n {
-		return s
+		return str
 	}
 	return string(runes[:n]) + "…"
 }

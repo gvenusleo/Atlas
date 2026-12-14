@@ -5,6 +5,7 @@ import (
 	"path"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -202,13 +203,13 @@ func fileIcon(p string) *ui.SVG {
 }
 
 // renderFileIcon 绘制文件或目录图标：Lucide 描边图标跟随主题色，Material 文件图标保留自身配色。
-func renderFileIcon(c *ui.Context, t *ui.Theme, glyph *ui.SVG) {
+func renderFileIcon(glyph *ui.SVG) {
 	if glyph == nil {
 		return
 	}
 	if glyph == folderIcon {
-		ui.Icon(c, glyph).FontSize(iconSM).TextColor(t.TextMuted).Shrink(0)
+		ui.Icon(glyph).Style(s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 		return
 	}
-	ui.Image(c, glyph).Size(iconSM, iconSM).Shrink(0)
+	ui.Image(glyph).Style(s.Width(iconSM), s.Height(iconSM), s.NoShrink(true))
 }

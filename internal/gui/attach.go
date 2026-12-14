@@ -82,6 +82,7 @@ func draftPrompt(text string, attachments []*attachment) []protocol.ContentBlock
 // pickImages 让用户选图片文件，加进会话的待发送图片。
 func (a *App) pickImages(ch *chat) {
 	ch.preparing++
+	ch.bump()
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 			Parent:   a.win,
@@ -91,6 +92,7 @@ func (a *App) pickImages(ch *chat) {
 		})
 		a.win.Update(func() {
 			ch.preparing--
+			ch.bump()
 			if err == nil {
 				a.addImageFiles(ch, paths)
 			}
@@ -152,24 +154,27 @@ func (a *App) pasteImages(ch *chat, text string) bool {
 func (a *App) addImage(ch *chat, name string, open func() (io.ReadCloser, error)) {
 	switch {
 	case !ch.acceptsImages():
-		a.toast = ch.noImagesHint()
+		a.showToast(ch.noImagesHint())
 		return
 	case len(ch.attachments)+ch.preparing >= maxImages:
-		a.toast = fmt.Sprintf("一条消息最多带 %d 张图片", maxImages)
+		a.showToast(fmt.Sprintf("一条消息最多带 %d 张图片", maxImages))
 		return
 	}
 	ch.preparing++
+	ch.bump()
 	go func() {
 		img, bitmap, err := loadImage(open)
 		a.win.Update(func() {
 			ch.preparing--
 			if err != nil {
-				a.toast = name + "：" + err.Error()
+				ch.bump()
+				a.showToast(name + "：" + err.Error())
 				return
 			}
 			ch.next++
 			ch.attachments = append(ch.attachments,
 				&attachment{id: ch.next, name: name, image: img, bitmap: bitmap})
+			ch.bump()
 		})
 	}()
 }

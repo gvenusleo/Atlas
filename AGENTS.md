@@ -22,7 +22,7 @@ Atlas 是用 Go 编写的桌面 AI Agent，界面用 MyGo，没有权限审核�
 
 - 文档、注释与错误信息统一使用中文，写书面语，不用口语。注释说明“为什么”，不复述代码。
 - 编写 Go 代码前先阅读 `.agents/skills/use-modern-go`：对要改的文件运行 `sh .agents/skills/use-modern-go/scripts/run-tool.sh list --file-path <文件>`，完整读完输出，按其中的现代写法编写（如 `wg.Go`、标准库 `uuid`、`encoding/json/v2`、`omitzero`、`slices`、`min`）。
-- 编写界面代码前先阅读 `.agents/skills/mygo-maintenance`。
+- 编写界面代码前先阅读 `.agents/skills/mygo-skills`（按需通过 `go tool mygo skills get <主题>` 加载当前锁定版本对应的指南）。
 - 单个函数尽量不超过 60 行，单行不超过 100 列（制表符按 4 列计），文件按职责拆分，一个文件不要混着多项职责。
 - 命名统一：方法名是“动词加宾语”（`OpenSession`、`ListHistory`），请求与响应类型是方法名加 `Request`、`Response`；工作目录在代码里一律叫 `cwd`。
 - 用语与设计文档的“用语”一节一致：用户发的叫“用户消息”，系统提示词叫“系统提示词”；`Prompt` 专指用户消息，系统提示词一律写 `SystemPrompt`；一个会话同时只有一轮。
@@ -30,13 +30,14 @@ Atlas 是用 Go 编写的桌面 AI Agent，界面用 MyGo，没有权限审核�
 
 ## GUI（MyGo）
 
-- 界面状态只在主线程读写。后台 goroutine 启动前先取出要用的值，不在 goroutine 里读 `chat` 等界面状态；结果经 `Window.Update` 回到主线程。
+- 界面状态只在主线程读写，使用细粒度信号（`ui.Signal`、`ui.Memo`、`ui.Selector`、`ui.Set`）驱动局部更新；在组件构建时先捕获 `c := ui.Current()`，不在响应式闭包里直接调 `ui.Current()`；后台 goroutine 启动前先取出要用的值，不在 goroutine 里读 `chat` 等界面状态，结果经 `Window.Update` 回到主线程。
 - 慢请求返回时界面可能已经切换，用发起时记下的标识（如 `chat.starts`）判断，对不上就丢弃结果，已建出的会话一并关闭。
 - 会话的状态只由核心的响应与更新写入，GUI 不自行决定或推算；实时更新与回放历史走同一条渲染路径。
 - 界面上的文字（说明、提示、对话框正文、错误提示）句末不加句号，多句的只省去最后一个；写给模型的工具描述与提示词照常加。
-- 视觉样式、Token、组件原语、交互状态与界面用语以 `docs/gui.md` 为准；业务视图不直接写 `ui.RGBA`、裸透明度、未登记圆角或重复造按钮、下拉与确认框。
+- 视觉样式、Token、组件原语、交互状态与界面用语以 `docs/gui.md` 为准；业务视图使用 `style.Of`、`style.Palette` 与语义 Token，不直接写裸 `style.RGBA`、裸透明度、未登记圆角或重复造按钮、下拉与确认框。
 - 遵从 macOS 的习惯：按钮、标签、列表行都用默认的箭头光标，不设手形，只有链接用手形；拖动条用调整大小的光标。
-- 尽量用 MyGo 自带的组件，再调成本应用的风格（如 `quietRows`）；换了组件反而更难看，就保留原来的，不为外观重写组件。
+- 尽量用 MyGo 自带的组件，再调成本应用的风格（如 `quietListRowStyle`）；换了组件反而更难看，就保留原来的，不为外观重写组件。
+- 遵守 MyGo 1.0 原语不变量：不对内置控件调 `.BaseStyle`；不在 `*Base` 交互控件（如 `CollapsibleBase.Trigger`、`TabsBase.Tab`、`SelectBase.Trigger`、`MenuBase.Trigger`）上链式挂 `.OnClick`（会覆盖组件自身点击处理，改用 `.OnChange` 或 `.OnPointer`）；需要允许 `ButtonBase`/`TabsBase.List`/`SelectBase.Trigger`/`MenuBase.Trigger`/`ToggleGroup` 收缩时显式配对 `s.NoShrink(false), s.Shrink(1)`；`CollapsibleBase.Panel` 须显式挂载 `collapsiblePanelAttr`；不在 `s.When`/`s.Hover`/`s.Pressed`/`s.Checked`/`s.Focused` 内嵌套 `s.Dynamic` 或 `func() s.Color`。
 - 图标用 lucide 固定版本（`lucide-static`）的官方文件，下载前先征得用户同意；不手写图标文件，也不在文件头写没有核实的出处。
 
 ## 测试
@@ -56,7 +57,7 @@ Atlas 是用 Go 编写的桌面 AI Agent，界面用 MyGo，没有权限审核�
 4. 文件与分层：一个文件一项职责，惯例是 `xxx.go`（状态与逻辑）配 `xxxview.go`（界面）；操作放在它所属的文件里（会话操作放 `session.go`，面板的行为放该面板的文件）；不违反分层。
 5. 注释：中文书面语，说明为什么，不复述代码，没有过时的描述。
 6. 测试最简：没有为小细节补的测试，没有留下的临时测试；每个保留的测试都能说清它挡住什么。
-7. 规范：对改过的 Go 文件运行 `use-modern-go` 的工具；界面代码对照 `mygo-maintenance`（稳定的 `c.Key`、不在渲染里触发副作用、不在 goroutine 里读界面状态）与 `docs/gui.md`（视觉 Token、原语复用、全态覆盖与术语一致）。
+7. 规范：对改过的 Go 文件运行 `use-modern-go` 的工具；界面代码通过 `go tool mygo vet .` 零告警检查，对照 `mygo-skills`（稳定的 `.Key` / `ui.For`、不在渲染或 `ui.Effect` 中写信号、不在响应式闭包里调 `ui.Current()`、不在 goroutine 里读界面状态）与 `docs/gui.md`（视觉 Token、原语复用、全态覆盖与术语一致）。
 
 ## 常用命令
 

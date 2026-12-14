@@ -3,129 +3,181 @@ package gui
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-func (a *App) worktreeMenu(c *ui.Context, t *ui.Theme, ch *chat, anchor ui.Element) {
-	d := a.wt.picker
-	if d == nil || d.ch != ch || !d.open || !a.worktreePickerCurrent(d) {
-		return
-	}
-	fresh, busy := ch.fresh(), a.worktreeBusy()
-	ui.PopoverBase(c.Key("worktree-menu"), anchor, &d.open, func(panel ui.Element) {
-		const maxWidth = 380
-		popupPanel(panel, t).MinWidth(min(anchor.Bounds().W, maxWidth)).MaxWidth(maxWidth).
-			Margin(space1, 0, space1, 0).FocusGroup(ui.Vertical)
-		ui.Scroll(c.Key("worktrees")).MaxHeight(dropdownMaxHeight).Children(func() {
-			var curEntry *worktreeEntry
-			var others []worktreeEntry
-			for _, entry := range d.list.entries {
-				if entry.bare || entry.missing {
-					continue
-				}
-				if entry.cwd == d.list.root {
-					e := entry
-					curEntry = &e
-					continue
-				}
-				others = append(others, entry)
+var (
+	wtEntryActionsStyle = s.Of(
+		s.Gap(space1), s.NoShrink(true),
+		s.Invisible(true),
+		s.GroupHover(s.Invisible(false)),
+		s.GroupFocusWithin(s.Invisible(false)),
+	)
+	dirMenuItemStyle = s.Of(
+		s.Justify(s.Start), s.Align(s.Center), s.Gap(space2),
+	)
+)
+
+func (a *App) worktreeMenu(ch *chat, anchor ui.Element) {
+	anchorSize := anchor.Size()
+	ui.DynamicOn(func() *worktreePicker {
+		_ = a.wtRev.Get()
+		d := a.wt.picker
+		if d == nil || d.ch != ch || d.list == nil || !a.worktreePickerCurrent(d) {
+			return nil
+		}
+		return d
+	}, func(d *worktreePicker) {
+		if d == nil {
+			return
+		}
+		ui.PopoverBase(anchor, d.open, func(panel ui.Element) {
+			const maxWidth = 380
+			popupPanel(panel).Style(
+				s.MinWidth(func() s.Length { return s.Px(min(anchorSize.Get().Width, maxWidth)) }),
+				s.MaxWidth(maxWidth),
+			).FocusGroup(ui.Vertical)
+			type wtMenuState struct {
+				fresh  bool
+				busy   bool
+				common string
+				hasCur bool
+				cur    worktreeEntry
+				others []worktreeEntry
 			}
-			if curEntry != nil {
-				ui.Text(c, "当前工作树").FontSize(captionSize).TextColor(t.TextMuted).
-					Padding(space1, space2)
-				a.worktreeCurrentEntry(c, t, *curEntry)
-			}
-			if len(others) > 0 {
-				if curEntry != nil {
-					ui.Divider(c).Margin(space1, space1)
+			menuState := ui.NewMemoFunc(func() wtMenuState {
+				_ = a.wtRev.Get()
+				ch.stateRev.Get()
+				st := wtMenuState{
+					fresh:  ch.fresh(),
+					busy:   a.worktreeBusy(),
+					common: d.list.common,
 				}
-				header := "切换到工作树"
-				if !fresh {
-					header = "切换或新建会话"
+				for _, entry := range d.list.entries {
+					if entry.bare || entry.missing {
+						continue
+					}
+					if entry.cwd == d.list.root {
+						st.hasCur, st.cur = true, entry
+						continue
+					}
+					st.others = append(st.others, entry)
 				}
-				ui.Text(c, header).FontSize(captionSize).TextColor(t.TextMuted).
-					Padding(space1, space2)
-				for _, entry := range others {
-					a.worktreeMenuEntry(c.Key(entry.cwd), t, d, entry, fresh, busy)
-				}
-			}
-			if fresh || d.list.common != "" {
-				ui.Divider(c).Margin(space1, space1)
-			}
-			if d.list.common != "" {
-				directoryMenuItem(c.Key("create-worktree"), t, plusIcon, "新建工作树…", busy, func() {
-					d.open, d.createOpen = false, true
-					d.name, d.branch, d.createErr = "", "", ""
+				return st
+			}, func(a, b wtMenuState) bool {
+				return a.fresh == b.fresh && a.busy == b.busy && a.common == b.common &&
+					a.hasCur == b.hasCur && a.cur == b.cur && slices.Equal(a.others, b.others)
+			})
+			ui.ScrollView().Key("worktrees").Style(s.MaxHeight(dropdownMaxHeight)).Children(func() {
+				ui.Dynamic(func() {
+					st := menuState.Get()
+					if st.hasCur {
+						ui.Text("当前工作树").Style(
+							s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+							s.Padding(space1, space2),
+						)
+						a.worktreeCurrentEntry(st.cur)
+					}
+					if len(st.others) > 0 {
+						if st.hasCur {
+							ui.Divider().Style(s.Margin(space1, space1))
+						}
+						header := "切换到工作树"
+						if !st.fresh {
+							header = "切换或新建会话"
+						}
+						ui.Text(header).Style(
+							s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+							s.Padding(space1, space2),
+						)
+						for _, entry := range st.others {
+							a.worktreeMenuEntry(d, entry, st.fresh, st.busy)
+						}
+					}
+					if st.fresh || st.common != "" {
+						ui.Divider().Style(s.Margin(space1, space1))
+					}
+					if st.common != "" {
+						directoryMenuItem(plusIcon, "新建工作树…", st.busy, func() {
+							d.open.Set(false)
+							d.name.Set("")
+							d.branch.Set("")
+							d.createErr.Set("")
+							d.createOpen.Set(true)
+							a.bumpWorktree()
+						})
+					}
+					if st.fresh {
+						directoryMenuItem(folderIcon, "选择文件夹…", false, func() {
+							d.open.Set(false)
+							a.pickDirectory(ch, func(cwd string) { a.useWorktree(d, cwd) })
+						})
+					}
 				})
-			}
-			if fresh {
-				directoryMenuItem(c.Key("choose-folder"), t, folderIcon, "选择文件夹…", false, func() {
-					d.open = false
-					a.pickDirectory(ch, func(cwd string) { a.useWorktree(d, cwd) })
-				})
-			}
-		})
+			})
+		}, ui.Placement{Offset: space1})
 	})
 }
 
-func (a *App) worktreeCurrentEntry(c *ui.Context, t *ui.Theme, entry worktreeEntry) {
+func (a *App) worktreeCurrentEntry(entry worktreeEntry) {
 	label := worktreeEntryName(entry)
-	row := ui.Row(c.Key("current-wt")).AlignItems(ui.Center).Gap(space2).
-		Padding(space1+1, space2).Radius(radiusSM).Background(fillSelected(t)).
-		Tooltip(shortPath(entry.cwd))
+	row := ui.Row().Key("current-wt").Style(
+		s.Align(s.Center), s.Gap(space2), s.Padding(space1+1, space2),
+		s.Radius(radiusSM), s.Background(tokenFillSelected),
+	).Tooltip(shortPath(entry.cwd))
 	row.Children(func() {
-		ui.Icon(c, checkIcon).FontSize(iconSM).TextColor(accentFg(t)).Shrink(0)
-		ui.Text(c, label).FontSize(uiSize).SingleLine().Grow(1).MinWidth(0)
-		iconButton(c.Key("reveal-current"), t, folderIcon, revealLabel(), barButton, func() {
+		ui.Icon(checkIcon).Style(
+			s.FontSize(iconSM), s.NoShrink(true),
+			accentFgAttr(),
+		)
+		ui.Text(label).Style(s.FontSize(uiSize), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+		iconButton(folderIcon, revealLabel(), barButton, func() {
 			mygo.Shell.ShowItemInFolder(entry.cwd)
 		})
 	})
 }
 
 func (a *App) worktreeMenuEntry(
-	c *ui.Context, t *ui.Theme, d *worktreePicker, entry worktreeEntry, fresh, busy bool,
+	d *worktreePicker, entry worktreeEntry, fresh, busy bool,
 ) ui.Element {
 	name := worktreeEntryName(entry)
 	canRemove := worktreeRemoveReason(*d.list, entry) == ""
-	row := popupItem(ui.Row(c).AlignItems(ui.Center).Gap(space1), t).
+	row := popupHoverItem(ui.Row().Key(entry.cwd).Group().Style(s.Align(s.Center), s.Gap(space1))).
 		Tooltip(shortPath(entry.cwd))
-	if row.Hovered() {
-		row.Background(fillHover(t))
-	}
 	row.ContextMenu(func(m *ui.Menu) {
 		dirItems(m, entry.cwd)
 		if canRemove {
 			m.Separator()
-			if m.Item("移除工作树…").Disabled(busy).Chosen() {
+			m.Item("移除工作树…").Disabled(busy).OnClick(func() {
 				a.inspectWorktreeRemoval(d, entry)
-			}
+			})
 		}
 	})
 	row.Children(func() {
-		btn := ui.ButtonBase(c.Key("pick")).Grow(1).MinWidth(0).Justify(ui.Start).
-			AlignItems(ui.Center).Gap(space1 + 2).Label(name).Disabled(busy).
-			OnClick(func() { a.useExistingWorktree(d, entry) })
+		btn := ui.ButtonBase().Key("pick").Style(
+			s.Grow(1), s.MinWidth(0), s.Justify(s.Start), s.Align(s.Center), s.Gap(space1+2),
+		).Label(name).Disabled(busy).OnClick(func() { a.useExistingWorktree(d, entry) })
 		btn.Children(func() {
-			ui.Text(c, name).FontSize(uiSize).SingleLine().Grow(1).MinWidth(0)
+			ui.Text(name).Style(s.FontSize(uiSize), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 			if !fresh {
-				ui.Text(c, "在此新建会话").FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
+				ui.Text("在此新建会话").Style(
+					s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+				)
 			}
 		})
 		// 为行内操作保留空间，避免浮层在悬停或聚焦时改变宽度。
-		actions := ui.Row(c.Key("actions")).Gap(space1).Shrink(0)
-		if !row.Hovered() && !row.FocusWithin() {
-			actions.Invisible()
-		}
-		actions.Children(func() {
-			iconButton(c.Key("reveal"), t, folderIcon, revealLabel(), barButton, func() {
+		ui.Row().Key("actions").Style(wtEntryActionsStyle).Children(func() {
+			iconButton(folderIcon, revealLabel(), barButton, func() {
 				mygo.Shell.ShowItemInFolder(entry.cwd)
 			})
 			if canRemove {
-				uiIconButton(c.Key("remove"), t, trashIcon, "移除工作树…", barButton,
-					false, busy, func() { a.inspectWorktreeRemoval(d, entry) })
+				uiIconButton(trashIcon, "移除工作树…", barButton, false, busy,
+					func() { a.inspectWorktreeRemoval(d, entry) })
 			}
 		})
 	})
@@ -148,110 +200,161 @@ func worktreeEntryName(entry worktreeEntry) string {
 }
 
 func directoryMenuItem(
-	c *ui.Context, t *ui.Theme, glyph *ui.SVG, label string, disabled bool, run func(),
+	glyph *ui.SVG, label string, disabled bool, run func(),
 ) ui.Element {
-	row := popupItem(ui.ButtonBase(c).Label(label).Justify(ui.Start).
-		AlignItems(ui.Center).Gap(space2).FocusRing(false).Disabled(disabled), t)
-	if !disabled {
-		if row.Hovered() || row.FocusVisible() {
-			row.Background(fillHover(t))
-		}
+	row := popupHoverItem(ui.ButtonBase().Label(label).Style(dirMenuItemStyle).
+		FocusRing(false).Disabled(disabled))
+	if !disabled && run != nil {
 		row.OnClick(run)
-	} else {
-		row.Opacity(disabledAlpha)
 	}
 	return row.Children(func() {
 		if glyph != nil {
-			ui.Icon(c, glyph).FontSize(iconSM).TextColor(t.TextMuted).Shrink(0)
+			ui.Icon(glyph).Style(
+				s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+			)
 		}
-		ui.Text(c, label).FontSize(uiSize).SingleLine().MinWidth(0)
+		ui.Text(label).Style(s.FontSize(uiSize), s.SingleLine(true), s.MinWidth(0))
 	})
 }
 
-func (a *App) worktreeDialogs(c *ui.Context) {
-	d := a.wt.picker
-	if d == nil || !a.worktreePickerCurrent(d) {
-		return
-	}
-	if d.createOpen {
-		a.worktreeCreateDialog(c, d)
-	}
-	if cwd := d.confirmCwd; cwd != "" {
-		open := true
-		if confirmDialog(c, "worktree-directory", &open, "关闭终端并更换工作目录？",
-			"更换到 "+shortPath(cwd)+" 将关闭当前会话的终端", "关闭终端并更换", true) &&
-			d.ch.fresh() && a.canChangeDirectory(d.ch) {
-			a.setCwd(d.ch, cwd)
+func (a *App) worktreeDialogs() {
+	ui.DynamicOn(func() *worktreePicker {
+		_ = a.wtRev.Get()
+		d := a.wt.picker
+		if d == nil || !a.worktreePickerCurrent(d) {
+			return nil
 		}
-		if !open {
+		return d
+	}, func(d *worktreePicker) {
+		if d == nil {
+			return
+		}
+		a.worktreeCreateDialog(d)
+		a.worktreeConfirmCwdDialog(d)
+		a.worktreeRemovalDialog(d)
+	})
+}
+
+func (a *App) worktreeConfirmCwdDialog(d *worktreePicker) {
+	ui.Watch(d.confirmOpen.Get, func(open, prev bool) {
+		if prev && !open {
 			d.confirmCwd = ""
 		}
-	}
-	if p := d.removal; p != nil {
-		a.worktreeRemovalDialog(c, d, p)
-	}
+	})
+	confirmDialog("worktree-directory", d.confirmOpen,
+		"关闭终端并更换工作目录？",
+		func() string {
+			_ = a.wtRev.Get()
+			if d.confirmCwd == "" {
+				return ""
+			}
+			return "更换到 " + shortPath(d.confirmCwd) + " 将关闭当前会话的终端"
+		},
+		"关闭终端并更换", true,
+		func() {
+			cwd := d.confirmCwd
+			d.confirmCwd = ""
+			if cwd != "" && d.ch.fresh() && a.canChangeDirectory(d.ch) {
+				a.setCwd(d.ch, cwd)
+			}
+		},
+	)
 }
 
-func (a *App) worktreeCreateDialog(c *ui.Context, d *worktreePicker) {
-	t := c.Theme()
-	busy := a.worktreeBusy()
-	compactModal(c, "new-worktree", &d.createOpen, func() {
-		ui.Text(c, "新建工作树").FontSize(headingSize).Bold()
-		ui.Column(c.Key("worktree-fields")).Width(360).Gap(space2).Children(func() {
-			uiFormRow(c, "工作树名称", func() {
-				uiTextField(c, t, "name", &d.name, "留空自动生成", false).
-					Grow(1).MinWidth(0).Label("工作树名称").AutoFocus().Disabled(busy).
-					OnSubmit(func() { a.createWorktree(d) })
+func (a *App) worktreeCreateDialog(d *worktreePicker) {
+	busy := func() bool {
+		_ = a.wtRev.Get()
+		return a.worktreeBusy()
+	}
+	compactModal("new-worktree", d.createOpen, func(_ ui.Element) {
+		ui.Text("新建工作树").Style(s.FontSize(headingSize), s.FontWeight(s.Bold))
+		ui.Column().Key("worktree-fields").Style(s.Width(360), s.Gap(space2)).Children(func() {
+			uiFormRow("工作树名称", func() {
+				uiTextField("name", d.name, "留空自动生成", false).
+					OnSubmit(func() { a.createWorktree(d) }).
+					Label("工作树名称").AutoFocus().Disabled(busy).
+					Style(s.Grow(1), s.MinWidth(0))
 			})
-			uiFormRow(c, "分支名称", func() {
-				uiTextField(c, t, "branch", &d.branch, "留空自动生成", false).
-					Grow(1).MinWidth(0).Label("分支名称").Disabled(busy).
-					OnSubmit(func() { a.createWorktree(d) })
+			uiFormRow("分支名称", func() {
+				uiTextField("branch", d.branch, "留空自动生成", false).
+					OnSubmit(func() { a.createWorktree(d) }).
+					Label("分支名称").Disabled(busy).
+					Style(s.Grow(1), s.MinWidth(0))
 			})
 		})
-		if d.createErr != "" {
-			ui.Text(c, d.createErr).Width(360).FontSize(captionSize).TextColor(t.Danger)
-		}
-		ui.Row(c).Gap(space2).Justify(ui.End).Children(func() {
-			cancel, label := "取消", "创建"
-			if a.wt.creating {
-				cancel, label = "关闭", "正在创建…"
-			}
-			uiButton(c, t, btnSecondary, nil, cancel, false, func() { d.createOpen = false })
-			uiButton(c, t, btnPrimary, nil, label, busy, func() { a.createWorktree(d) })
+		ui.Show(func() bool { return d.createErr.Get() != "" }, func() {
+			ui.Text(d.createErr).Style(
+				s.Width(360), s.FontSize(captionSize), s.TextColor(s.Palette.Danger),
+			)
+		})
+		ui.Row().Style(s.Gap(space2), s.Justify(s.End)).Children(func() {
+			uiButton(btnSecondary, nil, func() string {
+				_ = a.wtRev.Get()
+				if a.wt.creating {
+					return "关闭"
+				}
+				return "取消"
+			}, false, func() { d.createOpen.Set(false) })
+			uiButton(btnPrimary, nil, func() string {
+				_ = a.wtRev.Get()
+				if a.wt.creating {
+					return "正在创建…"
+				}
+				return "创建"
+			}, busy, func() { a.createWorktree(d) })
 		})
 	})
 }
 
-func (a *App) worktreeRemovalDialog(c *ui.Context, d *worktreePicker, p *worktreeRemoval) {
-	if p.loading || a.worktreeBlocked(p.entry.cwd) {
-		return
-	}
-	var message strings.Builder
-	fmt.Fprintf(&message, "%s\n%s\n检出目录将移入废纸篓，分支和会话历史会保留",
-		p.entry.branch, shortPath(p.entry.cwd))
-	if p.ignoredCount > 0 {
-		fmt.Fprintf(&message, "\n含 %d 个被 Git 忽略的文件或目录，将随检出目录一并移入废纸篓",
-			p.ignoredCount)
-	} else {
-		message.WriteString("\n之后产生的 Git 忽略文件也会随检出目录移入废纸篓")
-	}
-	if len(p.refs) != 0 {
-		message.WriteString("\n关联会话")
-		for _, ref := range p.refs {
-			name := ref.Title
-			if name == "" {
-				name = "新会话"
-			}
-			message.WriteString("\n" + name)
+func (a *App) worktreeRemovalDialog(d *worktreePicker) {
+	ui.Watch(d.removalOpen.Get, func(open, prev bool) {
+		if prev && !open {
+			d.removal = nil
 		}
-	}
-	open := true
-	if confirmDialog(c, "remove-worktree", &open,
-		"移除工作树？", message.String(), "移除工作树", true) {
-		a.removeWorktree(d, p)
-	}
-	if !open {
-		d.removal = nil
-	}
+	})
+	ui.Watch(func() bool {
+		_ = a.wtRev.Get()
+		p := d.removal
+		return d.removalOpen.Get() && (p == nil || p.loading || a.worktreeBlocked(p.entry.cwd))
+	}, func(invalid, _ bool) {
+		if invalid && d.removalOpen.Peek() {
+			d.removalOpen.Set(false)
+		}
+	})
+	confirmDialog("remove-worktree", d.removalOpen,
+		"移除工作树？",
+		func() string {
+			_ = a.wtRev.Get()
+			p := d.removal
+			if p == nil || p.loading || a.worktreeBlocked(p.entry.cwd) {
+				return ""
+			}
+			var message strings.Builder
+			fmt.Fprintf(&message, "%s\n%s\n检出目录将移入废纸篓，分支和会话历史会保留",
+				p.entry.branch, shortPath(p.entry.cwd))
+			if p.ignoredCount > 0 {
+				fmt.Fprintf(&message, "\n含 %d 个被 Git 忽略的文件或目录，将随检出目录一并移入废纸篓",
+					p.ignoredCount)
+			} else {
+				message.WriteString("\n之后产生的 Git 忽略文件也会随检出目录移入废纸篓")
+			}
+			if len(p.refs) != 0 {
+				message.WriteString("\n关联会话")
+				for _, ref := range p.refs {
+					name := ref.Title
+					if name == "" {
+						name = "新会话"
+					}
+					message.WriteString("\n" + name)
+				}
+			}
+			return message.String()
+		},
+		"移除工作树", true,
+		func() {
+			if p := d.removal; p != nil {
+				a.removeWorktree(d, p)
+			}
+		},
+	)
 }

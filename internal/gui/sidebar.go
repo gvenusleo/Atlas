@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/loading"
 	"github.com/egoist/mygo/plugins/updater"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/protocol"
@@ -28,6 +29,54 @@ const (
 	sidebarInset = space2
 )
 
+var (
+	sidebarEntryStyle = s.Of(
+		s.Justify(s.Start), s.Align(s.Center), s.Gap(space2),
+		s.Padding(space1, space2), s.Radius(radiusSM),
+		s.Hover(s.Background(tokenFillHover)),
+		s.Pressed(s.Background(tokenFillPressed)),
+	)
+	sidebarEntryActiveStyle = s.Of(
+		s.Background(tokenFillSelected),
+		s.Hover(s.Background(tokenFillSelected)),
+	)
+	sidebarGroupHeadStyle = s.Of(
+		s.Align(s.Center), s.Padding(space1, space2), s.Radius(radiusSM),
+		s.Hover(s.Background(tokenFillHover)),
+	)
+	sidebarGroupArrowStyle = s.Of(
+		s.FontSize(iconSM), s.NoShrink(true), s.TextColor(s.Palette.TextMuted),
+		s.Opacity(0), s.GroupHover(s.Opacity(1)), s.GroupFocusWithin(s.Opacity(1)),
+	)
+	sidebarShowMoreStyle = s.Of(
+		s.Justify(s.Start), s.Padding(space1, space2), s.Radius(radiusSM),
+		s.Hover(s.Background(tokenFillHover)),
+		s.Pressed(s.Background(tokenFillPressed)),
+	)
+	sidebarItemBaseStyle = s.Of(
+		s.Padding(space1, space2),
+		s.Hover(s.Background(tokenFillHover)),
+	)
+	sidebarItemSelectedStyle = s.Of(
+		s.Background(tokenFillSelected),
+		s.TextColor(s.Palette.Text),
+		s.Hover(s.Background(tokenFillSelected)),
+	)
+	sidebarTrailNormalStyle = s.Of(
+		s.Align(s.Center), s.Justify(s.End),
+		s.GroupHover(s.Opacity(0)), s.GroupFocusWithin(s.Opacity(0)),
+	)
+	sidebarTrailMoreStyle = s.Of(
+		s.Position(s.Absolute), s.Right(0), s.Top(0),
+		s.Width(moreSize), s.Height(moreSize), s.NoShrink(true), s.Radius(radiusSM),
+		s.Justify(s.Center), s.Align(s.Center),
+		s.Invisible(true),
+		s.GroupHover(s.Invisible(false)), s.GroupFocusWithin(s.Invisible(false)),
+		s.Hover(s.Background(tokenFillHover)),
+		s.Pressed(s.Background(tokenFillPressed)),
+	)
+)
+
 // sidebarState 集中管理侧栏会话列表、分组拖动、展开动画与布局状态。
 type sidebarState struct {
 	infos          []protocol.SessionInfo // 侧栏会话，按更新时间倒序
@@ -36,96 +85,153 @@ type sidebarState struct {
 	reading        bool
 	readAgain      bool
 	duringDrag     *sessionList // 拖动期间最新的查询结果
-	scroll         ui.ScrollState
+	scroll         *ui.ScrollState
 	drag           groupDragState
+	dragKey        *ui.Signal[string]
+	dragOverKey    *ui.Signal[string]
+	dragOverAfter  *ui.Signal[bool]
 	groupSaveRetry bool // 分组偏好上次保存失败，刷新后重试
 	foldSaveRetry  bool
-	more           map[string]bool // 已点“显示更多”的目录分组
-	width          float32
-	shown          float32 // 侧栏展开程度：1 完全展开，0 完全收起，动画中取中间值
-	hidden         bool
-	keyNav         bool // 侧栏正在用键盘操作：切换会话时输入框不抢走焦点
+	collapsed      *ui.Set[string] // 已折叠的目录分组键
+	more           *ui.Set[string] // 已点“显示更多”的目录分组
+	widthSig       *ui.Signal[float32]
+	hiddenSig      *ui.Signal[bool]
+	selectedSig    *ui.Signal[string]
+	rev            *ui.Signal[int]
+	listEl         ui.Element // 侧栏列表元素，用于检查键盘导航状态
 }
 
-// sidebar 构建左栏，底部工具栏在会话列表滚动时保持可见。
-func (a *App) sidebar(c *ui.Context, t *ui.Theme) {
-	ui.Column(c).Fill().Background(surfaceSidebar(t)).Children(func() {
-		// 顶部留给窗口控件，同时可以拖动窗口。
-		ui.Row(c).Height(titleBarHeight(c)).DragWindow()
-		a.entries(c, t)
-		// 尚未创建的新会话不在列表里，此时列表中没有选中项。
-		selected := a.current.id
-		if a.showTasks {
-			selected = "" // 主区显示的是定时任务视图，没有哪个会话被选中
-		}
-		a.sidebarBody(c, t, selected)
-		a.sidebarFooter(c, t)
-	})
-}
-
-func (a *App) sidebarBody(c *ui.Context, t *ui.Theme, selected string) {
-	switch {
-	case !a.nav.listed && a.err != "":
-		panelError(c, t, "读取会话失败", a.err, "重试", a.refresh)
-	case !a.nav.listed:
-		panelLoading(c, t, "正在读取会话…")
-	case len(a.nav.infos) == 0 && a.err != "":
-		panelError(c, t, "读取会话失败", a.err, "重试", a.refresh)
-	case len(a.nav.infos) == 0:
-		panelEmpty(c, t, nil, "没有会话", "发送消息后，会话会列在这里", "", nil)
-	default:
-		if a.sessionGroups(c, t, selected) {
-			a.win.Update(a.saveSessionGroups)
-		}
-		if a.err != "" {
-			ui.Row(c).AlignItems(ui.Center).Gap(space2).Padding(space1, sidebarInset).
-				Children(func() {
-					ui.Text(c, a.err).FontSize(captionSize).TextColor(t.Danger).
-						Grow(1).MinWidth(0).Selectable()
-					textButton(c, t, "重试", "重新读取会话列表", a.refresh)
-				})
-		}
+func newSidebarState() sidebarState {
+	return sidebarState{
+		scroll:        ui.NewScrollState(),
+		dragKey:       ui.NewSignal(""),
+		dragOverKey:   ui.NewSignal(""),
+		dragOverAfter: ui.NewSignal(false),
+		collapsed:     ui.NewSet[string](),
+		more:          ui.NewSet[string](),
+		widthSig:      ui.NewSignal[float32](sidebarDefault),
+		hiddenSig:     ui.NewSignal(false),
+		selectedSig:   ui.NewSignal(""),
+		rev:           ui.NewSignal(0),
 	}
 }
 
-func (a *App) sidebarFooter(c *ui.Context, t *ui.Theme) {
-	ui.Row(c).Padding(sidebarInset).Gap(space1).AlignItems(ui.Center).Children(func() {
-		iconButton(c.Key("settings"), t, settingsIcon, "设置", barButton, a.openSettings)
-		if a.hasUpdate {
-			uiIconButton(c.Key("update"), t, downloadIcon, "查看更新", barButton,
-				true, false, updater.CheckForUpdates)
+func (a *App) sidebarKeyNav() bool {
+	return a.nav.listEl != (ui.Element{}) && a.nav.listEl.FocusVisible()
+}
+
+func (a *App) syncCollapsedSet() {
+	if a.nav.collapsed == nil {
+		return
+	}
+	a.nav.collapsed.Replace(a.prefs.SessionGroupCollapsed...)
+}
+
+// sidebar 构建左栏，底部工具栏在会话列表滚动时保持可见。
+func (a *App) sidebar() {
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Surface)).Children(func() {
+		// 顶部留给窗口控件，同时可以拖动窗口。
+		ui.Row().Style(titleBarHeightAttr()).DragWindow()
+		a.entries()
+		a.sidebarBody()
+		a.sidebarFooter()
+	})
+}
+
+func (a *App) sidebarBody() {
+	type bodyMode int
+	const (
+		modeError bodyMode = iota
+		modeLoading
+		modeEmpty
+		modeList
+	)
+	mode := func() bodyMode {
+		a.nav.rev.Get()
+		err := a.errSig.Get()
+		switch {
+		case !a.nav.listed && err != "":
+			return modeError
+		case !a.nav.listed:
+			return modeLoading
+		case len(a.nav.infos) == 0 && err != "":
+			return modeError
+		case len(a.nav.infos) == 0:
+			return modeEmpty
+		default:
+			return modeList
 		}
+	}
+	ui.DynamicOn(mode, func(m bodyMode) {
+		switch m {
+		case modeError:
+			panelError("读取会话失败", a.errSig, "重试", a.refresh)
+		case modeLoading:
+			panelLoading("正在读取会话…")
+		case modeEmpty:
+			panelEmpty(nil, "没有会话", "发送消息后，会话会列在这里", "", nil)
+		case modeList:
+			a.sessionGroups()
+			ui.Show(func() bool { return a.errSig.Get() != "" }, func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(space2), s.Padding(space1, sidebarInset)).
+					Children(func() {
+						ui.Text(a.errSig).Style(
+							s.FontSize(captionSize), s.TextColor(s.Palette.Danger),
+							s.Grow(1), s.MinWidth(0),
+						).Selectable()
+						textButton("重试", "重新读取会话列表", a.refresh)
+					})
+			})
+		}
+	})
+}
+
+func (a *App) sidebarFooter() {
+	ui.Row().Style(s.Padding(sidebarInset), s.Gap(space1), s.Align(s.Center)).Children(func() {
+		iconButton(settingsIcon, "设置", barButton, a.openSettings).Key("sidebar-settings")
+		ui.Show(a.hasUpdateSig, func() {
+			uiIconButton(downloadIcon, "查看更新", barButton,
+				true, false, updater.CheckForUpdates).Key("sidebar-update")
+		})
 	})
 }
 
 // entries 画列表上方不随之滚动的固定入口：新建会话、搜索（启动器）与定时任务。
-func (a *App) entries(c *ui.Context, t *ui.Theme) {
-	ui.Column(c).Padding(0, sidebarInset, space1).Gap(space1 / 2).Children(func() {
-		newBtn := entry(c, t, entrySpec{
+func (a *App) entries() {
+	ui.Column().Style(s.Padding(0, sidebarInset, space1, sidebarInset), s.Gap(space1/2)).Children(func() {
+		newBtn := entry(entrySpec{
 			icon: plusIcon, label: "新建会话", primary: true, click: a.newChat,
 		})
-		if a.hasExternalAgents() {
-			newBtn.ContextMenu(a.newAgentMenu(a.newCwd))
-		}
-		entry(c, t, entrySpec{icon: searchIcon, label: "搜索", click: a.openLauncher})
-		entry(c, t, entrySpec{
-			icon: clockIcon, label: "定时任务", active: a.showTasks,
-			dot: a.tasksNeedLook(), click: a.openTasks,
+		newBtn.ContextMenu(func(m *ui.Menu) {
+			if a.hasExternalAgents() {
+				a.newAgentMenu(a.newCwd)(m)
+			}
+		})
+		entry(entrySpec{icon: searchIcon, label: "搜索", click: a.openLauncher})
+		entry(entrySpec{
+			icon:   clockIcon,
+			label:  "定时任务",
+			active: a.showTasksSig.Get,
+			dot: func() bool {
+				a.tasksRev.Get()
+				return a.tasksNeedLook()
+			},
+			click: a.openTasks,
 		})
 	})
 }
 
 func (a *App) newAgentMenu(cwd string) func(*ui.Menu) {
 	return func(m *ui.Menu) {
-		if m.Item("用 Atlas（内置）新建会话").Chosen() {
+		m.Item("用 Atlas（内置）新建会话").OnClick(func() {
 			a.newChatWithAgent(cwd, "")
-		}
+		})
 		m.Separator()
 		for _, ag := range a.externalAgents() {
 			id := ag.ID
-			if m.Item("用 " + ag.Name + " 新建会话").Chosen() {
+			m.Item("用 " + ag.Name + " 新建会话").OnClick(func() {
 				a.newChatWithAgent(cwd, id)
-			}
+			})
 		}
 	}
 }
@@ -133,102 +239,215 @@ func (a *App) newAgentMenu(cwd string) func(*ui.Menu) {
 // entrySpec 是侧栏一个入口的样子：primary 的图标放在圆形底色里，突出它是主要操作；
 // active 表示主区正显示它；dot 在行尾画状态点。
 type entrySpec struct {
-	icon            *ui.SVG
-	label           string
-	primary, active bool
-	dot             bool
-	click           func()
+	icon    *ui.SVG
+	label   string
+	primary bool
+	active  func() bool
+	dot     func() bool
+	click   func()
 }
 
 // entry 画一个入口：图标加文字，外观与会话行一致，选中时与选中的会话行一样。
-func entry(c *ui.Context, t *ui.Theme, e entrySpec) ui.Element {
-	btn := ui.ButtonBase(c).Justify(ui.Start).AlignItems(ui.Center).Gap(space2).
-		Padding(space1, space2).Radius(radiusSM).Label(e.label)
-	switch {
-	case e.active:
-		btn.Background(fillSelected(t))
-	case btn.Pressed():
-		btn.Background(fillPressed(t))
-	case btn.Hovered():
-		btn.Background(fillHover(t))
+func entry(e entrySpec) ui.Element {
+	btn := ui.ButtonBase().Style(sidebarEntryStyle).Label(e.label).OnClick(e.click)
+	if e.active != nil {
+		btn.Style(s.When(e.active, sidebarEntryActiveStyle))
 	}
-	btn.OnClick(e.click)
 	btn.Children(func() {
-		slot := ui.Row(c).Size(space5, space5).Shrink(0).Radius(radiusMD).
-			Justify(ui.Center).AlignItems(ui.Center)
-		size, color := float32(iconMD), t.TextMuted
+		slotStyle := s.Of(
+			s.Width(space5), s.Height(space5), s.NoShrink(true),
+			s.Radius(radiusMD), s.Justify(s.Center), s.Align(s.Center),
+		)
+		size := float32(iconMD)
+		color := s.Palette.TextMuted
 		if e.primary {
-			slot.Background(fillHover(t))
-			size, color = iconSM, t.Text
+			slotStyle = s.Of(slotStyle, s.Background(tokenFillHover))
+			size, color = iconSM, s.Palette.Text
 		}
-		slot.Children(func() { ui.Icon(c, e.icon).FontSize(size).TextColor(color) })
-		ui.Text(c, e.label).FontSize(uiSize).SingleLine().Grow(1)
-		if e.dot {
-			statusDot(c, accentFg(t))
+		ui.Row().Style(slotStyle).Children(func() {
+			ui.Icon(e.icon).Style(s.FontSize(size), s.TextColor(color))
+		})
+		ui.Text(e.label).Style(s.FontSize(uiSize), s.SingleLine(true), s.Grow(1))
+		if e.dot != nil {
+			ui.Show(e.dot, func() {
+				statusDotAccent()
+			})
 		}
 	})
 	return btn
 }
 
 // statusDot 画一个小圆点，放在与运行中指示器同大的方框里居中，两者的中心对齐。
-func statusDot(c *ui.Context, color ui.Color) {
-	ui.Row(c).Size(runningSize, runningSize).Shrink(0).Justify(ui.Center).AlignItems(ui.Center).
-		Children(func() { ui.Row(c).Size(space1, space1).Radius(radiusXS).Background(color) })
+func statusDot(color s.Color) {
+	ui.Row().Style(
+		s.Width(runningSize), s.Height(runningSize), s.NoShrink(true),
+		s.Justify(s.Center), s.Align(s.Center),
+	).Children(func() {
+		ui.Row().Style(s.Width(space1), s.Height(space1), s.Radius(radiusXS), s.Background(color))
+	})
 }
 
-// group 构建一个目录分组：标题可折叠，折叠后标题尾部显示会话数；
-// 默认列出最近的会话和当前会话，其余收在“显示更多”之后。
-// 悬停标题显示目录路径，标题与会话行分别提供各自的操作。
-func (a *App) group(
-	c *ui.Context, t *ui.Theme, g group, selected string, first, canDrag bool,
-) (ui.Element, bool, bool) {
-	tree := ui.TreeBase(c.Key(g.key))
-	section := tree.Root.Role(ui.RoleNone).FocusGroup(0).Gap(t.Space(0.5)).Shrink(0)
-	dragging, folding := false, false
-	section.Children(func() {
-		wasOpen := !slices.Contains(a.prefs.SessionGroupCollapsed, g.key)
-		open := wasOpen
-		// 方向键和无障碍操作由目录标题的树节点处理。
-		header := tree.Item(&open).Row.TabStop(false).Tooltip(g.cwd).ContextMenu(a.groupMenu(g))
-		if open != wasOpen {
-			a.setGroupOpen(g.key, open)
-		}
-		progress, displayOpen, active, closing := a.groupHeader(
-			c, t, section, header, g, open, canDrag,
-		)
-		dragging, folding = active, closing
-		a.groupSessions(c, t, g, selected, displayOpen, progress)
+func statusDotAccent() {
+	ui.Row().Style(
+		s.Width(runningSize), s.Height(runningSize), s.NoShrink(true),
+		s.Justify(s.Center), s.Align(s.Center),
+	).Children(func() {
+		ui.Row().Style(s.Width(space1), s.Height(space1), s.Radius(radiusXS), accentFgBgAttr())
 	})
-	if !first {
-		section.Margin(t.Space(1.5), 0, 0, 0)
+}
+
+// groupView 构建一个目录分组：标题可折叠，折叠后标题尾部显示会话数；
+// 默认列出最近的会话和当前会话，其余收在“显示更多”之后。
+func (a *App) groupView(groupKey string, selectedSel *ui.Selector[string]) {
+	findGroup := func() (group, int, bool) {
+		for i, g := range a.nav.groups {
+			if g.key == groupKey {
+				return g, i, true
+			}
+		}
+		return group{}, -1, false
 	}
-	return section, dragging, folding
+	open := ui.NewSignal(!a.nav.collapsed.PeekHas(groupKey))
+	ui.Watch(func() bool {
+		return !a.nav.collapsed.Has(groupKey) && a.nav.dragKey.Get() != groupKey
+	}, func(want, _ bool) {
+		open.Set(want)
+	})
+
+	section := ui.Column().Key(groupKey).Style(
+		s.Gap(space1/2), s.NoShrink(true),
+		s.Margin(func() s.Edges {
+			a.nav.rev.Get()
+			if _, idx, ok := findGroup(); ok && idx > 0 {
+				return s.Pad(space1+2, 0, 0, 0)
+			}
+			return s.Edges{}
+		}),
+	)
+	// 拖拽落点指示线：不改 BorderWidth，用 DrawOver 绘制以免触发布局抖动。
+	section.DrawOver(func(p *ui.Painter, r ui.Rect) {
+		if a.nav.dragKey.Peek() == "" || a.nav.dragOverKey.Peek() != groupKey {
+			return
+		}
+		y := r.Y
+		if a.nav.dragOverAfter.Peek() {
+			y = r.Y + r.H - 2
+		}
+		p.Fill(ui.Rect{X: r.X + space1, Y: y, W: max(r.W-space2, 2), H: 2}, s.Palette.Accent, 1)
+	})
+	ui.Effect(func() {
+		a.nav.dragKey.Get()
+		a.nav.dragOverKey.Get()
+		a.nav.dragOverAfter.Get()
+		section.Repaint()
+	})
+	if groupKey != "" {
+		a.bindGroupDrop(section, groupKey)
+	}
+
+	section.Children(func() {
+		co := ui.CollapsibleBase(open)
+		title := func() string {
+			a.nav.rev.Get()
+			g, _, ok := findGroup()
+			if !ok {
+				return ""
+			}
+			if a.nav.collapsed.Has(groupKey) {
+				return g.title + " · " + strconv.Itoa(len(g.infos))
+			}
+			return g.title
+		}
+		tooltip := func() string {
+			a.nav.rev.Get()
+			g, _, _ := findGroup()
+			return g.cwd
+		}
+		header := co.Trigger.Group().TabStop(false).Style(sidebarGroupHeadStyle).
+			Label(title).Tooltip(tooltip).KeepFocus().ContextMenu(func(m *ui.Menu) {
+			if g, _, ok := findGroup(); ok {
+				a.groupMenu(g)(m)
+			}
+		})
+		header.OnChange(func() {
+			a.setGroupOpen(groupKey, open.Peek())
+		})
+		if groupKey != "" {
+			header.DragFrom(func() any {
+				if len(a.nav.groups) <= 1 || a.nav.hiddenSig.Peek() {
+					return nil
+				}
+				return groupDragValue{groupKey}
+			}).OnDragging(func(dragging bool) {
+				if dragging {
+					a.nav.drag.key = groupKey
+					a.nav.dragKey.Set(groupKey)
+					return
+				}
+				if a.nav.drag.key == groupKey {
+					if a.endGroupDrag() {
+						a.saveSessionGroups()
+					}
+				}
+			})
+		}
+		header.Style(s.When(func() bool { return a.nav.dragKey.Get() == groupKey },
+			s.Opacity(0.45), s.Background(tokenFillPressed), s.Hover(s.Background(tokenFillPressed)),
+		))
+		header.Children(func() {
+			ui.Text(title).Style(
+				s.FontSize(captionSize), s.FontWeight(s.Bold),
+				s.TextColor(s.Palette.TextMuted), s.Grow(1), s.SingleLine(true),
+			)
+			c := ui.Current()
+			ui.Icon(func() *ui.SVG {
+				if c.Direction() == ui.RightToLeft {
+					return chevronLeftIcon
+				}
+				return chevronIcon
+			}).Style(sidebarGroupArrowStyle, chevronAnimAttr, s.Rotate(func() float32 {
+				if !open.Get() {
+					return 0
+				}
+				if c.Direction() == ui.RightToLeft {
+					return -90
+				}
+				return 90
+			}))
+		})
+		co.Panel(func(panel ui.Element) {
+			panel.Style(s.NoShrink(true), s.Gap(space1/2), collapsiblePanelAttr)
+			a.groupSessions(groupKey, selectedSel)
+		})
+	})
 }
 
 func (a *App) groupMenu(g group) func(*ui.Menu) {
 	return func(m *ui.Menu) {
 		if g.cwd != "" {
-			if m.Item("在此组内新建会话").Chosen() {
+			m.Item("在此组内新建会话").OnClick(func() {
 				a.newChatAt(g.cwd)
-			}
+			})
 			if a.hasExternalAgents() {
-				if a.defaultAgentID() != "" && m.Item("在此组内用 Atlas（内置）新建会话").Chosen() {
-					a.newChatWithAgent(g.cwd, "")
+				if a.defaultAgentID() != "" {
+					m.Item("在此组内用 Atlas（内置）新建会话").OnClick(func() {
+						a.newChatWithAgent(g.cwd, "")
+					})
 				}
 				for _, ag := range a.externalAgents() {
 					id := ag.ID
-					if m.Item("在此组内用 " + ag.Name + " 新建会话").Chosen() {
+					m.Item("在此组内用 " + ag.Name + " 新建会话").OnClick(func() {
 						a.newChatWithAgent(g.cwd, id)
-					}
+					})
 				}
 			}
 			m.Separator()
 			dirItems(m, g.cwd)
 			m.Separator()
 		}
-		if m.Item("删除组内所有会话…").Disabled(len(a.dialog.groupDelete.ids) > 0).Chosen() {
+		m.Item("删除组内所有会话…").Disabled(len(a.dialog.groupDelete.ids) > 0).OnClick(func() {
 			a.askDeleteGroup(g)
-		}
+		})
 	}
 }
 
@@ -243,102 +462,85 @@ func (a *App) setGroupOpen(key string, open bool) {
 	} else {
 		a.prefs.SessionGroupCollapsed = append(collapsed, key)
 	}
+	a.syncCollapsedSet()
 	a.win.Update(a.saveSessionGroupCollapsed)
 }
 
-func (a *App) groupSessions(
-	c *ui.Context, t *ui.Theme, g group, selected string, open bool, progress float32,
-) {
-	if !open && progress == 0 {
-		return
-	}
-	panel := ui.Column(c.Key("sessions")).Shrink(0)
-	panel.Children(func() {
-		rows := ui.Column(c).Shrink(0).Gap(space1 / 2).AccessHidden(!open)
-		rows.Children(func() {
-			shown := a.visible(g, selected)
-			for _, info := range shown {
-				a.session(c, t, info, g.cwd, selected)
-			}
-			if hidden := len(g.infos) - len(shown); hidden > 0 {
-				showMore(c, t, hidden, false, func() { a.nav.more[g.key] = true })
-			} else if len(g.infos) > groupLimit && a.nav.more[g.key] {
-				showMore(c, t, 0, true, func() { delete(a.nav.more, g.key) })
-			}
-		})
-		if progress < 1 {
-			panel.ClipY().Height(progress * rows.LayoutBounds().H)
+func (a *App) findGroupByKey(key string) (group, bool) {
+	for _, g := range a.nav.groups {
+		if g.key == key {
+			return g, true
 		}
-	})
+	}
+	return group{}, false
 }
 
-func (a *App) groupHeader(
-	c *ui.Context, t *ui.Theme, section, header ui.Element, g group, open, canDrag bool,
-) (progress float32, displayOpen, dragging, folding bool) {
-	title := g.title
-	if !open {
-		title += " · " + strconv.Itoa(len(g.infos))
-	}
-	header.Label(title).AlignItems(ui.Center).Padding(t.Space(1), t.Space(2)).Radius(t.Radius).
-		KeepFocus().OnClick(func() { a.setGroupOpen(g.key, !open) })
-	if canDrag && g.key != "" && a.nav.drag.drop == nil {
-		header.Drag(groupDragValue{g.key})
-		dragging = header.Dragging()
-		if dragging && a.nav.drag.key == "" {
-			a.nav.drag.key = g.key
+func (a *App) findSessionInfo(id string) (protocol.SessionInfo, bool) {
+	for _, info := range a.nav.infos {
+		if info.SessionID == id {
+			return info, true
 		}
 	}
-	dragged := a.nav.drag.key != "" && a.nav.drag.key == g.key
-	displayOpen = open && !dragged
-	header.Expanded(displayOpen)
-	target := float32(0)
-	if displayOpen {
-		target = 1
-	}
-	progress = header.Animate("open", target, 200*time.Millisecond)
-	folding = dragged && (progress > 0 || section.LayoutBounds().H > header.LayoutBounds().H+0.5)
-	if folding && progress == 0 {
-		// 动画到零时，上一帧提交的高度可能仍包含会话。
-		c.Services().Invalidate()
-	}
-	if dragging && !folding {
-		header.Background(fillPressed(t)).Opacity(0)
-	}
-	showArrow := header.Hovered() || header.Focused()
-	header.Children(func() {
-		label := ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center)
-		if dragging && folding {
-			// 拖动副本先隐藏内容，标题留在原位等待会话收起。
-			label.Opacity(0)
-		}
-		label.Children(func() { groupTitle(c, t, title, progress, showArrow) })
-	})
-	if dragging && folding {
-		ui.Row(c.Key("folding-title")).Absolute().Top(0).Left(0).Right(0).
-			Height(header.LayoutBounds().H).AlignItems(ui.Center).Padding(t.Space(1), t.Space(2)).
-			IgnoreInput(true).AccessHidden(true).Children(func() {
-			groupTitle(c, t, title, progress, showArrow)
-		})
-	}
-	return progress, displayOpen, dragging, folding
+	return protocol.SessionInfo{}, false
 }
 
-func groupTitle(c *ui.Context, t *ui.Theme, title string, progress float32, showArrow bool) {
-	ui.Text(c, title).FontSize(captionSize).Bold().TextColor(t.TextMuted).Grow(1).SingleLine()
-	glyph, turn := chevronIcon, float32(90)
-	if c.Direction() == ui.RightToLeft {
-		glyph, turn = chevronLeftIcon, -turn
-	}
-	arrow := ui.Icon(c, glyph).FontSize(iconSM).Shrink(0).
-		TextColor(t.TextMuted).Rotate(turn * progress)
-	if !showArrow {
-		arrow.Opacity(0)
-	}
+func (a *App) groupSessions(groupKey string, selectedSel *ui.Selector[string]) {
+	visibleIDs := ui.NewMemoFunc(func() []string {
+		a.nav.rev.Get()
+		g, ok := a.findGroupByKey(groupKey)
+		if !ok {
+			return nil
+		}
+		list := a.visible(g, a.nav.selectedSig.Get(), a.nav.more.Has(groupKey))
+		ids := make([]string, len(list))
+		for i, info := range list {
+			ids[i] = info.SessionID
+		}
+		return ids
+	}, slices.Equal)
+	ui.For(visibleIDs, func(id string) string { return id }, func(id string) {
+		a.session(id, groupKey, selectedSel)
+	})
+	ui.Show(func() bool {
+		a.nav.rev.Get()
+		g, ok := a.findGroupByKey(groupKey)
+		if !ok {
+			return false
+		}
+		shown := len(visibleIDs.Get())
+		return len(g.infos)-shown > 0 || (len(g.infos) > groupLimit && a.nav.more.Has(groupKey))
+	}, func() {
+		expanded := func() bool { return a.nav.more.Has(groupKey) }
+		label := func() string {
+			a.nav.rev.Get()
+			if expanded() {
+				return "收起"
+			}
+			g, ok := a.findGroupByKey(groupKey)
+			if !ok {
+				return "显示更多"
+			}
+			hidden := len(g.infos) - len(visibleIDs.Get())
+			if hidden > 0 {
+				return fmt.Sprintf("显示更多（%d）", hidden)
+			}
+			return "显示更多"
+		}
+		ui.ButtonBase().Style(sidebarShowMoreStyle).Label(label).OnClick(func() {
+			if a.nav.more.Has(groupKey) {
+				a.nav.more.Delete(groupKey)
+			} else {
+				a.nav.more.Add(groupKey)
+			}
+		}).Children(func() {
+			ui.Text(label).Style(s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted))
+		})
+	})
 }
 
 // visible 保留最近的会话和选中的旧会话。“显示更多”展开其余会话。
-func (a *App) visible(g group, selected string) []protocol.SessionInfo {
-	if len(g.infos) <= groupLimit || a.nav.more[g.key] {
+func (a *App) visible(g group, selected string, showAll bool) []protocol.SessionInfo {
+	if len(g.infos) <= groupLimit || showAll {
 		return g.infos
 	}
 	if selected == "" {
@@ -352,57 +554,72 @@ func (a *App) visible(g group, selected string) []protocol.SessionInfo {
 	return g.infos[:groupLimit]
 }
 
-// showMore 画列表末尾的“显示更多”或“收起”。
-func showMore(c *ui.Context, t *ui.Theme, hidden int, expanded bool, click func()) {
-	text := "显示更多"
-	if expanded {
-		text = "收起"
-	} else if hidden > 0 {
-		text = fmt.Sprintf("显示更多（%d）", hidden)
-	}
-	btn := ui.ButtonBase(c).Justify(ui.Start).Padding(space1, space2).Radius(radiusSM).Label(text)
-	if btn.Hovered() {
-		btn.Background(fillHover(t))
-	}
-	btn.OnClick(click)
-	btn.Children(func() {
-		ui.Text(c, text).FontSize(captionSize).TextColor(t.TextMuted)
-	})
-}
-
-// sidebarItem 构建一个侧栏项，外观换成 Atlas 的：行更紧凑，选中时是浅色底而不是强调色。
-func sidebarItem(c *ui.Context, t *ui.Theme, id, label, selected string) ui.Element {
-	row := ui.SidebarItem(c, id, nil, label).Level(2).Padding(space1, space2)
-	if id == selected {
-		row.Background(fillSelected(t)).TextColor(t.Text)
-	}
-	return row
-}
-
 // session 构建一个会话项：标题之后是行尾；行尾平时是相对时间，运行中是脉动的指示器，
 // 出错或运行结束还没看过时是一个状态点，悬停或键盘聚焦时换成 ⋯ 菜单。右键菜单与 ⋯ 相同；
 // 悬停提示给出完整标题、目录与更新时间。
-func (a *App) session(
-	c *ui.Context, t *ui.Theme, info protocol.SessionInfo, groupCwd, selected string,
-) {
-	label := info.Title
-	if label == "" {
-		label = "新会话"
+func (a *App) session(id, groupKey string, selectedSel *ui.Selector[string]) {
+	type rowMeta struct {
+		label     string
+		agentID   string
+		agentCode string
+		cwd       string
 	}
-	menu := a.sessionMenu(info, groupCwd)
-	tip := label + "\n" + info.Cwd + "\n" + info.UpdatedAt.Local().Format("2006-01-02 15:04")
-	if info.AgentID != "" {
-		tip = label + "\nAgent：" + a.sessionAgentName(info) + "\n" + info.Cwd + "\n" +
-			info.UpdatedAt.Local().Format("2006-01-02 15:04")
-	}
-	row := sidebarItem(c, t, info.SessionID, label, selected).ContextMenu(menu).Tooltip(tip)
-	showMenu := row.Hovered() || row.Focused()
-	ch := a.chats[info.SessionID]
-	row.Children(func() {
-		if info.AgentID != "" {
-			agentBadge(c, t, agentShortCode(info.AgentID, a.sessionAgentName(info)))
+	metaFn := func() rowMeta {
+		a.nav.rev.Get()
+		info, ok := a.findSessionInfo(id)
+		if !ok {
+			return rowMeta{}
 		}
-		a.trail(c, t, info.SessionID, info.UpdatedAt, ch, showMenu, menu)
+		label := info.Title
+		if label == "" {
+			label = "新会话"
+		}
+		code := ""
+		if info.AgentID != "" {
+			code = agentShortCode(info.AgentID, a.sessionAgentName(info))
+		}
+		return rowMeta{label: label, agentID: info.AgentID, agentCode: code, cwd: info.Cwd}
+	}
+	ui.DynamicOn(metaFn, func(meta rowMeta) {
+		if meta.label == "" {
+			return
+		}
+		menu := func(m *ui.Menu) {
+			if info, ok := a.findSessionInfo(id); ok {
+				g, _ := a.findGroupByKey(groupKey)
+				a.sessionMenu(info, g.cwd)(m)
+			}
+		}
+		tipFn := func() string {
+			a.nav.rev.Get()
+			info, ok := a.findSessionInfo(id)
+			if !ok {
+				return meta.label
+			}
+			if info.AgentID != "" {
+				return meta.label + "\nAgent：" + a.sessionAgentName(info) + "\n" + info.Cwd + "\n" +
+					info.UpdatedAt.Local().Format("2006-01-02 15:04")
+			}
+			return meta.label + "\n" + info.Cwd + "\n" +
+				info.UpdatedAt.Local().Format("2006-01-02 15:04")
+		}
+		updatedFn := func() time.Time {
+			a.nav.rev.Get()
+			if info, ok := a.findSessionInfo(id); ok {
+				return info.UpdatedAt
+			}
+			return time.Time{}
+		}
+		row := ui.SidebarItem(id, nil, meta.label).Key(id).Group().
+			Style(sidebarItemBaseStyle).
+			Style(s.When(func() bool { return selectedSel.Is(id) }, sidebarItemSelectedStyle)).
+			ContextMenu(menu).Tooltip(tipFn)
+		row.Children(func() {
+			if meta.agentID != "" {
+				agentBadge(meta.agentCode)
+			}
+			a.trail(id, updatedFn, menu)
+		})
 	})
 }
 
@@ -414,49 +631,78 @@ func (a *App) sessionAgentName(info protocol.SessionInfo) string {
 }
 
 // agentBadge 画外部 Agent 会话的定宽极简代号微标，位于标题右侧、行尾槽之前。
-func agentBadge(c *ui.Context, t *ui.Theme, code string) {
-	ui.Row(c).Width(agentBadgeW).Shrink(0).Radius(radiusXS).Background(fillSubtle(t)).
-		Padding(1, 0).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, code).FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
+func agentBadge(code string) {
+	ui.Row().Style(
+		s.Width(agentBadgeW), s.NoShrink(true), s.Radius(radiusXS),
+		s.Background(tokenFillSubtle), s.Padding(1, 0),
+		s.Justify(s.Center), s.Align(s.Center),
+	).Children(func() {
+		ui.Text(code).Style(
+			s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+		)
 	})
 }
 
-// trail 画行尾：定宽的槽里平时是相对时间，运行中换成脉动的指示器，出错或未看过换成状态点，
-// 悬停或聚焦时换成 ⋯ 按钮。状态点放在与指示器同大的方框里居中，两者的中心对齐。
-// 按钮始终存在，不显示时只是零尺寸且禁用：菜单的选择要在它所在的下一帧回报，
-// 那时指针已在菜单上，悬停的状态可能已经没了。它用固定的键标识，因为它前面的时间、
-// 指示器或状态点时有时无，按位置算的标识会变，选择就找不到它了。
-func (a *App) trail(
-	c *ui.Context, t *ui.Theme, id string, updated time.Time, ch *chat,
-	showMenu bool, menu func(*ui.Menu),
-) {
-	ui.Row(c).Width(timeWidth).Height(moreSize).Shrink(0).Justify(ui.End).AlignItems(ui.Center).
-		Children(func() {
-			size := float32(0)
-			dot, hasDot := a.sessionDot(t, id, ch)
-			switch {
-			case showMenu:
-				size = moreSize
-			case ch != nil && ch.run.Running:
-				pulse := loading.Options{Size: runningSize, Color: t.TextMuted}
-				loading.Pulse(c, pulse).Label("运行中")
-			case hasDot:
-				statusDot(c, dot)
-			default:
-				ui.Text(c, ago(updated)).FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
+// trail 画行尾：平时是相对时间、运行中脉动或状态点，悬停或聚焦整行时由 Group 样式切换为 ⋯ 按钮。
+func (a *App) trail(id string, updatedFn func() time.Time, menu func(*ui.Menu)) {
+	ui.Box().Style(s.Width(timeWidth), s.Height(moreSize), s.NoShrink(true)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), sidebarTrailNormalStyle).Children(func() {
+			type trailKind int
+			const (
+				trailTime trailKind = iota
+				trailRunning
+				trailError
+				trailUnread
+			)
+			kind := func() trailKind {
+				a.nav.rev.Get()
+				ch := a.chats[id]
+				if ch != nil {
+					ch.runSig.Get()
+					ch.stateRev.Get()
+					if ch.run.Running {
+						return trailRunning
+					}
+					if ch.err != "" {
+						return trailError
+					}
+					if ch.unread {
+						return trailUnread
+					}
+					return trailTime
+				}
+				b := a.badges[id]
+				if b.err != "" {
+					return trailError
+				}
+				if b.unread {
+					return trailUnread
+				}
+				return trailTime
 			}
-			more := ui.ButtonBase(c.Key("more")).Size(size, size).Shrink(0).Radius(radiusSM).
-				Label("更多").Disabled(!showMenu)
-			if showMenu && more.Hovered() {
-				more.Background(fillHover(t))
-			}
-			more.Menu(menu)
-			if showMenu {
-				more.Children(func() {
-					ui.Icon(c, moreIcon).FontSize(iconMD).TextColor(t.TextMuted)
-				})
-			}
+			ui.DynamicOn(kind, func(k trailKind) {
+				switch k {
+				case trailRunning:
+					loading.Pulse(loading.Options{Size: runningSize, Color: s.Palette.TextMuted}).Label("运行中")
+				case trailError:
+					statusDot(s.Palette.Danger)
+				case trailUnread:
+					statusDotAccent()
+				default:
+					ui.Text(func() string {
+						a.clockTick.Get()
+						return ago(updatedFn())
+					}).Style(
+						s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+					)
+				}
+			})
 		})
+		ui.ButtonBase().Key("more").Style(sidebarTrailMoreStyle).
+			Label("更多").Menu(menu).Children(func() {
+			ui.Icon(moreIcon).Style(s.FontSize(iconMD), s.TextColor(s.Palette.TextMuted))
+		})
+	})
 }
 
 // ago 把过去的时刻说成简短的相对时间，用在窄槽宽的会话行尾。
@@ -487,10 +733,11 @@ func (a *App) sessionMenu(info protocol.SessionInfo, groupCwd string) func(*ui.M
 		hasAbove := false
 		if canRename {
 			hasAbove = true
-			if m.Item("重命名…").Shortcut(ui.Cmd, ui.KeyR).Chosen() {
-				a.dialog.renameID, a.dialog.renameText, a.dialog.renameOpen =
-					info.SessionID, info.Title, true
-			}
+			m.Item("重命名…").Shortcut(ui.Cmd, ui.KeyR).OnClick(func() {
+				a.dialog.renameID = info.SessionID
+				a.dialog.renameText.Set(info.Title)
+				a.dialog.renameOpen.Set(true)
+			})
 		}
 		if info.Cwd != "" && info.Cwd != groupCwd {
 			if hasAbove {
@@ -506,20 +753,20 @@ func (a *App) sessionMenu(info protocol.SessionInfo, groupCwd string) func(*ui.M
 		if !canDelete {
 			deleteLabel = "从列表移除…"
 		}
-		if m.Item(deleteLabel).Shortcut(ui.Cmd, ui.KeyBackspace).Chosen() {
+		m.Item(deleteLabel).Shortcut(ui.Cmd, ui.KeyBackspace).OnClick(func() {
 			a.askDeleteSession(info.SessionID, !canDelete)
-		}
+		})
 	}
 }
 
 // dirItems 是针对一个目录的菜单项：在文件管理器中显示，复制路径。
 func dirItems(m *ui.Menu, dir string) {
-	if m.Item(revealLabel()).Chosen() {
+	m.Item(revealLabel()).OnClick(func() {
 		mygo.Shell.ShowItemInFolder(dir)
-	}
-	if m.Item("复制目录路径").Chosen() {
+	})
+	m.Item("复制目录路径").OnClick(func() {
 		mygo.Clipboard.WriteText(dir)
-	}
+	})
 }
 
 // revealLabel 是“在文件管理器中显示”在当前平台上的叫法。

@@ -5,6 +5,8 @@ import (
 	"slices"
 
 	"github.com/egoist/mygo/plugins/loading"
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/protocol"
@@ -18,174 +20,367 @@ const (
 	composerInset  = composerPad + (composerButton-iconMD)/2
 )
 
+var (
+	composerActionBaseStyle = s.Of(
+		s.Width(composerButton), s.Height(composerButton), s.Padding(0),
+		s.Radius(composerButton/2), s.AlignSelf(s.End),
+		s.Justify(s.Center), s.Align(s.Center),
+	)
+	composerSendStyle = s.Of(
+		composerActionBaseStyle,
+		s.Background(s.Palette.Accent),
+		s.Hover(s.Background(s.Palette.AccentHover)),
+		s.Pressed(s.Background(s.Palette.AccentPressed)),
+	)
+	composerSendDisabledStyle = s.Of(
+		composerActionBaseStyle,
+		s.Background(tokenFillSubtle),
+	)
+	composerStopStyle = s.Of(
+		composerActionBaseStyle,
+		s.Background(tokenFillDangerSubtle),
+		s.Hover(s.Background(tokenFillDangerHover)),
+		s.Pressed(s.Background(tokenFillDangerPressed)),
+	)
+	composerImageBtnStyle = s.Of(
+		composerActionBaseStyle,
+	)
+	composerImageBtnEnabledStyle = s.Of(
+		s.Hover(s.Background(tokenFillHover)),
+		s.Pressed(s.Background(tokenFillPressed)),
+	)
+	thumbRemoveBtnStyle = s.Of(
+		s.Position(s.Absolute), s.Top(space1), s.Right(space1),
+		s.Width(removeSize), s.Height(removeSize), s.Padding(0),
+		s.Radius(radiusMD), s.Justify(s.Center), s.Align(s.Center),
+		s.Background(onMediaOverlayBg()),
+		s.Opacity(0),
+		s.GroupHover(s.Opacity(1)),
+		s.GroupFocusWithin(s.Opacity(1)),
+	)
+)
+
 // composer 把单一上下文提示栏、计划卡片、排队面板、输入框卡片和底部状态栏组织在一起。
-func (a *App) composer(c *ui.Context, t *ui.Theme, ch *chat) {
-	ui.Column(c).Gap(space1 + 2).Children(func() {
-		ui.Column(c.Key("composer-stack")).Children(func() {
-			a.contextBanner(c, t, ch)
-			a.planPanel(c, t, ch)
-			a.promptQueuePanel(c, t, ch)
-			card, input := a.composerInput(c, t, ch)
-			a.completionMenu(c, t, ch, card, input)
+func (a *App) composer(ch *chat) {
+	ui.Column().Style(s.Gap(space1 + 2)).Children(func() {
+		ui.Column().Key("composer-stack").Children(func() {
+			a.contextBanner(ch)
+			a.planPanel(ch)
+			a.promptQueuePanel(ch)
+			card := a.composerInput(ch)
+			a.completionMenu(ch, card)
 		})
-		a.statusRow(c, t, ch)
+		a.statusRow(ch)
 	})
 }
 
-func (a *App) contextBanner(c *ui.Context, t *ui.Theme, ch *chat) {
-	switch {
-	case ch.agentID != "" && ch.auth != nil:
-		a.authBanner(c, t, ch)
-	case ch.agentID != "" && (ch.reconnecting ||
-		ch.agentStatus == protocol.AgentDisconnected || ch.agentStatus == protocol.AgentError):
-		a.disconnectedBanner(c, t, ch)
-	case ch.err != "" && !ch.needsReopen:
-		ui.Row(c.Key("error-banner")).AlignItems(ui.Center).Gap(space2).
-			Padding(space2, space3).Margin(0, 0, space2, 0).Radius(radiusMD).
-			Background(bannerBg(t.Danger)).Border(1, t.Danger).Children(func() {
-			ui.Text(c, ch.err).FontSize(captionSize).TextColor(t.Danger).
-				Grow(1).MinWidth(0).Selectable()
-			if ch.canRetryRun() {
-				uiTextButton(c.Key("retry-run"), t, "重试", "重新发送本轮的首条用户消息",
-					!ch.canSend() || ch.loadingRetry, func() { a.retryFailedRun(ch) })
-			}
-			iconButton(c.Key("dismiss-err"), t, closeIcon, "关闭错误提示", barButton, func() {
-				ch.err = ""
-			})
-		})
-	case ch.retry != "":
-		ui.Row(c.Key("retry-banner")).AlignItems(ui.Center).Gap(space2).
-			Padding(space2, space3).Margin(0, 0, space2, 0).Radius(radiusMD).
-			Background(bannerBg(t.Warning)).Border(1, t.Warning).Children(func() {
-			loading.Ring(c, loading.Options{Size: iconSM, Color: t.Warning}).Shrink(0)
-			ui.Text(c, ch.retry).FontSize(captionSize).TextColor(t.Text).
-				Grow(1).MinWidth(0)
-		})
+type bannerKind uint8
+
+const (
+	bannerNone bannerKind = iota
+	bannerAuth
+	bannerDisconnected
+	bannerError
+	bannerRetry
+)
+
+func (a *App) contextBanner(ch *chat) {
+	kindFn := func() bannerKind {
+		ch.stateRev.Get()
+		switch {
+		case ch.agentID != "" && ch.auth != nil:
+			return bannerAuth
+		case ch.agentID != "" && (ch.reconnecting ||
+			ch.agentStatus == protocol.AgentDisconnected || ch.agentStatus == protocol.AgentError):
+			return bannerDisconnected
+		case ch.err != "" && !ch.needsReopen:
+			return bannerError
+		case ch.retry != "":
+			return bannerRetry
+		default:
+			return bannerNone
+		}
 	}
+	ui.DynamicOn(kindFn, func(k bannerKind) {
+		switch k {
+		case bannerAuth:
+			ui.Dynamic(func() {
+				ch.stateRev.Get()
+				if ch.auth != nil {
+					a.authBanner(ch)
+				}
+			})
+		case bannerDisconnected:
+			ui.Dynamic(func() {
+				ch.stateRev.Get()
+				a.disconnectedBanner(ch)
+			})
+		case bannerError:
+			ui.Row().Key("error-banner").Style(
+				s.Align(s.Center), s.Gap(space2), s.Padding(space2, space3),
+				s.Margin(0, 0, space2, 0), s.Radius(radiusMD),
+				s.Background(bannerBg(s.Palette.Danger)),
+				s.BorderWidth(1), s.BorderColor(s.Palette.Danger),
+			).Children(func() {
+				ui.Text(func() string {
+					ch.stateRev.Get()
+					return ch.err
+				}).Style(
+					s.FontSize(captionSize), s.TextColor(s.Palette.Danger),
+					s.Grow(1), s.MinWidth(0),
+				).Selectable()
+				ui.Show(func() bool {
+					ch.stateRev.Get()
+					return ch.canRetryRun()
+				}, func() {
+					uiTextButton("重试", "重新发送本轮的首条用户消息", func() bool {
+						ch.stateRev.Get()
+						return !ch.canSend() || ch.loadingRetry
+					}, func() { a.retryFailedRun(ch) })
+				})
+				iconButton(closeIcon, "关闭错误提示", barButton, func() {
+					ch.err = ""
+					ch.bump()
+				})
+			})
+		case bannerRetry:
+			ui.Row().Key("retry-banner").Style(
+				s.Align(s.Center), s.Gap(space2), s.Padding(space2, space3),
+				s.Margin(0, 0, space2, 0), s.Radius(radiusMD),
+				s.Background(bannerBg(s.Palette.Warning)),
+				s.BorderWidth(1), s.BorderColor(s.Palette.Warning),
+			).Children(func() {
+				loading.Ring(loading.Options{Size: iconSM, Color: s.Palette.Warning}).
+					Style(s.NoShrink(true))
+				ui.Text(func() string {
+					ch.stateRev.Get()
+					return ch.retry
+				}).Style(
+					s.FontSize(captionSize), s.TextColor(s.Palette.Text),
+					s.Grow(1), s.MinWidth(0),
+				)
+			})
+		}
+	})
 }
 
-func (a *App) authBanner(c *ui.Context, t *ui.Theme, ch *chat) {
+func (a *App) authBanner(ch *chat) {
 	msg := ch.auth.Message
 	if msg == "" {
 		msg = "该外部 Agent 需要完成登录后才能继续"
 	}
 	busy := ch.authenticating || ch.reconnecting
-	ui.Column(c.Key("auth-banner")).Gap(space2).
-		Padding(space2, space3).Margin(0, 0, space2, 0).Radius(radiusMD).
-		Background(bannerBg(t.Warning)).Border(1, t.Warning).Children(func() {
-		ui.Text(c, msg).FontSize(captionSize).TextColor(t.Text).Selectable()
+	ui.Column().Key("auth-banner").Style(
+		s.Gap(space2), s.Padding(space2, space3), s.Margin(0, 0, space2, 0),
+		s.Radius(radiusMD), s.Background(bannerBg(s.Palette.Warning)),
+		s.BorderWidth(1), s.BorderColor(s.Palette.Warning),
+	).Children(func() {
+		ui.Text(msg).Style(s.FontSize(captionSize), s.TextColor(s.Palette.Text)).Selectable()
 		if ch.authErr != "" {
-			ui.Text(c, ch.authErr).FontSize(captionSize).TextColor(t.Danger).Selectable()
+			ui.Text(ch.authErr).Style(s.FontSize(captionSize), s.TextColor(s.Palette.Danger)).Selectable()
 		}
-		ui.Row(c).Wrap().AlignItems(ui.Center).Gap(space2).Children(func() {
-			for i, m := range ch.auth.Methods {
+		ui.Row().Style(s.Wrap(true), s.Align(s.Center), s.Gap(space2)).Children(func() {
+			for _, m := range ch.auth.Methods {
 				method := m
 				if method.Kind == protocol.AuthMethodTerminal {
-					uiButton(c.Key(fmt.Sprintf("auth-term-%d", i)), t, btnSecondary,
-						terminalIcon, "打开终端登录", busy,
+					uiButton(btnSecondary, terminalIcon, "打开终端登录", busy,
 						func() { a.openAuthTerminal(ch, method) })
 				} else {
-					uiButton(c.Key(fmt.Sprintf("auth-method-%d", i)), t, btnSecondary, nil,
-						method.Name, busy, func() { a.authenticateAgent(ch, method.ID) })
+					uiButton(btnSecondary, nil, method.Name, busy,
+						func() { a.authenticateAgent(ch, method.ID) })
 				}
 			}
-			uiTextButton(c.Key("auth-retry"), t, "重试", "重新检查鉴权状态", busy, func() {
+			uiTextButton("重试", "重新检查鉴权状态", busy, func() {
 				a.reconnectAgent(ch)
 			})
 		})
 	})
 }
 
-func (a *App) disconnectedBanner(c *ui.Context, t *ui.Theme, ch *chat) {
+func (a *App) disconnectedBanner(ch *chat) {
 	msg := ch.agentError
 	if ch.reconnecting {
 		msg = "正在重新连接外部 Agent…"
 	} else if msg == "" {
 		msg = "外部 Agent 进程已断开连接"
 	}
-	ui.Column(c.Key("disconnect-banner")).Gap(space2).
-		Padding(space2, space3).Margin(0, 0, space2, 0).Radius(radiusMD).
-		Background(bannerBg(t.Danger)).Border(1, t.Danger).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(space2).Children(func() {
-			ui.Text(c, msg).FontSize(captionSize).TextColor(t.Danger).
-				Grow(1).MinWidth(0).Selectable()
+	ui.Column().Key("disconnect-banner").Style(
+		s.Gap(space2), s.Padding(space2, space3), s.Margin(0, 0, space2, 0),
+		s.Radius(radiusMD), s.Background(bannerBg(s.Palette.Danger)),
+		s.BorderWidth(1), s.BorderColor(s.Palette.Danger),
+	).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(space2)).Children(func() {
+			ui.Text(msg).Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.Danger),
+				s.Grow(1), s.MinWidth(0),
+			).Selectable()
 			if ch.agentStderr != "" {
 				label := "查看日志"
 				if ch.agentStderrOpen {
 					label = "收起日志"
 				}
-				uiTextButton(c.Key("toggle-stderr"), t, label, "查看进程错误输出", false, func() {
+				uiTextButton(label, "查看进程错误输出", false, func() {
 					ch.agentStderrOpen = !ch.agentStderrOpen
+					ch.bump()
 				})
 			}
-			uiButton(c.Key("reconnect-agent"), t, btnSecondary, rotateCCWIcon, "重新连接",
+			uiButton(btnSecondary, rotateCCWIcon, "重新连接",
 				ch.reconnecting, func() { a.reconnectAgent(ch) })
 		})
 		if ch.agentStderrOpen && ch.agentStderr != "" {
-			ui.Scroll(c).MaxHeight(120).Children(func() {
-				ui.Text(c, ch.agentStderr).Font(codeFont.Family).FontSize(codeSize).
-					TextColor(t.TextMuted).Selectable()
+			ui.ScrollView().Style(s.MaxHeight(120)).Children(func() {
+				ui.Text(ch.agentStderr).Style(
+					s.Font(func() string { return codeFont.Family }),
+					s.FontSize(codeSize), s.TextColor(s.Palette.TextMuted),
+				).Selectable()
 			})
 		}
 	})
 }
 
-func (a *App) composerInput(c *ui.Context, t *ui.Theme, ch *chat) (ui.Element, ui.Element) {
-	locked := ch.queueEditing != nil && ch.queueEditing.saving
-	card := applyCardShadow(
-		ui.Column(c.Key("composer-card")).Radius(radiusLG).Background(surfaceCanvas(t)),
-		t,
-	)
-	border := borderDefault(t)
-	var paths []string
-	if !locked && !ch.loading {
-		if files := card.DroppedFiles(); len(files) > 0 {
-			paths = a.dropFiles(ch, files)
-		}
-		if card.FileDragOver() {
-			border = t.Accent
+func composerDropHint(files []string) string {
+	if len(files) == 0 {
+		return "松开以添加文件"
+	}
+	var imgs, refs int
+	for _, p := range files {
+		if isImageFile(p) {
+			imgs++
+		} else {
+			refs++
 		}
 	}
-	card.Border(1, border)
-	var input ui.Element
-	card.Children(func() {
-		a.queueEditActions(c, t, ch)
-		a.imageStrip(c, t, ch, locked)
-		ui.Row(c.Key("composer-row")).Gap(space1 + 2).AlignItems(ui.Center).
-			Padding(composerPad).Children(func() {
-			a.imageButton(c, t, ch, locked)
-			input = a.composerText(c, ch, locked)
-			if len(paths) > 0 {
-				insertFileMentions(ch, input, paths)
-			}
-			a.sendButton(c, t, ch)
-		})
-	})
-	return card, input
+	switch {
+	case imgs > 0 && refs > 0:
+		return fmt.Sprintf("松开以添加 %d 张图片并引用 %d 个文件", imgs, refs)
+	case imgs > 1:
+		return fmt.Sprintf("松开以添加 %d 张图片", imgs)
+	case imgs == 1:
+		return "松开以添加图片"
+	case refs > 1:
+		return fmt.Sprintf("松开以引用 %d 个文件", refs)
+	default:
+		return "松开以引用文件"
+	}
 }
 
-func (a *App) composerText(c *ui.Context, ch *chat, locked bool) ui.Element {
-	draftKey := "input-" + ch.key
-	var input ui.Element
-	if edit := ch.queueEditing; edit != nil {
-		ui.TextAreaBase(c.Key(draftKey), &edit.original.input).Hidden(true)
-		input = ui.TextAreaBase(c.Key(edit), &ch.input)
-	} else {
-		input = ui.TextAreaBase(c.Key(draftKey), &ch.input)
+func (a *App) composerInput(ch *chat) ui.Element {
+	dragHint := ui.NewSignal("")
+	lockedFn := func() bool {
+		ch.stateRev.Get()
+		return ch.queueEditing != nil && ch.queueEditing.saving
 	}
-	input.FocusRing(false).
-		Placeholder(composerHint(ch)).Lines(1, 10).Grow(1).Padding(space1+1, 0).
-		Disabled(ch.loading).ReadOnly(locked).
-		OnPaste(func(text string) bool { return !locked && a.pasteImages(ch, text) }).
-		OnTextKey(func(k ui.TextKey) bool { return a.composerKey(ch, k) })
-	ch.menu.placeCaret(input)
-	switch {
-	case ch.focusInput && !ch.loading:
-		input.Focus()
-		ch.focusInput = false
-	case !a.nav.keyNav && !a.sideFocused && !ch.panelOpen(termPanel):
+	editingFn := func() bool {
+		ch.stateRev.Get()
+		return ch.queueEditing != nil
+	}
+	dropOpts := transfer.DropOptions{
+		Formats:    []transfer.Format{transfer.FileList},
+		Operations: transfer.Copy | transfer.Move,
+	}
+	card := ui.Column().Key("composer-card").Style(
+		s.Radius(radiusLG), s.Background(s.Palette.Background),
+		s.BorderWidth(1), cardShadowAttr,
+		s.BorderColor(func() s.Color {
+			if dragHint.Get() != "" && !lockedFn() && !ch.loading {
+				return s.Palette.Accent
+			}
+			return s.Palette.Border
+		}),
+	).OnDataDragOver(func(offer transfer.Offer, over bool) {
+		if !over || ch.loading || (ch.queueEditing != nil && ch.queueEditing.saving) {
+			dragHint.Set("")
+			return
+		}
+		dragHint.Set(composerDropHint(offer.Files))
+	}).OnDataDrop(dropOpts, func(drop transfer.Drop) {
+		dragHint.Set("")
+		if ch.loading || (ch.queueEditing != nil && ch.queueEditing.saving) {
+			return
+		}
+		files, err := drop.Data.Files()
+		if err != nil || len(files) == 0 {
+			return
+		}
+		if paths := a.dropFiles(ch, files); len(paths) > 0 && ch.composerEl != nil {
+			insertFileMentions(ch, ch.composerEl, paths)
+		}
+	})
+	card.Children(func() {
+		a.queueEditActions(ch)
+		a.imageStrip(ch, lockedFn)
+		ui.Row().Key("composer-row").Style(
+			s.Gap(space1+2), s.Align(s.Center), s.Padding(composerPad),
+		).Children(func() {
+			a.imageButton(ch, lockedFn)
+			// 草稿与待发编辑使用独立的 TextArea 实例，隔离两者的撤销栈。
+			ui.DynamicOn(editingFn, func(isEdit bool) {
+				a.composerText(ch, isEdit, lockedFn, dragHint)
+			})
+			a.sendButton(ch)
+		})
+	})
+	return card
+}
+
+func (a *App) composerText(
+	ch *chat, isEdit bool, lockedFn func() bool, dragHint *ui.Signal[string],
+) *ui.TextAreaElement {
+	input := ui.TextAreaBase(ch.inputSig).
+		Placeholder(func() string {
+			if h := dragHint.Get(); h != "" && !lockedFn() && !ch.loading {
+				return h
+			}
+			ch.stateRev.Get()
+			ch.runSig.Get()
+			return composerHint(ch)
+		}).
+		Lines(1, 10).
+		ReadOnly(lockedFn).
+		OnPaste(func(text string) bool {
+			return !(ch.queueEditing != nil && ch.queueEditing.saving) && a.pasteImages(ch, text)
+		}).
+		OnTextKey(func(k ui.TextKey) bool { return a.composerKey(ch, k) }).
+		OnChange(func() {
+			ch.input = ch.inputSig.Peek()
+			bump(ch.menu.rev)
+		})
+	ch.composerEl = input
+	ui.OnCleanup(func() {
+		if ch.composerEl == input {
+			ch.composerEl = nil
+		}
+	})
+	key := "input-" + ch.key
+	if isEdit {
+		key = "queue-edit-" + ch.key
+	}
+	input.Key(key).FocusRing(false).
+		Style(s.Grow(1), s.Padding(space1+1, 0)).
+		Disabled(func() bool {
+			ch.stateRev.Get()
+			return ch.loading
+		}).
+		OnPointer(func(ev ui.PointerEvent) {
+			if ev.Kind == ui.PointerPress || ev.Kind == ui.PointerRelease {
+				bump(ch.menu.rev)
+			}
+		}).
+		OnKey(func(_ ui.KeyEvent) bool {
+			bump(ch.menu.rev)
+			return false
+		})
+	if !a.sidebarKeyNav() && !a.inspectorFocused() && !ch.panelOpen(termPanel) && !ch.loading {
 		input.AutoFocus()
 	}
+	ui.Watch(func() bool {
+		ch.stateRev.Get()
+		return ch.loading
+	}, func(loading, prev bool) {
+		if prev && !loading && !a.sidebarKeyNav() && !a.inspectorFocused() && !ch.panelOpen(termPanel) {
+			input.Focus()
+		}
+	})
 	return input
 }
 
@@ -217,6 +412,7 @@ func (a *App) composerKey(ch *chat, k ui.TextKey) bool {
 	}
 	if a.send(ch, k.Text(), nextTurn) {
 		k.SetText("")
+		ch.setInput("")
 	}
 	return true
 }
@@ -234,138 +430,157 @@ func composerHint(ch *chat) string {
 	}
 }
 
-func (a *App) sendButton(c *ui.Context, t *ui.Theme, ch *chat) {
-	if ch.queueEditing == nil && (!ch.run.Running || ch.hasDraft()) {
-		label := "发送"
-		nextTurn := ch.run.Running
-		if ch.run.Running {
-			label = "下一轮发送"
-		}
-		disabled := !ch.hasDraft() || !ch.canSend()
-		composerAction(c.Key("send"), t, sendIcon, label, label, false, disabled, func() {
-			if a.send(ch, ch.input, nextTurn) {
-				ch.input = ""
+func (a *App) sendButton(ch *chat) {
+	showSend := func() bool {
+		ch.stateRev.Get()
+		ch.inputSig.Get()
+		running := ch.runSig.Get().Running
+		return ch.queueEditing == nil && (!running || ch.hasDraft())
+	}
+	ui.Show(showSend, func() {
+		label := func() string {
+			if ch.runSig.Get().Running {
+				return "下一轮发送"
 			}
+			return "发送"
+		}
+		disabled := func() bool {
+			ch.stateRev.Get()
+			ch.inputSig.Get()
+			ch.runSig.Get()
+			return !ch.hasDraft() || !ch.canSend()
+		}
+		ui.ButtonBase().Key("send-btn").
+			Style(s.Dynamic(func() s.Attr {
+				if disabled() {
+					return composerSendDisabledStyle
+				}
+				return composerSendStyle
+			})).
+			Label(label).Tooltip(label).Disabled(disabled).
+			OnClick(func() {
+				if disabled() {
+					return
+				}
+				if a.send(ch, ch.inputText(), ch.run.Running) {
+					ch.setInput("")
+				}
+			}).Children(func() {
+			ui.Icon(sendIcon).Style(s.FontSize(iconMD), s.TextColor(func() s.Color {
+				if disabled() {
+					return s.Palette.TextMuted
+				}
+				return s.Palette.AccentText
+			}))
 		})
-	}
-	if ch.run.Running {
-		composerAction(c.Key("stop"), t, stopIcon, "停止当前轮", "停止当前轮 (⌘.)", true, false,
-			func() { a.cancelTurn(ch) })
-	}
+	})
+	ui.Show(func() bool { return ch.runSig.Get().Running }, func() {
+		ui.ButtonBase().Key("stop-btn").Style(composerStopStyle).
+			Label("停止当前轮").Tooltip("停止当前轮 (⌘.)").
+			OnClick(func() { a.cancelTurn(ch) }).Children(func() {
+			ui.Icon(stopIcon).Style(s.FontSize(iconMD), s.TextColor(s.Palette.Danger))
+		})
+	})
 }
 
-func composerAction(
-	c *ui.Context, t *ui.Theme, glyph *ui.SVG, label, tip string, danger, disabled bool,
-	click func(),
-) {
-	btn := ui.ButtonBase(c).Size(composerButton, composerButton).Padding(0).
-		Radius(composerButton / 2).
-		AlignSelf(ui.End).Justify(ui.Center).AlignItems(ui.Center).
-		Label(label).Tooltip(tip).Disabled(disabled)
-	fg := t.AccentText
-	if danger {
-		switch {
-		case btn.Pressed():
-			btn.Background(fillDangerPressed(t))
-		case btn.Hovered():
-			btn.Background(fillDangerHover(t))
-		default:
-			btn.Background(fillDangerSubtle(t))
-		}
-		fg = t.Danger
-	} else if disabled {
-		btn.Background(fillSubtle(t))
-		fg = t.TextMuted
-	} else {
-		switch {
-		case btn.Pressed():
-			btn.Background(t.AccentPressed)
-		case btn.Hovered():
-			btn.Background(t.AccentHover)
-		default:
-			btn.Background(t.Accent)
-		}
+func (a *App) imageButton(ch *chat, lockedFn func() bool) {
+	canFn := func() bool {
+		ch.stateRev.Get()
+		return ch.acceptsImages()
 	}
-	if !disabled {
-		btn.OnClick(click)
-	}
-	btn.Children(func() { ui.Icon(c, glyph).FontSize(iconMD).TextColor(fg) })
-}
-
-func (a *App) imageButton(c *ui.Context, t *ui.Theme, ch *chat, locked bool) {
-	can := ch.acceptsImages()
-	label := "添加图片"
-	if !can {
+	tipFn := func() string {
+		if canFn() {
+			return "添加图片"
+		}
 		if ch.agentID != "" {
-			label = "当前外部 Agent 不接受图片"
-		} else {
-			label = "当前模型不接受图片"
+			return "当前外部 Agent 不接受图片"
 		}
+		return "当前模型不接受图片"
 	}
-	btn := ui.ButtonBase(c).Size(composerButton, composerButton).Padding(0).
-		Radius(composerButton / 2).AlignSelf(ui.End).Justify(ui.Center).AlignItems(ui.Center).
-		Label("添加图片").Tooltip(label).Disabled(locked)
-	if !can {
-		btn.Opacity(disabledAlpha)
-	} else if btn.Pressed() {
-		btn.Background(fillPressed(t))
-	} else if btn.Hovered() {
-		btn.Background(fillHover(t))
-	}
-	btn.OnClick(func() {
-		if can {
-			a.pickImages(ch)
-		} else {
-			a.toast = ch.noImagesHint()
-		}
-	})
-	btn.Children(func() {
-		ui.Icon(c, plusIcon).FontSize(iconMD).TextColor(t.TextMuted)
+	ui.ButtonBase().Key("add-image-btn").
+		Style(composerImageBtnStyle, s.Dynamic(func() s.Attr {
+			if !canFn() {
+				return s.Opacity(disabledAlpha)
+			}
+			return composerImageBtnEnabledStyle
+		})).
+		Label("添加图片").Tooltip(tipFn).Disabled(lockedFn).
+		OnClick(func() {
+			if ch.acceptsImages() {
+				a.pickImages(ch)
+			} else {
+				a.showToast(ch.noImagesHint())
+			}
+		}).Children(func() {
+		ui.Icon(plusIcon).Style(s.FontSize(iconMD), s.TextColor(s.Palette.TextMuted))
 	})
 }
 
-func (a *App) imageStrip(c *ui.Context, t *ui.Theme, ch *chat, locked bool) {
-	if len(ch.attachments) == 0 && ch.preparing == 0 {
-		return
+func (a *App) imageStrip(ch *chat, lockedFn func() bool) {
+	type stripState struct {
+		attachments []*attachment
+		preparing   int
+		locked      bool
 	}
-	ui.Row(c).Wrap().Gap(space2).Padding(space2+2, space2+2, 0, composerInset).Children(func() {
-		for _, f := range ch.attachments {
-			a.thumbnail(c, t, ch, f, locked)
+	stateMemo := ui.NewMemoFunc(func() stripState {
+		ch.stateRev.Get()
+		return stripState{
+			attachments: slices.Clone(ch.attachments),
+			preparing:   ch.preparing,
+			locked:      lockedFn(),
 		}
-		for range ch.preparing {
-			ui.Row(c).Size(thumbSize, thumbSize).Justify(ui.Center).AlignItems(ui.Center).
-				Radius(radiusMD).Background(fillSubtle(t)).Children(func() {
-				loading.Ring(c, loading.Options{Size: iconMD})
+	}, func(a, b stripState) bool {
+		return a.preparing == b.preparing && a.locked == b.locked &&
+			slices.Equal(a.attachments, b.attachments)
+	})
+	hasImages := func() bool {
+		st := stateMemo.Get()
+		return len(st.attachments) > 0 || st.preparing > 0
+	}
+	ui.Show(hasImages, func() {
+		ui.Row().Style(
+			s.Wrap(true), s.Gap(space2), s.Padding(space2+2, space2+2, 0, composerInset),
+		).Children(func() {
+			ui.Dynamic(func() {
+				st := stateMemo.Get()
+				for _, f := range st.attachments {
+					a.thumbnail(ch, f, st.locked)
+				}
+				for i := range st.preparing {
+					ui.Row().Key(i).Style(
+						s.Width(thumbSize), s.Height(thumbSize),
+						s.Justify(s.Center), s.Align(s.Center),
+						s.Radius(radiusMD), s.Background(tokenFillSubtle),
+					).Children(func() {
+						loading.Ring(loading.Options{Size: iconMD})
+					})
+				}
 			})
-		}
+		})
 	})
 }
 
-func (a *App) thumbnail(c *ui.Context, t *ui.Theme, ch *chat, f *attachment, locked bool) {
-	tile := ui.Column(c.Key(f.id)).Size(thumbSize, thumbSize).Radius(radiusMD).
-		Background(fillSubtle(t)).Tooltip(f.name)
-	hovered := tile.Hovered()
-	tile.Children(func() {
+func (a *App) thumbnail(ch *chat, f *attachment, locked bool) {
+	ui.Column().Key(f.id).Group().Style(
+		s.Width(thumbSize), s.Height(thumbSize), s.Radius(radiusMD), s.Background(tokenFillSubtle),
+	).Tooltip(f.name).Children(func() {
 		if f.bitmap != nil {
-			ui.Image(c, f.bitmap).Size(thumbSize, thumbSize).Fit(ui.Cover).Radius(radiusMD)
+			ui.Image(f.bitmap).Fit(ui.Cover).Style(
+				s.Width(thumbSize), s.Height(thumbSize), s.Radius(radiusMD),
+			)
 		}
 		if locked {
 			return
 		}
-		remove := ui.ButtonBase(c.Key("remove")).Absolute().Top(space1).Right(space1).
-			Size(removeSize, removeSize).Padding(0).Radius(radiusMD).
-			Justify(ui.Center).AlignItems(ui.Center).
-			Background(onMediaOverlayBg()).Label("移除图片 " + f.name).Tooltip("移除图片")
-		if !hovered && !remove.Focused() {
-			remove.Opacity(0)
-		}
-		remove.OnClick(func() {
-			ch.attachments = slices.DeleteFunc(ch.attachments, func(p *attachment) bool {
-				return p == f
-			})
-		})
-		remove.Children(func() {
-			ui.Icon(c, closeIcon).FontSize(iconSM).TextColor(onMediaOverlayFg())
+		ui.ButtonBase().Key("remove").Style(thumbRemoveBtnStyle).
+			Label("移除图片 " + f.name).Tooltip("移除图片").
+			OnClick(func() {
+				ch.attachments = slices.DeleteFunc(ch.attachments, func(p *attachment) bool {
+					return p == f
+				})
+				ch.bump()
+			}).Children(func() {
+			ui.Icon(closeIcon).Style(s.FontSize(iconSM), s.TextColor(onMediaOverlayFg()))
 		})
 	})
 }

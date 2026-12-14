@@ -14,7 +14,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// markdownImages 的缓存由主线程管理，后台任务只向自己的通道返回图片。
+// markdownImages 的缓存由主线程管理，后台加载完成后经 Context.Post 写回并通知信号。
 type markdownImages struct {
 	base    string
 	entries map[string]*markdownImage
@@ -22,68 +22,62 @@ type markdownImages struct {
 
 type markdownImage struct {
 	src     ui.ImageSource
-	result  <-chan imageLoadResult
+	loading bool
 	err     string
 	retryAt time.Time
+	rev     *ui.Signal[int]
 }
 
-type imageLoadResult struct {
-	src ui.ImageSource
-	err string
-}
-
-// getImage 只为同一地址启动一次加载。失败后留出间隔，避免每次重建视图都重新请求。
-func (m *markdownImages) getImage(c *ui.Context, dest string) (ui.ImageSource, bool, string) {
+// entry 返回 dest 对应的缓存项，按需发起后台加载。失败后留出间隔，避免重复请求。
+func (m *markdownImages) entry(dest string) *markdownImage {
+	c := ui.Current()
 	if m.entries == nil {
 		m.entries = make(map[string]*markdownImage)
 	}
 	entry := m.entries[dest]
 	if entry == nil {
-		entry = &markdownImage{}
+		entry = &markdownImage{rev: ui.NewSignal(0)}
 		m.entries[dest] = entry
 	}
-	now := c.Now()
-	if entry.result != nil {
-		select {
-		case res := <-entry.result:
-			entry.result = nil
-			entry.src = res.src
-			entry.err = res.err
-			if entry.src == nil {
-				if entry.err == "" {
-					entry.err = "无法加载图片"
-				}
-				entry.retryAt = now.Add(10 * time.Second)
-			}
-		default:
-		}
-	}
-	if entry.src == nil && entry.result == nil && !now.Before(entry.retryAt) {
-		result := make(chan imageLoadResult, 1)
-		entry.result = result
+	if entry.src == nil && !entry.loading && !time.Now().Before(entry.retryAt) {
+		entry.loading = true
 		entry.err = ""
-		base, services := m.base, c.Services()
+		base := m.base
 		go func() {
 			src, err := loadMarkdownImage(base, dest)
 			msg := ""
 			if err != nil {
 				msg = err.Error()
 			}
-			result <- imageLoadResult{src: src, err: msg}
-			services.Invalidate()
+			c.Post(func() {
+				if m.entries[dest] != entry {
+					return
+				}
+				entry.loading = false
+				entry.src = src
+				entry.err = msg
+				if entry.src == nil {
+					if entry.err == "" {
+						entry.err = "无法加载图片"
+					}
+					entry.retryAt = time.Now().Add(10 * time.Second)
+				}
+				bump(entry.rev)
+			})
 		}()
 	}
-	return entry.src, entry.result != nil, entry.err
+	return entry
 }
 
 func (m *markdownImages) retry(dest string) {
 	if m.entries == nil {
 		return
 	}
-	if entry := m.entries[dest]; entry != nil && entry.result == nil {
+	if entry := m.entries[dest]; entry != nil && !entry.loading {
 		entry.src = nil
 		entry.err = ""
 		entry.retryAt = time.Time{}
+		bump(entry.rev)
 	}
 }
 

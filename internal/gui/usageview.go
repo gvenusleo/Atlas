@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/plugins/loading"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/protocol"
@@ -17,6 +18,13 @@ import (
 const (
 	quotaFreshTTL    = 60 * time.Second
 	quotaTickPadding = 50 * time.Millisecond
+)
+
+var usageBtnStyle = s.Of(
+	s.Width(controlHeightSM), s.Height(controlHeightSM),
+	s.Radius(controlHeightSM/2), s.Justify(s.Center), s.Align(s.Center),
+	s.Hover(s.Background(tokenFillHover)),
+	s.Pressed(s.Background(tokenFillPressed)),
 )
 
 type agentQuotaState struct {
@@ -32,60 +40,78 @@ type agentQuotaState struct {
 
 type barSegment struct {
 	tokens int64
-	color  ui.Color
+	color  s.Color
 }
 
 // contextUsageButton 绘制底栏右端的上下文占用圆环按钮，点击向上弹出上下文与订阅用量浮层。
-func (a *App) contextUsageButton(c *ui.Context, t *ui.Theme, ch *chat) {
-	hasContext := ch.usage.ContextWindow > 0
-	hasQuota := a.supportsQuota(ch)
-	if !hasContext && !hasQuota {
-		ch.usageOpen = false
-		return
+func (a *App) contextUsageButton(ch *chat) {
+	hasContext := func() bool {
+		ch.stateRev.Get()
+		return ch.usage.ContextWindow > 0
 	}
-	var used float32
-	if hasContext {
-		used = min(max(float32(ch.usage.Used)/float32(ch.usage.ContextWindow), 0), 1)
+	hasQuota := func() bool {
+		ch.stateRev.Get()
+		a.agentsRev.Get()
+		return a.supportsQuota(ch)
 	}
-	label := "上下文与用量详情"
-	if hasContext {
-		label = fmt.Sprintf("上下文已用 %.0f%%", used*100)
-	}
-	btn := ui.ButtonBase(c.Key("usage-btn")).Size(controlHeightSM, controlHeightSM).
-		Radius(controlHeightSM / 2).Justify(ui.Center).AlignItems(ui.Center).Label(label)
-	switch {
-	case ch.usageOpen:
-		btn.Background(fillSelected(t))
-	case btn.Pressed():
-		btn.Background(fillPressed(t))
-	case btn.Hovered():
-		btn.Background(fillHover(t))
-	}
-	btn.OnClick(func() {
-		ch.usageOpen = !ch.usageOpen
-		if ch.usageOpen && hasQuota {
-			a.ensureAgentQuota(ch.agentID)
+	show := func() bool { return hasContext() || hasQuota() }
+	ui.Watch(show, func(v, _ bool) {
+		if !v && ch.usageOpen.Peek() {
+			ch.usageOpen.Set(false)
 		}
 	})
-	ringColor := usageColor(t, used)
-	btn.Children(func() {
-		ui.Box(c).Size(iconMD, iconMD).Rotate(-90).Draw(func(p *ui.Painter, r ui.Rect) {
-			cx, cy, radius := r.X+r.W/2, r.Y+r.H/2, r.W/2-1.5
-			p.StrokePath((&ui.Path{}).Circle(cx, cy, radius), 2, usageTrackColor(t))
-			if used > 0 {
-				p.StrokePath((&ui.Path{}).Circle(cx, cy, radius).Trim(0, used), 2, ringColor)
+	ui.Show(show, func() {
+		usedRatio := func() float32 {
+			ch.stateRev.Get()
+			if ch.usage.ContextWindow <= 0 {
+				return 0
 			}
-		})
-	})
-	if !ch.usageOpen {
-		return
-	}
-	ui.PopoverBase(c.Key("usage-popover"), btn, &ch.usageOpen, func(panel ui.Element) {
-		upwardPopupPanel(panel, t).AttachTo(btn, ui.AnchorTopEnd, ui.AnchorBottomEnd).
-			Width(usagePopoverW).Margin(space1, 0, space1, 0).Padding(space3).Gap(space3).
-			Children(func() {
-				a.drawUsagePopover(c, t, ch, hasContext, hasQuota)
+			return min(max(float32(ch.usage.Used)/float32(ch.usage.ContextWindow), 0), 1)
+		}
+		label := func() string {
+			if hasContext() {
+				return fmt.Sprintf("上下文已用 %.0f%%", usedRatio()*100)
+			}
+			return "上下文与用量详情"
+		}
+		btn := ui.ButtonBase().Key("usage-btn").Style(usageBtnStyle).
+			Style(s.When(ch.usageOpen, selectedFillStyle)).
+			Label(label).
+			OnClick(func() {
+				next := !ch.usageOpen.Peek()
+				ch.usageOpen.Set(next)
+				if next && a.supportsQuota(ch) {
+					a.ensureAgentQuota(ch.agentID)
+				}
 			})
+		btn.Children(func() {
+			ring := ui.Box().Style(s.Width(iconMD), s.Height(iconMD), s.Rotate(-90))
+			ring.Draw(func(p *ui.Painter, r ui.Rect) {
+				t := p.Theme()
+				var used float32
+				if ch.usage.ContextWindow > 0 {
+					used = min(max(float32(ch.usage.Used)/float32(ch.usage.ContextWindow), 0), 1)
+				}
+				cx, cy, radius := r.X+r.W/2, r.Y+r.H/2, r.W/2-1.5
+				p.StrokePath((&ui.Path{}).Circle(cx, cy, radius), 2, usageTrackColor(t))
+				if used > 0 {
+					p.StrokePath((&ui.Path{}).Circle(cx, cy, radius).Trim(0, used), 2, usageColor(t, used))
+				}
+			})
+			ui.Effect(func() {
+				usedRatio()
+				a.themeCfg.Get()
+				ring.Repaint()
+			})
+		})
+		ui.PopoverBase(btn, ch.usageOpen, func(panel ui.Element) {
+			upwardPopupPanel(panel).Style(
+				s.Width(usagePopoverW),
+				s.Padding(space3), s.Gap(space3),
+			).Children(func() {
+				a.drawUsagePopover(ch, hasContext, hasQuota)
+			})
+		}, ui.Placement{Side: ui.SideTop, Align: s.End, Offset: space2})
 	})
 }
 
@@ -109,46 +135,69 @@ func (a *App) agentSupportsQuota(agentID string) bool {
 
 func (a *App) isQuotaPopoverVisible(agentID string) bool {
 	return !a.showTasks && a.current != nil &&
-		a.current.agentID == agentID && a.current.usageOpen
+		a.current.agentID == agentID && peekSig(a.current.usageOpen)
 }
 
-func (a *App) drawUsagePopover(
-	c *ui.Context, t *ui.Theme, ch *chat, hasContext, hasQuota bool,
-) {
-	if hasContext {
-		drawContextSection(c, t, ch.usage)
-	}
-	if hasContext && hasQuota {
-		ui.Divider(c.Key("usage-sep"))
-	}
-	if hasQuota {
-		a.drawQuotaSection(c, t, ch.agentID)
-	}
-}
-
-func drawContextSection(c *ui.Context, t *ui.Theme, u protocol.Usage) {
-	used := min(max(float32(u.Used)/float32(u.ContextWindow), 0), 1)
-	pct := fmt.Sprintf("%.0f%%", used*100)
-	summary := fmt.Sprintf("%s / %s", formatTokens(u.Used), formatTokens(u.ContextWindow))
-
-	ui.Column(c.Key("usage-context")).Gap(space2).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(space2).Children(func() {
-			ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(space2).Children(func() {
-				ui.Text(c, "上下文").FontSize(uiSize).TextColor(t.TextMuted).SingleLine()
-				ui.Text(c, pct).FontSize(uiSize).SingleLine()
-			})
-			ui.Text(c, summary).FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
-		})
-		drawContextBar(c, t, u, used)
-		if len(u.Segments) > 0 {
-			drawContextLegend(c, t, u)
-		}
+func (a *App) drawUsagePopover(ch *chat, hasContext, hasQuota func() bool) {
+	ui.Show(hasContext, func() {
+		drawContextSection(a, ch)
+	})
+	ui.Show(func() bool { return hasContext() && hasQuota() }, func() {
+		ui.Divider().Key("usage-sep")
+	})
+	ui.Show(hasQuota, func() {
+		a.drawQuotaSection(ch.agentID)
 	})
 }
 
-func drawContextBar(c *ui.Context, t *ui.Theme, u protocol.Usage, usedRatio float32) {
-	segs, total := buildContextBarSegments(t, u, usedRatio)
-	ui.Box(c.Key("usage-context-bar")).Height(usageBarHeight).Draw(func(p *ui.Painter, r ui.Rect) {
+func drawContextSection(a *App, ch *chat) {
+	usageFn := func() protocol.Usage {
+		ch.stateRev.Get()
+		return ch.usage
+	}
+	ui.Column().Key("usage-context").Style(s.Gap(space2)).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(space2)).Children(func() {
+			ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(space2)).Children(func() {
+				ui.Text("上下文").Style(
+					s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+				)
+				ui.Text(func() string {
+					u := usageFn()
+					if u.ContextWindow <= 0 {
+						return "0%"
+					}
+					used := min(max(float32(u.Used)/float32(u.ContextWindow), 0), 1)
+					return fmt.Sprintf("%.0f%%", used*100)
+				}).ContentTransition(ui.ContentTransition{Numeric: true}).Style(
+					s.FontSize(uiSize), s.SingleLine(true),
+				)
+			})
+			ui.Text(func() string {
+				u := usageFn()
+				return fmt.Sprintf("%s / %s", formatTokens(u.Used), formatTokens(u.ContextWindow))
+			}).ContentTransition(ui.ContentTransition{Numeric: true}).Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+			)
+		})
+		drawContextBar(a, ch)
+		ui.Dynamic(func() {
+			if u := usageFn(); len(u.Segments) > 0 {
+				drawContextLegend(u)
+			}
+		})
+	})
+}
+
+func drawContextBar(a *App, ch *chat) {
+	bar := ui.Box().Key("usage-context-bar").Style(s.Height(usageBarHeight))
+	bar.Draw(func(p *ui.Painter, r ui.Rect) {
+		t := p.Theme()
+		u := ch.usage
+		var usedRatio float32
+		if u.ContextWindow > 0 {
+			usedRatio = min(max(float32(u.Used)/float32(u.ContextWindow), 0), 1)
+		}
+		segs, total := buildContextBarSegments(t, u, usedRatio)
 		if r.W <= 0 || len(segs) == 0 || total <= 0 {
 			p.Fill(r, usageTrackColor(t), usageBarRadius)
 			return
@@ -162,6 +211,11 @@ func drawContextBar(c *ui.Context, t *ui.Theme, u protocol.Usage, usedRatio floa
 			p.Fill(ui.Rect{X: x, Y: r.Y, W: widths[i], H: r.H}, seg.color, usageBarRadius)
 			x += widths[i] + usageSegmentGap
 		}
+	})
+	ui.Effect(func() {
+		ch.stateRev.Get()
+		a.themeCfg.Get()
+		bar.Repaint()
 	})
 }
 
@@ -195,8 +249,8 @@ func buildContextBarSegments(
 		}
 	}
 	var total int64
-	for _, s := range segs {
-		total += s.tokens
+	for _, seg := range segs {
+		total += seg.tokens
 	}
 	return segs, total
 }
@@ -211,8 +265,8 @@ func allocateBarWidths(totalW float32, segs []barSegment, total int64) []float32
 	}
 	minW := min(float32(usageSegmentMinW), avail/float32(n))
 	var deficit, flex float32
-	for i, s := range segs {
-		w := avail * float32(s.tokens) / float32(total)
+	for i, seg := range segs {
+		w := avail * float32(seg.tokens) / float32(total)
 		if w < minW {
 			deficit += minW - w
 			widths[i] = minW
@@ -232,186 +286,319 @@ func allocateBarWidths(totalW float32, segs []barSegment, total int64) []float32
 	return widths
 }
 
-func drawContextLegend(c *ui.Context, t *ui.Theme, u protocol.Usage) {
+func drawContextLegend(u protocol.Usage) {
+	c := ui.Current()
 	free := max(0, u.ContextWindow-u.Used-u.Reserved)
-	rows := [3][2]struct {
+	type legendEntry struct {
 		label    string
 		tokens   int64
-		color    ui.Color
+		color    func(*ui.Theme) s.Color
 		outlined bool
-	}{
+	}
+	rows := [3][2]legendEntry{
 		{
 			{
 				label:  "系统",
 				tokens: segmentTokens(u.Segments, protocol.ContextSegmentSystem),
-				color:  contextSegmentColor(t, protocol.ContextSegmentSystem),
+				color:  func(t *ui.Theme) s.Color { return contextSegmentColor(t, protocol.ContextSegmentSystem) },
 			},
 			{
 				label:  "工具",
 				tokens: segmentTokens(u.Segments, protocol.ContextSegmentTools),
-				color:  contextSegmentColor(t, protocol.ContextSegmentTools),
+				color:  func(t *ui.Theme) s.Color { return contextSegmentColor(t, protocol.ContextSegmentTools) },
 			},
 		},
 		{
 			{
 				label:  "技能",
 				tokens: segmentTokens(u.Segments, protocol.ContextSegmentSkills),
-				color:  contextSegmentColor(t, protocol.ContextSegmentSkills),
+				color:  func(t *ui.Theme) s.Color { return contextSegmentColor(t, protocol.ContextSegmentSkills) },
 			},
 			{
 				label:  "消息",
 				tokens: segmentTokens(u.Segments, protocol.ContextSegmentMessages),
-				color:  contextSegmentColor(t, protocol.ContextSegmentMessages),
+				color:  func(t *ui.Theme) s.Color { return contextSegmentColor(t, protocol.ContextSegmentMessages) },
 			},
 		},
 		{
 			{
 				label:    "剩余",
 				tokens:   free,
-				color:    surfaceSidebar(t),
+				color:    surfaceSidebar,
 				outlined: true,
 			},
 			{
 				label:  "预留",
 				tokens: u.Reserved,
-				color:  usageReservedColor(t),
+				color:  usageReservedColor,
 			},
 		},
 	}
-	ui.Column(c.Key("usage-legend")).Gap(space2).Padding(space1, 0, 0, 0).Children(func() {
+	ui.Column().Key("usage-legend").Style(s.Gap(space2), s.Padding(space1, 0, 0, 0)).Children(func() {
 		for _, pair := range rows {
-			ui.Row(c).Gap(space5).AlignItems(ui.Center).Children(func() {
+			ui.Row().Style(s.Gap(space5), s.Align(s.Center)).Children(func() {
 				for _, item := range pair {
-					drawLegendItem(c, t, item.label, item.tokens, item.color, item.outlined)
+					it := item
+					ui.Row().Style(
+						s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(space2),
+					).Children(func() {
+						dot := ui.Box().Style(
+							s.Width(usageSwatchSize), s.Height(usageSwatchSize),
+							s.Radius(usageSwatchRadius), s.NoShrink(true),
+							s.Background(func() s.Color { return it.color(c.Theme()) }),
+						)
+						if it.outlined {
+							dot.Style(s.BorderWidth(1), s.BorderColor(s.Palette.Border))
+						}
+						ui.Text(it.label).Style(
+							s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+							s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+						)
+						ui.Text(formatTokens(it.tokens)).Style(
+							s.FontSize(captionSize), s.SingleLine(true),
+						)
+					})
 				}
 			})
 		}
 	})
 }
 
-func drawLegendItem(
-	c *ui.Context, t *ui.Theme, label string, tok int64, swatch ui.Color, outlined bool,
-) {
-	ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(space2).Children(func() {
-		dot := ui.Box(c).Size(usageSwatchSize, usageSwatchSize).Radius(usageSwatchRadius).
-			Background(swatch).Shrink(0)
-		if outlined {
-			dot.Border(1, borderDefault(t))
-		}
-		ui.Text(c, label).FontSize(captionSize).TextColor(t.TextMuted).SingleLine().
-			Grow(1).MinWidth(0)
-		ui.Text(c, formatTokens(tok)).FontSize(captionSize).SingleLine()
-	})
-}
-
 func segmentTokens(segments []protocol.ContextSegment, kind protocol.ContextSegmentKind) int64 {
-	for _, s := range segments {
-		if s.Kind == kind {
-			return s.Tokens
+	for _, seg := range segments {
+		if seg.Kind == kind {
+			return seg.Tokens
 		}
 	}
 	return 0
 }
 
-func (a *App) drawQuotaSection(c *ui.Context, t *ui.Theme, agentID string) {
-	st := a.quotas[agentID]
-	initialLoading := st == nil || (st.loading && len(st.groups) == 0)
-	initialError := st != nil && !st.loading && st.err != "" && len(st.groups) == 0
-	showHeaderAction := !initialLoading && !initialError
+func (a *App) drawQuotaSection(agentID string) {
+	c := ui.Current()
+	tick := ui.NewSignal(0)
+	ui.Effect(func() {
+		a.quotaRev.Get()
+		tick.Get()
+		st := a.quotas[agentID]
+		if st == nil || len(st.groups) == 0 {
+			return
+		}
+		delay := nextQuotaResetTick(st.groups, time.Now())
+		if delay <= 0 {
+			return
+		}
+		cancel := c.After(delay, func() { tick.Set(tick.Peek() + 1) })
+		ui.OnCleanup(cancel)
+	})
 
-	ui.Column(c.Key("usage-quota")).Gap(space3).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(space2).Children(func() {
-			ui.Text(c, "订阅剩余额度").FontSize(uiSize).TextColor(t.TextMuted).SingleLine().
-				Grow(1).MinWidth(0)
-			if showHeaderAction {
+	type quotaMode uint8
+	const (
+		quotaLoading quotaMode = iota
+		quotaError
+		quotaEmpty
+		quotaReady
+	)
+	modeFn := func() quotaMode {
+		a.quotaRev.Get()
+		st := a.quotas[agentID]
+		switch {
+		case st == nil || (st.loading && len(st.groups) == 0):
+			return quotaLoading
+		case !st.loading && st.err != "" && len(st.groups) == 0:
+			return quotaError
+		case len(st.groups) == 0:
+			return quotaEmpty
+		default:
+			return quotaReady
+		}
+	}
+	showHeaderAction := func() bool {
+		m := modeFn()
+		return m != quotaLoading && m != quotaError
+	}
+
+	ui.Column().Key("usage-quota").Style(s.Gap(space3)).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(space2)).Children(func() {
+			ui.Text("订阅剩余额度").Style(
+				s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted),
+				s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+			)
+			ui.Show(showHeaderAction, func() {
 				// 固定 20×20 槽位，避免在刷新按钮与加载环之间切换时引发行高抖动。
-				ui.Row(c).Size(actionButton, actionButton).Justify(ui.Center).AlignItems(ui.Center).
-					Children(func() {
-						if st.loading {
-							loading.Ring(c, loading.Options{Size: iconXS, Color: t.TextMuted})
-						} else {
-							iconButton(c.Key("quota-refresh"), t, rotateCCWIcon, "刷新额度",
-								actionButton, func() {
-									a.loadAgentQuota(agentID, true)
-								})
+				ui.Row().Style(
+					s.Width(actionButton), s.Height(actionButton),
+					s.Justify(s.Center), s.Align(s.Center),
+				).Children(func() {
+					isLoading := func() bool {
+						a.quotaRev.Get()
+						st := a.quotas[agentID]
+						return st != nil && st.loading
+					}
+					ui.Show(isLoading, func() {
+						loading.Ring(loading.Options{Size: iconXS, Color: s.Palette.TextMuted})
+					}, func() {
+						iconButton(rotateCCWIcon, "刷新额度", actionButton, func() {
+							a.loadAgentQuota(agentID, true)
+						})
+					})
+				})
+			})
+		})
+
+		ui.DynamicOn(modeFn, func(m quotaMode) {
+			switch m {
+			case quotaLoading:
+				ui.Row().Style(s.Align(s.Center), s.Gap(space2), s.Padding(space1, 0)).Children(func() {
+					loading.Ring(loading.Options{Size: iconSM, Color: s.Palette.TextMuted}).
+						Style(s.NoShrink(true))
+					ui.Text("正在获取订阅额度…").Style(
+						s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+					)
+				})
+			case quotaError:
+				ui.Column().Style(s.Gap(space2)).Children(func() {
+					ui.Text(func() string {
+						a.quotaRev.Get()
+						if st := a.quotas[agentID]; st != nil {
+							return st.err
 						}
+						return ""
+					}).Style(s.FontSize(captionSize), s.TextColor(s.Palette.Danger))
+					ui.Row().Style(s.Justify(s.End)).Children(func() {
+						uiButton(btnSecondary, rotateCCWIcon, "重试", false, func() {
+							a.loadAgentQuota(agentID, true)
+						})
+					})
+				})
+			case quotaEmpty:
+				ui.Text("暂无可用的订阅额度信息").Style(
+					s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+				)
+			case quotaReady:
+				ui.Show(func() bool {
+					a.quotaRev.Get()
+					st := a.quotas[agentID]
+					return st != nil && st.err != ""
+				}, func() {
+					ui.Text(func() string {
+						a.quotaRev.Get()
+						if st := a.quotas[agentID]; st != nil && st.err != "" {
+							return "刷新失败：" + st.err
+						}
+						return ""
+					}).Style(s.FontSize(captionSize), s.TextColor(s.Palette.Danger))
+				})
+				groupIndices := ui.NewMemoFunc(func() []int {
+					a.quotaRev.Get()
+					st := a.quotas[agentID]
+					if st == nil {
+						return nil
+					}
+					out := make([]int, len(st.groups))
+					for i := range st.groups {
+						out[i] = i
+					}
+					return out
+				}, func(a, b []int) bool { return len(a) == len(b) })
+				ui.ScrollView().Key("usage-quota-scroll").Style(s.MaxHeight(quotaListMaxHeight)).
+					Children(func() {
+						ui.Column().Style(s.Gap(space3)).Children(func() {
+							ui.For(groupIndices, func(i int) int { return i }, func(i int) {
+								a.drawQuotaGroup(agentID, i, tick)
+							})
+						})
 					})
 			}
 		})
-
-		switch {
-		case initialLoading:
-			ui.Row(c).AlignItems(ui.Center).Gap(space2).Padding(space1, 0).Children(func() {
-				loading.Ring(c, loading.Options{Size: iconSM, Color: t.TextMuted}).Shrink(0)
-				ui.Text(c, "正在获取订阅额度…").FontSize(captionSize).TextColor(t.TextMuted)
-			})
-		case initialError:
-			ui.Column(c).Gap(space2).Children(func() {
-				ui.Text(c, st.err).FontSize(captionSize).TextColor(t.Danger)
-				ui.Row(c).Justify(ui.End).Children(func() {
-					uiButton(c.Key("quota-retry"), t, btnSecondary, rotateCCWIcon, "重试",
-						false, func() { a.loadAgentQuota(agentID, true) })
-				})
-			})
-		case len(st.groups) == 0:
-			ui.Text(c, "暂无可用的订阅额度信息").FontSize(captionSize).TextColor(t.TextMuted)
-		default:
-			if st.err != "" {
-				ui.Text(c, "刷新失败："+st.err).FontSize(captionSize).TextColor(t.Danger)
-			}
-			now := time.Now()
-			if delay := nextQuotaResetTick(st.groups, now); delay > 0 {
-				c.After(delay)
-			}
-			ui.Scroll(c.Key("usage-quota-scroll")).MaxHeight(quotaListMaxHeight).Children(func() {
-				ui.Column(c).Gap(space3).Children(func() {
-					for i, g := range st.groups {
-						drawQuotaGroup(c, t, i, g, now)
-					}
-				})
-			})
-		}
 	})
 }
 
-func drawQuotaGroup(c *ui.Context, t *ui.Theme, idx int, g protocol.QuotaGroup, now time.Time) {
-	ui.Column(c.Key("quota-group-" + strconv.Itoa(idx))).Gap(space2).Children(func() {
-		if g.Name != "" {
-			ui.Text(c, g.Name).FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
+func (a *App) drawQuotaGroup(agentID string, idx int, tick *ui.Signal[int]) {
+	groupFn := func() protocol.QuotaGroup {
+		a.quotaRev.Get()
+		if st := a.quotas[agentID]; st != nil && idx < len(st.groups) {
+			return st.groups[idx]
 		}
-		for j, b := range g.Buckets {
-			drawQuotaBucket(c, t, idx, j, b, now)
+		return protocol.QuotaGroup{}
+	}
+	bucketIndices := ui.NewMemoFunc(func() []int {
+		g := groupFn()
+		out := make([]int, len(g.Buckets))
+		for j := range g.Buckets {
+			out[j] = j
 		}
+		return out
+	}, func(a, b []int) bool { return len(a) == len(b) })
+
+	ui.Column().Key("quota-group-" + strconv.Itoa(idx)).Style(s.Gap(space2)).Children(func() {
+		ui.Show(func() bool { return groupFn().Name != "" }, func() {
+			ui.Text(func() string { return groupFn().Name }).Style(
+				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+			)
+		})
+		ui.For(bucketIndices, func(j int) int { return j }, func(j int) {
+			a.drawQuotaBucket(agentID, idx, j, tick)
+		})
 	})
 }
 
-func drawQuotaBucket(
-	c *ui.Context, t *ui.Theme, groupIdx, bucketIdx int, b protocol.QuotaBucket, now time.Time,
-) {
-	remaining := float32(min(max(b.RemainingFraction, 0), 1))
-	pct := fmt.Sprintf("%.0f%%", math.Round(float64(remaining)*100))
-	resetText := formatQuotaReset(b.ResetAt, remaining, now)
-	barColor := quotaColor(t, remaining)
+func (a *App) drawQuotaBucket(agentID string, groupIdx, bucketIdx int, tick *ui.Signal[int]) {
+	bucketFn := func() protocol.QuotaBucket {
+		a.quotaRev.Get()
+		if st := a.quotas[agentID]; st != nil && groupIdx < len(st.groups) &&
+			bucketIdx < len(st.groups[groupIdx].Buckets) {
+			return st.groups[groupIdx].Buckets[bucketIdx]
+		}
+		return protocol.QuotaBucket{}
+	}
+	remainingFn := func() float32 {
+		return float32(min(max(bucketFn().RemainingFraction, 0), 1))
+	}
 	key := fmt.Sprintf("quota-bucket-%d-%d", groupIdx, bucketIdx)
 
-	ui.Column(c.Key(key)).Gap(space1).Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(space2).Children(func() {
-			ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(space1).Children(func() {
-				ui.Text(c, b.Label).FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
-				ui.Text(c, pct).FontSize(captionSize).SingleLine()
+	ui.Column().Key(key).Style(s.Gap(space1)).Children(func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(space2)).Children(func() {
+			ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(space1)).Children(func() {
+				ui.Text(func() string { return bucketFn().Label }).Style(
+					s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+				)
+				ui.Text(func() string {
+					return fmt.Sprintf("%.0f%%", math.Round(float64(remainingFn())*100))
+				}).ContentTransition(ui.ContentTransition{Numeric: true}).Style(
+					s.FontSize(captionSize), s.SingleLine(true),
+				)
 			})
-			if resetText != "" {
-				ui.Text(c, resetText).FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
+			resetText := func() string {
+				tick.Get()
+				b := bucketFn()
+				return formatQuotaReset(b.ResetAt, float32(min(max(b.RemainingFraction, 0), 1)), time.Now())
 			}
+			ui.Show(func() bool { return resetText() != "" }, func() {
+				ui.Text(resetText).Style(
+					s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+				)
+			})
 		})
-		ui.Box(c).Height(quotaBarHeight).Draw(func(p *ui.Painter, r ui.Rect) {
+		bar := ui.Box().Style(s.Height(quotaBarHeight))
+		bar.Draw(func(p *ui.Painter, r ui.Rect) {
+			t := p.Theme()
+			var remaining float32
+			if st := a.quotas[agentID]; st != nil && groupIdx < len(st.groups) &&
+				bucketIdx < len(st.groups[groupIdx].Buckets) {
+				remaining = float32(min(max(st.groups[groupIdx].Buckets[bucketIdx].RemainingFraction, 0), 1))
+			}
 			radius := r.H / 2
 			p.Fill(r, usageTrackColor(t), radius)
 			if remaining <= 0 || r.W <= 0 {
 				return
 			}
 			fillW := max(min(r.W*remaining, r.W), min(r.W, quotaBarHeight))
-			p.Fill(ui.Rect{X: r.X, Y: r.Y, W: fillW, H: r.H}, barColor, radius)
+			p.Fill(ui.Rect{X: r.X, Y: r.Y, W: fillW, H: r.H}, quotaColor(t, remaining), radius)
+		})
+		ui.Effect(func() {
+			a.quotaRev.Get()
+			a.themeCfg.Get()
+			bar.Repaint()
 		})
 	})
 }
@@ -477,6 +664,7 @@ func (a *App) loadAgentQuota(agentID string, refresh bool) {
 	st.err = ""
 	st.seq++
 	st.inFlightGen = st.gen
+	a.bumpQuota()
 	seq, startGen := st.seq, st.gen
 	svc, win := a.service, a.win
 	go func() {
@@ -492,12 +680,14 @@ func (a *App) loadAgentQuota(agentID string, refresh bool) {
 			cur.loading = false
 			if err != nil {
 				cur.err = err.Error()
+				a.bumpQuota()
 				return
 			}
 			cur.groups = resp.Groups
 			cur.fetchedAt = resp.FetchedAt
 			cur.cachedGen = startGen
 			cur.err = ""
+			a.bumpQuota()
 			if cur.gen != startGen && a.isQuotaPopoverVisible(agentID) {
 				a.loadAgentQuota(agentID, false)
 			}

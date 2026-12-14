@@ -3,6 +3,7 @@ package gui
 import (
 	"slices"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -14,63 +15,71 @@ const (
 	paletteSwatchInner = 8
 )
 
+var paletteCardBaseStyle = s.Of(
+	s.Grow(1), s.MinWidth(0), s.Height(paletteItemHeight),
+	s.Padding(0, space2), s.Radius(radiusSM),
+	s.BorderWidth(1), s.BorderColor(s.Transparent),
+	s.TextColor(s.Palette.TextMuted),
+	s.Hover(s.Background(tokenFillHover), s.TextColor(s.Palette.Text)),
+	s.Pressed(s.Background(tokenFillPressed), s.TextColor(s.Palette.Text)),
+	s.Checked(
+		s.Background(s.LightDark(s.Palette.Background, s.Palette.Surface)),
+		s.BorderColor(s.Palette.Focus), s.TextColor(s.Palette.Text),
+	),
+)
+
 // paletteRingSwatch 画同心圆形色标：外圈为画布底色，内圆为强调色。
-func paletteRingSwatch(c *ui.Context, t *ui.Theme, p palette) {
-	ui.Row(c).Size(paletteSwatchOuter, paletteSwatchOuter).Shrink(0).
-		Radius(paletteSwatchOuter/2).Justify(ui.Center).AlignItems(ui.Center).
-		Background(p.canvas).Border(1, borderDefault(t)).Children(func() {
-		ui.Box(c).Size(paletteSwatchInner, paletteSwatchInner).
-			Radius(paletteSwatchInner / 2).Background(p.accent)
+func paletteRingSwatch(sc scheme) {
+	c := ui.Current()
+	ui.Row().Style(
+		s.Width(paletteSwatchOuter), s.Height(paletteSwatchOuter), s.NoShrink(true),
+		s.Radius(paletteSwatchOuter/2), s.Justify(s.Center), s.Align(s.Center),
+		s.Background(func() s.Color { return schemePalette(sc, c.Theme().Dark).canvas }),
+		s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+	).Children(func() {
+		ui.Box().Style(
+			s.Width(paletteSwatchInner), s.Height(paletteSwatchInner),
+			s.Radius(paletteSwatchInner/2),
+			s.Background(func() s.Color { return schemePalette(sc, c.Theme().Dark).accent }),
+		)
 	})
 }
 
 // paletteCards 画 4×2 无边框配色网格，点选或用方向键立即生效。
-func (a *App) paletteCards(c *ui.Context, t *ui.Theme) {
-	ui.RadioGroup(c.Key("settings-palette"), func() {
+func (a *App) paletteCards() {
+	isPicked := ui.NewSelector(a.settings.palette)
+	ui.RadioGroup(func() {
 		for row := range slices.Chunk(schemeChoices, paletteColumns) {
-			ui.Row(c).Gap(space1).Children(func() {
+			ui.Row().Style(s.Gap(space1)).Children(func() {
 				for _, it := range row {
-					a.paletteCard(c, t, it)
+					a.paletteCard(it, isPicked)
 				}
 				// 最后一行不满时用空位补齐，各项才能与上面各行等宽对齐。
 				for range paletteColumns - len(row) {
-					ui.Row(c).Grow(1).MinWidth(0)
+					ui.Row().Style(s.Grow(1), s.MinWidth(0))
 				}
 			})
 		}
-	}).Gap(space1).Label("配色")
+	}).Key("settings-palette").Style(s.Gap(space1)).Label("配色")
 }
 
 // paletteCard 画单个配色项：左侧为同心圆形色标，中间为配色名称，选中时显示描边与勾标。
-func (a *App) paletteCard(c *ui.Context, t *ui.Theme, it schemeChoice) {
-	s := &a.settings
-	on := s.palette == it.id
-	card := ui.RadioBase(c.Key("palette-"+it.id), &s.palette, it.id).
-		Grow(1).MinWidth(0).Height(paletteItemHeight).Padding(0, space2).
-		Radius(radiusSM).Label(it.name)
-	txtColor := t.TextMuted
-	switch {
-	case on:
-		card.Background(surfaceElevated(t)).Border(1, borderFocus(t))
-		txtColor = t.Text
-	case card.Pressed():
-		card.Background(fillPressed(t)).Border(1, ui.Transparent)
-		txtColor = t.Text
-	case card.Hovered():
-		card.Background(fillHover(t)).Border(1, ui.Transparent)
-		txtColor = t.Text
-	default:
-		card.Border(1, ui.Transparent)
-	}
-	card.OnChange(func() { a.choosePalette(s.palette) })
+func (a *App) paletteCard(it schemeChoice, isPicked *ui.Selector[string]) {
+	card := ui.RadioBase(a.settings.palette, it.id).Key("palette-" + it.id).
+		Style(paletteCardBaseStyle).
+		Label(it.name)
+	card.OnChange(func() { a.choosePalette(a.settings.palette.Peek()) })
 	card.Children(func() {
-		ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(space2).Children(func() {
-			paletteRingSwatch(c, t, schemePalette(it.scheme, t.Dark))
-			ui.Text(c, it.name).FontSize(uiSize).TextColor(txtColor).
-				SingleLine().Grow(1).MinWidth(0)
-			if on {
-				ui.Icon(c, checkIcon).FontSize(iconXS).TextColor(accentFg(t)).Shrink(0)
-			}
+		ui.Row().Style(
+			s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(space2),
+		).Children(func() {
+			paletteRingSwatch(it.scheme)
+			ui.Text(it.name).Style(
+				s.FontSize(uiSize), s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+			)
+			ui.Show(func() bool { return isPicked.Is(it.id) }, func() {
+				ui.Icon(checkIcon).Style(s.FontSize(iconXS), accentFgAttr(), s.NoShrink(true))
+			})
 		})
 	})
 }

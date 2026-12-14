@@ -2,8 +2,10 @@ package gui
 
 import (
 	"encoding/base64"
+	"image"
 
 	"github.com/egoist/mygo/plugins/loading"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/imaging"
@@ -30,19 +32,42 @@ type picture struct {
 	edge    int
 	started bool
 	bitmap  *ui.Bitmap
+	raw     []byte // 压缩字节显著小于解码像素时保留，供显示后按需恢复像素
 	err     string
+	rev     *ui.Signal[int]
 }
 
 func decodePicture(img protocol.ContentBlock, edge int) (*ui.Bitmap, error) {
+	bmp, _, err := decodePictureWithRaw(img, edge)
+	return bmp, err
+}
+
+func decodePictureWithRaw(img protocol.ContentBlock, edge int) (*ui.Bitmap, []byte, error) {
 	data, err := base64.StdEncoding.DecodeString(img.Data)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	decoded, err := imaging.Decode(data, edge)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return ui.NewBitmap(decoded), nil
+	bmp := ui.NewBitmap(decoded)
+	w, h := bmp.Size()
+	// 仅在压缩字节远小于展开的 RGBA 缓冲时保留原始字节，确保严格降低内存占用。
+	if len(data) < 2*w*h {
+		return bmp, data, nil
+	}
+	return bmp, nil, nil
+}
+
+func (p *picture) releaseAfterShow(c *ui.Context) {
+	if p.bitmap == nil || len(p.raw) == 0 {
+		return
+	}
+	raw, edge := p.raw, p.edge
+	releaseBitmapAfterShow(c, p.bitmap, func() (image.Image, error) {
+		return imaging.Decode(raw, edge)
+	})
 }
 
 func (a *App) startDecode(p *picture) {
@@ -52,12 +77,13 @@ func (a *App) startDecode(p *picture) {
 	p.started = true
 	data, edge := p.data, p.edge
 	go func() {
-		bitmap, err := decodePicture(data, edge)
+		bitmap, raw, err := decodePictureWithRaw(data, edge)
 		a.win.Update(func() {
-			p.bitmap, p.data = bitmap, protocol.ContentBlock{}
+			p.bitmap, p.raw, p.data = bitmap, raw, protocol.ContentBlock{}
 			if err != nil {
 				p.err = err.Error()
 			}
+			bump(p.rev)
 		})
 	}()
 }
@@ -69,96 +95,135 @@ func (a *App) openLightbox(src ui.ImageSource, title string) {
 	if title == "" {
 		title = "图片预览"
 	}
-	a.lightbox = &imageLightbox{src: src, title: title}
+	a.lightbox.Set(&imageLightbox{src: src, title: title})
 }
 
-func (a *App) userPicture(c *ui.Context, t *ui.Theme, p *picture) {
+func (a *App) userPicture(p *picture) {
+	c := ui.Current()
 	a.startDecode(p)
-	if p.bitmap == nil {
-		ui.Column(c).Size(userPictureWidth/2, userPictureHeight/2).Padding(space2).
-			Radius(radiusMD).Background(fillSubtle(t)).Justify(ui.Center).AlignItems(ui.Center).
-			Children(func() {
+	ui.Dynamic(func() {
+		p.rev.Get()
+		if p.bitmap == nil {
+			ui.Column().Style(
+				s.Width(userPictureWidth/2), s.Height(userPictureHeight/2), s.Padding(space2),
+				s.Radius(radiusMD), s.Background(tokenFillSubtle),
+				s.Justify(s.Center), s.Align(s.Center),
+			).Children(func() {
 				if p.err != "" {
-					note(c, "无法预览："+p.err, captionSize, t.Danger)
+					note("无法预览："+p.err, captionSize, s.Palette.Danger)
 				} else {
-					loading.Ring(c, loading.Options{Size: iconMD, Color: t.TextMuted})
+					loading.Ring(loading.Options{Size: iconMD, Color: s.Palette.TextMuted})
 				}
 			})
-		return
-	}
-	pixelsW, pixelsH := p.bitmap.Size()
-	scale := min(1, userPictureWidth/float32(pixelsW), userPictureHeight/float32(pixelsH))
-	w, h := float32(pixelsW)*scale, float32(pixelsH)*scale
-	btn := ui.ButtonBase(c).Radius(radiusMD).Label("查看大图").Tooltip("点击查看大图").
-		OnClick(func() { a.openLightbox(p.bitmap, "消息图片") })
-	btn.Children(func() {
-		ui.Image(c, p.bitmap).Size(w, h).Radius(radiusMD)
+			return
+		}
+		p.releaseAfterShow(c)
+		pixelsW, pixelsH := p.bitmap.Size()
+		scale := min(1, userPictureWidth/float32(pixelsW), userPictureHeight/float32(pixelsH))
+		w, h := float32(pixelsW)*scale, float32(pixelsH)*scale
+		ui.ButtonBase().Style(s.Radius(radiusMD)).Label("查看大图").Tooltip("点击查看大图").
+			OnClick(func() { a.openLightbox(p.bitmap, "消息图片") }).
+			Children(func() {
+				ui.Image(p.bitmap).Style(s.Width(w), s.Height(h), s.Radius(radiusMD))
+			})
 	})
 }
 
-func (a *App) picturePreview(c *ui.Context, t *ui.Theme, it *item) {
+func (a *App) picturePreview(it *item) {
+	c := ui.Current()
 	p := it.pictures[0]
 	a.startDecode(p)
-	box := ui.Column(c).ClipX()
-	var w, h float32
-	if p.bitmap != nil {
+
+	box := ui.Column().Style(s.Overflow(s.ClipX))
+	sizeFn := func() (float32, float32) {
+		p.rev.Get()
+		if p.bitmap == nil {
+			return 0, 0
+		}
 		pixelsW, pixelsH := p.bitmap.Size()
 		maxW := float32(pictureWidth)
-		if boxW := box.Bounds().W; boxW > 0 {
+		if boxW := box.Size().Get().Width; boxW > 0 {
 			maxW = min(maxW, boxW)
 		}
 		scale := min(1, maxW/float32(pixelsW), pictureHeight/float32(pixelsH))
-		w, h = float32(pixelsW)*scale, float32(pixelsH)*scale
-		box.Height(h)
+		return float32(pixelsW) * scale, float32(pixelsH) * scale
 	}
-	box.Children(func() {
-		switch {
-		case p.bitmap != nil:
-			btn := ui.ButtonBase(c).Absolute().Top(0).Left(0).Size(w, h).Radius(radiusMD).
-				Label("查看大图").Tooltip("点击查看大图").
-				OnClick(func() { a.openLightbox(p.bitmap, "图片预览") })
-			btn.Children(func() {
-				ui.Image(c, p.bitmap).Size(w, h).Radius(radiusMD)
-			})
-		case p.err != "":
-			note(c, "无法预览："+p.err, captionSize, t.Danger)
-		default:
-			ui.Row(c).AlignItems(ui.Center).Gap(space2).Children(func() {
-				loading.Ring(c, loading.Options{Size: iconSM, Color: t.TextMuted})
-				note(c, it.result, captionSize, t.TextMuted)
-			})
+	box.Style(s.Dynamic(func() s.Attr {
+		_, h := sizeFn()
+		if h <= 0 {
+			return s.Attr{}
 		}
+		return s.Height(h)
+	}))
+	box.Children(func() {
+		ui.Dynamic(func() {
+			p.rev.Get()
+			switch {
+			case p.bitmap != nil:
+				p.releaseAfterShow(c)
+				wFn := func() float32 { w, _ := sizeFn(); return w }
+				hFn := func() float32 { _, h := sizeFn(); return h }
+				ui.ButtonBase().Style(
+					s.Position(s.Absolute), s.Top(0), s.Left(0),
+					s.Width(wFn), s.Height(hFn), s.Radius(radiusMD),
+				).Label("查看大图").Tooltip("点击查看大图").
+					OnClick(func() { a.openLightbox(p.bitmap, "图片预览") }).
+					Children(func() {
+						ui.Image(p.bitmap).Style(s.Width(wFn), s.Height(hFn), s.Radius(radiusMD))
+					})
+			case p.err != "":
+				note("无法预览："+p.err, captionSize, s.Palette.Danger)
+			default:
+				ui.Row().Style(s.Align(s.Center), s.Gap(space2)).Children(func() {
+					loading.Ring(loading.Options{Size: iconSM, Color: s.Palette.TextMuted})
+					note(it.result, captionSize, s.Palette.TextMuted)
+				})
+			}
+		})
 	})
 }
 
-func (a *App) showImageLightbox(c *ui.Context) {
-	lb := a.lightbox
-	if lb == nil || lb.src == nil {
-		return
-	}
-	t := c.Theme()
-	width, height := c.Size()
-	open := true
-	showModal(c, "image-lightbox", &open, func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(space2).Children(func() {
-			ui.Text(c, lb.title).FontSize(headingSize).Bold().SingleLine().Grow(1).MinWidth(0)
-			iconButton(c.Key("close-lightbox"), t, closeIcon, "关闭", barButton, func() {
-				a.lightbox = nil
-			})
+func (a *App) showImageLightbox() {
+	c := ui.Current()
+	modalDialogFor("image-lightbox", a.lightbox, func(lb *imageLightbox, panel ui.Element) {
+		if lb.src == nil {
+			return
+		}
+		maxW := func() float32 { return max(120, c.Size().Get().Width-4*gutter) }
+		maxH := func() float32 { return max(120, c.Size().Get().Height-4*gutter-controlHeightMD-space4) }
+		panel.Style(
+			s.MaxWidth(func() float32 { return c.Size().Get().Width - 2*gutter }),
+			s.MaxHeight(func() float32 { return c.Size().Get().Height - 2*gutter }),
+			s.Padding(space4), s.Gap(space3),
+		).Label(lb.title).OnShortcut(0, ui.KeyEscape, func() { a.lightbox.Set(nil) })
+		ui.Row().Style(s.Align(s.Center), s.Gap(space2)).Children(func() {
+			ui.Text(lb.title).Style(
+				s.FontSize(headingSize), s.FontWeight(s.Bold),
+				s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+			)
+			iconButton(closeIcon, "关闭", barButton, func() {
+				a.lightbox.Set(nil)
+			}).Key("close-lightbox")
 		})
-		maxW := max(120, width-4*gutter)
-		maxH := max(120, height-4*gutter-controlHeightMD-space4)
-		ui.Column(c).Grow(1).MinHeight(0).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
-			img := ui.Image(c, lb.src).MaxWidth(maxW).MaxHeight(maxH).
-				Fit(ui.Contain).Radius(radiusMD)
+		ui.Column().Style(
+			s.Grow(1), s.MinHeight(0), s.Justify(s.Center), s.Align(s.Center),
+		).Children(func() {
+			img := ui.Image(func() ui.ImageSource { return lb.src }).Fit(ui.Contain)
 			if pw, ph := ui.ImageSize(lb.src); pw > 0 && ph > 0 {
-				scale := min(1, maxW/float32(pw), maxH/float32(ph))
-				img.Size(float32(pw)*scale, float32(ph)*scale)
+				img.Style(
+					s.Width(func() float32 {
+						scale := min(1, maxW()/pw, maxH()/ph)
+						return pw * scale
+					}),
+					s.Height(func() float32 {
+						scale := min(1, maxW()/pw, maxH()/ph)
+						return ph * scale
+					}),
+					s.Radius(radiusMD),
+				)
+			} else {
+				img.Style(s.MaxWidth(maxW), s.MaxHeight(maxH), s.Radius(radiusMD))
 			}
 		})
-	}).MaxWidth(width-2*gutter).MaxHeight(height-2*gutter).Padding(space4).Gap(space3).
-		Label(lb.title).OnShortcut(0, ui.KeyEscape, func() { a.lightbox = nil })
-	if !open {
-		a.lightbox = nil
-	}
+	})
 }

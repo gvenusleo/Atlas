@@ -19,12 +19,11 @@ const mentionLimit = 50
 
 // mentionCompletion 返回光标处的 @ 词的候选：路径里包含它已输入的部分的文件与目录。
 // 输入框里选了一段文字、或光标不在 @ 词里时没有。
-func (a *App) mentionCompletion(ch *chat, input ui.Element) completion {
-	caret, end := input.TextSelection()
+func (a *App) mentionCompletion(ch *chat, text string, caret, end int) completion {
 	if caret != end {
 		return completion{}
 	}
-	from, to, query := findMention(ch.input, caret)
+	from, to, query := findMention(text, caret)
 	if from < 0 {
 		return completion{}
 	}
@@ -37,7 +36,7 @@ func (a *App) mentionCompletion(ch *chat, input ui.Element) completion {
 	if len(options) == 0 && ch.index.loading {
 		options = []option{{name: "正在索引文件…", disabled: true}}
 	}
-	return completion{text: ch.input, from: from, to: to, options: options}
+	return completion{text: text, from: from, to: to, options: options}
 }
 
 // findMention 返回 text 里光标 caret（rune 偏移）处正在输入的 @ 词：它在 text 里的 rune
@@ -183,15 +182,15 @@ func pathMention(p string) string {
 	return "@" + p
 }
 
-func insertFileMentions(ch *chat, input ui.Element, paths []string) {
+func insertFileMentions(ch *chat, input *ui.TextAreaElement, paths []string) {
 	mentions := make([]string, len(paths))
 	for i, p := range paths {
 		mentions[i] = pathMention(filepath.ToSlash(relOrAbs(ch.cwd, p)))
 	}
 	text := strings.Join(mentions, " ") + " "
 	start, end := input.TextSelection()
-	runes := []rune(ch.input)
-	if start > 0 && !unicode.IsSpace(runes[start-1]) {
+	runes := []rune(ch.inputText())
+	if start > 0 && start <= len(runes) && !unicode.IsSpace(runes[start-1]) {
 		text = " " + text
 	}
 	// 复用选区后的空格，让光标落在分隔符之后。
@@ -199,6 +198,7 @@ func insertFileMentions(ch *chat, input ui.Element, paths []string) {
 		end++
 	}
 	input.ReplaceText(start, end, text).Focus()
+	ch.input = ch.inputSig.Peek()
 }
 
 func quoteLinesLabel(start, end int) string {
@@ -217,7 +217,7 @@ func quoteOldLinesLabel(start, end int) string {
 
 func (a *App) quotePathToComposer(ch *chat, targetPath string) bool {
 	if ch.loading || (ch.queueEditing != nil && ch.queueEditing.saving) {
-		a.toast = "当前无法插入引用，请稍后再试"
+		a.showToast("当前无法插入引用，请稍后再试")
 		return false
 	}
 	if filepath.IsAbs(targetPath) {
@@ -228,7 +228,7 @@ func (a *App) quotePathToComposer(ch *chat, targetPath string) bool {
 
 func (a *App) quoteLinesToComposer(ch *chat, targetPath string, start, end int) bool {
 	if ch.loading || (ch.queueEditing != nil && ch.queueEditing.saving) {
-		a.toast = "当前无法插入引用，请稍后再试"
+		a.showToast("当前无法插入引用，请稍后再试")
 		return false
 	}
 	if filepath.IsAbs(targetPath) {
@@ -243,7 +243,7 @@ func (a *App) quoteLinesToComposer(ch *chat, targetPath string, start, end int) 
 
 func (a *App) quoteOldLinesToComposer(ch *chat, targetPath string, start, end int) bool {
 	if ch.loading || (ch.queueEditing != nil && ch.queueEditing.saving) {
-		a.toast = "当前无法插入引用，请稍后再试"
+		a.showToast("当前无法插入引用，请稍后再试")
 		return false
 	}
 	if filepath.IsAbs(targetPath) {
@@ -260,7 +260,7 @@ func (a *App) quoteCommitLinesToComposer(
 	ch *chat, targetPath, shortHash string, start, end int,
 ) bool {
 	if ch.loading || (ch.queueEditing != nil && ch.queueEditing.saving) {
-		a.toast = "当前无法插入引用，请稍后再试"
+		a.showToast("当前无法插入引用，请稍后再试")
 		return false
 	}
 	if filepath.IsAbs(targetPath) {
@@ -279,11 +279,13 @@ func (a *App) quoteCommitLinesToComposer(
 }
 
 func (a *App) appendComposerRef(ch *chat, ref string) bool {
-	if ch.input != "" && !strings.HasSuffix(ch.input, " ") && !strings.HasSuffix(ch.input, "\n") {
-		ch.input += " "
+	cur := ch.inputText()
+	if cur != "" && !strings.HasSuffix(cur, " ") && !strings.HasSuffix(cur, "\n") {
+		cur += " "
 	}
-	ch.input += ref + " "
-	ch.focusInput = true
-	ch.inspectorExpanded = false
+	ch.setInput(cur + ref + " ")
+	setSig(ch.inspectorExpandedSig, false)
+	ui.Flush()
+	ch.focusComposerNow()
 	return true
 }

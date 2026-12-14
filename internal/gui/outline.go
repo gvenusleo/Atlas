@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/protocol"
@@ -20,15 +21,34 @@ const (
 
 // outline 是一个会话的大纲：消息区左缘的圆点轨道，悬停或键盘浏览时在右侧浮出预览卡片。
 type outline struct {
-	older       []prompt       // 查到的、前面还没加载进对话的更早的提问，正序
-	fetched     bool           // 已经去查过更早的提问
-	open        bool           // 键盘导航预览模式是否展开，支持 ⌘⇧O 切换
-	gen         int            // 重建对话后递增，用来丢弃在途的旧查询
-	nav         listNav        // 键盘导航与指针仲裁状态
-	needFocus   bool           // 打开键盘模式后，下一帧把焦点切到预览卡片
-	lastCurrent int            // 上次跟踪的当前轮次索引+1，0 表示尚未记录
-	scroll      ui.ScrollState // 圆点轨道滚动状态
-	panel       ui.Handle      // 键盘预览卡片句柄
+	older       []prompt // 查到的、前面还没加载进对话的更早的提问，正序
+	fetched     bool     // 已经去查过更早的提问
+	openSig     *ui.Signal[bool]
+	gen         int // 重建对话后递增，用来丢弃在途的旧查询
+	nav         listNav
+	navIdx      *ui.Signal[int]
+	lastCurrent int // 上次跟踪的当前轮次索引+1，0 表示尚未记录
+	scroll      *ui.ScrollState
+	panel       ui.Element // 键盘预览卡片元素
+	rev         *ui.Signal[int]
+}
+
+func newOutline() outline {
+	return outline{
+		openSig: ui.NewSignal(false),
+		navIdx:  ui.NewSignal(-1),
+		scroll:  ui.NewScrollState(),
+		rev:     ui.NewSignal(0),
+	}
+}
+
+func (o *outline) reset(gen int) {
+	o.older = nil
+	o.fetched = false
+	o.gen = gen
+	o.lastCurrent = 0
+	setSig(o.openSig, false)
+	bump(o.rev)
 }
 
 // prompt 是大纲里的一条提问：已加载进对话的有显示项 ID，从历史里查到的只有记录序号。
@@ -54,54 +74,89 @@ func (ch *chat) hasOutline() bool {
 
 // toggleOutline 切换大纲的键盘浏览模式，打开时请求把焦点与滚动切到当前轮次。
 func (ch *chat) toggleOutline() {
+	o := &ch.outline
 	if !ch.hasOutline() {
-		ch.outline.open = false
+		setSig(o.openSig, false)
 		return
 	}
-	o := &ch.outline
-	o.open = !o.open
-	if o.open {
+	next := !peekSig(o.openSig)
+	if next {
 		o.nav = listNav{index: -1, moved: true, pointer: noPointer}
-		o.needFocus = true
+		setSig(o.navIdx, -1)
+	}
+	setSig(o.openSig, next)
+	if next {
+		ui.Flush()
+		if o.panel != (ui.Element{}) {
+			o.panel.Focus()
+		}
 	}
 }
 
 // outlinePrompts 列出大纲里的提问：先是还没加载的更早的，再是对话里的。查到之后又加载进来的，
 // 由对话里的那份取代，所以加载更早的记录不改变条数与顺序。
-func (ch *chat) outlinePrompts(blocks []block) []prompt {
+// 不在这里读取助手回复的流式 textSig，改在浮出预览卡片时按需读取，避免流式输出逐字重建大纲。
+func (ch *chat) outlinePrompts(blocks []*chatBlock) []prompt {
 	var out []prompt
 	for _, p := range ch.outline.older {
 		if p.seq < ch.oldest {
 			out = append(out, p)
 		}
 	}
-	lastIdx := len(out) - 1
-	for i, b := range blocks {
-		if it := b.items[0]; it.kind == itemUser {
+	for i, cb := range blocks {
+		items := cb.itemsSig.Peek()
+		if len(items) == 0 {
+			continue
+		}
+		if it := items[0]; it.kind == itemUser {
 			out = append(out, prompt{
 				id:   it.id,
 				seq:  it.seq,
-				text: promptLine(it.text, len(it.pictures) > 0),
+				text: promptLine(it.textSig.Peek(), len(it.pictures) > 0),
 				at:   it.at,
 				row:  i,
 			})
-			lastIdx = len(out) - 1
-			continue
-		}
-		if lastIdx >= 0 {
-			if reply := blockReplyPreview(b); reply != "" {
-				out[lastIdx].reply = reply
-			}
 		}
 	}
 	return out
 }
 
-func blockReplyPreview(b block) string {
-	for i := len(b.items) - 1; i >= 0; i-- {
-		it := b.items[i]
-		if it.kind == itemAssistant && strings.TrimSpace(it.text) != "" {
-			return replyPreview(it.text)
+func promptKey(p prompt) string {
+	if p.seq != 0 {
+		return "seq-" + strconv.FormatInt(p.seq, 10)
+	}
+	return "id-" + strconv.Itoa(p.id)
+}
+
+// promptReplyPreview 按需计算指定提问的助手回复摘要；仅在预览卡片展示该轮次时订阅其流式文本。
+func (ch *chat) promptReplyPreview(p prompt) string {
+	if p.row < 0 {
+		return p.reply
+	}
+	blocks := ch.blocksSig.Get()
+	var reply string
+	for i := p.row + 1; i < len(blocks); i++ {
+		items := blocks[i].itemsSig.Get()
+		if len(items) == 0 {
+			continue
+		}
+		if items[0].kind == itemUser {
+			break
+		}
+		if r := blockReplyPreview(items); r != "" {
+			reply = r
+		}
+	}
+	return reply
+}
+
+func blockReplyPreview(items []*item) string {
+	for i := len(items) - 1; i >= 0; i-- {
+		it := items[i]
+		if it.kind == itemAssistant {
+			if txt := strings.TrimSpace(it.textSig.Get()); txt != "" {
+				return replyPreview(txt)
+			}
 		}
 	}
 	return ""
@@ -220,257 +275,388 @@ func (a *App) fetchOlder(ch *chat) {
 			}
 			if err != nil {
 				ch.err = err.Error()
+				ch.bump()
 				return
 			}
 			o.older = olderPrompts(resp.Messages)
+			bump(o.rev)
 		})
 	}()
 }
 
 // outlineRail 在消息区左缘设隐形感应带，悬停或开启键盘浏览时淡入圆点轨道并浮出预览卡片。
-func (a *App) outlineRail(c *ui.Context, t *ui.Theme, ch *chat, blocks []block) {
-	if !ch.hasOutline() {
-		ch.outline.open = false
-		return
-	}
-	a.fetchOlder(ch)
+func (a *App) outlineRail(ch *chat) {
 	o := &ch.outline
-	rail := ui.Column(c.Key("outline-rail")).Absolute().
-		Left(0).Top(0).Bottom(0).Width(outlineRailWidth).
-		Padding(outlineRailInset, 0).Justify(ui.Center).AlignItems(ui.Center)
-	wantVisible := rail.Hovered() || o.open
-	target := float32(0)
-	if wantVisible {
-		target = 1
-	}
-	shown := rail.AnimateTo("shown", target, ui.Animation{Duration: outlineFadeDuration})
-	if !wantVisible && shown <= 0 {
-		o.lastCurrent = 0
-		return
-	}
-	prompts := ch.outlinePrompts(blocks)
-	if len(prompts) == 0 {
-		ch.outline.open = false
-		return
-	}
 
-	current, prevIdx := syncOutlineCursor(ch, o, prompts)
-	hoveredIdx, anchor, currentBtn := a.drawOutlineDots(
-		c, t, ch, rail, prompts, current, shown, !wantVisible,
-	)
-	if o.open && o.nav.index != prevIdx {
-		c.After(0)
-	}
-	o.nav.moved = false
-	followCurrentDot(o, current, hoveredIdx, currentBtn)
+	hasOutline := ui.NewMemo(func() bool {
+		ch.stateRev.Get()
+		ch.blocksSig.Get()
+		return ch.hasOutline()
+	})
+	ui.Watch(hasOutline.Get, func(has, _ bool) {
+		if !has && o.openSig.Peek() {
+			setSig(o.openSig, false)
+		}
+	})
+	ui.Effect(func() {
+		if hasOutline.Get() {
+			a.fetchOlder(ch)
+		}
+	})
 
-	if !wantVisible {
-		return
-	}
-	previewIdx := hoveredIdx
-	if o.open {
-		previewIdx = o.nav.row(len(prompts))
-	}
-	if previewIdx >= 0 && anchor != (ui.Element{}) {
-		a.outlinePreview(c, t, ch, anchor, prompts, previewIdx)
-	}
-}
+	ui.Show(hasOutline, func() {
+		railHovered := ui.NewSignal(false)
+		hoveredIdx := ui.NewSignal(-1)
+		hoveredAnchor := ui.NewSignal(ui.Element{})
+		activeAnchor := ui.NewSignal(ui.Element{})
 
-func syncOutlineCursor(ch *chat, o *outline, prompts []prompt) (current, prevIdx int) {
-	top, bottom := ch.list.Visible()
-	if ch.list.AtEnd() {
-		top = bottom
-	}
-	current = currentPrompt(prompts, top)
-	prevIdx = -1
-	if o.open {
-		if o.nav.index < 0 {
-			o.nav.index = max(current, 0)
-			if current < 0 {
-				o.nav.index = len(prompts) - 1
+		wantVisible := func() bool { return railHovered.Get() || o.openSig.Get() }
+		shown := ui.AnimateTo(func() float32 {
+			if wantVisible() {
+				return 1
 			}
-		}
-		o.nav.index = min(max(o.nav.index, 0), len(prompts)-1)
-		prevIdx = o.nav.index
-	}
-	return current, prevIdx
-}
+			return 0
+		}, ui.Animation{Duration: outlineFadeDuration})
 
-func followCurrentDot(o *outline, current, hoveredIdx int, currentBtn ui.Element) {
-	if o.open || hoveredIdx >= 0 || current < 0 || currentBtn == (ui.Element{}) {
-		return
-	}
-	if o.lastCurrent == current+1 {
-		return
-	}
-	align := ui.ScrollNearest
-	if o.lastCurrent == 0 {
-		align = ui.ScrollCenter
-	}
-	currentBtn.ScrollIntoView(ui.ScrollIntoViewOptions{Block: align})
-	o.lastCurrent = current + 1
-}
+		prompts := ui.NewMemoFunc(func() []prompt {
+			o.rev.Get()
+			return ch.outlinePrompts(ch.blocksSig.Get())
+		}, slices.Equal)
+		current := ui.NewMemo(func() int {
+			ps := prompts.Get()
+			if ch.listScroll != nil {
+				_ = ch.listScroll.Y()
+			}
+			if ch.listEl == nil {
+				return -1
+			}
+			top, bottom := ch.listEl.Visible()
+			if ch.listEl.AtEnd() {
+				top = bottom
+			}
+			return currentPrompt(ps, top)
+		})
 
-func (a *App) drawOutlineDots(
-	c *ui.Context, t *ui.Theme, ch *chat, rail ui.Element, prompts []prompt,
-	current int, shown float32, fading bool,
-) (hoveredIdx int, anchor, currentBtn ui.Element) {
-	o := &ch.outline
-	hoveredIdx = -1
-	rail.Children(func() {
-		scroll := ui.Scroll(c.Key("outline-scroll")).TrackScroll(&o.scroll).
-			Scrollbars(false).Width(outlineRailWidth).MaxHeightPercent(100).Opacity(shown)
-		if fading {
-			scroll.IgnoreInput(true)
-		}
-		scroll.Children(func() {
-			ui.Column(c).AlignItems(ui.Center).Gap(0).Children(func() {
-				for i, p := range prompts {
-					btn := outlineDot(c, t, p, i, len(prompts), o, i == current,
-						&hoveredIdx, &anchor)
-					if i == current {
-						currentBtn = btn
-					}
-					if o.open && o.nav.moved && i == o.nav.row(len(prompts)) {
-						btn.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollNearest})
-					}
-					btn.OnClick(func() {
-						o.open = false
-						ch.jump(p)
+		// 打开键盘浏览模式时把光标对齐到当前轮次。
+		ui.Watch(o.openSig.Get, func(open, _ bool) {
+			if !open {
+				return
+			}
+			ps := prompts.Peek()
+			if len(ps) == 0 {
+				setSig(o.openSig, false)
+				return
+			}
+			cur := current.Peek()
+			idx := max(cur, 0)
+			if cur < 0 {
+				idx = len(ps) - 1
+			}
+			o.nav.index = min(max(idx, 0), len(ps)-1)
+			o.navIdx.Set(o.nav.index)
+		})
+
+		rail := ui.Column().Key("outline-rail").Style(
+			s.Position(s.Absolute), s.Left(0), s.Top(0), s.Bottom(0),
+			s.Width(outlineRailWidth), s.Padding(outlineRailInset, 0),
+			s.Justify(s.Center), s.Align(s.Center),
+		).OnHover(func(in bool) {
+			railHovered.Set(in)
+			if !in {
+				hoveredIdx.Set(-1)
+				hoveredAnchor.Set(ui.Element{})
+				o.lastCurrent = 0
+			}
+		})
+
+		rail.Children(func() {
+			ui.Show(func() bool { return wantVisible() || shown.Get() > 0 }, func() {
+				ui.ScrollView().Key("outline-scroll").TrackScroll(o.scroll).
+					Scrollbars(false).
+					Style(
+						s.Width(outlineRailWidth), s.MaxHeight(s.Percent(100)),
+						ui.LiveOpacity(shown),
+					).IgnoreInput(func() bool { return !wantVisible() }).
+					Children(func() {
+						ui.Column().Style(s.Align(s.Center), s.Gap(0)).Children(func() {
+							ui.For(prompts, promptKey, func(p prompt) {
+								a.outlineDot(ch, p, prompts, current, hoveredIdx, hoveredAnchor, activeAnchor)
+							})
+						})
 					})
-				}
 			})
 		})
+
+		// 浮出预览卡片：键盘模式锚定选中圆点，悬停模式锚定指针所在圆点。
+		ui.Show(func() bool {
+			if !wantVisible() {
+				return false
+			}
+			ps := prompts.Get()
+			if len(ps) == 0 {
+				return false
+			}
+			if o.openSig.Get() {
+				idx := o.navIdx.Get()
+				return idx >= 0 && idx < len(ps) && activeAnchor.Get() != (ui.Element{})
+			}
+			idx := hoveredIdx.Get()
+			return idx >= 0 && idx < len(ps) && hoveredAnchor.Get() != (ui.Element{})
+		}, func() {
+			a.outlinePreview(ch, prompts, hoveredIdx, hoveredAnchor, activeAnchor)
+		})
 	})
-	return hoveredIdx, anchor, currentBtn
 }
 
-func outlineDot(
-	c *ui.Context, t *ui.Theme, p prompt, idx, total int, o *outline, current bool,
-	hoveredIdx *int, anchor *ui.Element,
-) ui.Element {
-	key := "id-" + strconv.Itoa(p.id)
-	if p.seq != 0 {
-		key = "seq-" + strconv.FormatInt(p.seq, 10)
+func (a *App) outlineDot(
+	ch *chat, p prompt, prompts *ui.Memo[[]prompt],
+	current *ui.Memo[int], hoveredIdx *ui.Signal[int],
+	hoveredAnchor, activeAnchor *ui.Signal[ui.Element],
+) {
+	o := &ch.outline
+	key := promptKey(p)
+	idxOf := func(ps []prompt) int {
+		return slices.IndexFunc(ps, func(x prompt) bool { return promptKey(x) == key })
 	}
-	btn := ui.ButtonBase(c.Key(key)).Size(outlineRailWidth, outlineDotSlot).
-		Justify(ui.Center).AlignItems(ui.Center).FocusRing(false).
-		Label(fmt.Sprintf("第 %d 轮：%s", idx+1, p.text))
-	var active bool
-	if o.open {
-		if x, y, over := btn.PointerPosition(); over {
+	idxMemo := ui.NewMemo(func() int { return idxOf(prompts.Get()) })
+	var btn ui.Element
+	isActive := func() bool {
+		idx := idxMemo.Get()
+		if idx < 0 {
+			return false
+		}
+		if o.openSig.Get() {
+			return idx == o.navIdx.Get()
+		}
+		return hoveredIdx.Get() == idx
+	}
+	btn = ui.ButtonBase().Key(key).Style(
+		s.Width(outlineRailWidth), s.Height(outlineDotSlot),
+		s.Justify(s.Center), s.Align(s.Center),
+	).FocusRing(false).Label(func() string {
+		return fmt.Sprintf("第 %d 轮：%s", idxMemo.Get()+1, p.text)
+	}).
+		OnHover(func(in bool) {
+			idx := idxMemo.Peek()
+			if in {
+				hoveredIdx.Set(idx)
+				hoveredAnchor.Set(btn)
+			} else if hoveredIdx.Peek() == idx {
+				hoveredIdx.Set(-1)
+				hoveredAnchor.Set(ui.Element{})
+			}
+		}).
+		OnPointerMove(func(x, y float32) {
+			if !o.openSig.Peek() {
+				return
+			}
+			ps := prompts.Peek()
+			idx := idxOf(ps)
+			if idx < 0 {
+				return
+			}
 			b := btn.Bounds()
+			prev := o.nav.index
 			o.nav.pointerTo([2]float32{b.X + x, b.Y + y}, idx)
+			if o.nav.index != prev {
+				o.navIdx.Set(o.nav.row(len(ps)))
+			}
+		}).
+		OnClick(func() {
+			setSig(o.openSig, false)
+			ch.jump(p)
+		})
+
+	ui.Watch(isActive, func(active, _ bool) {
+		if active && o.openSig.Peek() {
+			activeAnchor.Set(btn)
+			btn.ScrollIntoView(ui.ScrollIntoViewOptions{})
 		}
-		active = idx == o.nav.row(total)
-		if active {
-			*anchor = btn
-		}
-	} else if btn.Hovered() {
-		active = true
-		*hoveredIdx = idx
-		*anchor = btn
-	}
-	color := outlineDotColor(t)
-	switch {
-	case active:
-		color = t.Text
-	case current:
-		color = accentFg(t)
-	}
-	btn.Children(func() {
-		ui.Box(c).Size(outlineDotSize, outlineDotSize).Radius(outlineDotSize / 2).
-			Background(color)
 	})
-	return btn
+	ui.Effect(func() {
+		cur := current.Get()
+		idx := idxMemo.Get()
+		if !o.openSig.Get() && hoveredIdx.Get() < 0 && cur >= 0 && cur == idx && o.lastCurrent != cur+1 {
+			var opts ui.ScrollIntoViewOptions
+			if o.lastCurrent == 0 {
+				opts.Align = s.Center
+			}
+			btn.ScrollIntoView(opts)
+			o.lastCurrent = cur + 1
+		}
+	})
+
+	btn.Children(func() {
+		c := ui.Current()
+		ui.Box().Style(
+			s.Width(outlineDotSize), s.Height(outlineDotSize), s.Radius(outlineDotSize/2),
+			s.Background(func() s.Color {
+				switch {
+				case isActive():
+					return s.Palette.Text
+				case idxMemo.Get() == current.Get():
+					return accentFg(c.Theme())
+				default:
+					return tokenOutlineDot
+				}
+			}),
+		)
+	})
 }
 
 func (a *App) outlinePreview(
-	c *ui.Context, t *ui.Theme, ch *chat, anchor ui.Element, prompts []prompt, idx int,
+	ch *chat, prompts *ui.Memo[[]prompt],
+	hoveredIdx *ui.Signal[int], hoveredAnchor, activeAnchor *ui.Signal[ui.Element],
 ) {
 	o := &ch.outline
-	p := prompts[idx]
-	ui.Overlay(c, func() {
-		panel := ui.Column(c.Key("outline-preview")).Bind(&o.panel).
-			AttachTo(anchor, ui.AnchorRight, ui.AnchorLeft)
-		overlayPanel(panel, t).Width(outlineCardWidth).Margin(0, 0, 0, space2).
-			Padding(space3, space4).Gap(space2).Transition(submenuTransition)
-		if !o.open {
-			panel.IgnoreInput(true)
-		} else {
-			panel.Focusable().FocusRing(false)
-			if o.needFocus {
-				o.panel.Focus(c)
-				o.needFocus = false
-			}
-			bindOutlineKeys(c, ch, panel, prompts)
-			if panel.PressedOutside() {
-				o.open = false
-			}
+	type previewKey struct {
+		anchor ui.Element
+		open   bool
+	}
+	keyFn := func() previewKey {
+		open := o.openSig.Get()
+		if open {
+			return previewKey{anchor: activeAnchor.Get(), open: true}
 		}
-		panel.Children(func() {
-			ui.Text(c, p.text).FontSize(bodySize).Bold().TextColor(t.Text).MaxLines(2)
-			if p.reply != "" {
-				ui.Text(c, p.reply).FontSize(uiSize).TextColor(t.TextMuted).MaxLines(3)
-			}
-			ui.Row(c).AlignItems(ui.Center).Gap(space2).Children(func() {
-				ui.Text(c, fmt.Sprintf("%d / %d", idx+1, len(prompts))).
-					FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
-				ui.Box(c).Grow(1)
-				if when := outlineTime(p.at); when != "" {
-					ui.Text(c, when).FontSize(captionSize).TextColor(t.TextMuted).SingleLine()
+		return previewKey{anchor: hoveredAnchor.Get(), open: false}
+	}
+	idxFn := func() int {
+		if o.openSig.Get() {
+			return o.navIdx.Get()
+		}
+		return hoveredIdx.Get()
+	}
+	ui.DynamicOn(keyFn, func(k previewKey) {
+		if k.anchor == (ui.Element{}) {
+			return
+		}
+		ui.AttachTo(k.anchor, ui.Placement{Side: ui.SideRight, Align: s.Center, Offset: space2}, func(panel ui.Element) {
+			o.panel = panel
+			ui.OnCleanup(func() {
+				if o.panel == panel {
+					o.panel = ui.Element{}
 				}
+			})
+			overlayPanel(panel).Style(
+				s.Width(outlineCardWidth), s.Padding(space3, space4), s.Gap(space2),
+				submenuAnimStyle,
+			).IgnoreInput(func() bool { return !o.openSig.Get() })
+
+			if k.open {
+				panel.Focusable().FocusRing(false).AutoFocus()
+				bindOutlineKeys(ch, panel, prompts)
+				panel.OnPressOutside(func() { setSig(o.openSig, false) })
+			}
+			panel.Children(func() {
+				curPrompt := func() (prompt, int, int) {
+					ps := prompts.Get()
+					i := idxFn()
+					if i < 0 || i >= len(ps) {
+						return prompt{}, 0, len(ps)
+					}
+					return ps[i], i, len(ps)
+				}
+				ui.Text(func() string {
+					p, _, _ := curPrompt()
+					return p.text
+				}).Style(
+					s.FontSize(bodySize), s.FontWeight(s.Bold),
+					s.TextColor(s.Palette.Text), s.MaxLines(2),
+				)
+				replyMemo := ui.NewMemo(func() string {
+					p, _, _ := curPrompt()
+					return ch.promptReplyPreview(p)
+				})
+				ui.Show(func() bool { return replyMemo.Get() != "" }, func() {
+					ui.Text(replyMemo).Style(
+						s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted), s.MaxLines(3),
+					)
+				})
+				ui.Row().Style(s.Align(s.Center), s.Gap(space2)).Children(func() {
+					ui.Text(func() string {
+						_, i, total := curPrompt()
+						return fmt.Sprintf("%d / %d", i+1, total)
+					}).Style(
+						s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+					)
+					ui.Box().Style(s.Grow(1))
+					ui.Show(func() bool {
+						p, _, _ := curPrompt()
+						return outlineTime(p.at) != ""
+					}, func() {
+						ui.Text(func() string {
+							p, _, _ := curPrompt()
+							return outlineTime(p.at)
+						}).Style(
+							s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+						)
+					})
+				})
 			})
 		})
 	})
 }
 
-func bindOutlineKeys(c *ui.Context, ch *chat, panel ui.Element, prompts []prompt) {
+func bindOutlineKeys(ch *chat, panel ui.Element, prompts *ui.Memo[[]prompt]) {
 	o := &ch.outline
 	move := func(delta int) {
-		o.nav.index = min(max(o.nav.row(len(prompts))+delta, 0), len(prompts)-1)
+		ps := prompts.Peek()
+		if len(ps) == 0 {
+			return
+		}
+		o.nav.index = min(max(o.nav.row(len(ps))+delta, 0), len(ps)-1)
 		o.nav.moved = true
+		o.navIdx.Set(o.nav.index)
 	}
-	o.panel.OnShortcut(c, 0, ui.KeyUp, func() { move(-1) })
-	o.panel.OnShortcut(c, ui.Ctrl, ui.KeyP, func() { move(-1) })
-	o.panel.OnShortcut(c, 0, ui.KeyDown, func() { move(1) })
-	o.panel.OnShortcut(c, ui.Ctrl, ui.KeyN, func() { move(1) })
-	o.panel.OnShortcut(c, 0, ui.KeyEnter, func() {
-		p := prompts[o.nav.row(len(prompts))]
-		o.open = false
-		ch.jump(p)
-	})
-	o.panel.OnShortcut(c, 0, ui.KeyEscape, func() { o.open = false })
-	if panel.OverlayShortcut(0, ui.KeyEscape) {
-		o.open = false
-	}
+	panel.OnShortcut(0, ui.KeyUp, func() { move(-1) }).
+		OnShortcut(ui.Ctrl, ui.KeyP, func() { move(-1) }).
+		OnShortcut(0, ui.KeyDown, func() { move(1) }).
+		OnShortcut(ui.Ctrl, ui.KeyN, func() { move(1) }).
+		OnShortcut(0, ui.KeyEnter, func() {
+			ps := prompts.Peek()
+			if len(ps) == 0 {
+				return
+			}
+			p := ps[o.nav.row(len(ps))]
+			setSig(o.openSig, false)
+			ch.jump(p)
+		}).
+		OnShortcut(0, ui.KeyEscape, func() { setSig(o.openSig, false) }).
+		OverlayShortcut(0, ui.KeyEscape, func() { setSig(o.openSig, false) })
 }
 
 // jump 滚到大纲里的一条提问，让它排在视野顶端。它还没加载进对话时，记下要跳到它，
 // 由 loadOlder 一路加载过来，到了再由 seek 滚过去。
 func (ch *chat) jump(p prompt) {
-	if row := rowOf(ch.blocks(), p); row >= 0 {
-		ch.list.ScrollTo(row, ui.Start)
-		return
+	if ch.listEl != nil {
+		if row := rowOf(ch.blocksSig.Peek(), p); row >= 0 {
+			ch.listEl.ScrollTo(row, s.Start)
+			return
+		}
 	}
 	ch.seekSeq = p.seq
+	ch.bump()
 }
 
 // seek 在要跳到的提问加载进来之后滚到它。
-func (ch *chat) seek(blocks []block) {
-	if ch.seekSeq == 0 {
+func (ch *chat) seek(blocks []*chatBlock) {
+	if ch.seekSeq == 0 || ch.listEl == nil {
 		return
 	}
 	if row := rowOf(blocks, prompt{seq: ch.seekSeq}); row >= 0 {
-		ch.list.ScrollTo(row, ui.Start)
+		ch.listEl.ScrollTo(row, s.Start)
 		ch.seekSeq = 0
 	}
 }
 
 // rowOf 返回大纲里的提问所在的行；还没加载进对话时为 -1。
-func rowOf(blocks []block, p prompt) int {
-	return slices.IndexFunc(blocks, func(b block) bool {
-		it := b.items[0]
+func rowOf(blocks []*chatBlock, p prompt) int {
+	return slices.IndexFunc(blocks, func(cb *chatBlock) bool {
+		items := cb.itemsSig.Peek()
+		if len(items) == 0 {
+			return false
+		}
+		it := items[0]
 		return it.kind == itemUser && (it.id == p.id || p.seq != 0 && it.seq == p.seq)
 	})
 }

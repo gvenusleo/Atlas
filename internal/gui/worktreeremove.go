@@ -205,17 +205,18 @@ func (a *App) worktreeSessionRefs(
 }
 
 func (a *App) inspectWorktreeRemoval(d *worktreePicker, entry worktreeEntry) {
-	if !a.worktreePickerCurrent(d) || !d.open || a.worktreeBusy() ||
+	if !a.worktreePickerCurrent(d) || !d.isOpen() || a.worktreeBusy() ||
 		worktreeRemoveReason(*d.list, entry) != "" {
 		return
 	}
-	d.open = false
+	d.open.Set(false)
 	if reason := a.worktreeUseReason(entry.cwd); reason != "" {
-		a.toast = reason
+		a.showToast(reason)
 		return
 	}
 	p := &worktreeRemoval{entry: entry, loading: true}
 	d.removal = p
+	a.bumpWorktree()
 	cwd, common := d.cwd, d.list.common
 	recovering := maps.Clone(a.wt.recoveries)
 	go func() {
@@ -237,8 +238,14 @@ func (a *App) inspectWorktreeRemoval(d *worktreePicker, entry worktreeEntry) {
 			p.loading, p.refs, p.ignoredCount = false, refs, ignoredCount
 			if err != nil {
 				d.removal = nil
-				a.toast = "无法移除工作树：" + err.Error()
+				a.bumpWorktree()
+				a.showToast("无法移除工作树：" + err.Error())
+				return
 			}
+			if d.removalOpen != nil {
+				d.removalOpen.Set(true)
+			}
+			a.bumpWorktree()
 		})
 	}()
 }
@@ -249,7 +256,7 @@ func (a *App) removeWorktree(d *worktreePicker, p *worktreeRemoval) {
 	}
 	entry := p.entry
 	if reason := a.worktreeUseReason(entry.cwd); reason != "" {
-		a.toast = reason
+		a.showToast(reason)
 		return
 	}
 	cwd, refs := d.cwd, p.refs
@@ -265,6 +272,7 @@ func (a *App) removeWorktree(d *worktreePicker, p *worktreeRemoval) {
 		}
 	}
 	a.wt.mutating, a.wt.mutatingCwds = entry.cwd, crossCwds
+	a.bumpWorktree()
 	recovering := maps.Clone(a.wt.recoveries)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), worktreeWriteTimeout)
@@ -382,10 +390,11 @@ func (a *App) finishWorktreeRemoval(
 		}
 		a.markWorktreeMissing(record, cwds)
 	}
+	a.bumpWorktree()
 	if err != nil {
-		a.toast = "移除工作树失败：" + err.Error()
+		a.showToast("移除工作树失败：" + err.Error())
 	} else {
-		a.toast = "已将工作树移入废纸篓：" + shortPath(record.Root)
+		a.showToast("已将工作树移入废纸篓：" + shortPath(record.Root))
 	}
 }
 
@@ -399,6 +408,7 @@ func (a *App) markWorktreeMissing(record worktreeRecovery, cwds []string) {
 		ch.branch = branchState{}
 		ch.ready, ch.cwdGone = false, true
 		ch.err = "工作树已移除：" + record.Root
+		ch.bump()
 		a.askCwdGone(ch)
 	}
 }
