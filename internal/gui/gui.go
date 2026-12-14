@@ -390,6 +390,7 @@ func (a *App) applyAgentStateUpdate(u protocol.AgentStateUpdate) {
 			a.agents[i].Status = u.Status
 			a.agents[i].Error = u.Error
 			a.agents[i].Stderr = u.Stderr
+			a.agents[i].Subscription = u.Subscription
 			a.agents[i].Auth = u.Auth
 		}
 	}

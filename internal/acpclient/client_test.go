@@ -20,20 +20,21 @@ import (
 )
 
 type fakeAgent struct {
-	mu           sync.Mutex
-	conn         *acp.AgentSideConnection
-	requireAuth  bool
-	authed       bool
-	permOutcome  acp.RequestPermissionOutcome
-	promptCalls  []string
-	promptGate   chan struct{}
-	promptSignal chan string
-	promptHook   func(ctx context.Context, text string) (acp.PromptResponse, error, bool)
-	cancelCh     chan struct{}
-	renamedTitle string
-	deletedID    string
-	boolConfig   bool
-	replayDone   bool
+	mu             sync.Mutex
+	conn           *acp.AgentSideConnection
+	requireAuth    bool
+	authed         bool
+	permOutcome    acp.RequestPermissionOutcome
+	promptCalls    []string
+	promptGate     chan struct{}
+	promptSignal   chan string
+	promptHook     func(ctx context.Context, text string) (acp.PromptResponse, error, bool)
+	newSessionHook func(ctx context.Context) acp.Meta
+	cancelCh       chan struct{}
+	renamedTitle   string
+	deletedID      string
+	boolConfig     bool
+	replayDone     bool
 }
 
 var (
@@ -89,16 +90,22 @@ func (a *fakeAgent) ResumeSession(
 }
 
 func (a *fakeAgent) NewSession(
-	_ context.Context, _ acp.NewSessionRequest,
+	ctx context.Context, _ acp.NewSessionRequest,
 ) (acp.NewSessionResponse, error) {
 	a.mu.Lock()
 	needAuth := a.requireAuth && !a.authed
 	bVal := a.boolConfig
+	hook := a.newSessionHook
 	a.mu.Unlock()
 	if needAuth {
 		return acp.NewSessionResponse{}, acp.NewAuthRequired(nil)
 	}
+	var meta acp.Meta
+	if hook != nil {
+		meta = hook(ctx)
+	}
 	return acp.NewSessionResponse{
+		Meta:      meta,
 		SessionId: "s-1",
 		Modes: &acp.SessionModeState{
 			CurrentModeId: "code",

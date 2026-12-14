@@ -254,13 +254,14 @@ type AvailableCommandsUpdate struct {
 	Commands []Command `json:"commands,omitempty"`
 }
 
-// AgentStateUpdate 报告外部 Agent 的连接状态、错误或鉴权要求变化。
+// AgentStateUpdate 报告外部 Agent 的连接状态、错误、鉴权要求或订阅名称变化。
 type AgentStateUpdate struct {
-	AgentID string         `json:"agentId"`
-	Status  AgentStatus    `json:"status"`
-	Error   string         `json:"error,omitempty"`
-	Stderr  string         `json:"stderr,omitempty"`
-	Auth    *AuthChallenge `json:"auth,omitempty"`
+	AgentID      string         `json:"agentId"`
+	Status       AgentStatus    `json:"status"`
+	Error        string         `json:"error,omitempty"`
+	Stderr       string         `json:"stderr,omitempty"`
+	Subscription string         `json:"subscription,omitempty"`
+	Auth         *AuthChallenge `json:"auth,omitempty"`
 }
 
 func (UserMessageChunk) Type() string        { return "user_message_chunk" }

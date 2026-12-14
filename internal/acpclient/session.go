@@ -77,6 +77,7 @@ func (c *Client) NewSession(
 	if err != nil {
 		return protocol.NewSessionResponse{}, err
 	}
+	subGen := c.currentSubscriptionGen()
 	resp, err := conn.NewSession(ctx, acp.NewSessionRequest{
 		Cwd:        req.Cwd,
 		McpServers: []acp.McpServer{},
@@ -84,7 +85,7 @@ func (c *Client) NewSession(
 	if err != nil {
 		return protocol.NewSessionResponse{}, c.handleRPCError(err)
 	}
-	c.clearAuthRequired()
+	c.applySessionMeta(conn, subGen, resp.Meta)
 	remoteID := string(resp.SessionId)
 	if remoteID == "" {
 		return protocol.NewSessionResponse{}, errors.New("外部 Agent 返回了空的会话标识")
@@ -171,6 +172,7 @@ func (c *Client) loadRemoteSession(
 	c.mu.Lock()
 	canLoad := c.agentCaps.LoadSession
 	canResume := c.agentCaps.SessionCapabilities.Resume != nil
+	subGen := c.subscriptionGen
 	epoch := c.nextEpochLocked()
 	c.mu.Unlock()
 
@@ -195,12 +197,12 @@ func (c *Client) loadRemoteSession(
 	c.sessions[remoteID] = s
 	c.mu.Unlock()
 
-	options, err := c.invokeLoadOrResume(ctx, conn, remoteID, cwd, canLoad)
+	options, meta, err := c.invokeLoadOrResume(ctx, conn, remoteID, cwd, canLoad)
 	if err != nil {
 		c.forgetSession(remoteID, s)
 		return protocol.OpenSessionResponse{}, c.handleRPCError(err)
 	}
-	c.clearAuthRequired()
+	c.applySessionMeta(conn, subGen, meta)
 
 	s.mu.Lock()
 	s.replaying = false
@@ -214,7 +216,7 @@ func (c *Client) loadRemoteSession(
 
 func (c *Client) invokeLoadOrResume(
 	ctx context.Context, conn *acp.ClientSideConnection, remoteID, cwd string, canLoad bool,
-) ([]protocol.ConfigOption, error) {
+) ([]protocol.ConfigOption, acp.Meta, error) {
 	if canLoad {
 		resp, err := conn.LoadSession(ctx, acp.LoadSessionRequest{
 			SessionId:  acp.SessionId(remoteID),
@@ -222,9 +224,9 @@ func (c *Client) invokeLoadOrResume(
 			McpServers: []acp.McpServer{},
 		})
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return translateConfigOptions(resp.ConfigOptions, resp.Modes), nil
+		return translateConfigOptions(resp.ConfigOptions, resp.Modes), resp.Meta, nil
 	}
 	resp, err := conn.ResumeSession(ctx, acp.ResumeSessionRequest{
 		SessionId:  acp.SessionId(remoteID),
@@ -232,9 +234,9 @@ func (c *Client) invokeLoadOrResume(
 		McpServers: []acp.McpServer{},
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return translateConfigOptions(resp.ConfigOptions, resp.Modes), nil
+	return translateConfigOptions(resp.ConfigOptions, resp.Modes), resp.Meta, nil
 }
 
 func (c *Client) forgetSession(remoteID string, target *session) {

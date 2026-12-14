@@ -84,6 +84,7 @@ type AgentInfo struct {
 	Error        string              `json:"error,omitempty"`
 	Stderr       string              `json:"stderr,omitempty"`
 	Version      string              `json:"version,omitempty"`
+	Subscription string              `json:"subscription,omitempty"`
 	Capabilities SessionCapabilities `json:"capabilities"`
 	Auth         *AuthChallenge      `json:"auth,omitempty"`
 }

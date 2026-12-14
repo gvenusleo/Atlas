@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	acp "github.com/coder/acp-go-sdk"
+
 	"github.com/gvenusleo/atlas/internal/config"
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
@@ -91,5 +93,134 @@ func TestClientQuotaConcurrencyAndClose(t *testing.T) {
 	}
 	if _, err := closing.GetQuota(t.Context(), false); !errors.Is(err, protocol.ErrClosed) {
 		t.Fatalf("关闭后 GetQuota 错误 = %v，期望 ErrClosed", err)
+	}
+}
+
+// 验证订阅名称在并发 Authenticate、鉴权状态切换、异常断连与关闭下的代次隔离与清理。
+func TestClientSubscriptionConcurrencyAndLifecycle(t *testing.T) {
+	mustTierMeta := func(name string) acp.Meta {
+		t.Helper()
+		meta, err := acp.NewMeta(map[string]any{
+			"antigravity": map[string]any{
+				"tier": map[string]any{"name": name},
+			},
+		})
+		if err != nil {
+			t.Fatalf("构造 _meta 失败：%v", err)
+		}
+		return meta
+	}
+
+	cwd := t.TempDir()
+	fa := &fakeAgent{}
+	dial, killLatest := pipeDial(fa)
+	var mu sync.Mutex
+	var states []protocol.AgentStateUpdate
+	cli := New(config.AgentConfig{ID: "antigravity", Name: "Antigravity", Command: "agy"}, Options{
+		Dial: dial,
+		OnNotify: func(n protocol.Notification) {
+			if u, ok := n.Update.(protocol.AgentStateUpdate); ok {
+				mu.Lock()
+				states = append(states, u)
+				mu.Unlock()
+			}
+		},
+	})
+	t.Cleanup(func() { _ = cli.Close(context.Background()) })
+
+	// 1. 正常建会话提取订阅名称并规范化控制字符与多行内容。
+	fa.mu.Lock()
+	fa.newSessionHook = func(context.Context) acp.Meta {
+		return mustTierMeta("Google AI\x00 Ultra\nignored line")
+	}
+	fa.mu.Unlock()
+	if _, err := cli.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: cwd}); err != nil {
+		t.Fatalf("首次 NewSession 失败：%v", err)
+	}
+	if got := cli.Info(false).Subscription; got != "Google AI Ultra" {
+		t.Fatalf("首次订阅名称 = %q，期望 %q", got, "Google AI Ultra")
+	}
+
+	// 2. 在途 NewSession 与 Authenticate 并发竞争时，旧会话响应不得回写已被清空的订阅名称。
+	started := make(chan struct{})
+	release := make(chan struct{})
+	fa.mu.Lock()
+	fa.newSessionHook = func(context.Context) acp.Meta {
+		close(started)
+		<-release
+		return mustTierMeta("Google AI Ultra")
+	}
+	fa.mu.Unlock()
+	staleDone := make(chan error, 1)
+	go func() {
+		_, err := cli.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: cwd})
+		staleDone <- err
+	}()
+	<-started
+	if err := cli.Authenticate(t.Context(), "token"); err != nil {
+		t.Fatalf("Authenticate 失败：%v", err)
+	}
+	if got := cli.Info(false).Subscription; got != "" {
+		t.Fatalf("Authenticate 后订阅名称未清空：%q", got)
+	}
+	close(release)
+	if err := <-staleDone; err != nil {
+		t.Fatalf("在途 NewSession 返回错误：%v", err)
+	}
+	if got := cli.Info(false).Subscription; got != "" {
+		t.Fatalf("过期在途响应回写了旧订阅名称：%q", got)
+	}
+
+	// 3. 收到未鉴权通知清空订阅名称，随后会话恢复鉴权时保留新响应里的订阅名称。
+	fa.mu.Lock()
+	fa.newSessionHook = func(context.Context) acp.Meta {
+		return mustTierMeta("Google AI Pro")
+	}
+	fa.mu.Unlock()
+	if _, err := cli.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: cwd}); err != nil {
+		t.Fatalf("切号后 NewSession 失败：%v", err)
+	}
+	if got := cli.Info(false).Subscription; got != "Google AI Pro" {
+		t.Fatalf("切号后订阅名称 = %q，期望 %q", got, "Google AI Pro")
+	}
+	h := &acpHandler{client: cli}
+	_ = h.UnstableAuthStatusUpdate(t.Context(), acp.UnstableAuthStatusUpdateNotification{
+		State: acp.UnstableAuthStateUnauthenticated,
+	})
+	if got := cli.Info(false).Subscription; got != "" {
+		t.Fatalf("未鉴权通知后订阅名称未清空：%q", got)
+	}
+	if _, err := cli.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: cwd}); err != nil {
+		t.Fatalf("鉴权恢复后 NewSession 失败：%v", err)
+	}
+	if got := cli.Info(false).Subscription; got != "Google AI Pro" {
+		t.Fatalf("鉴权恢复后新订阅名称丢失：%q", got)
+	}
+
+	// 4. 异常断连清空订阅名称。
+	killLatest()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		info := cli.Info(false)
+		if info.Status == protocol.AgentDisconnected && info.Subscription == "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if info := cli.Info(false); info.Status != protocol.AgentDisconnected || info.Subscription != "" {
+		t.Fatalf("异常断连后状态异常：status=%q subscription=%q", info.Status, info.Subscription)
+	}
+
+	mu.Lock()
+	sawUltra := false
+	for _, u := range states {
+		if u.Subscription == "Google AI Ultra" {
+			sawUltra = true
+			break
+		}
+	}
+	mu.Unlock()
+	if !sawUltra {
+		t.Fatal("未收到携带订阅名称的 AgentStateUpdate 通知")
 	}
 }

@@ -78,23 +78,25 @@ type Client struct {
 	lockMu       sync.Mutex
 	sessionLocks map[string]*sessionGate
 
-	mu          sync.Mutex
-	cfg         config.AgentConfig
-	conn        *acp.ClientSideConnection
-	transport   *Transport
-	connGen     uint64
-	epochSeq    uint64
-	status      protocol.AgentStatus
-	errText     string
-	stderr      string
-	agentName   string
-	version     string
-	agentCaps   acp.AgentCapabilities
-	protoCaps   protocol.SessionCapabilities
-	authMethods []acp.AuthMethod
-	auth        *protocol.AuthChallenge
-	sessions    map[string]*session
-	closed      bool
+	mu              sync.Mutex
+	cfg             config.AgentConfig
+	conn            *acp.ClientSideConnection
+	transport       *Transport
+	connGen         uint64
+	epochSeq        uint64
+	status          protocol.AgentStatus
+	errText         string
+	stderr          string
+	agentName       string
+	version         string
+	subscription    string
+	subscriptionGen uint64
+	agentCaps       acp.AgentCapabilities
+	protoCaps       protocol.SessionCapabilities
+	authMethods     []acp.AuthMethod
+	auth            *protocol.AuthChallenge
+	sessions        map[string]*session
+	closed          bool
 }
 
 // New 创建外部 ACP Agent 客户端；此时不启动子进程，首次实际使用时再懒启动。
@@ -143,6 +145,7 @@ func (c *Client) UpdateConfig(cfg config.AgentConfig) {
 		!maps.Equal(c.cfg.Env, cfg.Env)
 	c.cfg = cloneConfig(cfg)
 	if launchChanged {
+		c.clearSubscriptionLocked()
 		c.protoCaps.Quota = supportsQuota(cfg)
 	}
 	c.mu.Unlock()
@@ -164,6 +167,7 @@ func (c *Client) Info(isDefault bool) protocol.AgentInfo {
 		Error:        c.errText,
 		Stderr:       c.stderr,
 		Version:      c.version,
+		Subscription: c.subscription,
 		Capabilities: c.protoCaps,
 		Auth:         cloneAuth(c.auth),
 	}
@@ -265,6 +269,7 @@ func (c *Client) finishConnect(
 	c.conn, c.transport = conn, tr
 	c.status, c.errText, c.stderr = status, "", ""
 	c.agentName, c.version = agentName, version
+	c.clearSubscriptionLocked()
 	c.agentCaps, c.protoCaps = resp.AgentCapabilities, protoCaps
 	c.authMethods, c.auth = resp.AuthMethods, auth
 	c.mu.Unlock()
@@ -323,6 +328,7 @@ func (c *Client) watchDisconnect(gen uint64, conn *acp.ClientSideConnection, tr 
 		return
 	}
 	c.conn, c.transport = nil, nil
+	c.clearSubscriptionLocked()
 	c.status, c.stderr = protocol.AgentDisconnected, stderr
 	c.errText = "Agent 进程已断开连接"
 	errMsg := c.errText
@@ -400,8 +406,14 @@ func (c *Client) Authenticate(ctx context.Context, methodID string) error {
 	}); err != nil {
 		return fmt.Errorf("鉴权失败：%w", err)
 	}
+	c.mu.Lock()
+	authChanged := c.clearAuthRequiredLocked()
+	subCleared := c.clearSubscriptionLocked()
+	c.mu.Unlock()
 	c.invalidateQuota()
-	c.clearAuthRequired()
+	if authChanged || subCleared {
+		c.broadcastAgentState()
+	}
 	return nil
 }
 
@@ -414,6 +426,7 @@ func (c *Client) Close(ctx context.Context) error {
 	c.closed = true
 	tr, conn := c.transport, c.conn
 	c.conn, c.transport = nil, nil
+	c.clearSubscriptionLocked()
 	c.status = protocol.AgentDisconnected
 	sessions := slices.Collect(maps.Values(c.sessions))
 	clear(c.sessions)
@@ -456,6 +469,7 @@ func (c *Client) disconnectCurrent(reason string) {
 	tr, conn := c.transport, c.conn
 	c.connGen++
 	c.conn, c.transport = nil, nil
+	c.clearSubscriptionLocked()
 	if !c.closed {
 		c.status = protocol.AgentDisconnected
 	}
@@ -524,6 +538,7 @@ func wrapInitError(name string, err error, stderr string) error {
 func (c *Client) handleRPCError(err error) error {
 	if reqErr, ok := errors.AsType[*acp.RequestError](err); ok && reqErr.Code == -32000 {
 		c.mu.Lock()
+		c.clearSubscriptionLocked()
 		c.status = protocol.AgentAuthRequired
 		c.auth = &protocol.AuthChallenge{
 			Message: cmp.Or(reqErr.Message, "需要登录后才能继续"),
@@ -535,13 +550,36 @@ func (c *Client) handleRPCError(err error) error {
 	return err
 }
 
-func (c *Client) clearAuthRequired() {
+func (c *Client) clearSubscriptionLocked() bool {
+	c.subscriptionGen++
+	if c.subscription == "" {
+		return false
+	}
+	c.subscription = ""
+	return true
+}
+
+func (c *Client) currentSubscriptionGen() uint64 {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.subscriptionGen
+}
+
+func (c *Client) clearAuthRequiredLocked() bool {
 	changed := c.auth != nil || c.status == protocol.AgentAuthRequired
 	c.auth = nil
 	if c.status == protocol.AgentAuthRequired {
 		c.status = protocol.AgentReady
 		c.errText = ""
+	}
+	return changed
+}
+
+func (c *Client) clearAuthRequired() {
+	c.mu.Lock()
+	changed := c.clearAuthRequiredLocked()
+	if changed {
+		c.clearSubscriptionLocked()
 	}
 	c.mu.Unlock()
 	if changed {
@@ -556,11 +594,12 @@ func (c *Client) broadcastAgentState() {
 	}
 	c.mu.Lock()
 	update := protocol.AgentStateUpdate{
-		AgentID: c.cfg.ID,
-		Status:  c.status,
-		Error:   c.errText,
-		Stderr:  c.stderr,
-		Auth:    cloneAuth(c.auth),
+		AgentID:      c.cfg.ID,
+		Status:       c.status,
+		Error:        c.errText,
+		Stderr:       c.stderr,
+		Subscription: c.subscription,
+		Auth:         cloneAuth(c.auth),
 	}
 	c.mu.Unlock()
 	c.opts.OnNotify(protocol.Notification{Update: update})
