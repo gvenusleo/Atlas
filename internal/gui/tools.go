@@ -29,7 +29,24 @@ var (
 		s.Hover(s.Background(tokenFillSubtle)),
 	)
 	expandFlatTriggerStyle = s.Of(
-		s.Align(s.Center), s.Gap(space1+2), s.AlignSelf(s.Start), s.Padding(space1/2, 0),
+		s.Align(s.Center), s.Gap(space1+2), s.AlignSelf(s.Start),
+		s.MinHeight(controlHeightSM), s.Padding(space1/2, 0),
+	)
+	stepHeaderAnim  = ui.Animation{Duration: 150 * time.Millisecond, Ease: ui.EaseOut}
+	stepMorph       = ui.ContentTransition{Morph: true, Animation: stepHeaderAnim}
+	stepChevronAttr = ui.Animate(&ui.Transition{
+		Animation: stepHeaderAnim,
+		Pose:      true,
+		Position:  true,
+	})
+	stepPillAttr = s.Of(
+		ui.Animate(&ui.Transition{
+			Animation: stepHeaderAnim,
+			Opacity:   true,
+			Position:  true,
+		}),
+		s.Enter(s.Opacity(0)),
+		s.Exit(s.Opacity(0)),
 	)
 	toolPathBtnStyle = s.Of(
 		s.AlignSelf(s.Start), s.Padding(1, space1), s.Radius(radiusXS),
@@ -39,23 +56,23 @@ var (
 )
 
 var toolVerbs = map[string][2]string{
-	"shell":     {"已运行", "正在运行"},
-	"read":      {"已读取", "正在读取"},
-	"write":     {"已写入", "正在写入"},
-	"create":    {"已创建", "正在创建"},
-	"overwrite": {"已覆盖", "正在覆盖"},
-	"edit":      {"已编辑", "正在编辑"},
+	"shell":     {"已运行", "运行中"},
+	"read":      {"已读取", "读取中"},
+	"write":     {"已写入", "写入中"},
+	"create":    {"已创建", "创建中"},
+	"overwrite": {"已覆盖", "覆盖中"},
+	"edit":      {"已编辑", "编辑中"},
 }
 
 var toolKindVerbs = map[protocol.ToolKind][2]string{
-	protocol.ToolRead:    {"已读取", "正在读取"},
-	protocol.ToolEdit:    {"已编辑", "正在编辑"},
-	protocol.ToolDelete:  {"已删除", "正在删除"},
-	protocol.ToolMove:    {"已移动", "正在移动"},
-	protocol.ToolSearch:  {"已搜索", "正在搜索"},
-	protocol.ToolExecute: {"已运行", "正在运行"},
-	protocol.ToolThink:   {"已思考", "正在思考"},
-	protocol.ToolFetch:   {"已获取", "正在获取"},
+	protocol.ToolRead:    {"已读取", "读取中"},
+	protocol.ToolEdit:    {"已编辑", "编辑中"},
+	protocol.ToolDelete:  {"已删除", "删除中"},
+	protocol.ToolMove:    {"已移动", "移动中"},
+	protocol.ToolSearch:  {"已搜索", "搜索中"},
+	protocol.ToolExecute: {"已运行", "运行中"},
+	protocol.ToolThink:   {"已思考", "思考中"},
+	protocol.ToolFetch:   {"已获取", "获取中"},
 }
 
 type toolArgs struct {
@@ -177,7 +194,7 @@ func (it *item) title() (verb, subject, tip string) {
 	if !it.isBuiltinTool() {
 		verbs, hasKind := toolKindVerbs[it.toolKind]
 		if !hasKind {
-			verbs = [2]string{"已调用", "正在调用"}
+			verbs = [2]string{"已调用", "调用中"}
 		}
 		verb = verbs[0]
 		if !it.done {
@@ -230,7 +247,7 @@ func (a *App) stepGroup(ch *chat, itemsSig *ui.Signal[[]*item]) {
 			}{l, ad, rm}
 		})
 		expandable(ch, first.shownSig, func() string { return summary.Get().label }, false, func() {
-			ui.Text(func() string { return summary.Get().label }).Style(
+			ui.Text(func() string { return summary.Get().label }).ContentTransition(stepMorph).Style(
 				s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
 			)
 			ui.Show(func() bool {
@@ -327,7 +344,7 @@ func (a *App) toolStep(ch *chat, it *item, card bool) {
 		return strings.TrimSpace(st.verb + " " + st.subject)
 	}
 	expandable(ch, it.openSig, label, card, func() {
-		ui.Text(func() string { return info.Get().verb }).Style(
+		ui.Text(func() string { return info.Get().verb }).ContentTransition(stepMorph).Style(
 			s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
 		)
 		ui.Show(func() bool { return info.Get().subject != "" }, func() {
@@ -407,7 +424,7 @@ func expandable[L ui.StringValue](
 	}).Children(func() {
 		head()
 		ui.Icon(chevronIcon).Style(
-			s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted), chevronAnimAttr,
+			s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted), stepChevronAttr,
 			s.Rotate(func() float32 {
 				if open.Get() {
 					return 90
@@ -448,7 +465,7 @@ func (g tally) phrase() string {
 	case g.key == thinkingKey:
 		return "已思考"
 	case g.key == otherKey && g.running > 0:
-		out = fmt.Sprintf("正在调用 %d 个工具", g.n)
+		out = fmt.Sprintf("调用中 %d 个工具", g.n)
 	case g.key == otherKey:
 		out = fmt.Sprintf("已调用 %d 个工具", g.n)
 	case g.key == "shell":
@@ -505,6 +522,7 @@ const badgeHeight = controlHeightSM - space1
 func diffPill(counts func() (added, removed int)) {
 	ui.Row().Style(
 		s.Height(badgeHeight), s.NoShrink(true), s.Radius(radiusXS), s.Overflow(s.Clip),
+		stepPillAttr,
 	).Children(func() {
 		ui.Row().Style(
 			s.Height(badgeHeight), s.Align(s.Center), s.Padding(0, space1+2),
