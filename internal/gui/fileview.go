@@ -74,20 +74,16 @@ func (a *App) filesCard(ch *chat, cardW func() float32) {
 
 	card.Children(func() {
 		a.fileTabs(ch)
-		ui.Show(fp.treeHiddenSig, func() {
-			a.fileContent(ch)
-		}, func() {
-			sp := quietSplit(fp.treeWidthSig, func(t *ui.Theme) s.Color { return t.Border },
-				func() { a.fileTree(ch) },
-				func() { a.fileContent(ch) },
-			).Reset(treeDefault).Limits(ui.SplitLimits{FirstMin: treeMin})
-			sp.Style(s.Grow(1), s.MinHeight(0))
-			ui.Watch(func() float32 { return max(cardW()*0.45, treeMin) }, func(maxW, _ float32) {
-				sp.Limits(ui.SplitLimits{FirstMin: treeMin, FirstMax: maxW})
-				if fp.treeWidthSig.Peek() > maxW {
-					fp.treeWidthSig.Set(maxW)
-				}
-			})
+		sp := quietSplit(fp.treeWidthSig, func(t *ui.Theme) s.Color { return t.Border },
+			func() { a.fileTree(ch) },
+			func() { a.fileContent(ch) },
+		).Reset(treeDefault).Limits(ui.SplitLimits{FirstMin: treeMin}).Collapsed(fp.treeHiddenSig)
+		sp.Style(s.Grow(1), s.MinHeight(0))
+		ui.Watch(func() float32 { return max(cardW()*0.45, treeMin) }, func(maxW, _ float32) {
+			sp.Limits(ui.SplitLimits{FirstMin: treeMin, FirstMax: maxW})
+			if fp.treeWidthSig.Peek() > maxW {
+				fp.treeWidthSig.Set(maxW)
+			}
 		})
 	})
 }
@@ -435,47 +431,23 @@ func (a *App) markdownFile(ch *chat, tb *fileTab) {
 	docMemo := ui.NewMemo(func() *markdownPreview {
 		return tb.previewMarkdown()
 	})
-	type mdMatches struct {
-		lines []int
-		total int
-	}
-	matchLines := ui.NewMemoFunc(func() mdMatches {
-		q := strings.ToLower(strings.TrimSpace(findQuery.Get()))
-		text := docMemo.Get().text
-		total := max(lineCount(text), 1)
-		if q == "" {
-			return mdMatches{total: total}
-		}
-		var lines []int
-		lineNo := 0
-		for line := range strings.SplitSeq(text, "\n") {
-			lower := strings.ToLower(line)
-			for off := 0; off < len(lower); {
-				i := strings.Index(lower[off:], q)
-				if i < 0 {
-					break
-				}
-				lines = append(lines, lineNo)
-				off += i + len(q)
+	found := &ui.TextHighlight{
+		Terms: func() []string {
+			if !findOpen.Get() {
+				return nil
 			}
-			lineNo++
-		}
-		return mdMatches{lines: lines, total: total}
-	}, nil)
-
-	ui.Watch(func() [2]any {
-		return [2]any{findQuery.Get(), findCurrent.Get()}
-	}, func(_, _ [2]any) {
-		m := matchLines.Peek()
-		idx := findCurrent.Peek()
-		if len(m.lines) == 0 || idx < 0 || idx >= len(m.lines) {
-			return
-		}
-		if maxY := tb.scroll.MaxY(); maxY > 0 {
-			ratio := float32(m.lines[idx]) / float32(max(m.total-1, 1))
-			tb.scroll.ScrollTo(0, ratio*maxY, ui.Smooth)
-		}
-	})
+			if q := strings.TrimSpace(findQuery.Get()); q != "" {
+				return []string{q}
+			}
+			return nil
+		},
+		Current: func() int {
+			if !findOpen.Get() {
+				return -1
+			}
+			return findCurrent.Get()
+		},
+	}
 
 	editable := func() bool {
 		a.wtRev.Get()
@@ -490,9 +462,7 @@ func (a *App) markdownFile(ch *chat, tb *fileTab) {
 		}
 	})
 	root.Children(func() {
-		atlasFindBar(findOpen, findQuery, func() int {
-			return len(matchLines.Get().lines)
-		}, findCurrent)
+		atlasFindBar(findOpen, findQuery, found.Count, findCurrent)
 
 		var scrollEl ui.Element
 		ui.ScrollView().Ref(&scrollEl).TrackScroll(tb.scroll).Style(s.Grow(1), s.MinHeight(0)).Children(func() {
@@ -521,6 +491,7 @@ func (a *App) markdownFile(ch *chat, tb *fileTab) {
 					view = markdown.View(func() string {
 						return docMemo.Get().text
 					}, opts)
+					view.HighlightText(found)
 					tb.mdView = view
 					ui.OnCleanup(func() {
 						if tb.mdView == view {
@@ -534,7 +505,9 @@ func (a *App) markdownFile(ch *chat, tb *fileTab) {
 }
 
 func imagePreview(tb *fileTab, src ui.ImageSource) {
+	c := ui.Current()
 	w, _ := ui.ImageSize(src)
+	releaseBitmapFromPath(c, src, tb.path, imageEdge)
 	ui.ScrollView().TrackScroll(tb.scroll).Style(s.Grow(1), s.MinHeight(0)).Children(func() {
 		ui.Column().Style(s.Padding(imageInset), s.Align(s.Center)).Children(func() {
 			frame := ui.Column().Style(

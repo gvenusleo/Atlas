@@ -466,6 +466,7 @@ func codeTheme(t *ui.Theme) *editor.Theme {
 		LineNumber:        t.TextMuted.Alpha(0.75),
 		ActiveLineNumber:  t.Text,
 		ActiveLine:        s.RGBA(0, 0, 0, 0.035),
+		ActiveLineGutter:  s.RGBA(0, 0, 0, 0.035),
 		Selection:         t.Selection,
 		InactiveSelection: t.Selection.Alpha(0.55),
 		Cursor:            t.Accent,
@@ -489,6 +490,7 @@ func codeTheme(t *ui.Theme) *editor.Theme {
 	}
 	if t.Dark {
 		th.ActiveLine = s.RGBA(255, 255, 255, 0.045)
+		th.ActiveLineGutter = th.ActiveLine
 		th.MatchingBracket = s.RGBA(255, 255, 255, 0.35)
 		th.Match = s.RGBA(255, 210, 60, 0.22)
 		th.CurrentMatch = s.RGBA(255, 160, 40, 0.5)

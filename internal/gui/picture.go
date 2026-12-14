@@ -2,6 +2,7 @@ package gui
 
 import (
 	"encoding/base64"
+	"image"
 
 	"github.com/egoist/mygo/plugins/loading"
 	s "github.com/egoist/mygo/style"
@@ -31,20 +32,42 @@ type picture struct {
 	edge    int
 	started bool
 	bitmap  *ui.Bitmap
+	raw     []byte // 压缩字节显著小于解码像素时保留，供显示后按需恢复像素
 	err     string
 	rev     *ui.Signal[int]
 }
 
 func decodePicture(img protocol.ContentBlock, edge int) (*ui.Bitmap, error) {
+	bmp, _, err := decodePictureWithRaw(img, edge)
+	return bmp, err
+}
+
+func decodePictureWithRaw(img protocol.ContentBlock, edge int) (*ui.Bitmap, []byte, error) {
 	data, err := base64.StdEncoding.DecodeString(img.Data)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	decoded, err := imaging.Decode(data, edge)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return ui.NewBitmap(decoded), nil
+	bmp := ui.NewBitmap(decoded)
+	w, h := bmp.Size()
+	// 仅在压缩字节远小于展开的 RGBA 缓冲时保留原始字节，确保严格降低内存占用。
+	if len(data) < 2*w*h {
+		return bmp, data, nil
+	}
+	return bmp, nil, nil
+}
+
+func (p *picture) releaseAfterShow(c *ui.Context) {
+	if p.bitmap == nil || len(p.raw) == 0 {
+		return
+	}
+	raw, edge := p.raw, p.edge
+	releaseBitmapAfterShow(c, p.bitmap, func() (image.Image, error) {
+		return imaging.Decode(raw, edge)
+	})
 }
 
 func (a *App) startDecode(p *picture) {
@@ -54,9 +77,9 @@ func (a *App) startDecode(p *picture) {
 	p.started = true
 	data, edge := p.data, p.edge
 	go func() {
-		bitmap, err := decodePicture(data, edge)
+		bitmap, raw, err := decodePictureWithRaw(data, edge)
 		a.win.Update(func() {
-			p.bitmap, p.data = bitmap, protocol.ContentBlock{}
+			p.bitmap, p.raw, p.data = bitmap, raw, protocol.ContentBlock{}
 			if err != nil {
 				p.err = err.Error()
 			}
@@ -76,6 +99,7 @@ func (a *App) openLightbox(src ui.ImageSource, title string) {
 }
 
 func (a *App) userPicture(p *picture) {
+	c := ui.Current()
 	a.startDecode(p)
 	ui.Dynamic(func() {
 		p.rev.Get()
@@ -93,6 +117,7 @@ func (a *App) userPicture(p *picture) {
 			})
 			return
 		}
+		p.releaseAfterShow(c)
 		pixelsW, pixelsH := p.bitmap.Size()
 		scale := min(1, userPictureWidth/float32(pixelsW), userPictureHeight/float32(pixelsH))
 		w, h := float32(pixelsW)*scale, float32(pixelsH)*scale
@@ -105,6 +130,7 @@ func (a *App) userPicture(p *picture) {
 }
 
 func (a *App) picturePreview(it *item) {
+	c := ui.Current()
 	p := it.pictures[0]
 	a.startDecode(p)
 
@@ -134,6 +160,7 @@ func (a *App) picturePreview(it *item) {
 			p.rev.Get()
 			switch {
 			case p.bitmap != nil:
+				p.releaseAfterShow(c)
 				wFn := func() float32 { w, _ := sizeFn(); return w }
 				hFn := func() float32 { _, h := sizeFn(); return h }
 				ui.ButtonBase().Style(

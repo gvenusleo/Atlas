@@ -111,7 +111,6 @@ func (a *App) changesCard(ch *chat, cardW func() float32) {
 			stateLoading bodyState = iota
 			stateError
 			stateEmpty
-			stateContentOnly
 			stateSplit
 		)
 		mode := func() bodyState {
@@ -123,8 +122,6 @@ func (a *App) changesCard(ch *chat, cardW func() float32) {
 				return stateError
 			case len(cp.set.files) == 0:
 				return stateEmpty
-			case cp.treeHiddenSig.Get():
-				return stateContentOnly
 			default:
 				return stateSplit
 			}
@@ -140,13 +137,11 @@ func (a *App) changesCard(ch *chat, cardW func() float32) {
 				}, "重试", func() { a.refreshChanges(ch) })
 			case stateEmpty:
 				a.changeEmptyState(ch)
-			case stateContentOnly:
-				a.changeContent(ch, contentW, effectiveSplit, hasBanner)
 			case stateSplit:
 				sp := quietSplit(cp.treeWidthSig, func(t *ui.Theme) s.Color { return t.Border },
 					func() { a.changeSidebar(ch) },
 					func() { a.changeContent(ch, contentW, effectiveSplit, hasBanner) },
-				).Reset(treeDefault).Limits(ui.SplitLimits{FirstMin: treeMin})
+				).Reset(treeDefault).Limits(ui.SplitLimits{FirstMin: treeMin}).Collapsed(cp.treeHiddenSig)
 				sp.Style(s.Grow(1), s.MinHeight(0))
 				ui.Watch(func() float32 { return max(cardW()*0.42, treeMin) }, func(maxW, _ float32) {
 					sp.Limits(ui.SplitLimits{FirstMin: treeMin, FirstMax: maxW})

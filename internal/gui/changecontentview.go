@@ -610,6 +610,8 @@ func changeImageCompare(v *changeView, sideBySide, fitContent bool) {
 }
 
 func imageDiffPane(title, rel string, img *changeImage, grow bool) {
+	c := ui.Current()
+	releaseBitmapFromPath(c, img.src, img.restorePath, imageEdge)
 	col := ui.Column().Key("img-pane-"+title).Style(s.Gap(space2), s.Align(s.Center))
 	if grow {
 		col.Style(s.Grow(1), s.Basis(0), s.MinWidth(0))

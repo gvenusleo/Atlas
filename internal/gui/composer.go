@@ -1,10 +1,12 @@
 package gui
 
 import (
+	"fmt"
 	"slices"
 
 	"github.com/egoist/mygo/plugins/loading"
 	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/protocol"
@@ -236,8 +238,34 @@ func (a *App) disconnectedBanner(ch *chat) {
 	})
 }
 
+func composerDropHint(files []string) string {
+	if len(files) == 0 {
+		return "松开以添加文件"
+	}
+	var imgs, refs int
+	for _, p := range files {
+		if isImageFile(p) {
+			imgs++
+		} else {
+			refs++
+		}
+	}
+	switch {
+	case imgs > 0 && refs > 0:
+		return fmt.Sprintf("松开以添加 %d 张图片并引用 %d 个文件", imgs, refs)
+	case imgs > 1:
+		return fmt.Sprintf("松开以添加 %d 张图片", imgs)
+	case imgs == 1:
+		return "松开以添加图片"
+	case refs > 1:
+		return fmt.Sprintf("松开以引用 %d 个文件", refs)
+	default:
+		return "松开以引用文件"
+	}
+}
+
 func (a *App) composerInput(ch *chat) ui.Element {
-	dragOver := ui.NewSignal(false)
+	dragHint := ui.NewSignal("")
 	lockedFn := func() bool {
 		ch.stateRev.Get()
 		return ch.queueEditing != nil && ch.queueEditing.saving
@@ -246,20 +274,32 @@ func (a *App) composerInput(ch *chat) ui.Element {
 		ch.stateRev.Get()
 		return ch.queueEditing != nil
 	}
+	dropOpts := transfer.DropOptions{
+		Formats:    []transfer.Format{transfer.FileList},
+		Operations: transfer.Copy | transfer.Move,
+	}
 	card := ui.Column().Key("composer-card").Style(
 		s.Radius(radiusLG), s.Background(s.Palette.Background),
 		s.BorderWidth(1), cardShadowAttr,
 		s.BorderColor(func() s.Color {
-			if dragOver.Get() && !lockedFn() && !ch.loading {
+			if dragHint.Get() != "" && !lockedFn() && !ch.loading {
 				return s.Palette.Accent
 			}
 			return s.Palette.Border
 		}),
-	).OnFileDragOver(func(over bool) {
-		dragOver.Set(over && !ch.loading && !(ch.queueEditing != nil && ch.queueEditing.saving))
-	}).OnFileDrop(func(files []string) {
-		dragOver.Set(false)
-		if ch.loading || (ch.queueEditing != nil && ch.queueEditing.saving) || len(files) == 0 {
+	).OnDataDragOver(func(offer transfer.Offer, over bool) {
+		if !over || ch.loading || (ch.queueEditing != nil && ch.queueEditing.saving) {
+			dragHint.Set("")
+			return
+		}
+		dragHint.Set(composerDropHint(offer.Files))
+	}).OnDataDrop(dropOpts, func(drop transfer.Drop) {
+		dragHint.Set("")
+		if ch.loading || (ch.queueEditing != nil && ch.queueEditing.saving) {
+			return
+		}
+		files, err := drop.Data.Files()
+		if err != nil || len(files) == 0 {
 			return
 		}
 		if paths := a.dropFiles(ch, files); len(paths) > 0 && ch.composerEl != nil {
@@ -275,7 +315,7 @@ func (a *App) composerInput(ch *chat) ui.Element {
 			a.imageButton(ch, lockedFn)
 			// 草稿与待发编辑使用独立的 TextArea 实例，隔离两者的撤销栈。
 			ui.DynamicOn(editingFn, func(isEdit bool) {
-				a.composerText(ch, isEdit, lockedFn)
+				a.composerText(ch, isEdit, lockedFn, dragHint)
 			})
 			a.sendButton(ch)
 		})
@@ -283,9 +323,14 @@ func (a *App) composerInput(ch *chat) ui.Element {
 	return card
 }
 
-func (a *App) composerText(ch *chat, isEdit bool, lockedFn func() bool) *ui.TextAreaElement {
+func (a *App) composerText(
+	ch *chat, isEdit bool, lockedFn func() bool, dragHint *ui.Signal[string],
+) *ui.TextAreaElement {
 	input := ui.TextAreaBase(ch.inputSig).
 		Placeholder(func() string {
+			if h := dragHint.Get(); h != "" && !lockedFn() && !ch.loading {
+				return h
+			}
 			ch.stateRev.Get()
 			ch.runSig.Get()
 			return composerHint(ch)
