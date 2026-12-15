@@ -218,10 +218,16 @@ func diffBody(it *item, v *callView) {
 // diffBox 把对比放进浅底的圆角框，超过 panelHeight 时在框内滚动。
 func diffBox(ds []*editor.DiffState) {
 	c := ui.Current()
-	ui.Effect(func() {
-		ct := codeTheme(c.Theme())
+	applyTheme := func(t *ui.Theme) {
+		ct := codeTheme(t)
 		for _, d := range ds {
 			d.Theme, d.Font = ct, codeFont
+		}
+	}
+	applyTheme(ui.Untrack(c.Theme))
+	ui.Watch(c.Theme, func(t, _ *ui.Theme) {
+		applyTheme(t)
+		for _, d := range ds {
 			d.Refresh()
 		}
 	})
