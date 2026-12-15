@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"time"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/loading"
@@ -79,7 +80,7 @@ func (a *App) reply(ch *chat, cb *chatBlock, hideActions func() bool) {
 			seen[id] = true
 			g := byID[id]
 			if g == nil {
-				g = &replyGroup{id: id, itemsSig: ui.NewSignalFunc(p, nil)}
+				g = &replyGroup{id: id, itemsSig: ui.NewSignalFunc(p, slices.Equal)}
 				byID[id] = g
 			} else {
 				g.itemsSig.Set(p)
@@ -297,7 +298,7 @@ func userBubble(ch *chat, it *item) {
 	}
 	tooLong := func() bool {
 		txt := it.textSig.Get()
-		return len([]rune(txt)) > userFolded || lineCount(txt) > userFoldLines
+		return utf8.RuneCountInString(txt) > userFolded || lineCount(txt) > userFoldLines
 	}
 	ui.Column().Style(
 		s.Gap(space1+2), s.Padding(space2+2, userBubblePad),
@@ -406,11 +407,11 @@ func (a *App) assistantActions(cb *chatBlock) {
 					it.rev.Get()
 				}
 			}
-			text, at := replyText(items)
+			hasText, at := replySummary(items)
 			return struct {
 				hasText bool
 				at      time.Time
-			}{text != "", at}
+			}{hasText, at}
 		})
 		ui.Show(func() bool { return !info.Get().at.IsZero() }, func() {
 			ui.Text(func() string {
@@ -545,10 +546,27 @@ func since(at time.Time) string {
 	return str + "前"
 }
 
+// replySummary 仅判断回复是否含非空正文并取最后一段非空正文的时间戳，与 replyText 口径一致。
+func replySummary(items []*item) (hasText bool, at time.Time) {
+	for _, it := range items {
+		if it.kind == itemAssistant && it.text != "" {
+			hasText = true
+			at = it.at
+		}
+	}
+	return hasText, at
+}
+
 func truncate(str string, n int) string {
-	runes := []rune(str)
-	if len(runes) <= n {
+	if len(str) <= n {
 		return str
 	}
-	return string(runes[:n]) + "…"
+	count := 0
+	for i := range str {
+		if count == n {
+			return str[:i] + "…"
+		}
+		count++
+	}
+	return str
 }

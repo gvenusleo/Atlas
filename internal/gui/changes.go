@@ -552,8 +552,8 @@ func (a *App) loadDiffFor(ch *chat, rel string, force bool) {
 			if !cp.opts.allFiles {
 				cp.pruneViews()
 			}
+			// 仅唤醒当前文件对应的 view.rev，避免在「全部文件」模式下每完成一个文件就触发 O(N²) 全量面板重建。
 			view.bump()
-			cp.bump()
 		})
 	}()
 }

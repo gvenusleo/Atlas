@@ -17,13 +17,24 @@ const (
 	pathsMaxAge = 3 * time.Second
 )
 
+// pathEntry 预计算路径的小写形式、文件名起点与深度，避免每次按键在主线程做数万次 ToLower 与切分。
+type pathEntry struct {
+	orig      string
+	lower     string
+	baseStart int
+	baseEnd   int
+	depth     int
+	isDir     bool
+}
+
 // pathIndex 是会话工作目录下的路径列表，@ 补全与文件面板的筛选共用。
 type pathIndex struct {
-	cwd     string    // paths 对应的工作目录
-	paths   []string  // 工作目录下的文件与目录
-	at      time.Time // 开始列 paths 的时刻
-	version int       // paths 每变一次加一，按它排好的缓存据此作废
-	loading bool      // 正在后台索引目录路径
+	cwd     string      // entries 对应的工作目录
+	entries []pathEntry // 预计算的检索索引
+	at      time.Time   // 最近一次列路径完成的时刻
+	gen     uint64      // 每次发起后台遍历递增，防止 A→B→A 切目录时旧遍历覆盖新结果
+	version int         // entries 每变一次加一，按它排好的缓存据此作废
+	loading bool        // 正在后台索引目录路径
 }
 
 // rankKey 是按查询排好的路径的缓存键：同一个查询、同一版路径列表，排出来的结果就一样。
@@ -32,32 +43,66 @@ type rankKey struct {
 	version int
 }
 
-// stale 报告路径列表是否该（重新）列出：换了工作目录，或用了 pathsMaxAge。
+// stale 报告路径列表是否该（重新）列出：换了工作目录，或用了 pathsMaxAge 且当前不在索引中。
 func (ix *pathIndex) stale(cwd string) bool {
-	return ix.cwd != cwd || time.Since(ix.at) > pathsMaxAge
+	if ix.cwd != cwd {
+		return true
+	}
+	return !ix.loading && time.Since(ix.at) > pathsMaxAge
 }
 
 // loadPaths 在后台列出 ch 的工作目录下的路径。重新列完之前先用旧的，换了工作目录则先清掉旧的。
 func (a *App) loadPaths(ch *chat) {
+	if !a.canPost() {
+		return
+	}
 	ix, cwd := &ch.index, ch.cwd
+	if ix.loading && ix.cwd == cwd {
+		return
+	}
 	if ix.cwd != cwd {
-		ix.paths = nil
+		ix.entries = nil
 		ix.version++
 	}
+	ix.gen++
+	gen := ix.gen
 	ix.cwd, ix.at, ix.loading = cwd, time.Now(), true
 	go func() {
-		list := listPaths(cwd)
+		entries := buildPathEntries(listPaths(cwd))
 		a.post(func() {
-			if ix.cwd == cwd { // 列的时候换了工作目录的，结果作废
-				ix.paths = list
-				ix.loading = false
-				ix.version++
-				ch.bump()
-				bump(ch.menu.rev)
-				a.launch.bump()
+			if ix.gen != gen {
+				return
 			}
+			if ix.cwd != cwd || ch.cwd != cwd {
+				ix.loading = false
+				return
+			}
+			ix.entries = entries
+			ix.at = time.Now()
+			ix.loading = false
+			ix.version++
+			ch.bump()
+			bump(ch.menu.rev)
+			a.launch.bump()
 		})
 	}()
+}
+
+func buildPathEntries(paths []string) []pathEntry {
+	out := make([]pathEntry, len(paths))
+	for i, p := range paths {
+		lower := strings.ToLower(p)
+		lowerTrimmed, isDir := strings.CutSuffix(lower, "/")
+		out[i] = pathEntry{
+			orig:      p,
+			lower:     lower,
+			baseStart: strings.LastIndexByte(lowerTrimmed, '/') + 1,
+			baseEnd:   len(lowerTrimmed),
+			depth:     strings.Count(lowerTrimmed, "/"),
+			isDir:     isDir,
+		}
+	}
+	return out
 }
 
 // relOrAbs 返回 p 相对工作目录 cwd 的路径；不在 cwd 下的返回绝对路径。相对的 p 按 cwd 解析。

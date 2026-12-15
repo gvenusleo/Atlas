@@ -124,7 +124,7 @@ func (a *App) urlItems(m *ui.Menu, dest string) {
 
 // codeLink 只识别带行号的文件引用，文件是否存在留到点击时检查。
 func codeLink(code string) (string, bool) {
-	if strings.ContainsAny(code, " \t\r\n") {
+	if !strings.ContainsAny(code, ":#") || strings.ContainsAny(code, " \t\r\n") {
 		return "", false
 	}
 	p, _, line, _ := splitLinkLocation(code)

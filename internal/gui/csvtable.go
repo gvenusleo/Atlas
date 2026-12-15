@@ -93,47 +93,55 @@ func (t csvTable) order(col int, descending bool) []int {
 	if col < 0 {
 		return order
 	}
-	numeric := t.numbers(col)
+	if vals, ok := t.parseNumbers(col); ok {
+		if vals == nil {
+			return order
+		}
+		slices.SortStableFunc(order, func(a, b int) int {
+			n := cmp.Compare(vals[a], vals[b])
+			if descending {
+				return -n
+			}
+			return n
+		})
+		return order
+	}
 	slices.SortStableFunc(order, func(a, b int) int {
-		n := t.compare(a, b, col, numeric)
+		n := strings.Compare(t.cell(a, col), t.cell(b, col))
 		if descending {
-			n = -n
+			return -n
 		}
 		return n
 	})
 	return order
 }
 
-// compare 比较两行在第 col 列上的值：numeric 为真时按数字比，否则按文字比。
-func (t csvTable) compare(a, b, col int, numeric bool) int {
-	x, y := t.cell(a, col), t.cell(b, col)
-	if !numeric {
-		return strings.Compare(x, y)
-	}
-	return cmp.Compare(number(x), number(y))
-}
-
-// numbers 报告第 col 列是不是数字列：非空的单元格都能读成数字。
-func (t csvTable) numbers(col int) bool {
+// parseNumbers 单遍解析整列数字并返回缓存的浮点数组，避免在 SortStableFunc 中 O(R log R) 次重复 ParseFloat。
+// 空单元格记为负无穷，排在数字前面；全为空白列返回 (nil, true) 以免除无谓分配与排序，
+// 非数字列在首个非空单元即返回 (nil, false)。
+func (t csvTable) parseNumbers(col int) ([]float64, bool) {
+	var vals []float64
 	for i := range t.rows {
 		s := strings.TrimSpace(t.cell(i, col))
 		if s == "" {
+			if vals != nil {
+				vals[i] = math.Inf(-1)
+			}
 			continue
 		}
-		if _, err := strconv.ParseFloat(s, 64); err != nil {
-			return false
+		v, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return nil, false
 		}
+		if vals == nil {
+			vals = make([]float64, len(t.rows))
+			for j := range i {
+				vals[j] = math.Inf(-1)
+			}
+		}
+		vals[i] = v
 	}
-	return true
-}
-
-// number 把单元格读成数字，读不成的当作负无穷：空单元格因此排在数字前面。
-func number(s string) float64 {
-	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
-	if err != nil {
-		return math.Inf(-1)
-	}
-	return v
+	return vals, true
 }
 
 // isCSV 报告路径是不是 CSV 或 TSV。

@@ -39,13 +39,16 @@ func (m *mermaidRenderer) showCodeBlock(
 	box.Children(func() {
 		ui.Dynamic(func() {
 			open := b.Open()
-			code := b.Code()
 			var job *mermaidLayout
 			if open {
+				// 仅在代码块闭合后再读取 b.Code()，避免流式输出期间每帧重建整个 DefaultCodeBlock。
 				delete(*layouts, line)
 			} else {
+				code := b.Code()
 				t := c.Theme()
-				job = m.layoutDiagram(layouts, line, code, t.Font, codeFont.Family, float64(t.FontSize))
+				job = m.layoutDiagram(
+					layouts, line, code, t.Font, codeFont.Family, float64(t.FontSize),
+				)
 				if job == nil {
 					m.queueRev.Get()
 				}

@@ -24,7 +24,7 @@ func (a *App) sessionGroups() {
 			out[i] = g.key
 		}
 		return out
-	}, nil)
+	}, slices.Equal)
 	list := ui.Sidebar(a.nav.selectedSig, func() {
 		ui.For(groupKeys, func(k string) string { return k }, func(k string) {
 			a.groupView(k, selectedSel)

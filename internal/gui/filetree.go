@@ -179,12 +179,9 @@ func (a *App) filterResults(ch *chat) {
 		q := fp.filterSig.Get()
 		ch.stateRev.Get()
 		return fp.found.get(rankKey{q, ix.version}, func() []string {
-			files := slices.DeleteFunc(slices.Clone(ix.paths), func(p string) bool {
-				return strings.HasSuffix(p, "/")
-			})
-			return rankPaths(files, q, mentionLimit)
+			return rankPathEntries(ix.entries, q, mentionLimit, true)
 		})
-	}, nil)
+	}, slices.Equal)
 
 	ui.Show(func() bool { return len(found.Get()) == 0 }, func() {
 		ui.Show(func() bool {

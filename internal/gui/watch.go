@@ -125,6 +125,10 @@ func (a *App) filesChanged(ch *chat, cwd string, events []mygo.FileEvent) {
 	}
 	if ch.panelOpen(filesPanel) {
 		for dir := range fp.kids {
+			// 已折叠的目录在重新展开时会重读，无需在折叠期间触发后台读取。
+			if dir != "" && !fp.openDirs.PeekHas(dir) {
+				continue
+			}
 			for _, ev := range events {
 				if ev.Path == "." || dir == ev.Path || strings.HasPrefix(dir, ev.Path+"/") {
 					a.readDir(ch, dir)

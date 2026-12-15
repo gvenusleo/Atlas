@@ -31,7 +31,7 @@ func (a *App) mentionCompletion(ch *chat, text string, caret, end int) completio
 		a.loadPaths(ch)
 	}
 	options := ch.menu.mention.get(rankKey{query, ch.index.version}, func() []option {
-		return pathOptions(ch.index.paths, query)
+		return pathEntryOptions(ch.index.entries, query)
 	})
 	if len(options) == 0 && ch.index.loading {
 		options = []option{{name: "正在索引文件…", disabled: true}}
@@ -112,55 +112,57 @@ func atWordStart(runes []rune, i int) bool {
 	return r >= utf8.RuneSelf || !unicode.IsLetter(r) && !unicode.IsDigit(r)
 }
 
-// pathOptions 把路径按 rankPaths 排好，换成补全列表里的项。
-func pathOptions(paths []string, query string) []option {
-	var options []option
-	for _, p := range rankPaths(paths, query, mentionLimit) {
-		options = append(options, pathOption(p))
+// pathEntryOptions 使用预计算索引排序并生成补全选项。
+func pathEntryOptions(entries []pathEntry, query string) []option {
+	ranked := rankPathEntries(entries, query, mentionLimit, false)
+	options := make([]option, len(ranked))
+	for i, p := range ranked {
+		options[i] = pathOption(p)
 	}
 	return options
 }
 
-// rankPaths 返回路径里包含 query（忽略大小写）的前 limit 项：文件名等于 query 的
-// 最前，其次是文件名以它开头的、文件名包含它的、仅路径包含它的；同一档里浅的在前，
-// 再按路径长短与字母序。
-func rankPaths(paths []string, query string, limit int) []string {
+// rankPathEntries 基于预计算的小写路径、文件名边界与深度打分排序，消除按键时的逐项字符串分配。
+func rankPathEntries(entries []pathEntry, query string, limit int, filesOnly bool) []string {
+	if limit <= 0 || len(entries) == 0 {
+		return nil
+	}
 	type hit struct {
 		path         string
 		score, depth int
 	}
 	query = strings.ToLower(query)
 	var hits []hit
-	for _, p := range paths {
-		if score := scorePath(p, query); score > 0 {
-			hits = append(hits, hit{p, score, strings.Count(strings.TrimSuffix(p, "/"), "/")})
+	for _, e := range entries {
+		if filesOnly && e.isDir {
+			continue
 		}
+		name := e.lower[e.baseStart:e.baseEnd]
+		var score int
+		switch {
+		case name == query:
+			score = 4
+		case strings.HasPrefix(name, query):
+			score = 3
+		case strings.Contains(name, query):
+			score = 2
+		case strings.Contains(e.lower, query):
+			score = 1
+		default:
+			continue
+		}
+		hits = append(hits, hit{path: e.orig, score: score, depth: e.depth})
 	}
 	slices.SortFunc(hits, func(x, y hit) int {
 		return cmp.Or(cmp.Compare(y.score, x.score), cmp.Compare(x.depth, y.depth),
 			cmp.Compare(len(x.path), len(y.path)), cmp.Compare(x.path, y.path))
 	})
-	var ranked []string
-	for _, h := range hits[:min(len(hits), limit)] {
-		ranked = append(ranked, h.path)
+	n := min(len(hits), limit)
+	ranked := make([]string, n)
+	for i := range n {
+		ranked[i] = hits[i].path
 	}
 	return ranked
-}
-
-// scorePath 给路径与已转小写的 query 的贴近程度打分，不包含时为 0。
-func scorePath(p, query string) int {
-	name := strings.ToLower(path.Base(p))
-	switch {
-	case name == query:
-		return 4
-	case strings.HasPrefix(name, query):
-		return 3
-	case strings.Contains(name, query):
-		return 2
-	case strings.Contains(strings.ToLower(p), query):
-		return 1
-	}
-	return 0
 }
 
 // pathOption 是一个文件或目录（以 / 结尾）在列表里的一项：图标按类型，名称是文件名，

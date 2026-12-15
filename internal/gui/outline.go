@@ -3,6 +3,7 @@ package gui
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -191,22 +192,42 @@ func promptLine(text string, pictures bool) string {
 
 var markdownInlineReplacer = strings.NewReplacer("`", "", "**", "", "__", "")
 
-// replyPreview 将助手回复压平为单段可读摘要，去除代码块围栏与常见 Markdown 标记。
+// replyPreview 将助手回复压平为单段可读摘要，去除代码块围栏与常见 Markdown 标记；
+// 收集够 outlineReplyRunes 个字符即提前停止，避免流式输出时处理整段长回复。
 func replyPreview(text string) string {
-	var lines []string
+	var out strings.Builder
+	count := 0
+	needSpace := false
 	for line := range strings.SplitSeq(text, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
 			continue
 		}
-		if clean := stripMarkdownLine(trimmed); clean != "" {
-			lines = append(lines, clean)
+		clean := stripMarkdownLine(trimmed)
+		if clean == "" {
+			continue
+		}
+		for field := range strings.FieldsSeq(clean) {
+			if needSpace {
+				if count >= outlineReplyRunes {
+					out.WriteString("…")
+					return out.String()
+				}
+				out.WriteByte(' ')
+				count++
+			}
+			for _, r := range field {
+				if count >= outlineReplyRunes {
+					out.WriteString("…")
+					return out.String()
+				}
+				out.WriteRune(r)
+				count++
+			}
+			needSpace = true
 		}
 	}
-	if len(lines) == 0 {
-		return ""
-	}
-	return truncate(strings.Join(strings.Fields(strings.Join(lines, " ")), " "), outlineReplyRunes)
+	return out.String()
 }
 
 func stripMarkdownLine(line string) string {
@@ -371,6 +392,18 @@ func (a *App) outlineRail(ch *chat) {
 
 		rail.Children(func() {
 			ui.Show(func() bool { return wantVisible() || shown.Get() > 0 }, func() {
+				// 仅在轨道可见或淡出期间建立索引与 Selector，避免隐藏时每次滚动和流式更新主动求值。
+				promptIndex := ui.NewMemoFunc(func() map[string]int {
+					ps := prompts.Get()
+					idx := make(map[string]int, len(ps))
+					for i, p := range ps {
+						idx[promptKey(p)] = i
+					}
+					return idx
+				}, maps.Equal)
+				currentSel := ui.NewSelector(current)
+				hoveredSel := ui.NewSelector(hoveredIdx)
+				navSel := ui.NewSelector(o.navIdx)
 				ui.ScrollView().Key("outline-scroll").TrackScroll(o.scroll).
 					Scrollbars(false).
 					Style(
@@ -380,7 +413,10 @@ func (a *App) outlineRail(ch *chat) {
 					Children(func() {
 						ui.Column().Style(s.Align(s.Center), s.Gap(0)).Children(func() {
 							ui.For(prompts, promptKey, func(p prompt) {
-								a.outlineDot(ch, p, prompts, current, hoveredIdx, hoveredAnchor, activeAnchor)
+								a.outlineDot(
+									ch, p, prompts, promptIndex, currentSel, hoveredSel, navSel,
+									hoveredIdx, hoveredAnchor, activeAnchor,
+								)
 							})
 						})
 					})
@@ -409,16 +445,18 @@ func (a *App) outlineRail(ch *chat) {
 }
 
 func (a *App) outlineDot(
-	ch *chat, p prompt, prompts *ui.Memo[[]prompt],
-	current *ui.Memo[int], hoveredIdx *ui.Signal[int],
-	hoveredAnchor, activeAnchor *ui.Signal[ui.Element],
+	ch *chat, p prompt, prompts *ui.Memo[[]prompt], promptIndex *ui.Memo[map[string]int],
+	currentSel, hoveredSel, navSel *ui.Selector[int],
+	hoveredIdx *ui.Signal[int], hoveredAnchor, activeAnchor *ui.Signal[ui.Element],
 ) {
 	o := &ch.outline
 	key := promptKey(p)
-	idxOf := func(ps []prompt) int {
-		return slices.IndexFunc(ps, func(x prompt) bool { return promptKey(x) == key })
-	}
-	idxMemo := ui.NewMemo(func() int { return idxOf(prompts.Get()) })
+	idxMemo := ui.NewMemo(func() int {
+		if idx, ok := promptIndex.Get()[key]; ok {
+			return idx
+		}
+		return -1
+	})
 	var btn ui.Element
 	isActive := func() bool {
 		idx := idxMemo.Get()
@@ -426,9 +464,9 @@ func (a *App) outlineDot(
 			return false
 		}
 		if o.openSig.Get() {
-			return idx == o.navIdx.Get()
+			return navSel.Is(idx)
 		}
-		return hoveredIdx.Get() == idx
+		return hoveredSel.Is(idx)
 	}
 	btn = ui.ButtonBase().Key(key).Style(
 		s.Width(outlineRailWidth), s.Height(outlineDotSlot),
@@ -451,7 +489,7 @@ func (a *App) outlineDot(
 				return
 			}
 			ps := prompts.Peek()
-			idx := idxOf(ps)
+			idx := idxMemo.Peek()
 			if idx < 0 {
 				return
 			}
@@ -474,15 +512,15 @@ func (a *App) outlineDot(
 		}
 	})
 	ui.Effect(func() {
-		cur := current.Get()
 		idx := idxMemo.Get()
-		if !o.openSig.Get() && hoveredIdx.Get() < 0 && cur >= 0 && cur == idx && o.lastCurrent != cur+1 {
+		isCur := idx >= 0 && currentSel.Is(idx)
+		if isCur && !o.openSig.Get() && hoveredIdx.Get() < 0 && o.lastCurrent != idx+1 {
 			var opts ui.ScrollIntoViewOptions
 			if o.lastCurrent == 0 {
 				opts.Align = s.Center
 			}
 			btn.ScrollIntoView(opts)
-			o.lastCurrent = cur + 1
+			o.lastCurrent = idx + 1
 		}
 	})
 
@@ -494,7 +532,7 @@ func (a *App) outlineDot(
 				switch {
 				case isActive():
 					return s.Palette.Text
-				case idxMemo.Get() == current.Get():
+				case idxMemo.Get() >= 0 && currentSel.Is(idxMemo.Get()):
 					return accentFg(c.Theme())
 				default:
 					return tokenOutlineDot
