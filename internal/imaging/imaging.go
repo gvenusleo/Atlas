@@ -47,6 +47,11 @@ func Prepare(r io.Reader) (Image, error) {
 	if err != nil {
 		return Image{}, fmt.Errorf("读取图片失败: %w", err)
 	}
+	return PrepareBytes(data)
+}
+
+// PrepareBytes 直接从已有字节切片整理图片，避免调用方已经读入内存后再次整份拷贝。
+func PrepareBytes(data []byte) (Image, error) {
 	if len(data) > maxSource {
 		return Image{}, fmt.Errorf("图片超过 %d MB", maxSource>>20)
 	}
@@ -108,7 +113,7 @@ func reencode(img image.Image) (data []byte, mime string, err error) {
 	return out.Bytes(), "image/png", err
 }
 
-// fit 把长边缩到 edge 以内，不放大。
+// fit 把长边缩到 edge 以内，不放大；目标画布为新分配画布，直接用 draw.Src 跳过源图透明度扫描。
 func fit(img image.Image, edge int) image.Image {
 	b := img.Bounds()
 	long := max(b.Dx(), b.Dy())
@@ -117,6 +122,6 @@ func fit(img image.Image, edge int) image.Image {
 	}
 	w, h := max(1, b.Dx()*edge/long), max(1, b.Dy()*edge/long)
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
-	draw.CatmullRom.Scale(dst, dst.Bounds(), img, b, draw.Over, nil)
+	draw.CatmullRom.Scale(dst, dst.Bounds(), img, b, draw.Src, nil)
 	return dst
 }

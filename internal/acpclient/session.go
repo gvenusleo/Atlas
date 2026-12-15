@@ -45,6 +45,11 @@ type session struct {
 	replaying      bool
 	history        []historyEntry
 	histSeq        int64
+	pendingKind    uint8 // 0=无, 1=agent text, 2=thought text, 3=user text
+	pendingMsgID   string
+	pendingSeq     int64
+	pendingAt      time.Time
+	pendingText    strings.Builder
 	msgSeq         int
 	activeUserMsg  string
 	activeAgentMsg string
@@ -155,6 +160,8 @@ func (c *Client) reuseSession(remoteID, cwd, title string) *session {
 
 func (c *Client) openResponse(s *session) protocol.OpenSessionResponse {
 	s.mu.Lock()
+	// 打开会话返回 LastSeq 前先固化在途流式缓冲，防止后续增量推进 pendingSeq 导致边界内历史丢失。
+	s.flushPendingHistoryLocked()
 	options := slices.Clone(s.options)
 	lastSeq := s.histSeq
 	s.mu.Unlock()
@@ -207,7 +214,7 @@ func (c *Client) loadRemoteSession(
 	s.mu.Lock()
 	s.replaying = false
 	s.activeUserMsg, s.activeAgentMsg = "", ""
-	s.history = compactHistoryEntries(s.history)
+	s.flushPendingHistoryLocked()
 	if len(options) > 0 {
 		s.options = options
 	}
@@ -685,30 +692,112 @@ func (c *Client) handleSessionUpdate(remoteID string, u acp.SessionUpdate) {
 	}
 }
 
+const (
+	pendingNone uint8 = iota
+	pendingAgentText
+	pendingThoughtText
+	pendingUserText
+)
+
+// pendingEntryLocked 返回尚未固化的流式缓冲只读视图，供读路径直接合成快照而不打断流式合并。
+func (s *session) pendingEntryLocked() (historyEntry, bool) {
+	if s.pendingKind == pendingNone {
+		return historyEntry{}, false
+	}
+	text := s.pendingText.String()
+	var up protocol.Update
+	switch s.pendingKind {
+	case pendingAgentText:
+		up = protocol.AgentMessageChunk{
+			MessageID: s.pendingMsgID,
+			Content:   protocol.Text(text),
+			At:        s.pendingAt,
+		}
+	case pendingThoughtText:
+		up = protocol.AgentThoughtChunk{
+			MessageID: s.pendingMsgID,
+			Content:   protocol.Text(text),
+		}
+	case pendingUserText:
+		up = protocol.UserMessageChunk{
+			MessageID: s.pendingMsgID,
+			Content:   protocol.Text(text),
+			At:        s.pendingAt,
+		}
+	}
+	return historyEntry{seq: s.pendingSeq, update: up}, true
+}
+
+func (s *session) flushPendingHistoryLocked() {
+	entry, ok := s.pendingEntryLocked()
+	if !ok {
+		return
+	}
+	s.pendingText.Reset()
+	s.history = append(s.history, entry)
+	s.pendingKind = pendingNone
+	s.pendingMsgID = ""
+	s.pendingSeq = 0
+	s.pendingAt = time.Time{}
+}
+
+func (s *session) appendPendingTextLocked(kind uint8, msgID, text string, at time.Time) int64 {
+	s.histSeq++
+	if s.pendingKind == kind && s.pendingMsgID == msgID {
+		s.pendingSeq = s.histSeq
+		s.pendingText.WriteString(text)
+		// 仅助手回复沿用最新时间，用户消息保留首块时间戳。
+		if kind == pendingAgentText && !at.IsZero() {
+			s.pendingAt = at
+		}
+		return s.histSeq
+	}
+	s.flushPendingHistoryLocked()
+	s.pendingKind = kind
+	s.pendingMsgID = msgID
+	s.pendingSeq = s.histSeq
+	s.pendingAt = at
+	s.pendingText.WriteString(text)
+	return s.histSeq
+}
+
 func (s *session) appendHistoryLocked(up protocol.Update) int64 {
 	switch u := up.(type) {
+	case protocol.AgentMessageChunk:
+		if u.Content.Type == protocol.ContentText {
+			return s.appendPendingTextLocked(pendingAgentText, u.MessageID, u.Content.Text, u.At)
+		}
+	case protocol.AgentThoughtChunk:
+		if u.Content.Type == protocol.ContentText {
+			return s.appendPendingTextLocked(
+				pendingThoughtText, u.MessageID, u.Content.Text, time.Time{},
+			)
+		}
+	case protocol.UserMessageChunk:
+		if u.Skill == "" && u.Content.Type == protocol.ContentText {
+			return s.appendPendingTextLocked(pendingUserText, u.MessageID, u.Content.Text, u.At)
+		}
 	case protocol.CompactionUpdate:
+		s.flushPendingHistoryLocked()
 		s.histSeq++
+		// 移除旧条目并追加到尾部，维持 s.history 按 seq 严格升序以保证二分分页正确。
 		for i := len(s.history) - 1; i >= 0; i-- {
 			if prev, ok := s.history[i].update.(protocol.CompactionUpdate); ok &&
 				prev.CompactionID == u.CompactionID {
-				s.history[i] = historyEntry{seq: s.histSeq, update: u}
-				return s.histSeq
+				s.history = slices.Delete(s.history, i, i+1)
+				break
 			}
 		}
 		s.history = append(s.history, historyEntry{seq: s.histSeq, update: u})
 		return s.histSeq
-	case protocol.UserMessageChunk,
-		protocol.AgentMessageChunk,
-		protocol.AgentThoughtChunk,
-		protocol.ToolCall,
-		protocol.ToolCallUpdate,
-		protocol.Notice:
-		s.histSeq++
-		s.history = append(s.history, historyEntry{seq: s.histSeq, update: u})
-		return s.histSeq
+	case protocol.ToolCall, protocol.ToolCallUpdate, protocol.Notice:
+	default:
+		return 0
 	}
-	return 0
+	s.flushPendingHistoryLocked()
+	s.histSeq++
+	s.history = append(s.history, historyEntry{seq: s.histSeq, update: up})
+	return s.histSeq
 }
 
 func (s *session) applyACPUpdateLocked(u acp.SessionUpdate) ([]protocol.Update, bool) {
@@ -931,6 +1020,7 @@ func (s *session) upsertPlanLocked(p protocol.PlanState) {
 }
 
 func (s *session) applyCompactionUpdateLocked(u *acp.SessionCompactionUpdate) []protocol.Update {
+	s.activeUserMsg, s.activeAgentMsg = "", ""
 	id := string(u.CompactionId)
 	st := s.compactions[id]
 	if st == nil {
@@ -964,6 +1054,7 @@ func (s *session) applyCompactionUpdateLocked(u *acp.SessionCompactionUpdate) []
 func (s *session) applyCompactionChunkLocked(
 	u *acp.SessionUpdateCompactionSummaryChunk,
 ) []protocol.Update {
+	s.activeUserMsg, s.activeAgentMsg = "", ""
 	id := string(u.CompactionId)
 	st := s.compactions[id]
 	if st == nil {

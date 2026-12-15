@@ -91,7 +91,7 @@ func readFile(ctx context.Context, cwd string, params jsontext.Value) (agent.Too
 		return agent.ToolResult{}, err
 	}
 
-	img, err := imaging.Prepare(bytes.NewReader(data))
+	img, err := imaging.PrepareBytes(data)
 	switch {
 	case err == nil:
 		return agent.ToolResult{
@@ -108,7 +108,7 @@ func readFile(ctx context.Context, cwd string, params jsontext.Value) (agent.Too
 		return agent.ToolResult{}, fmt.Errorf("%s 不是支持的图片或 UTF-8 文本", path)
 	}
 
-	text, window, err := readText(string(data), args.Offset, args.Limit)
+	text, window, err := readText(data, args.Offset, args.Limit)
 	if err != nil {
 		return agent.ToolResult{}, fmt.Errorf("%s 读取失败: %w", path, err)
 	}
@@ -124,61 +124,66 @@ func readFile(ctx context.Context, cwd string, params jsontext.Value) (agent.Too
 	}, nil
 }
 
-// readText 按行选取文本，超过返回预算时只保留完整行并给出续读位置；
-// 同时返回实际返回的窗口。
-func readText(text string, offset, limit int) (string, protocol.ReadDetails, error) {
-	if text == "" {
+// readText 按行选取文本，直接在原始字节切片上定位窗口，仅将返回片段转为字符串。
+func readText(data []byte, offset, limit int) (string, protocol.ReadDetails, error) {
+	if len(data) == 0 {
 		if offset != 1 {
 			return "", protocol.ReadDetails{}, errors.New("文件为空, offset 只能为 1")
 		}
 		return "", protocol.ReadDetails{Start: 1}, nil
 	}
-
-	total := strings.Count(text, "\n") + 1
-	// 文件末尾的换行符不额外计为一行。
-	if strings.HasSuffix(text, "\n") {
+	total := bytes.Count(data, []byte{'\n'}) + 1
+	if data[len(data)-1] == '\n' {
 		total--
 	}
 	if offset > total {
 		return "", protocol.ReadDetails{}, fmt.Errorf("offset=%d 超出文件范围，共 %d 行", offset, total)
 	}
+	window, lines := selectTextWindow(data, offset, min(limit, readMaxLines, total-offset+1))
+	if lines == 0 {
+		return "", protocol.ReadDetails{}, fmt.Errorf("第 %d 行超过 50 KiB", offset)
+	}
+	end := offset + lines - 1
+	if end == total {
+		return string(window), protocol.ReadDetails{Start: offset, End: end, Total: total}, nil
+	}
+	var out strings.Builder
+	out.Grow(len(window) + 128)
+	out.Write(window)
+	fmt.Fprintf(&out,
+		"\n\n[显示第 %d–%d 行，共 %d 行。使用 offset=%d 继续读取。]",
+		offset, end, total, end+1,
+	)
+	return out.String(), protocol.ReadDetails{Start: offset, End: end, Total: total}, nil
+}
 
-	count := min(limit, readMaxLines, total-offset+1)
-	selected := make([]string, 0, count)
-	lineNumber := 0
-	size := 0
-
-	// 只保存本次返回的行，避免为整个文件分配行切片。
-	for line := range strings.SplitSeq(text, "\n") {
+func selectTextWindow(data []byte, offset, count int) ([]byte, int) {
+	lineNumber, pos, start, size, lines := 0, 0, 0, 0, 0
+	for line := range bytes.SplitSeq(data, []byte{'\n'}) {
 		lineNumber++
 		if lineNumber < offset {
+			pos += len(line) + 1
 			continue
 		}
-		if len(selected) == count {
+		if lines == count {
 			break
 		}
 		added := len(line)
-		if len(selected) > 0 {
-			added++ // Join 插入的换行符也占用返回预算。
+		if lines > 0 {
+			added++
 		}
 		if size+added > readMaxTextBytes {
 			break
 		}
+		if lines == 0 {
+			start = pos
+		}
 		size += added
-		selected = append(selected, line)
+		lines++
+		pos += len(line) + 1
 	}
-
-	if len(selected) == 0 {
-		return "", protocol.ReadDetails{}, fmt.Errorf("第 %d 行超过 50 KiB", offset)
+	if lines == 0 {
+		return nil, 0
 	}
-
-	end := offset + len(selected) - 1
-	output := strings.Join(selected, "\n")
-	if end < total {
-		output += fmt.Sprintf(
-			"\n\n[显示第 %d–%d 行，共 %d 行。使用 offset=%d 继续读取。]",
-			offset, end, total, end+1,
-		)
-	}
-	return output, protocol.ReadDetails{Start: offset, End: end, Total: total}, nil
+	return data[start : start+size], lines
 }
