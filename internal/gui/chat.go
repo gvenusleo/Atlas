@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -88,12 +89,62 @@ func (b block) isReply() bool {
 	return k != itemUser && !isSystem(k)
 }
 
+type blockKind uint8
+
+const (
+	blockUser blockKind = iota
+	blockSystem
+	blockReplyPart
+	blockReplyActions
+)
+
+// replyGroup 是同一次回复各虚拟列表行共享的句柄：汇总本轮所有项供底栏复制与展示时间，
+// 并在鼠标悬停或键盘焦点落于本轮任意一行时联动淡入底栏操作。
+type replyGroup struct {
+	id        int
+	itemsSig  *ui.Signal[[]*item]
+	hovered   map[int]bool
+	focused   map[int]bool
+	activeSig *ui.Signal[bool]
+}
+
+func (g *replyGroup) syncActive() {
+	g.activeSig.Set(len(g.hovered) > 0 || len(g.focused) > 0)
+}
+
+func (g *replyGroup) setHover(rowID int, in bool) {
+	if in {
+		g.hovered[rowID] = true
+	} else {
+		delete(g.hovered, rowID)
+	}
+	g.syncActive()
+}
+
+func (g *replyGroup) setFocus(rowID int, in bool) {
+	if in {
+		g.focused[rowID] = true
+	} else {
+		delete(g.focused, rowID)
+	}
+	g.syncActive()
+}
+
+func (g *replyGroup) dropRow(rowID int) bool {
+	had := g.hovered[rowID] || g.focused[rowID]
+	delete(g.hovered, rowID)
+	delete(g.focused, rowID)
+	return had
+}
+
 // chatBlock 是消息列表的稳定行对象：首项 ID 不变时沿用同一指针，仅通过 itemsSig 更新内部项，
 // 避免在流式追加工具调用或回复段落时重建整行视图。
+// 一次助手回复按段拆为多行并附带独立底栏行（ID 取负值），让 ui.List 只挂载可见段落。
 type chatBlock struct {
-	id       int // 0 保留给运行态尾项，其余为首项 it.id
+	id       int // 0 为运行态尾项，正数为首项 it.id，负数为 -reply.id（回复底栏行）
+	kind     blockKind
 	itemsSig *ui.Signal[[]*item]
-	isReply  bool
+	reply    *replyGroup // 仅 blockReplyPart 与 blockReplyActions 非空
 }
 
 // chat 是一个会话的界面状态；每个会话各有一份，可以同时运行。
@@ -143,6 +194,7 @@ type chat struct {
 	queue        protocol.PromptQueue
 	items        []*item
 	blockMap     map[int]*chatBlock
+	replyMap     map[int]*replyGroup
 	blocksSig    *ui.Signal[[]*chatBlock]
 	streaming    *item // 正在流出的文字或思考
 	streamText   strings.Builder
@@ -230,6 +282,7 @@ func newChat(key, id, cwd, agentID, agentName string) *chat {
 		runSig:               ui.NewSignal(protocol.RunStateUpdate{}),
 		blocksSig:            ui.NewSignalFunc([]*chatBlock(nil), nil),
 		blockMap:             make(map[int]*chatBlock),
+		replyMap:             make(map[int]*replyGroup),
 		inputSig:             ui.NewSignal(""),
 		inspectorOpenSig:     ui.NewSignal(false),
 		inspectorTabSig:      ui.NewSignal(changesPanel),
@@ -281,35 +334,69 @@ func (ch *chat) syncBlocks() {
 	if ch.blockMap == nil {
 		ch.blockMap = make(map[int]*chatBlock, len(raw))
 	}
-	seen := make(map[int]bool, len(raw))
-	out := make([]*chatBlock, len(raw))
-	for i, b := range raw {
-		id := b.items[0].id
-		seen[id] = true
-		cb := ch.blockMap[id]
-		if cb == nil {
-			cb = &chatBlock{
-				id:       id,
-				itemsSig: ui.NewSignalFunc(b.items, nil),
-				isReply:  b.isReply(),
-			}
-			ch.blockMap[id] = cb
-		} else {
-			cb.isReply = b.isReply()
-			if !slices.Equal(cb.itemsSig.Peek(), b.items) {
-				cb.itemsSig.Set(b.items)
-			}
-		}
-		out[i] = cb
+	if ch.replyMap == nil {
+		ch.replyMap = make(map[int]*replyGroup)
 	}
-	for id := range ch.blockMap {
-		if !seen[id] {
-			delete(ch.blockMap, id)
+	seenBlocks := make(map[int]bool, len(raw))
+	seenReplies := make(map[int]bool)
+	out := make([]*chatBlock, 0, len(raw))
+	for _, b := range raw {
+		if !b.isReply() {
+			kind := blockSystem
+			if b.items[0].kind == itemUser {
+				kind = blockUser
+			}
+			out = append(out, ch.syncRow(seenBlocks, b.items[0].id, kind, b.items, nil))
+			continue
 		}
+		rg := ch.syncReplyGroup(seenReplies, b.items)
+		for _, p := range parts(b.items) {
+			out = append(out, ch.syncRow(seenBlocks, p[0].id, blockReplyPart, p, rg))
+		}
+		out = append(out, ch.syncRow(seenBlocks, -rg.id, blockReplyActions, nil, rg))
 	}
+	maps.DeleteFunc(ch.blockMap, func(id int, _ *chatBlock) bool { return !seenBlocks[id] })
+	maps.DeleteFunc(ch.replyMap, func(id int, _ *replyGroup) bool { return !seenReplies[id] })
 	if !slices.Equal(ch.blocksSig.Peek(), out) {
 		ch.blocksSig.Set(out)
 	}
+}
+
+func (ch *chat) syncRow(
+	seen map[int]bool, id int, kind blockKind, items []*item, reply *replyGroup,
+) *chatBlock {
+	seen[id] = true
+	cb := ch.blockMap[id]
+	if cb == nil || cb.kind != kind || cb.reply != reply {
+		var sig *ui.Signal[[]*item]
+		if items != nil {
+			sig = ui.NewSignalFunc(items, nil)
+		}
+		cb = &chatBlock{id: id, kind: kind, itemsSig: sig, reply: reply}
+		ch.blockMap[id] = cb
+	} else if items != nil && !slices.Equal(cb.itemsSig.Peek(), items) {
+		cb.itemsSig.Set(items)
+	}
+	return cb
+}
+
+func (ch *chat) syncReplyGroup(seen map[int]bool, items []*item) *replyGroup {
+	id := items[0].id
+	seen[id] = true
+	rg := ch.replyMap[id]
+	if rg == nil {
+		rg = &replyGroup{
+			id:        id,
+			itemsSig:  ui.NewSignalFunc(items, nil),
+			hovered:   make(map[int]bool),
+			focused:   make(map[int]bool),
+			activeSig: ui.NewSignal(false),
+		}
+		ch.replyMap[id] = rg
+	} else if !slices.Equal(rg.itemsSig.Peek(), items) {
+		rg.itemsSig.Set(items)
+	}
+	return rg
 }
 
 // fresh 报告会话是不是还没发过消息的新会话：它还没写进库，换工作目录就是换一个新会话。

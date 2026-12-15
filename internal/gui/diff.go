@@ -13,7 +13,10 @@ import (
 )
 
 // diffLines 是写入内容最多显示的行数。
-const diffLines = 300
+const (
+	diffLines = 300
+	maxMyersD = 1024
+)
 
 // editDiff 是编辑里一处替换的行级对比。
 type editDiff struct {
@@ -23,7 +26,8 @@ type editDiff struct {
 	shift              int      // 这处替换使文件多出的换行数，累计到后面各处在新文件里的起始行
 }
 
-// diffLineStats 仅统计两段文本的增删行数，不挂语法高亮也不保留编辑器缓冲。
+// diffLineStats 仅统计两段文本的增删行数：先按行裁剪公共前后缀，再对变化区间求最短编辑距离，
+// 避免在折叠态为统计数字构造完整的编辑器缓冲与 rope。
 func diffLineStats(oldText, newText string) (added, removed int) {
 	if oldText == newText {
 		return 0, 0
@@ -34,11 +38,110 @@ func diffLineStats(oldText, newText string) (added, removed int) {
 	if newText == "" {
 		return 0, lineCount(oldText)
 	}
-	state := &editor.DiffState{
-		Old: editor.NewBuffer(oldText),
-		New: editor.NewBuffer(newText),
+	a := strings.TrimSuffix(oldText, "\n")
+	b := strings.TrimSuffix(newText, "\n")
+	if a == b {
+		return 0, 0
 	}
-	return state.Stats()
+	a, b, aEmpty, bEmpty := trimCommonLineEdges(a, b)
+	if aEmpty && bEmpty {
+		return 0, 0
+	}
+	if aEmpty {
+		return strings.Count(b, "\n") + 1, 0
+	}
+	if bEmpty {
+		return 0, strings.Count(a, "\n") + 1
+	}
+	oldLines := strings.Split(a, "\n")
+	newLines := strings.Split(b, "\n")
+	if d, ok := myersEditDistance(oldLines, newLines, maxMyersD); ok {
+		n, m := len(oldLines), len(newLines)
+		return (d + m - n) / 2, (d + n - m) / 2
+	}
+	return fallbackLineDiffStats(oldLines, newLines)
+}
+
+// trimCommonLineEdges 按行边界裁剪两段非空文本的公共前后缀；
+// 某侧整段被消耗时通过布尔标志返回“剩余 0 行”，与“剩余单个空行”区分开。
+func trimCommonLineEdges(a, b string) (remA, remB string, aEmpty, bEmpty bool) {
+	minLen := min(len(a), len(b))
+	p := 0
+	for p < minLen && a[p] == b[p] {
+		p++
+	}
+	switch {
+	case p == len(a) && b[p] == '\n':
+		return "", b[p+1:], true, false
+	case p == len(b) && a[p] == '\n':
+		return a[p+1:], "", false, true
+	default:
+		cut := strings.LastIndexByte(a[:p], '\n') + 1
+		a, b = a[cut:], b[cut:]
+	}
+
+	minLen = min(len(a), len(b))
+	q := 0
+	for q < minLen && a[len(a)-1-q] == b[len(b)-1-q] {
+		q++
+	}
+	switch {
+	case q == len(a) && len(b) > q && b[len(b)-1-q] == '\n':
+		return "", b[:len(b)-1-q], true, false
+	case q == len(b) && len(a) > q && a[len(a)-1-q] == '\n':
+		return a[:len(a)-1-q], "", false, true
+	case q > 0:
+		tail := a[len(a)-q:]
+		if nl := strings.IndexByte(tail, '\n'); nl >= 0 {
+			drop := len(tail) - nl
+			a, b = a[:len(a)-drop], b[:len(b)-drop]
+		}
+	}
+	return a, b, false, false
+}
+
+// myersEditDistance 计算两行序列仅含增删的最短编辑距离；超过 maxD 时返回 false 交由线性估算兜底。
+func myersEditDistance(a, b []string, maxD int) (int, bool) {
+	n, m := len(a), len(b)
+	limit := min(n+m, maxD)
+	offset := limit + 1
+	v := make([]int, 2*limit+3)
+	for d := range limit + 1 {
+		for k := -d; k <= d; k += 2 {
+			var x int
+			if k == -d || (k != d && v[offset+k-1] < v[offset+k+1]) {
+				x = v[offset+k+1]
+			} else {
+				x = v[offset+k-1] + 1
+			}
+			y := x - k
+			for x < n && y < m && a[x] == b[y] {
+				x++
+				y++
+			}
+			v[offset+k] = x
+			if x >= n && y >= m {
+				return d, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// fallbackLineDiffStats 在超大文件几乎全量改写时按行频次做 O(n+m) 估算，避免二次方耗时。
+func fallbackLineDiffStats(a, b []string) (added, removed int) {
+	counts := make(map[string]int, len(a))
+	for _, line := range a {
+		counts[line]++
+	}
+	common := 0
+	for _, line := range b {
+		if counts[line] > 0 {
+			counts[line]--
+			common++
+		}
+	}
+	return len(b) - common, len(a) - common
 }
 
 // diffEdit 对比一处替换的前后文本。找出改动与统计增删都用 DiffView 自己的 diff（不渲染
@@ -90,12 +193,15 @@ func deleteOnly(edits []editDiff) bool {
 func diffBody(it *item, v *callView) {
 	edit := it.tool == "edit"
 	// 编辑的起始行在执行完附带的数据里，等到那时再建。
-	if edit && (!it.done || len(v.starts) != len(v.edits)) {
-		return
-	}
-	if edit && deleteOnly(v.edits) {
-		deletedRows(v.args, v.starts)
-		return
+	if edit {
+		v.ensureEdits()
+		if !it.done || len(v.starts) != len(v.edits) {
+			return
+		}
+		if deleteOnly(v.edits) {
+			deletedRows(v.args, v.starts)
+			return
+		}
 	}
 	if v.diffs == nil {
 		v.diffs = buildDiffs(it.tool, v)
@@ -272,7 +378,7 @@ func deletedRows(a toolArgs, starts []int) {
 						mono(strconv.Itoa(starts[i]+j),
 							s.TextColor(s.Palette.Danger), s.Width(32), s.TextAlign(s.End))
 						mono("-", s.TextColor(s.Palette.Danger))
-						mono(line, s.Grow(1)).Selectable()
+						mono(line, s.Grow(1), s.MinWidth(0)).Selectable()
 					})
 				}
 			}
