@@ -483,15 +483,7 @@ func (a *App) renderTextDiff(
 			v.diff.RenderFindBar = nil
 			v.diff.RenderGoToLine = nil
 		}
-		ui.Effect(func() {
-			a.themeCfg.Get()
-			t := c.Theme()
-			theme := codeTheme(t)
-			theme.Background = surfaceCanvas(t)
-			v.diff.Theme = theme
-			v.diff.Font = codeFont
-			v.diff.Refresh()
-		})
+		a.bindDiffTheme(v.diff)
 		el := editor.DiffView(v.diff).Style(s.Width(s.Fill))
 		if !fitContent {
 			el.Style(s.Grow(1), s.MinHeight(0))
@@ -543,6 +535,27 @@ func (a *App) renderTextDiff(
 				}
 			})
 		}
+	})
+}
+
+func (a *App) bindDiffTheme(diff *editor.DiffState) {
+	c := ui.Current()
+	type diffThemeKey struct {
+		cfg   themeConfig
+		theme *ui.Theme
+	}
+	applyTheme := func(t *ui.Theme) {
+		theme := codeTheme(t)
+		theme.Background = surfaceCanvas(t)
+		diff.Theme = theme
+		diff.Font = codeFont
+	}
+	applyTheme(ui.Untrack(c.Theme))
+	ui.Watch(func() diffThemeKey {
+		return diffThemeKey{cfg: a.themeCfg.Get(), theme: c.Theme()}
+	}, func(cur, _ diffThemeKey) {
+		applyTheme(cur.theme)
+		diff.Refresh()
 	})
 }
 
