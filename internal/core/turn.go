@@ -347,12 +347,30 @@ func (s *session) save(ctx context.Context, m agent.Message) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	seq, title, newlySaved, usageChanged, err := s.writeAndFold(ctx, m, entry)
+	if err != nil {
+		return 0, err
+	}
+	if newlySaved {
+		s.broadcast(protocol.SessionInfoUpdate{Title: title})
+	}
+	if usageChanged {
+		s.publishUsage()
+	}
+	return seq, nil
+}
+
+// writeAndFold 在 writeMu 保护下完成持久化与上下文折叠，便于释放写锁后再广播与推送用量。
+func (s *session) writeAndFold(
+	ctx context.Context, m agent.Message, entry store.Entry,
+) (seq int64, title string, newlySaved, usageChanged bool, err error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	ctx, stop := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 	defer stop()
 	s.mu.Lock()
-	saved, seq := s.saved, s.seq
+	saved := s.saved
+	seq = s.seq
 	info := store.Info{ID: s.id, Cwd: s.cwd, Model: s.model.Ref, Thinking: string(s.thinking),
 		Type: string(s.sessionType), OwnerID: s.ownerID}
 	systemPrompt := s.systemPrompt
@@ -365,7 +383,7 @@ func (s *session) save(ctx context.Context, m agent.Message) (int64, error) {
 	} else {
 		var snapshot store.Entry
 		if snapshot, err = encode(systemPromptSnapshot(systemPrompt)); err != nil {
-			return 0, err
+			return 0, "", false, false, err
 		}
 		if user, ok := m.(agent.UserMessage); ok {
 			info.Title = titleOf(user.Content)
@@ -374,20 +392,14 @@ func (s *session) save(ctx context.Context, m agent.Message) (int64, error) {
 		seq = info.LastSeq
 	}
 	if err != nil {
-		return 0, mapStoreError(err)
+		return 0, "", false, false, mapStoreError(err)
 	}
 	s.mu.Lock()
 	s.saved, s.seq = true, seq
 	s.fold(m, seq)
-	usageChanged := changesUsage(m)
+	usageChanged = changesUsage(m)
 	s.mu.Unlock()
-	if !saved {
-		s.broadcast(protocol.SessionInfoUpdate{Title: info.Title})
-	}
-	if usageChanged {
-		s.publishUsage()
-	}
-	return seq, nil
+	return seq, info.Title, !saved, usageChanged, nil
 }
 
 // changesUsage 报告消息会不会改变上下文占用的读数：进入上下文的消息、压缩和折叠都会影响占用。

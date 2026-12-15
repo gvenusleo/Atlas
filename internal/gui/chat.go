@@ -805,6 +805,9 @@ func (ch *chat) finishAssistant(u protocol.AssistantMessageSaved) {
 			if it.endedAt.IsZero() {
 				it.endedAt = old.endedAt
 			}
+			if old.mermaid != nil {
+				it.mermaid = old.mermaid
+			}
 			streamed = slices.Delete(streamed, i, i+1)
 		}
 	}

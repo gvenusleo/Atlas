@@ -82,16 +82,25 @@ func (a *App) hasRepos(ch *chat) bool {
 	}
 	r := &ch.subs
 	ok := r.cwd == ch.cwd && r.ok
-	if r.scanning || (r.cwd == ch.cwd && time.Since(r.at) <= gitCheckAge) {
+	if r.scanning || !a.canPost() || (r.cwd == ch.cwd && time.Since(r.at) <= gitCheckAge) {
 		return ok
 	}
 	r.scanning = true
 	cwd := ch.cwd
 	go func() {
-		found := len(findRepos(cwd)) > 0
+		found := len(scanRepos(cwd, true)) > 0
 		a.post(func() {
+			if ch.cwd != cwd {
+				// 扫描期间切换了工作目录，清掉 scanning 标志并触发新目录重检。
+				ch.subs = repoCheck{}
+				ch.bump()
+				return
+			}
+			prev := ch.subs.cwd == cwd && ch.subs.ok
 			ch.subs = repoCheck{cwd: cwd, at: time.Now(), ok: found}
-			ch.bump()
+			if found != prev {
+				ch.bump()
+			}
 		})
 	}()
 	return ok
@@ -108,6 +117,10 @@ const (
 // 否则是它的子仓库。找到仓库后不再进入其内部；跳过隐藏目录、node_modules 与符号链接，
 // 后者免得绕回上层。
 func findRepos(cwd string) []string {
+	return scanRepos(cwd, false)
+}
+
+func scanRepos(cwd string, stopAtFirst bool) []string {
 	if findGitRoot(cwd) != "" {
 		return []string{"."}
 	}
@@ -129,6 +142,9 @@ func findRepos(cwd string) []string {
 				rel := path.Join(dir, name)
 				if _, err := os.Lstat(filepath.Join(cwd, rel, ".git")); err == nil {
 					repos = append(repos, rel)
+					if stopAtFirst {
+						return repos
+					}
 				} else {
 					next = append(next, rel)
 				}

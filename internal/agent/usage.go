@@ -8,15 +8,27 @@ import (
 	"unicode/utf8"
 )
 
-// UsageInput 是计算会话上下文占用与分类明细的输入。
+// UsageEstimate 保存四类上下文（系统提示词、技能、工具、消息）的未缩放 token 估算，
+// 供会话层按消息增量累计，避免每次保存重扫全部历史与序列化工具定义。
+type UsageEstimate struct {
+	system   int64 // 系统提示词（含指令、环境与工具定义）
+	skills   int64 // 技能（系统提示词中的技能目录 + 用户消息里显式展开的技能全文）
+	tools    int64 // 工具（上下文中的工具调用与工具结果）
+	messages int64 // 消息（用户消息、助手回复与压缩摘要）
+}
+
+// EstimateStatic 预先计算系统提示词、工具定义与静态技能目录的估算 token 数。
 // SkillsPrompt 若已包含在 SystemPrompt 中，会从系统提示词中扣除并单独归入技能分类。
-type UsageInput struct {
-	ModelRef     string
-	Window       int64
-	SystemPrompt string
-	SkillsPrompt string
-	Tools        []Tool
-	Messages     []Message
+func EstimateStatic(systemPrompt, skillsPrompt string, tools []Tool) UsageEstimate {
+	skillsStatic := estimateText(skillsPrompt)
+	systemPromptOnly := estimateText(systemPrompt)
+	if skillsPrompt != "" && strings.Contains(systemPrompt, skillsPrompt) {
+		systemPromptOnly = max(0, systemPromptOnly-skillsStatic)
+	}
+	return UsageEstimate{
+		system: systemPromptOnly + estimateToolDefs(tools),
+		skills: skillsStatic,
+	}
 }
 
 // UsageBreakdown 是当前上下文的占用总量、自动压缩预留量与四类明细。
@@ -49,19 +61,48 @@ func runTokens(r *run, messages []Message) int64 {
 		estimateMessagesForModel(messages, r.Model.Ref)
 }
 
-// Breakdown 按系统提示词、技能、工具与消息计算上下文占用明细，并按实测锚点校准总量。
-// 跨模型的历史助手用量与不会回传的推理块不再计入当前模型。
-func Breakdown(in UsageInput) UsageBreakdown {
-	var reserved int64
-	if in.Window > 0 {
-		reserved, _ = limits(in.Window)
+// Add 将单条消息的估算 token 累加到四类明细中；跨模型不会回传的推理块不计入当前模型。
+func (u *UsageEstimate) Add(m Message, modelRef string) {
+	switch m := m.(type) {
+	case SystemMessage:
+		u.messages += estimateText(m.Content)
+	case UserMessage:
+		for _, block := range m.Content {
+			if b, ok := block.(TextContent); ok && b.Skill != "" {
+				u.skills += estimateText(b.Text)
+				continue
+			}
+			u.messages += estimateBlock(block, true)
+		}
+	case AssistantMessage:
+		sameModel := modelRef == "" || m.Model == "" || m.Model == modelRef
+		for _, block := range m.Content {
+			n := estimateBlock(block, sameModel)
+			if _, ok := block.(ToolCall); ok {
+				u.tools += n
+			} else {
+				u.messages += n
+			}
+		}
+	case ToolResultMessage:
+		u.tools += estimateContent(m.Content)
 	}
-	raw := estimateBreakdown(in)
-	estTotal := raw[0] + raw[1] + raw[2] + raw[3]
-	used := estTotal
-	if i, ok := trustedUsageAnchor(in.Messages, in.ModelRef); ok {
-		used = in.Messages[i].(AssistantMessage).Usage.TotalTokens +
-			estimateMessagesForModel(in.Messages[i+1:], in.ModelRef)
+}
+
+// Breakdown 根据增量累计的四类原始估算与消息切片计算占用明细，并按实测锚点校准总量。
+// 跨模型的历史助手用量与不会回传的推理块不再计入当前模型。
+func (u UsageEstimate) Breakdown(
+	window int64, modelRef string, messages []Message,
+) UsageBreakdown {
+	var reserved int64
+	if window > 0 {
+		reserved, _ = limits(window)
+	}
+	raw := [4]int64{u.system, u.skills, u.tools, u.messages}
+	used := u.system + u.skills + u.tools + u.messages
+	if anchor, ok := trustedUsageAnchor(messages, modelRef); ok {
+		used = messages[anchor].(AssistantMessage).Usage.TotalTokens +
+			estimateMessagesForModel(messages[anchor+1:], modelRef)
 	}
 	scaled := scaleSegments(used, raw)
 	return UsageBreakdown{
@@ -92,48 +133,6 @@ func trustedUsageAnchor(messages []Message, modelRef string) (int, bool) {
 		return i, true
 	}
 	return -1, false
-}
-
-// estimateBreakdown 按四类口径本地估算上下文：
-// [0] 系统提示词（含指令、环境与工具定义）
-// [1] 技能（系统提示词中的技能目录 + 用户消息里显式展开的技能全文）
-// [2] 工具（上下文中的工具调用与工具结果）
-// [3] 消息（用户消息、助手回复与压缩摘要）
-func estimateBreakdown(in UsageInput) [4]int64 {
-	skillsStatic := estimateText(in.SkillsPrompt)
-	systemPromptOnly := estimateText(in.SystemPrompt)
-	if in.SkillsPrompt != "" && strings.Contains(in.SystemPrompt, in.SkillsPrompt) {
-		systemPromptOnly = max(0, systemPromptOnly-skillsStatic)
-	}
-	var out [4]int64
-	out[0] = systemPromptOnly + estimateToolDefs(in.Tools)
-	out[1] = skillsStatic
-	for _, m := range in.Messages {
-		switch m := m.(type) {
-		case SystemMessage:
-			out[3] += estimateText(m.Content)
-		case UserMessage:
-			for _, block := range m.Content {
-				if b, ok := block.(TextContent); ok && b.Skill != "" {
-					out[1] += estimateText(b.Text)
-					continue
-				}
-				out[3] += estimateBlock(block, true)
-			}
-		case AssistantMessage:
-			sameModel := in.ModelRef == "" || m.Model == "" || m.Model == in.ModelRef
-			for _, block := range m.Content {
-				if _, ok := block.(ToolCall); ok {
-					out[2] += estimateBlock(block, sameModel)
-					continue
-				}
-				out[3] += estimateBlock(block, sameModel)
-			}
-		case ToolResultMessage:
-			out[2] += estimateContent(m.Content)
-		}
-	}
-	return out
 }
 
 // scaleSegments 用最大余数法把四类估算按占比缩放到目标总量，保证非负、零项保持零且总和严格等于 target。

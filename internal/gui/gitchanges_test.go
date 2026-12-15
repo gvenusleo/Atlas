@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -136,5 +137,33 @@ func TestLoadChangesScopesAndRename(t *testing.T) {
 	merged := loadChanges(repo, changeScope{kind: scopeCommit, commit: mergeCommit})
 	if len(merged.files) != 1 || merged.files[0].path != "feat.txt" {
 		t.Fatalf("合并提交范围 = %+v，期望包含 feat.txt", merged.files)
+	}
+}
+
+func TestLoadChangesFallsBackToRawWhenNumstatFails(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("仅在非 root Unix 环境下通过不可读权限触发 --numstat 失败")
+	}
+	t.Parallel()
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-b", "main")
+	writeTestFile(t, repo, "secret.txt", "before\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "初始提交")
+	writeTestFile(t, repo, "secret.txt", "after\n")
+	p := filepath.Join(repo, "secret.txt")
+	if err := os.Chmod(p, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(p, 0o644) })
+
+	// 工作区已跟踪文件不可读时 --numstat 会失败但 --raw 成功；应降级返回文件列表与 0/0 统计。
+	uncommitted := loadChanges(repo, changeScope{kind: scopeUncommitted})
+	if uncommitted.err != "" {
+		t.Fatalf("--numstat 失败时未降级返回：err=%s", uncommitted.err)
+	}
+	if len(uncommitted.files) != 1 || uncommitted.files[0].path != "secret.txt" ||
+		uncommitted.files[0].added != 0 || uncommitted.files[0].removed != 0 {
+		t.Fatalf("降级结果异常：%+v", uncommitted.files)
 	}
 }

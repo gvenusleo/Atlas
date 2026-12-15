@@ -21,7 +21,8 @@ import (
 	"github.com/gvenusleo/atlas/internal/tools"
 )
 
-// session 是一个加载了的会话。mu 保护内存状态，writeMu 使写库与对应的更新按顺序完成。
+// session 是一个加载了的会话。mu 保护内存状态，writeMu 串行持久化、折叠与配置/删除，
+// usageMu 串行推送上下文占用更新。
 type session struct {
 	id    string
 	core  *Core
@@ -46,6 +47,10 @@ type session struct {
 	systemPrompt string
 	skillsPrompt string
 	tools        []agent.Tool
+	staticUsage  agent.UsageEstimate
+	usageRaw     agent.UsageEstimate
+	usageModel   string
+	usageValid   bool
 	skills       []skills.Skill
 	diagnostics  []string
 	messages     []agent.Message // 上下文 = Fold(历史)
@@ -80,11 +85,15 @@ func (c *Core) create(req protocol.NewSessionRequest) (*session, error) {
 	}
 	id := uuid.NewV7().String()
 	thinking, model := c.chooseModel(settings, req.Model, agent.ThinkingLevel(req.Thinking))
+	toolList := toolset(cwd, id, c.db.Path())
+	staticUsage := agent.EstimateStatic(resources.SystemPrompt, resources.SkillsPrompt, toolList)
 	return &session{id: id, core: c, cwd: cwd, sessionType: sessionType,
 		ownerID: req.OwnerID, model: model, thinking: thinking,
 		cacheTTL:     settings.EffectiveCacheTTL(),
 		systemPrompt: resources.SystemPrompt, skillsPrompt: resources.SkillsPrompt,
-		tools:  toolset(cwd, id, c.db.Path()),
+		tools: toolList, staticUsage: staticUsage,
+		usageRaw:   staticUsage,
+		usageModel: model.Ref, usageValid: true,
 		skills: resources.Skills, diagnostics: resources.Diagnostics}, nil
 }
 
@@ -155,6 +164,8 @@ func (c *Core) load(ctx context.Context, id string) (*session, error) {
 	s.systemPrompt, s.skillsPrompt = resources.SystemPrompt, resources.SkillsPrompt
 	s.skills = resources.Skills
 	s.tools = toolset(info.Cwd, id, c.db.Path())
+	s.staticUsage = agent.EstimateStatic(s.systemPrompt, s.skillsPrompt, s.tools)
+	s.usageValid = false
 	s.diagnostics = resources.Diagnostics
 	return s, nil
 }
@@ -181,9 +192,11 @@ func (s *session) fold(m agent.Message, seq int64) {
 		switch sm.Type {
 		case agent.SystemMessageTypeCompaction:
 			s.foldCompaction(sm, seq)
+			s.usageValid = false
 			return
 		case agent.SystemMessageTypeMask:
 			s.messages = agent.Fold(s.messages, m)
+			s.usageValid = false
 			return
 		}
 	}
@@ -191,6 +204,11 @@ func (s *session) fold(m agent.Message, seq int64) {
 	s.messages = agent.Fold(s.messages, m)
 	if len(s.messages) > before {
 		s.seqs = append(s.seqs, seq)
+		if s.usageValid && s.usageModel == s.model.Ref {
+			s.usageRaw.Add(s.messages[len(s.messages)-1], s.model.Ref)
+		} else {
+			s.usageValid = false
+		}
 	}
 }
 
@@ -338,19 +356,29 @@ func (s *session) state(title string) protocol.SessionState {
 	}
 }
 
-// usage 是上下文的占用与分类明细；调用方持有 mu。
-func (s *session) usage() protocol.Usage {
-	b := agent.Breakdown(agent.UsageInput{
-		ModelRef:     s.model.Ref,
-		Window:       s.model.ContextWindow,
-		SystemPrompt: s.systemPrompt,
-		SkillsPrompt: s.skillsPrompt,
-		Tools:        s.tools,
-		Messages:     s.messages,
-	})
+// usageSnapshotLocked 在持有 mu 时刷新增量估算并返回只读快照，供锁外汇总。
+func (s *session) usageSnapshotLocked() (
+	window int64, modelRef string, raw agent.UsageEstimate, msgs []agent.Message,
+) {
+	if !s.usageValid || s.usageModel != s.model.Ref {
+		raw = s.staticUsage
+		for _, m := range s.messages {
+			raw.Add(m, s.model.Ref)
+		}
+		s.usageRaw = raw
+		s.usageModel = s.model.Ref
+		s.usageValid = true
+	}
+	return s.model.ContextWindow, s.model.Ref, s.usageRaw, slices.Clip(s.messages)
+}
+
+func usageOf(
+	window int64, modelRef string, raw agent.UsageEstimate, msgs []agent.Message,
+) protocol.Usage {
+	b := raw.Breakdown(window, modelRef, msgs)
 	return protocol.Usage{
 		Used:          b.Used,
-		ContextWindow: s.model.ContextWindow,
+		ContextWindow: window,
 		Reserved:      b.Reserved,
 		Segments: []protocol.ContextSegment{
 			{Kind: protocol.ContextSegmentSystem, Tokens: b.System},
@@ -361,14 +389,20 @@ func (s *session) usage() protocol.Usage {
 	}
 }
 
+// usage 是上下文的占用与分类明细；调用方持有 mu。
+func (s *session) usage() protocol.Usage {
+	window, modelRef, raw, msgs := s.usageSnapshotLocked()
+	return usageOf(window, modelRef, raw, msgs)
+}
+
 // publishUsage 串行读取最新上下文占用并推送给订阅者。调用方不得持有 mu。
 func (s *session) publishUsage() {
 	s.usageMu.Lock()
 	defer s.usageMu.Unlock()
 	s.mu.Lock()
-	usage := s.usage()
+	window, modelRef, raw, msgs := s.usageSnapshotLocked()
 	s.mu.Unlock()
-	s.broadcast(protocol.UsageUpdate{Usage: usage})
+	s.broadcast(protocol.UsageUpdate{Usage: usageOf(window, modelRef, raw, msgs)})
 }
 
 // commands 是可用的斜杠命令：/compact，加上会话的技能。

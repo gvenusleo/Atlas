@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -124,11 +125,10 @@ func loadChanges(cwd string, scope changeScope) changeSet {
 	}
 	var set changeSet
 	set.multiRepo = multi
+	outs := loadAllRepoChanges(ctx, cwd, repos, scope, multi)
 	var errs []string
-	budget := &untrackedBudget{files: untrackedBudgetFiles, bytes: untrackedBudgetBytes}
-	for _, repo := range repos {
-		dir := filepath.Join(cwd, repo)
-		res, err := loadRepoChanges(ctx, dir, scope, !multi, budget)
+	for _, out := range outs {
+		repo, res, err := out.repo, out.res, out.err
 		if err != nil {
 			if repo != "." {
 				err = errors.New(repo + "：" + err.Error())
@@ -175,6 +175,36 @@ type repoChangesResult struct {
 	commits      []commitSummary
 }
 
+type repoLoadOut struct {
+	repo string
+	res  repoChangesResult
+	err  error
+}
+
+func loadAllRepoChanges(
+	ctx context.Context, cwd string, repos []string, scope changeScope, multi bool,
+) []repoLoadOut {
+	budget := &untrackedBudget{files: untrackedBudgetFiles, bytes: untrackedBudgetBytes}
+	outs := make([]repoLoadOut, len(repos))
+	if len(repos) == 1 {
+		res, err := loadRepoChanges(ctx, filepath.Join(cwd, repos[0]), scope, !multi, budget)
+		outs[0] = repoLoadOut{repo: repos[0], res: res, err: err}
+		return outs
+	}
+	sem := make(chan struct{}, 6)
+	var wg sync.WaitGroup
+	for i, repo := range repos {
+		sem <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-sem }()
+			res, err := loadRepoChanges(ctx, filepath.Join(cwd, repo), scope, !multi, budget)
+			outs[i] = repoLoadOut{repo: repo, res: res, err: err}
+		})
+	}
+	wg.Wait()
+	return outs
+}
+
 func loadRepoChanges(
 	ctx context.Context, dir string, scope changeScope, single bool, budget *untrackedBudget,
 ) (repoChangesResult, error) {
@@ -184,18 +214,31 @@ func loadRepoChanges(
 		return res, errors.New(gitError(err))
 	}
 	prefix := strings.TrimSuffix(string(prefixRaw), "\n")
-	headID, err := readRepoHead(ctx, dir)
-	if err != nil {
-		return res, err
+	var (
+		headID                 string
+		headErr                error
+		statusFiles            []statusEntry
+		hasStaged, hasUnstaged bool
+		statusErr              error
+		wg                     sync.WaitGroup
+	)
+	wg.Go(func() { headID, headErr = readRepoHead(ctx, dir) })
+	wg.Go(func() {
+		statusFiles, hasStaged, hasUnstaged, statusErr = readRepoStatus(ctx, dir, prefix)
+	})
+	wg.Wait()
+	if headErr != nil {
+		return res, headErr
 	}
-	statusFiles, hasStaged, hasUnstaged, err := readRepoStatus(ctx, dir, prefix)
-	if err != nil {
-		return res, err
+	if statusErr != nil {
+		return res, statusErr
 	}
 	res.hasStaged, res.hasUnstaged = hasStaged, hasUnstaged
 	if single && headID != "" {
-		res.commits = readRecentCommits(ctx, dir, recentCommitLimit)
-		res.defaultBase = detectDefaultBase(ctx, dir)
+		var metaWG sync.WaitGroup
+		metaWG.Go(func() { res.commits = readRecentCommits(ctx, dir, recentCommitLimit) })
+		metaWG.Go(func() { res.defaultBase = detectDefaultBase(ctx, dir) })
+		metaWG.Wait()
 	}
 	switch scope.kind {
 	case scopeUncommitted:
@@ -206,7 +249,7 @@ func loadRepoChanges(
 		res.files, err = loadUnstaged(ctx, dir, prefix, statusFiles, budget)
 	case scopeBranch:
 		res.resolvedBase, res.mergeBase, res.files, err = loadBranchChanges(
-			ctx, dir, prefix, headID, scope.baseRef, res.defaultBase, budget)
+			ctx, dir, prefix, headID, scope.baseRef, res.defaultBase, statusFiles, budget)
 	case scopeCommit:
 		res.files, err = loadCommitChanges(ctx, dir, prefix, scope.commit)
 	}
@@ -234,8 +277,7 @@ func loadUncommitted(
 		return files, nil
 	}
 	files, err := diffFiles(ctx, dir, prefix, headID, refWorktree,
-		[]string{"diff", headID, "--raw", "-z", "-M", "--", "."},
-		[]string{"diff", headID, "--numstat", "-z", "-M", "--", "."})
+		[]string{"diff", headID, "--raw", "--numstat", "-z", "-M", "--", "."})
 	if err != nil {
 		return nil, err
 	}
@@ -278,15 +320,12 @@ func loadUncommitted(
 }
 
 func loadStaged(ctx context.Context, dir, prefix, headID string) ([]fileChange, error) {
-	rawArgs := []string{"diff", "--cached", "--raw", "-z", "-M"}
-	statArgs := []string{"diff", "--cached", "--numstat", "-z", "-M"}
+	args := []string{"diff", "--cached", "--raw", "--numstat", "-z", "-M"}
 	if headID != "" {
-		rawArgs = append(rawArgs, headID)
-		statArgs = append(statArgs, headID)
+		args = append(args, headID)
 	}
-	rawArgs = append(rawArgs, "--", ".")
-	statArgs = append(statArgs, "--", ".")
-	files, err := diffFiles(ctx, dir, prefix, headID, refIndex, rawArgs, statArgs)
+	args = append(args, "--", ".")
+	files, err := diffFiles(ctx, dir, prefix, headID, refIndex, args)
 	if err != nil {
 		return nil, err
 	}
@@ -300,8 +339,7 @@ func loadUnstaged(
 	ctx context.Context, dir, prefix string, statusFiles []statusEntry, budget *untrackedBudget,
 ) ([]fileChange, error) {
 	files, err := diffFiles(ctx, dir, prefix, refIndex, refWorktree,
-		[]string{"diff", "--raw", "-z", "-M", "--", "."},
-		[]string{"diff", "--numstat", "-z", "-M", "--", "."})
+		[]string{"diff", "--raw", "--numstat", "-z", "-M", "--", "."})
 	if err != nil {
 		return nil, err
 	}
@@ -331,7 +369,7 @@ func loadUnstaged(
 
 func loadBranchChanges(
 	ctx context.Context, dir, prefix, headID, requestedBase, defaultBase string,
-	budget *untrackedBudget,
+	statusFiles []statusEntry, budget *untrackedBudget,
 ) (resolvedBase, mergeBase string, files []fileChange, err error) {
 	if headID == "" {
 		return "", "", nil, errors.New("当前仓库尚无提交，无法按分支对比")
@@ -350,8 +388,7 @@ func loadBranchChanges(
 	}
 	mergeBase = strings.TrimSpace(string(mbOut))
 	files, err = diffFiles(ctx, dir, prefix, mergeBase, refWorktree,
-		[]string{"diff", mergeBase, "--raw", "-z", "-M", "--", "."},
-		[]string{"diff", mergeBase, "--numstat", "-z", "-M", "--", "."})
+		[]string{"diff", mergeBase, "--raw", "--numstat", "-z", "-M", "--", "."})
 	if err != nil {
 		return resolvedBase, mergeBase, nil, err
 	}
@@ -359,20 +396,17 @@ func loadBranchChanges(
 	for _, f := range files {
 		seen[f.path] = true
 	}
-	untracked, err := gitOut(ctx, dir,
-		"ls-files", "--others", "--exclude-standard", "-z", "--", ".")
-	if err == nil {
-		for rel := range strings.SplitSeq(string(untracked), "\x00") {
-			if rel == "" || seen[rel] {
-				continue
-			}
-			c := fileChange{
-				path: rel, repoPath: prefix + rel, kind: changeAdded,
-				newRef: refWorktree, unstaged: true,
-			}
-			c.added = budget.count(filepath.Join(dir, rel))
-			files = append(files, c)
+	// 直接复用已读取的 statusFiles 中的未跟踪文件，省去额外 git ls-files 子进程。
+	for _, s := range statusFiles {
+		if !s.untracked || seen[s.path] {
+			continue
 		}
+		c := fileChange{
+			path: s.path, repoPath: s.repoPath, kind: changeAdded,
+			newRef: refWorktree, unstaged: true,
+		}
+		c.added = budget.count(filepath.Join(dir, s.path))
+		files = append(files, c)
 	}
 	return resolvedBase, mergeBase, files, nil
 }
@@ -389,16 +423,11 @@ func loadCommitChanges(ctx context.Context, dir, prefix, commit string) ([]fileC
 	if parentHash != "" {
 		// 直接对比第一父提交与目标提交，普通提交与合并提交语义一致且不含次父提交重复项。
 		return diffFiles(ctx, dir, prefix, parentHash, commitHash,
-			[]string{"diff", parentHash, commitHash, "--raw", "-z", "-M", "--", "."},
-			[]string{"diff", parentHash, commitHash, "--numstat", "-z", "-M", "--", "."})
+			[]string{"diff", parentHash, commitHash, "--raw", "--numstat", "-z", "-M", "--", "."})
 	}
 	return diffFiles(ctx, dir, prefix, "", commitHash,
 		[]string{
-			"diff-tree", "--no-commit-id", "--root", "-r", "-z", "-M", "--raw",
-			commitHash, "--", ".",
-		},
-		[]string{
-			"diff-tree", "--no-commit-id", "--root", "-r", "-z", "-M", "--numstat",
+			"diff-tree", "--no-commit-id", "--root", "-r", "-z", "-M", "--raw", "--numstat",
 			commitHash, "--", ".",
 		})
 }
@@ -451,10 +480,12 @@ func detectDefaultBase(ctx context.Context, dir string) string {
 		}
 	}
 	candidates = append(candidates, "origin/main", "origin/master", "main", "master")
+	seen := make(map[string]bool, len(candidates))
 	for _, ref := range candidates {
-		if ref == "" || ref == current {
+		if ref == "" || ref == current || seen[ref] {
 			continue
 		}
+		seen[ref] = true
 		if _, err := gitRev(ctx, dir, ref+"^{commit}"); err == nil {
 			return ref
 		}
@@ -486,51 +517,63 @@ func readRecentCommits(ctx context.Context, dir string, limit int) []commitSumma
 	return commits
 }
 
-// diffFiles 结合 --raw -z -M 与 --numstat -z -M 读出精确状态、模式、重命名源与增删统计。
+// diffFiles 单次执行 --raw --numstat -z -M，按段边界切分避免特殊文件名跨段误解析；
+// 若仅因 --numstat 读取工作区正文失败（如权限不足），自动降级为仅执行 --raw 以保留文件列表。
 func diffFiles(
-	ctx context.Context, dir, prefix, oldRef, newRef string, rawArgs, statArgs []string,
+	ctx context.Context, dir, prefix, oldRef, newRef string, args []string,
 ) ([]fileChange, error) {
-	rawOut, err := gitOut(ctx, dir, rawArgs...)
+	out, err := gitOut(ctx, dir, args...)
 	if err != nil {
-		return nil, errors.New(gitError(err))
+		rawArgs := slices.DeleteFunc(slices.Clone(args), func(a string) bool {
+			return a == "--numstat"
+		})
+		rawOut, rawErr := gitOut(ctx, dir, rawArgs...)
+		if rawErr != nil {
+			return nil, errors.New(gitError(rawErr))
+		}
+		rawFields := strings.Split(string(rawOut), "\x00")
+		files, _ := parseDiffRawFields(rawFields, prefix, oldRef, newRef)
+		return files, nil
 	}
-	files := parseDiffRaw(string(rawOut), prefix, oldRef, newRef)
-	if statOut, err := gitOut(ctx, dir, statArgs...); err == nil {
-		fillNumstat(files, string(statOut))
-	}
+	fields := strings.Split(string(out), "\x00")
+	files, rest := parseDiffRawFields(fields, prefix, oldRef, newRef)
+	fillNumstatFields(files, rest)
 	return files, nil
 }
 
-// parseDiffRaw 解析 git diff --raw -z -M 输出。
-// 普通条目：:<oldMode> <newMode> <oldHash> <newHash> <status>\0<path>\0
-// 重命名/复制：:<oldMode> <newMode> <oldHash> <newHash> <R/Cxxx>\0<oldPath>\0<newPath>\0
-func parseDiffRaw(out, prefix, oldRef, newRef string) []fileChange {
-	fields := strings.Split(out, "\x00")
+// parseDiffRawFields 解析前段 git diff --raw -z -M，遇到首个非 ':' 记录即停并返回剩余 numstat 段。
+func parseDiffRawFields(fields []string, prefix, oldRef, newRef string) ([]fileChange, []string) {
 	var files []fileChange
-	for i := 0; i < len(fields); i++ {
+	i := 0
+	for i < len(fields) {
 		meta := strings.TrimPrefix(fields[i], "\n")
-		if !strings.HasPrefix(meta, ":") {
+		if meta == "" {
+			i++
 			continue
+		}
+		if !strings.HasPrefix(meta, ":") {
+			break
 		}
 		parts := strings.Fields(meta[1:])
 		if len(parts) < 5 || i+1 >= len(fields) || parts[4] == "" {
+			i++
 			continue
 		}
 		code := parts[4][0]
 		origPath, newPath := fields[i+1], fields[i+1]
-		i++
+		i += 2
 		if code == 'R' || code == 'C' {
-			if i+1 >= len(fields) {
+			if i >= len(fields) {
 				break
 			}
-			newPath = fields[i+1]
+			newPath = fields[i]
 			i++
 		}
 		if c, ok := makeRawChange(parts, code, origPath, newPath, prefix, oldRef, newRef); ok {
 			files = append(files, c)
 		}
 	}
-	return files
+	return files, fields[i:]
 }
 
 func makeRawChange(
@@ -579,10 +622,9 @@ func trimRepoPrefix(repoPath, prefix string) string {
 	return repoPath
 }
 
-// fillNumstat 解析 git diff --numstat -z -M，支持普通路径与 NUL 分隔的重命名双路径。
-func fillNumstat(files []fileChange, out string) {
+// fillNumstatFields 解析后段 git diff --numstat -z -M，支持普通路径与 NUL 分隔的重命名双路径。
+func fillNumstatFields(files []fileChange, fields []string) {
 	byRepoPath := make(map[string][2]int, len(files))
-	fields := strings.Split(out, "\x00")
 	for i := 0; i < len(fields); i++ {
 		rec := strings.TrimPrefix(fields[i], "\n")
 		if rec == "" {
@@ -712,25 +754,32 @@ func stampFingerprints(dir string, files []fileChange) {
 	}
 }
 
-// untrackedBudget 控制单次刷新统计未跟踪文本行数时的文件数与总字节预算。
+// untrackedBudget 控制单次刷新统计未跟踪文本行数时的文件数与总字节预算（并发安全）。
 type untrackedBudget struct {
+	mu    sync.Mutex
 	files int
 	bytes int64
 }
 
 func (b *untrackedBudget) count(p string) int {
+	b.mu.Lock()
 	if b.files <= 0 || b.bytes <= 0 {
+		b.mu.Unlock()
 		return 0
 	}
+	b.mu.Unlock()
 	info, err := os.Lstat(p)
 	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > diffMaxBytes {
 		return 0
 	}
-	if info.Size() > b.bytes {
+	b.mu.Lock()
+	if b.files <= 0 || info.Size() > b.bytes {
+		b.mu.Unlock()
 		return 0
 	}
 	b.files--
 	b.bytes -= info.Size()
+	b.mu.Unlock()
 	return streamLineCount(p)
 }
 

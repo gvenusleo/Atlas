@@ -283,20 +283,11 @@ func (c *conn) ListUserMessages(
 	if len(users) == 0 {
 		return protocol.ListUserMessagesResponse{}, nil
 	}
-	assistants, err := c.core.db.ListKind(ctx, req.SessionID, kindAssistant, req.Before)
-	if err != nil {
-		return protocol.ListUserMessagesResponse{}, mapStoreError(err)
+	resp := protocol.ListUserMessagesResponse{
+		Messages: make([]protocol.UserMessageSummary, 0, len(users)),
 	}
-	var resp protocol.ListUserMessagesResponse
-	ai := 0
+	ranges := make([][2]int64, 0, len(users))
 	for i, r := range users {
-		for ai < len(assistants) && assistants[ai].Seq <= r.Seq {
-			ai++
-		}
-		start := ai
-		for ai < len(assistants) && (i+1 == len(users) || assistants[ai].Seq < users[i+1].Seq) {
-			ai++
-		}
 		m, err := decode(req.SessionID, r)
 		if err != nil {
 			return protocol.ListUserMessagesResponse{}, err
@@ -305,12 +296,17 @@ func (c *conn) ListUserMessages(
 		if !ok {
 			continue
 		}
-		summary := userMessageSummary(r.Seq, user)
-		summary.Reply, err = lastAssistantReply(req.SessionID, assistants[start:ai])
-		if err != nil {
-			return protocol.ListUserMessagesResponse{}, err
+		var toSeq int64
+		if i+1 < len(users) {
+			toSeq = users[i+1].Seq - 1
+		} else if req.Before > 0 {
+			toSeq = req.Before - 1
 		}
-		resp.Messages = append(resp.Messages, summary)
+		resp.Messages = append(resp.Messages, userMessageSummary(r.Seq, user))
+		ranges = append(ranges, [2]int64{r.Seq + 1, toSeq})
+	}
+	if err := c.fillLastAssistantReplies(ctx, req.SessionID, ranges, resp.Messages); err != nil {
+		return protocol.ListUserMessagesResponse{}, err
 	}
 	return resp, nil
 }
@@ -353,20 +349,29 @@ func (c *conn) GetAgentQuota(
 	return protocol.GetAgentQuotaResponse{}, protocol.ErrUnsupported
 }
 
-// lastAssistantReply 从一轮的助手记录末尾倒序找出最后一条非空回复文本。
-func lastAssistantReply(sessionID string, records []store.Record) (string, error) {
-	for i := len(records) - 1; i >= 0; i-- {
-		m, err := decode(sessionID, records[i])
-		if err != nil {
-			return "", err
-		}
-		a, ok := m.(agent.AssistantMessage)
-		if !ok {
-			continue
-		}
-		if text := agent.TextOf(a.Content); strings.TrimSpace(text) != "" {
-			return text, nil
-		}
-	}
-	return "", nil
+// fillLastAssistantReplies 复用单次只读查询逐轮倒序扫描助手记录，找到首条非空回复文本即停止，
+// 避免读入中间工具调用大正文。
+func (c *conn) fillLastAssistantReplies(
+	ctx context.Context, sessionID string, ranges [][2]int64,
+	messages []protocol.UserMessageSummary,
+) error {
+	err := c.core.db.ScanKindRangesReverse(
+		ctx, sessionID, kindAssistant, ranges,
+		func(i int, r store.Record) (bool, error) {
+			m, err := decode(sessionID, r)
+			if err != nil {
+				return false, err
+			}
+			a, ok := m.(agent.AssistantMessage)
+			if !ok {
+				return true, nil
+			}
+			if text := agent.TextOf(a.Content); strings.TrimSpace(text) != "" {
+				messages[i].Reply = text
+				return false, nil
+			}
+			return true, nil
+		},
+	)
+	return mapStoreError(err)
 }

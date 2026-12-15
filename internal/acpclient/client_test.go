@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -995,5 +996,166 @@ func TestACPClientHistoryCompactionAndPaging(t *testing.T) {
 	}
 	if u1.Seq != outline.Messages[0].Seq {
 		t.Fatalf("用户消息序号与大纲不一致：hist=%d outline=%d", u1.Seq, outline.Messages[0].Seq)
+	}
+}
+
+func sendAgentText(
+	ctx context.Context, conn *acp.AgentSideConnection, sid acp.SessionId, text string,
+) {
+	_ = conn.SessionUpdate(ctx, acp.SessionNotification{
+		SessionId: sid,
+		Update: acp.SessionUpdate{
+			AgentMessageChunk: &acp.SessionUpdateAgentMessageChunk{
+				SessionUpdate: "agent_message_chunk", Content: acp.TextBlock(text),
+			},
+		},
+	})
+}
+
+func sendUserText(
+	ctx context.Context, conn *acp.AgentSideConnection, sid acp.SessionId, text string,
+) {
+	_ = conn.SessionUpdate(ctx, acp.SessionNotification{
+		SessionId: sid,
+		Update: acp.SessionUpdate{
+			UserMessageChunk: &acp.SessionUpdateUserMessageChunk{
+				SessionUpdate: "user_message_chunk", Content: acp.TextBlock(text),
+			},
+		},
+	})
+}
+
+func TestClientMidStreamOpenKeepsMergedHistoryAndOutline(t *testing.T) {
+	t.Parallel()
+	firstDelivered := make(chan struct{})
+	releaseSecond := make(chan struct{})
+	doneCh := make(chan struct{})
+	var fa *fakeAgent
+	fa = &fakeAgent{
+		promptHook: func(ctx context.Context, _ string) (acp.PromptResponse, error, bool) {
+			fa.mu.Lock()
+			conn := fa.conn
+			fa.mu.Unlock()
+			sendAgentText(ctx, conn, "s-1", "前半段")
+			select {
+			case <-releaseSecond:
+			case <-ctx.Done():
+				return acp.PromptResponse{}, ctx.Err(), true
+			}
+			sendAgentText(ctx, conn, "s-1", "后半段")
+			return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil, true
+		},
+	}
+	dial, _ := pipeDial(fa)
+	markFirst := sync.OnceFunc(func() { close(firstDelivered) })
+	markDone := sync.OnceFunc(func() { close(doneCh) })
+	cli := acpclient.New(config.AgentConfig{
+		ID: "fake", Name: "Fake", Command: "fake", Enabled: true,
+	}, acpclient.Options{
+		Dial: dial,
+		OnNotify: func(n protocol.Notification) {
+			if u, ok := n.Update.(protocol.AgentMessageChunk); ok && u.Content.Text == "前半段" {
+				markFirst()
+			}
+			if rs, ok := n.Update.(protocol.RunStateUpdate); ok && !rs.Running {
+				markDone()
+			}
+		},
+	})
+	defer func() { _ = cli.Close(context.Background()) }()
+
+	cwd := t.TempDir()
+	created, err := cli.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: cwd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli.SendPrompt(t.Context(), protocol.SendPromptRequest{
+		SessionID: created.SessionID, Prompt: []protocol.ContentBlock{protocol.Text("你好")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-firstDelivered
+	// 模拟流式回复中途切走再切回：OpenSession 会固化当前缓冲，但不应拆碎最终历史与大纲摘要。
+	opened, err := cli.OpenSession(t.Context(), created.SessionID, cwd, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mid, err := cli.ListHistory(created.SessionID, opened.LastSeq+1, 10)
+	if err != nil || len(mid.Updates) != 2 {
+		t.Fatalf("中途重开边界历史异常：err=%v updates=%+v", err, mid.Updates)
+	}
+	close(releaseSecond)
+	<-doneCh
+
+	outline, err := cli.ListUserMessages(created.SessionID, 0)
+	if err != nil || len(outline.Messages) != 1 || outline.Messages[0].Reply != "前半段后半段" {
+		t.Fatalf("流式重开后大纲回复被截断：err=%v msgs=%+v", err, outline.Messages)
+	}
+	page, err := cli.ListHistory(created.SessionID, 0, 2)
+	if err != nil || len(page.Updates) != 2 || page.Oldest != 0 {
+		t.Fatalf("流式重开后分页被拆碎：err=%v len=%d oldest=%d", err, len(page.Updates), page.Oldest)
+	}
+	if a, ok := page.Updates[1].(protocol.AgentMessageChunk); !ok || a.Content.Text != "前半段后半段" {
+		t.Fatalf("流式重开后回复文本未合并：%+v", page.Updates[1])
+	}
+}
+
+func TestClientCompactionSeparatesAgentMessages(t *testing.T) {
+	t.Parallel()
+	fa := &fakeAgent{
+		loadHook: func(ctx context.Context, conn *acp.AgentSideConnection, sid acp.SessionId) {
+			sendCompaction := func(status acp.CompactionStatus) {
+				_ = conn.SessionUpdate(ctx, acp.SessionNotification{
+					SessionId: sid,
+					Update: acp.SessionUpdate{CompactionUpdate: &acp.SessionCompactionUpdate{
+						SessionUpdate: "compaction_update", CompactionId: "cmp-1", Status: status,
+					}},
+				})
+			}
+			sendUserText(ctx, conn, sid, "前半问")
+			sendUserText(ctx, conn, sid, "后半问")
+			// 压缩进行中 → 插入回复 → 压缩完成：前后回复不应因压缩条目后移而跨压缩合并。
+			sendAgentText(ctx, conn, sid, "压缩前")
+			sendCompaction(acp.CompactionStatusInProgress)
+			sendAgentText(ctx, conn, sid, "压缩后")
+			sendCompaction(acp.CompactionStatusCompleted)
+		},
+	}
+	dial, _ := pipeDial(fa)
+	cli := acpclient.New(config.AgentConfig{
+		ID: "fake", Name: "Fake", Command: "fake", Enabled: true,
+	}, acpclient.Options{Dial: dial})
+	defer func() { _ = cli.Close(context.Background()) }()
+
+	if _, err := cli.OpenSession(t.Context(), "r-split", t.TempDir(), ""); err != nil {
+		t.Fatal(err)
+	}
+	outline, err := cli.ListUserMessages("r-split", 0)
+	if err != nil || len(outline.Messages) != 1 || outline.Messages[0].Text != "前半问后半问" {
+		t.Fatalf("合并用户消息大纲异常：err=%v msgs=%+v", err, outline.Messages)
+	}
+	// 模拟 retryRun：用 Before: seq+1, Limit: 1 取回完整用户消息。
+	uSeq := outline.Messages[0].Seq
+	retryPage, err := cli.ListHistory("r-split", uSeq+1, 1)
+	if err != nil || len(retryPage.Updates) != 1 {
+		t.Fatalf("按 uSeq+1 读取重试消息失败：err=%v updates=%+v", err, retryPage.Updates)
+	}
+	if u, ok := retryPage.Updates[0].(protocol.UserMessageChunk); !ok ||
+		u.Seq != uSeq || u.Content.Text != "前半问后半问" {
+		t.Fatalf("按 uSeq+1 读取重试消息异常：%+v", retryPage.Updates[0])
+	}
+	// 验证压缩前后的助手回复保持为两条独立消息，未被跨压缩合并。
+	full, err := cli.ListHistory("r-split", 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replies []string
+	for _, up := range full.Updates {
+		if a, ok := up.(protocol.AgentMessageChunk); ok {
+			replies = append(replies, a.Content.Text)
+		}
+	}
+	if !slices.Equal(replies, []string{"压缩前", "压缩后"}) {
+		t.Fatalf("压缩前后的助手回复被错误合并：replies=%v updates=%+v", replies, full.Updates)
 	}
 }

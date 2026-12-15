@@ -201,13 +201,7 @@ func (a *App) fileResults(rawQuery string) []result {
 		return nil
 	}
 	files := a.launch.fileRanks.get(rankKey{query, ch.index.version}, func() []string {
-		var files []string
-		for _, p := range rankPaths(ch.index.paths, query, mentionLimit) {
-			if !strings.HasSuffix(p, "/") {
-				files = append(files, p)
-			}
-		}
-		return files[:min(len(files), launcherGroup)]
+		return rankPathEntries(ch.index.entries, query, launcherGroup, true)
 	})
 	var results []result
 	for _, p := range files {

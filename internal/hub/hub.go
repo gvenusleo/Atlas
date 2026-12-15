@@ -373,47 +373,72 @@ func (h *Hub) indexedSessionsMap(
 	return byID
 }
 
+type remoteAgentSessions struct {
+	agentID  string
+	remote   []protocol.SessionInfo
+	complete bool
+}
+
 func (h *Hub) mergeConnectedRemoteSessions(
 	ctx context.Context, clients map[string]*acpclient.Client,
 	cwd string, byID map[string]protocol.SessionInfo,
 ) {
-	// 仅向已连接的外部 Agent 同步远端列表，并加单 Agent 超时防止卡死侧栏刷新。
-	for agentID, cli := range clients {
-		if !cli.Connected() {
-			continue
-		}
-		syncCtx, cancel := context.WithTimeout(ctx, listSyncTimeout)
-		remote, supported, complete, err := cli.ListSessions(syncCtx, cwd)
-		cancel()
-		if err != nil || !supported {
-			continue
-		}
-		if cwd == "" && complete {
-			prefix := acpPrefix + agentID + ":"
+	results := fetchConnectedRemoteSessions(ctx, clients, cwd)
+	for _, res := range results {
+		if cwd == "" && res.complete {
+			prefix := acpPrefix + res.agentID + ":"
 			maps.DeleteFunc(byID, func(k string, _ protocol.SessionInfo) bool {
 				return strings.HasPrefix(k, prefix)
 			})
 		}
-		entries := make([]indexedSession, 0, len(remote))
-		for _, item := range remote {
+		entries := make([]indexedSession, 0, len(res.remote))
+		hiddenSet := h.index.hiddenSet(res.agentID)
+		for _, item := range res.remote {
 			remoteID := item.SessionID
 			entries = append(entries, indexedSession{
-				SessionID: remoteID,
-				AgentID:   agentID,
-				Cwd:       item.Cwd,
-				Title:     item.Title,
-				UpdatedAt: item.UpdatedAt,
+				SessionID: remoteID, AgentID: res.agentID, Cwd: item.Cwd,
+				Title: item.Title, UpdatedAt: item.UpdatedAt,
 				CanReload: item.Capabilities.CanReload,
 			})
-			if h.index.isHidden(agentID, remoteID) {
+			if hiddenSet[remoteID] {
 				continue
 			}
-			fullID := encodeSessionID(agentID, remoteID)
+			fullID := encodeSessionID(res.agentID, remoteID)
 			item.SessionID = fullID
 			byID[fullID] = item
 		}
-		h.index.syncAgent(agentID, cwd, complete, entries)
+		h.index.syncAgent(res.agentID, cwd, res.complete, entries)
 	}
+}
+
+func fetchConnectedRemoteSessions(
+	ctx context.Context, clients map[string]*acpclient.Client, cwd string,
+) []remoteAgentSessions {
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		results []remoteAgentSessions
+	)
+	for agentID, cli := range clients {
+		if !cli.Connected() {
+			continue
+		}
+		wg.Go(func() {
+			syncCtx, cancel := context.WithTimeout(ctx, listSyncTimeout)
+			remote, supported, complete, err := cli.ListSessions(syncCtx, cwd)
+			cancel()
+			if err != nil || !supported {
+				return
+			}
+			mu.Lock()
+			results = append(results, remoteAgentSessions{
+				agentID: agentID, remote: remote, complete: complete,
+			})
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	return results
 }
 
 func (c *conn) DeleteSession(ctx context.Context, req protocol.DeleteSessionRequest) error {
