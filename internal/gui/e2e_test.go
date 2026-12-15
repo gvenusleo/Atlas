@@ -232,7 +232,9 @@ func TestGUIHeadlessChatStreamReplayAndReopenE2E(t *testing.T) {
 	if err := tt2.Click("请写入桌面测试文件"); err != nil {
 		t.Fatalf("点击侧栏会话失败：%v", err)
 	}
-	waitForUI(t, tt2, "历史回放呈现完整回复", func() bool { return tt2.HasText("桌面端实时回复完成") })
+	waitForUI(t, tt2, "历史回放呈现完整回复", func() bool {
+		return tt2.HasText("桌面端实时回复完成") && tt2.HasText("已创建") && tt2.HasText("+1")
+	})
 	assertUIReactiveHealth(t, tt2)
 }
 
@@ -368,6 +370,7 @@ func TestGUIHeadlessBranchSwitchMutexAndFilePanelE2E(t *testing.T) {
 	// 1. 会话运行期间尝试切换分支必须被拦下，Git HEAD 维持 main。
 	sendComposerPrompt(t, tt, "长时间任务")
 	<-entered
+	waitForUI(t, tt, "会话进入运行态", func() bool { return tt.HasText("停止当前轮") })
 	if err := tt.Click("main"); err != nil {
 		t.Fatalf("打开分支选择器失败：%v", err)
 	}

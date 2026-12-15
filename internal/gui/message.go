@@ -2,7 +2,6 @@ package gui
 
 import (
 	"fmt"
-	"slices"
 	"time"
 	"unicode/utf8"
 
@@ -41,83 +40,18 @@ var (
 	)
 )
 
-// blockView 构建一组显示项：用户消息（含其触发的技能）为靠右气泡，系统事件独立渲染，
-// 其余是一次 run 的输出。
-func (a *App) blockView(ch *chat, cb *chatBlock, hideActions func() bool) {
-	items := cb.itemsSig.Peek()
-	if len(items) == 0 {
-		return
-	}
-	if items[0].kind == itemUser {
+// blockView 构建消息列表的一行：用户消息气泡、系统事件、回复中的单个段落或回复底栏。
+func (a *App) blockView(ch *chat, cb *chatBlock) {
+	switch cb.kind {
+	case blockUser:
 		a.userMessage(ch, cb)
-		return
+	case blockReplyActions:
+		a.assistantActions(cb.reply)
+	default:
+		if cb.itemsSig != nil {
+			a.part(ch, cb.itemsSig)
+		}
 	}
-	if !cb.isReply {
-		a.part(ch, cb.itemsSig)
-		return
-	}
-	a.reply(ch, cb, hideActions)
-}
-
-// replyGroup 是一次回复中连续步骤或单个正文项的稳定分组句柄；
-// 追加新步骤时只更新组内 itemsSig，避免重建已展开的工具卡片。
-type replyGroup struct {
-	id       int
-	itemsSig *ui.Signal[[]*item]
-}
-
-// reply 构建一次 run 的全部输出；当运行态尾项接管槽位时暂不画操作栏，
-// 结束后悬停在回复上时显示时间与复制操作。
-func (a *App) reply(ch *chat, cb *chatBlock, hideActions func() bool) {
-	byID := map[int]*replyGroup{}
-	var order []*replyGroup
-	buildGroups := func(items []*item) ([]*replyGroup, bool) {
-		raw := parts(items)
-		next := make([]*replyGroup, len(raw))
-		seen := make(map[int]bool, len(raw))
-		for i, p := range raw {
-			id := p[0].id
-			seen[id] = true
-			g := byID[id]
-			if g == nil {
-				g = &replyGroup{id: id, itemsSig: ui.NewSignalFunc(p, slices.Equal)}
-				byID[id] = g
-			} else {
-				g.itemsSig.Set(p)
-			}
-			next[i] = g
-		}
-		for id := range byID {
-			if !seen[id] {
-				delete(byID, id)
-			}
-		}
-		if slices.Equal(order, next) {
-			return order, false
-		}
-		order = next
-		return next, true
-	}
-	initial, _ := buildGroups(cb.itemsSig.Peek())
-	groupList := ui.NewSignalFunc(initial, nil)
-	ui.WatchFunc(cb.itemsSig.Get, func(items, _ []*item) {
-		if next, changed := buildGroups(items); changed {
-			groupList.Set(next)
-		}
-	}, nil)
-
-	ui.Column().Group().Children(func() {
-		ui.Column().Style(s.Gap(space2 + 2)).Children(func() {
-			ui.For(groupList, func(g *replyGroup) int { return g.id }, func(g *replyGroup) {
-				ui.Column().Key(g.id).Children(func() {
-					a.part(ch, g.itemsSig)
-				})
-			})
-		})
-		ui.Show(func() bool { return !hideActions() }, func() {
-			a.assistantActions(cb)
-		})
-	})
 }
 
 func (a *App) part(ch *chat, itemsSig *ui.Signal[[]*item]) {
@@ -394,13 +328,15 @@ func (a *App) userActions(ch *chat, it *item) {
 	})
 }
 
-func (a *App) assistantActions(cb *chatBlock) {
-	ui.Row().Key("assistant-actions").Style(hoverActionsStyle).Children(func() {
+func (a *App) assistantActions(rg *replyGroup) {
+	ui.Row().Key("assistant-actions").Group().Style(
+		hoverActionsStyle, s.When(rg.activeSig, s.Opacity(1)),
+	).Children(func() {
 		info := ui.NewMemo(func() struct {
 			hasText bool
 			at      time.Time
 		} {
-			items := cb.itemsSig.Get()
+			items := rg.itemsSig.Get()
 			for _, it := range items {
 				if it.kind == itemAssistant {
 					it.textSig.Get()
@@ -424,7 +360,7 @@ func (a *App) assistantActions(cb *chatBlock) {
 		})
 		ui.Show(func() bool { return info.Get().hasText }, func() {
 			copyActionButton(func() string {
-				text, _ := replyText(cb.itemsSig.Peek())
+				text, _ := replyText(rg.itemsSig.Peek())
 				return text
 			})
 		})

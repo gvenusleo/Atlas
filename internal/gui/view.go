@@ -503,7 +503,7 @@ func column(vertical float32, fn func()) ui.Element {
 
 func columnPad(top, bottom float32, fn func()) ui.Element {
 	return ui.Row().Style(s.Justify(s.Center), s.Padding(top, gutter, bottom, gutter)).Children(func() {
-		ui.Column().Style(s.Grow(1), s.MaxWidth(contentWidth)).Children(fn)
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.MaxWidth(contentWidth)).Children(fn)
 	})
 }
 
@@ -622,23 +622,29 @@ var runStatusRow = &chatBlock{id: 0}
 
 // messages 构建消息列表，跟随末尾直到用户上滚。
 func (a *App) messages(ch *chat, showRun *ui.Memo[bool], runAlpha *ui.Animated) {
+	attachedRun := ui.NewMemo(func() bool {
+		if !showRun.Get() {
+			return false
+		}
+		blocks := ch.blocksSig.Get()
+		return len(blocks) > 0 && blocks[len(blocks)-1].kind == blockReplyActions
+	})
 	rows := ui.NewMemoFunc(func() []*chatBlock {
 		blocks := ch.blocksSig.Get()
 		if !showRun.Get() {
 			return blocks
+		}
+		if attachedRun.Get() {
+			out := make([]*chatBlock, len(blocks))
+			copy(out, blocks[:len(blocks)-1])
+			out[len(blocks)-1] = runStatusRow
+			return out
 		}
 		out := make([]*chatBlock, len(blocks)+1)
 		copy(out, blocks)
 		out[len(blocks)] = runStatusRow
 		return out
 	}, nil)
-	attachedRun := ui.NewMemo(func() bool {
-		if !showRun.Get() {
-			return false
-		}
-		blocks := ch.blocksSig.Get()
-		return len(blocks) > 0 && blocks[len(blocks)-1].isReply
-	})
 
 	ui.Column().Style(
 		s.Width(s.Fill), s.Height(s.Fill), s.Overflow(s.ClipY),
@@ -668,52 +674,7 @@ func (a *App) messages(ch *chat, showRun *ui.Memo[bool], runAlpha *ui.Animated) 
 			}
 			list := ui.List(rows, func(cb *chatBlock) int { return cb.id },
 				func(cb *chatBlock, r ui.ListRow) {
-					marginAttr := s.Margin(func() s.Edges {
-						i := r.Index()
-						n := len(rows.Get())
-						var top, bottom float32
-						if i == 0 {
-							top = edgePad
-						}
-						if i == n-1 {
-							bottom = edgePad
-						}
-						return s.Pad(top, 0, bottom, 0)
-					})
-					if cb == runStatusRow {
-						ui.Row().Style(
-							s.Justify(s.Center), marginAttr,
-							s.Padding(func() s.Edges {
-								padTop := float32(space1 + 1)
-								if attachedRun.Get() {
-									padTop = 0
-								}
-								return s.Pad(padTop, gutter, space1+1, gutter)
-							}),
-						).Children(func() {
-							ui.Column().Style(s.Grow(1), s.MaxWidth(contentWidth)).Children(func() {
-								a.runStatus(ch, runAlpha)
-							})
-						})
-						return
-					}
-					hideActions := func() bool {
-						return attachedRun.Get() && r.Index() == len(ch.blocksSig.Get())-1
-					}
-					ui.Row().Style(
-						s.Justify(s.Center), marginAttr,
-						s.Padding(func() s.Edges {
-							padBottom := float32(space1 + 1)
-							if hideActions() {
-								padBottom = 0
-							}
-							return s.Pad(space1+1, gutter, padBottom, gutter)
-						}),
-					).Children(func() {
-						ui.Column().Style(s.Grow(1), s.MaxWidth(contentWidth)).Children(func() {
-							a.blockView(ch, cb, hideActions)
-						})
-					})
+					a.messageRow(ch, cb, r, rows, attachedRun, runAlpha)
 				}).FollowEnd().FollowAnimation(ui.Smooth).Style(s.Grow(1))
 			ch.listEl = list
 			list.TrackScroll(ch.listScroll)
@@ -735,6 +696,77 @@ func (a *App) messages(ch *chat, showRun *ui.Memo[bool], runAlpha *ui.Animated) 
 			})
 			a.outlineRail(ch)
 		})
+	})
+}
+
+func (a *App) messageRow(
+	ch *chat, cb *chatBlock, r ui.ListRow,
+	rows *ui.Memo[[]*chatBlock], attachedRun *ui.Memo[bool], runAlpha *ui.Animated,
+) {
+	marginAttr := s.Margin(func() s.Edges {
+		i := r.Index()
+		n := len(rows.Get())
+		var top, bottom float32
+		if i == 0 {
+			top = edgePad
+		}
+		if i == n-1 {
+			bottom = edgePad
+		}
+		return s.Pad(top, 0, bottom, 0)
+	})
+	if cb == runStatusRow {
+		ui.Row().Style(
+			s.Justify(s.Center), marginAttr,
+			s.Padding(func() s.Edges {
+				padTop := float32(space1 + 1)
+				if attachedRun.Get() {
+					padTop = 0
+				}
+				return s.Pad(padTop, gutter, space1+1, gutter)
+			}),
+		).Children(func() {
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.MaxWidth(contentWidth)).Children(func() {
+				a.runStatus(ch, runAlpha)
+			})
+		})
+		return
+	}
+	// 垂直间距放在挂载悬停监听的内容列上，避免同一回复相邻段落间的空隙导致底栏闪烁。
+	var colPad s.Attr
+	switch cb.kind {
+	case blockReplyPart:
+		colPad = s.Padding(func() s.Edges {
+			padTop := float32(space1 + 1)
+			if i := r.Index(); i > 0 {
+				if all := rows.Get(); i < len(all) && all[i-1].reply == cb.reply {
+					padTop = space2 + 2
+				}
+			}
+			return s.Pad(padTop, 0, 0, 0)
+		})
+	case blockReplyActions:
+		colPad = s.Padding(0, 0, space1+1, 0)
+	default:
+		colPad = s.Padding(space1+1, 0)
+	}
+	ui.Row().Style(s.Justify(s.Center), marginAttr, s.Padding(0, gutter)).Children(func() {
+		col := ui.Column().Style(s.Grow(1), s.MinWidth(0), s.MaxWidth(contentWidth), colPad)
+		if cb.reply != nil {
+			bindReplyRow(col, cb.reply, cb.id)
+		}
+		col.Children(func() { a.blockView(ch, cb) })
+	})
+}
+
+func bindReplyRow(col ui.Element, rg *replyGroup, rowID int) {
+	c := ui.Current()
+	col.OnHover(func(in bool) { rg.setHover(rowID, in) })
+	ui.Watch(col.FocusWithin, func(in, _ bool) { rg.setFocus(rowID, in) })
+	ui.OnCleanup(func() {
+		if rg.dropRow(rowID) {
+			c.Post(rg.syncActive)
+		}
 	})
 }
 

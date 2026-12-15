@@ -116,25 +116,25 @@ func (it *item) view() *callView {
 		return it.call
 	}
 	v := &callView{src: it.args}
-	if json.Unmarshal([]byte(it.args), &v.args) != nil {
-		v.args = toolArgs{}
-	}
 	if it.isBuiltinTool() {
+		if json.Unmarshal([]byte(it.args), &v.args) != nil {
+			v.args = toolArgs{}
+		}
 		switch it.tool {
 		case "read":
 			v.window = it.decoded[protocol.ReadDetails]()
 		case "write":
-			v.added = lineCount(v.args.Content)
 			details := it.decoded[protocol.WriteDetails]()
 			v.overwrote, v.old = details.Overwrote, details.Old
 			if v.old != nil {
 				v.added, v.removed = diffLineStats(*v.old, v.args.Content)
+			} else {
+				v.added = lineCount(v.args.Content)
 			}
 		case "edit":
 			for _, e := range v.args.Edits {
-				d := diffEdit(e.OldText, e.NewText)
-				v.edits = append(v.edits, d)
-				v.added, v.removed = v.added+d.added, v.removed+d.removed
+				a, r := diffLineStats(e.OldText, e.NewText)
+				v.added, v.removed = v.added+a, v.removed+r
 			}
 			v.starts = it.decoded[protocol.EditDetails]().Starts
 		}
@@ -150,6 +150,17 @@ func (it *item) view() *callView {
 	}
 	it.call = v
 	return v
+}
+
+// ensureEdits 仅在用户展开内置 edit 卡片时生成行级补丁，避免折叠态在首帧构造编辑器缓冲。
+func (v *callView) ensureEdits() {
+	if v.edits != nil || len(v.args.Edits) == 0 {
+		return
+	}
+	v.edits = make([]editDiff, 0, len(v.args.Edits))
+	for _, e := range v.args.Edits {
+		v.edits = append(v.edits, diffEdit(e.OldText, e.NewText))
+	}
 }
 
 func (v *callView) ensureToolDiffs(it *item) {
@@ -614,8 +625,10 @@ func groupSummary(items []*item, running map[string]bool) (label string, added, 
 		if it.failed {
 			g.failed++
 		}
-		if path := it.view().args.Path; path != "" && !slices.Contains(g.files, path) {
-			g.files = append(g.files, path)
+		if it.isBuiltinTool() {
+			if path := it.view().args.Path; path != "" && !slices.Contains(g.files, path) {
+				g.files = append(g.files, path)
+			}
 		}
 	}
 	phrases := make([]string, len(tallies))

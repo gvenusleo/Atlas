@@ -105,6 +105,9 @@ func (ch *chat) outlinePrompts(blocks []*chatBlock) []prompt {
 		}
 	}
 	for i, cb := range blocks {
+		if cb.kind != blockUser || cb.itemsSig == nil {
+			continue
+		}
 		items := cb.itemsSig.Peek()
 		if len(items) == 0 {
 			continue
@@ -137,12 +140,16 @@ func (ch *chat) promptReplyPreview(p prompt) string {
 	blocks := ch.blocksSig.Get()
 	var reply string
 	for i := p.row + 1; i < len(blocks); i++ {
-		items := blocks[i].itemsSig.Get()
-		if len(items) == 0 {
+		cb := blocks[i]
+		if cb.kind == blockUser {
+			break
+		}
+		if cb.itemsSig == nil {
 			continue
 		}
-		if items[0].kind == itemUser {
-			break
+		items := cb.itemsSig.Get()
+		if len(items) == 0 {
+			continue
 		}
 		if r := blockReplyPreview(items); r != "" {
 			reply = r
@@ -690,6 +697,9 @@ func (ch *chat) seek(blocks []*chatBlock) {
 // rowOf 返回大纲里的提问所在的行；还没加载进对话时为 -1。
 func rowOf(blocks []*chatBlock, p prompt) int {
 	return slices.IndexFunc(blocks, func(cb *chatBlock) bool {
+		if cb.kind != blockUser || cb.itemsSig == nil {
+			return false
+		}
 		items := cb.itemsSig.Peek()
 		if len(items) == 0 {
 			return false
