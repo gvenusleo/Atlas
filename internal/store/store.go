@@ -90,6 +90,7 @@ func Open(ctx context.Context, path string) (*DB, error) {
 		"_synchronous":  {"FULL"},
 		"_busy_timeout": {"5000"},
 		"_txlock":       {"immediate"},
+		"_pragma":       {"cache_size(-16000)", "temp_store(MEMORY)"},
 	}
 	u.RawQuery = q.Encode()
 	db, err := sql.Open("sqlite", u.String())
@@ -122,7 +123,11 @@ func OpenReadOnly(ctx context.Context, path string) (*DB, error) {
 		uriPath = "/" + uriPath
 	}
 	u := url.URL{Scheme: "file", Path: uriPath}
-	u.RawQuery = url.Values{"mode": {"ro"}, "_busy_timeout": {"5000"}}.Encode()
+	u.RawQuery = url.Values{
+		"mode":          {"ro"},
+		"_busy_timeout": {"5000"},
+		"_pragma":       {"cache_size(-16000)", "temp_store(MEMORY)"},
+	}.Encode()
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return nil, fmt.Errorf("只读打开 %s 失败: %w", path, err)

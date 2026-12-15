@@ -192,6 +192,74 @@ func (d *DB) ScanKind(
 	return d.scan(ctx, "session_id = ? AND kind = ? ORDER BY seq", []any{id, kind}, fn)
 }
 
+// ScanKindRangesReverse 在单个只读快照事务中复用预编译语句，依次按序号倒序扫描每个闭区间 [from, to]
+// 内指定种类的记录；from<=0 从 1 起，to<=0 不设上限；回调返回 false 时结束当前区间并进入下一个区间。
+// 与 Page、ListKind 一致，不额外校验会话是否存在。
+func (d *DB) ScanKindRangesReverse(
+	ctx context.Context, id, kind string, ranges [][2]int64,
+	fn func(index int, r Record) (bool, error),
+) error {
+	if len(ranges) == 0 {
+		return nil
+	}
+	tx, err := d.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(
+		ctx,
+		"SELECT seq, kind, body FROM messages "+
+			"WHERE session_id = ? AND kind = ? AND seq >= ? AND seq <= ? ORDER BY seq DESC",
+	)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for i, rng := range ranges {
+		from, to := rng[0], rng[1]
+		if from <= 0 {
+			from = 1
+		}
+		if to <= 0 {
+			to = math.MaxInt64
+		}
+		if from > to {
+			continue
+		}
+		if err := scanStmt(ctx, stmt, []any{id, kind, from, to}, func(r Record) (bool, error) {
+			return fn(i, r)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func scanStmt(
+	ctx context.Context, stmt *sql.Stmt, args []any, fn func(Record) (bool, error),
+) error {
+	rows, err := stmt.QueryContext(ctx, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r Record
+		if err := rows.Scan(&r.Seq, &r.Kind, &r.Body); err != nil {
+			return err
+		}
+		cont, err := fn(r)
+		if err != nil {
+			return err
+		}
+		if !cont {
+			return nil
+		}
+	}
+	return rows.Err()
+}
+
 func rangeWhere(id string, from, to int64, excludeKinds []string) (string, []any, bool) {
 	if from <= 0 {
 		from = 1
