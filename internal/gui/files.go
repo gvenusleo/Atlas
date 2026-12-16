@@ -23,18 +23,20 @@ type filePanel struct {
 	treeWidthSig  *ui.Signal[float32]
 
 	// 文件树，见 tree.go。条目是相对工作目录的路径。
-	cwd      string              // kids 对应的工作目录
-	gen      int                 // 换一次工作目录加一，读目录的结果据此判断是否过时
-	kids     map[string][]string // 读过的目录里的条目，键是目录的路径，根是 ""
-	isDir    map[string]bool     // 条目是不是目录
-	openDirs *ui.Set[string]     // 展开着的目录
-	chosen   *ui.Signal[string]  // 选中的条目
-	opened   map[string]bool     // 已发起过读取的展开目录，避免重复读取
-	shown    string              // 上次同步的当前标签文件
-	reveal   string              // 创建或重命名后待滚入可见范围的项
+	cwd        string              // kids 对应的工作目录
+	gen        int                 // 换一次工作目录加一，读目录的结果据此判断是否过时
+	kids       map[string][]string // 读过的目录里的条目，键是目录的路径，根是 ""
+	isDir      map[string]bool     // 条目是不是目录
+	openDirs   *ui.Set[string]     // 展开着的目录
+	chosen     *ui.Signal[string]  // 选中的条目
+	opened     map[string]bool     // 已发起过读取的展开目录，避免重复读取
+	shown      string              // 上次同步的当前标签文件
+	reveal     string              // 创建或重命名后待滚入可见范围的项
+	treeScroll *ui.ScrollState
 
-	filterSig *ui.Signal[string]
-	found     memo[rankKey, []string] // 筛选的结果
+	filterSig    *ui.Signal[string]
+	filterScroll *ui.ScrollState
+	found        memo[rankKey, []string] // 筛选的结果
 
 	tabs      []*fileTab
 	tabsSig   *ui.Signal[[]*fileTab]
@@ -52,7 +54,9 @@ func newFilePanel() *filePanel {
 		openDirs:      ui.NewSet[string](),
 		chosen:        ui.NewSignal(""),
 		opened:        map[string]bool{},
+		treeScroll:    ui.NewScrollState(),
 		filterSig:     ui.NewSignal(""),
+		filterScroll:  ui.NewScrollState(),
 		tabsSig:       ui.NewSignalFunc([]*fileTab(nil), nil),
 		activeSig:     ui.NewSignal(0),
 		rev:           ui.NewSignal(0),
@@ -259,6 +263,8 @@ func (fp *filePanel) reset(cwd string) {
 	fp.openDirs.Clear()
 	fp.chosen.Set("")
 	fp.shown, fp.reveal = "", ""
+	fp.treeScroll = ui.NewScrollState()
+	fp.filterScroll = ui.NewScrollState()
 	fp.bump()
 }
 

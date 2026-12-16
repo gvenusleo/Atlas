@@ -72,6 +72,8 @@ type changePanel struct {
 	reveal        bool
 	scrollTo      string // 全部文件视图下待滚动定位的文件路径
 	focus         ui.Element
+	treeScroll    *ui.ScrollState
+	flatScroll    *ui.ScrollState
 	allScroll     *ui.ScrollState
 	treeHiddenSig *ui.Signal[bool]
 	treeWidthSig  *ui.Signal[float32]
@@ -85,6 +87,8 @@ func newChangePanel(opts changeOptions) *changePanel {
 		openDirs:      ui.NewSet[string](),
 		chosenSig:     ui.NewSignal(""),
 		collapsed:     map[string]bool{},
+		treeScroll:    ui.NewScrollState(),
+		flatScroll:    ui.NewScrollState(),
 		allScroll:     ui.NewScrollState(),
 		treeHiddenSig: ui.NewSignal(false),
 		treeWidthSig:  ui.NewSignal[float32](treeDefault),
@@ -170,6 +174,8 @@ func (cp *changePanel) reset(cwd string) {
 	cp.views = map[string]*changeView{}
 	cp.scrollY = map[string]float64{}
 	cp.collapsed = map[string]bool{}
+	cp.treeScroll = ui.NewScrollState()
+	cp.flatScroll = ui.NewScrollState()
 	cp.allScroll = ui.NewScrollState()
 	cp.reveal, cp.scrollTo = false, ""
 	cp.bump()
@@ -220,6 +226,8 @@ func (a *App) setChangeScope(ch *chat, scope changeScope) {
 	cp.views = map[string]*changeView{}
 	cp.scrollY = map[string]float64{}
 	cp.collapsed = map[string]bool{}
+	cp.treeScroll = ui.NewScrollState()
+	cp.flatScroll = ui.NewScrollState()
 	cp.allScroll = ui.NewScrollState()
 	cp.view, cp.scrollTo = nil, ""
 	cp.bump()

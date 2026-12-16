@@ -698,6 +698,11 @@ func (a *App) changeOutline(ch *chat) {
 	})
 	tree.OnActivate(func(item string) { a.activateChangeItem(ch, item) }).
 		OnChange(func() { a.showChosen(ch) })
+	// 若挂载当帧已有待定位项，清掉旧滚动恢复，避免 TrackScroll 覆盖随后的 ScrollTo。
+	if cp.reveal && treeRowIndex(cp.roots, cp.openDirs, cp.children, cp.selected) >= 0 {
+		cp.treeScroll = ui.NewScrollState()
+	}
+	tree.TrackScroll(cp.treeScroll)
 	ui.Effect(func() {
 		cp.rev.Get()
 		if !cp.reveal {
@@ -759,6 +764,10 @@ func (a *App) changeFlatList(ch *chat) {
 		OnActivate(func(rel string) { a.activateChangeItem(ch, rel) })
 	list.Key("change-flat-list").Style(s.Grow(1), s.Padding(space1, space2, space2, space2)).
 		OnChange(func() { a.showChosen(ch) })
+	if cp.reveal && slices.Index(cp.paths, cp.selected) >= 0 {
+		cp.flatScroll = ui.NewScrollState()
+	}
+	list.TrackScroll(cp.flatScroll)
 
 	ui.Effect(func() {
 		cp.rev.Get()
