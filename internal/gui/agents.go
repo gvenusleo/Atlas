@@ -18,68 +18,106 @@ import (
 type agentPreset struct {
 	id      string
 	name    string
-	short   string
 	command string
 	args    []string
 }
 
 var agentPresets = []agentPreset{
 	{
-		id: "claude-code", name: "Claude Code", short: "CC",
+		id: "claude-code", name: "Claude Code",
 		command: "npx", args: []string{"-y", "@agentclientprotocol/claude-agent-acp"},
 	},
 	{
-		id: "codex", name: "Codex", short: "CX",
+		id: "codex", name: "Codex",
 		command: "npx", args: []string{"-y", "@agentclientprotocol/codex-acp"},
 	},
 	{
-		id: "antigravity", name: "Antigravity CLI", short: "AG",
+		id: "antigravity", name: "Antigravity CLI",
 		command: "agy", args: []string{"acp"},
 	},
 	{
-		id: "opencode", name: "OpenCode", short: "OC",
+		id: "opencode", name: "OpenCode",
 		command: "opencode", args: []string{"acp"},
 	},
 	{
-		id: "pi", name: "Pi", short: "Pi",
+		id: "pi", name: "Pi",
 		command: "npx", args: []string{"-y", "pi-acp"},
 	},
 }
 
-// agentShortCode 返回外部 Agent 用于侧栏紧凑微标的 1–2 字符代号。
-func agentShortCode(id, name string) string {
-	for _, p := range agentPresets {
-		if strings.EqualFold(id, p.id) || strings.EqualFold(name, p.name) {
-			return p.short
+type agentIconRule struct {
+	icon    *ui.SVG
+	tokens  []string // 按分隔符拆分后的精确词元，短词只走这里避免误伤
+	compact []string // 去分隔符拼合后的包含匹配，兼容合写与空格拆分
+}
+
+var agentIconRules = []agentIconRule{
+	{icon: claudeAgentIcon, tokens: []string{"claude"}, compact: []string{"claude"}},
+	{icon: codexAgentIcon, tokens: []string{"codex"}, compact: []string{"codex"}},
+	{
+		icon:    antigravityAgentIcon,
+		tokens:  []string{"antigravity", "agy"},
+		compact: []string{"antigravity", "agyacp"},
+	},
+	{icon: piAgentIcon, tokens: []string{"pi"}, compact: []string{"piacp"}},
+	{icon: opencodeAgentIcon, tokens: []string{"opencode"}, compact: []string{"opencode"}},
+	{icon: cursorAgentIcon, tokens: []string{"cursor"}, compact: []string{"cursor"}},
+	{icon: copilotAgentIcon, tokens: []string{"copilot"}, compact: []string{"copilot"}},
+	{icon: grokAgentIcon, tokens: []string{"grok"}, compact: []string{"grok"}},
+}
+
+// agentIcon 返回会话在侧栏使用的单色 Agent 图标：内置会话返回 Atlas 图标，
+// 外部会话优先按启动命令与参数匹配，未命中时再按标识与名称匹配，最后回退 ACP 官方图标。
+func agentIcon(id, name string, launch []string) *ui.SVG {
+	if id == "" {
+		return atlasAgentIcon
+	}
+	if svg := matchAgentIcon(launch); svg != nil {
+		return svg
+	}
+	if svg := matchAgentIcon([]string{id, name}); svg != nil {
+		return svg
+	}
+	return acpAgentIcon
+}
+
+func matchAgentIcon(sources []string) *ui.SVG {
+	if len(sources) == 0 {
+		return nil
+	}
+	var tokens []string
+	compacts := make([]string, 0, len(sources))
+	for _, src := range sources {
+		words := strings.FieldsFunc(strings.ToLower(src), func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		})
+		tokens = append(tokens, words...)
+		if len(words) > 0 {
+			compacts = append(compacts, strings.Join(words, ""))
 		}
 	}
-	src := strings.TrimSpace(cmp.Or(name, id))
-	if src == "" {
-		return "AC"
-	}
-	words := strings.FieldsFunc(src, func(r rune) bool {
-		return unicode.IsSpace(r) || r == '-' || r == '_' || r == '/'
-	})
-	if len(words) == 0 {
-		return "AC"
-	}
-	first := []rune(words[0])
-	if first[0] > unicode.MaxASCII {
-		return string(first[0])
-	}
-	if len(words) >= 2 {
-		second := []rune(words[1])
-		return string([]rune{unicode.ToUpper(first[0]), unicode.ToUpper(second[0])})
-	}
-	for _, r := range first[1:] {
-		if unicode.IsUpper(r) {
-			return string([]rune{unicode.ToUpper(first[0]), r})
+	for _, rule := range agentIconRules {
+		for _, tok := range rule.tokens {
+			if slices.Contains(tokens, tok) {
+				return rule.icon
+			}
 		}
 	}
-	if len(first) >= 2 {
-		return string([]rune{unicode.ToUpper(first[0]), unicode.ToUpper(first[1])})
+	for _, rule := range agentIconRules {
+		for _, key := range rule.compact {
+			if slices.ContainsFunc(compacts, func(c string) bool { return strings.Contains(c, key) }) {
+				return rule.icon
+			}
+		}
 	}
-	return string(unicode.ToUpper(first[0]))
+	return nil
+}
+
+func (a *App) sessionAgentIcon(info protocol.SessionInfo) *ui.SVG {
+	if info.AgentID == "" {
+		return atlasAgentIcon
+	}
+	return agentIcon(info.AgentID, a.sessionAgentName(info), a.agentCmds[info.AgentID])
 }
 
 type envEntry struct {
@@ -645,13 +683,29 @@ func (a *App) reloadAgentsBackend() {
 
 func (a *App) refreshAgents() {
 	svc := a.service
+	dir, _ := config.Dir()
 	go func() {
 		resp, err := svc.ListAgents(context.Background(), protocol.ListAgentsRequest{})
+		var cmds map[string][]string
+		if dir != "" {
+			if cfg, cfgErr := config.LoadAgentsFrom(dir); cfgErr == nil {
+				cmds = make(map[string][]string, len(cfg.Agents))
+				for _, ag := range cfg.Agents {
+					launch := make([]string, 0, 1+len(ag.Args))
+					if ag.Command != "" {
+						launch = append(launch, ag.Command)
+					}
+					launch = append(launch, ag.Args...)
+					cmds[ag.ID] = launch
+				}
+			}
+		}
 		a.post(func() {
 			if err != nil {
 				return
 			}
 			a.agents = resp.Agents
+			a.agentCmds = cmds
 			a.agentsLoaded = true
 			maps.DeleteFunc(a.quotas, func(id string, _ *agentQuotaState) bool {
 				return !a.agentSupportsQuota(id)

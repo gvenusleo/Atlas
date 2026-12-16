@@ -19,9 +19,7 @@ import (
 const (
 	// groupLimit 是每组默认显示的会话数，其余收在“显示更多”之后。
 	groupLimit = 8
-	// timeWidth 是行尾时间的槽宽：宽度固定，各行标题截断在同一处，悬停换成按钮时也不跳动。
-	timeWidth = 44
-	// moreSize 是行尾 ⋯ 按钮的边长。
+	// moreSize 是行尾 ⋯ 按钮的边长，同时作为行尾槽最小宽度以防悬停时跳动。
 	moreSize = 20
 	// runningSize 是行尾运行中指示器的边长。
 	runningSize = 16
@@ -55,6 +53,7 @@ var (
 	)
 	sidebarItemBaseStyle = s.Of(
 		s.Padding(space1, space2),
+		s.Gap(space1+2),
 		s.Hover(s.Background(tokenFillHover)),
 	)
 	sidebarItemSelectedStyle = s.Of(
@@ -554,18 +553,18 @@ func (a *App) visible(g group, selected string, showAll bool) []protocol.Session
 	return g.infos[:groupLimit]
 }
 
-// session 构建一个会话项：标题之后是行尾；行尾平时是相对时间，运行中是脉动的指示器，
-// 出错或运行结束还没看过时是一个状态点，悬停或键盘聚焦时换成 ⋯ 菜单。右键菜单与 ⋯ 相同；
-// 悬停提示给出完整标题、目录与更新时间。
+// session 构建一个会话项：启用外部 Agent 或列表含外部会话时在标题左侧显示单色 Agent 图标，
+// 标题之后是行尾；行尾平时是相对时间，运行中是脉动的指示器，出错或运行结束还没看过时是一个状态点，
+// 悬停或键盘聚焦时换成 ⋯ 菜单。右键菜单与 ⋯ 相同；悬停提示给出完整标题、目录与更新时间。
 func (a *App) session(id, groupKey string, selectedSel *ui.Selector[string]) {
 	type rowMeta struct {
-		label     string
-		agentID   string
-		agentCode string
-		cwd       string
+		label string
+		icon  *ui.SVG
+		cwd   string
 	}
 	metaFn := func() rowMeta {
 		a.nav.rev.Get()
+		a.agentsRev.Get()
 		info, ok := a.findSessionInfo(id)
 		if !ok {
 			return rowMeta{}
@@ -574,11 +573,11 @@ func (a *App) session(id, groupKey string, selectedSel *ui.Selector[string]) {
 		if label == "" {
 			label = "新会话"
 		}
-		code := ""
-		if info.AgentID != "" {
-			code = agentShortCode(info.AgentID, a.sessionAgentName(info))
+		var svg *ui.SVG
+		if a.showSidebarAgentIcons() {
+			svg = a.sessionAgentIcon(info)
 		}
-		return rowMeta{label: label, agentID: info.AgentID, agentCode: code, cwd: info.Cwd}
+		return rowMeta{label: label, icon: svg, cwd: info.Cwd}
 	}
 	ui.DynamicOn(metaFn, func(meta rowMeta) {
 		if meta.label == "" {
@@ -610,16 +609,26 @@ func (a *App) session(id, groupKey string, selectedSel *ui.Selector[string]) {
 			}
 			return time.Time{}
 		}
+		selectedFn := func() bool { return selectedSel.Is(id) }
 		row := ui.SidebarItem(id, nil, meta.label).Key(id).Group().
 			Style(sidebarItemBaseStyle).
-			Style(s.When(func() bool { return selectedSel.Is(id) }, sidebarItemSelectedStyle)).
+			Style(s.When(selectedFn, sidebarItemSelectedStyle)).
 			ContextMenu(menu).Tooltip(tipFn)
 		row.Children(func() {
-			if meta.agentID != "" {
-				agentBadge(meta.agentCode)
+			if meta.icon != nil {
+				sidebarAgentIcon(meta.icon, selectedFn)
 			}
 			a.trail(id, updatedFn, menu)
 		})
+	})
+}
+
+func (a *App) showSidebarAgentIcons() bool {
+	if a.hasExternalAgents() {
+		return true
+	}
+	return slices.ContainsFunc(a.nav.infos, func(info protocol.SessionInfo) bool {
+		return info.AgentID != ""
 	})
 }
 
@@ -630,23 +639,28 @@ func (a *App) sessionAgentName(info protocol.SessionInfo) string {
 	return a.agentDisplayName(info.AgentID)
 }
 
-// agentBadge 画外部 Agent 会话的定宽极简代号微标，位于标题右侧、行尾槽之前。
-func agentBadge(code string) {
+// sidebarAgentIcon 在会话标题左侧画单色 Agent 图标，通过 Order(-1) 排在 SidebarItem 标题之前。
+func sidebarAgentIcon(svg *ui.SVG, selected func() bool) {
 	ui.Row().Style(
-		s.Width(agentBadgeW), s.NoShrink(true), s.Radius(radiusXS),
-		s.Background(tokenFillSubtle), s.Padding(1, 0),
+		s.Order(-1), s.Width(iconXS), s.Height(iconXS), s.NoShrink(true),
 		s.Justify(s.Center), s.Align(s.Center),
 	).Children(func() {
-		ui.Text(code).Style(
-			s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+		ui.Icon(svg).Style(
+			s.FontSize(iconXS), s.TextColor(s.Palette.TextMuted),
+			s.GroupHover(s.TextColor(s.Palette.Text)),
+			s.GroupFocusWithin(s.TextColor(s.Palette.Text)),
+			s.When(selected, s.TextColor(s.Palette.Text)),
 		)
 	})
 }
 
 // trail 画行尾：平时是相对时间、运行中脉动或状态点，悬停或聚焦整行时由 Group 样式切换为 ⋯ 按钮。
 func (a *App) trail(id string, updatedFn func() time.Time, menu func(*ui.Menu)) {
-	ui.Box().Style(s.Width(timeWidth), s.Height(moreSize), s.NoShrink(true)).Children(func() {
-		ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), sidebarTrailNormalStyle).Children(func() {
+	ui.Row().Style(
+		s.MinWidth(moreSize), s.Height(moreSize), s.NoShrink(true),
+		s.Align(s.Center), s.Justify(s.End),
+	).Children(func() {
+		ui.Row().Style(s.Height(s.Fill), sidebarTrailNormalStyle).Children(func() {
 			type trailKind int
 			const (
 				trailTime trailKind = iota
@@ -705,24 +719,24 @@ func (a *App) trail(id string, updatedFn func() time.Time, menu func(*ui.Menu)) 
 	})
 }
 
-// ago 把过去的时刻说成简短的相对时间，用在窄槽宽的会话行尾。
+// ago 把过去的时刻格式化为紧凑的相对时间。
 func ago(at time.Time) string {
 	d := time.Since(at)
 	switch {
 	case d < time.Minute:
-		return "刚刚"
+		return "<1m"
 	case d < time.Hour:
-		return fmt.Sprintf("%d 分钟", int(d.Minutes()))
+		return fmt.Sprintf("%dm", int(d.Minutes()))
 	case d < 24*time.Hour:
-		return fmt.Sprintf("%d 小时", int(d.Hours()))
+		return fmt.Sprintf("%dh", int(d.Hours()))
 	case d < 7*24*time.Hour:
-		return fmt.Sprintf("%d 天", int(d.Hours()/24))
+		return fmt.Sprintf("%dd", int(d.Hours()/24))
 	case d < 30*24*time.Hour:
-		return fmt.Sprintf("%d 周", int(d.Hours()/(7*24)))
+		return fmt.Sprintf("%dw", int(d.Hours()/(7*24)))
 	case d < 365*24*time.Hour:
-		return fmt.Sprintf("%d 个月", int(d.Hours()/(30*24)))
+		return fmt.Sprintf("%dmo", int(d.Hours()/(30*24)))
 	}
-	return fmt.Sprintf("%d 年", int(d.Hours()/(365*24)))
+	return fmt.Sprintf("%dy", int(d.Hours()/(365*24)))
 }
 
 // sessionMenu 是会话的菜单，右键与行尾的 ⋯ 共用。

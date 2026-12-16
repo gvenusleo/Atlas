@@ -674,21 +674,21 @@ func note(text string, size float32, color s.Color) {
 func thinkingLabel(it *item) string {
 	var d time.Duration
 	if !it.startedAt.IsZero() {
-		end := it.endedAt
-		if end.IsZero() || !it.done {
-			end = time.Now()
+		if it.endedAt.IsZero() || !it.done {
+			d = max(0, time.Since(it.startedAt))
+		} else {
+			d = max(0, it.endedAt.Sub(it.startedAt))
 		}
-		d = max(0, end.Sub(it.startedAt))
 	}
-	sec := int(d.Seconds())
+	hasElapsed := int(d.Seconds()) > 0
 	if !it.done {
-		if sec > 0 {
-			return fmt.Sprintf("思考中 %ds", sec)
+		if hasElapsed {
+			return "思考中 " + runTime(d)
 		}
 		return "思考中"
 	}
-	if sec > 0 {
-		return fmt.Sprintf("已思考 %ds", sec)
+	if hasElapsed {
+		return "已思考 " + runTime(d)
 	}
 	return "已思考"
 }

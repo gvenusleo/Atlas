@@ -754,13 +754,13 @@ func formatQuotaReset(resetAt time.Time, remaining float32, now time.Time) strin
 	mins := totalMins % 60
 	var parts []string
 	if days > 0 {
-		parts = append(parts, fmt.Sprintf("%d 天", days))
+		parts = append(parts, fmt.Sprintf("%dd", days))
 	}
 	if hours > 0 {
-		parts = append(parts, fmt.Sprintf("%d 时", hours))
+		parts = append(parts, fmt.Sprintf("%dh", hours))
 	}
 	if mins > 0 {
-		parts = append(parts, fmt.Sprintf("%d 分", mins))
+		parts = append(parts, fmt.Sprintf("%dm", mins))
 	}
 	return strings.Join(parts, " ")
 }
