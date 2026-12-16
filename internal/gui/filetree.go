@@ -45,6 +45,14 @@ func (a *App) fileTree(ch *chat) {
 	container := ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).
 		ContextMenu(func(m *ui.Menu) { a.createItems(m, ch, "") })
 	container.Children(func() {
+		mounted := false
+		ui.Watch(fp.filterSig.Get, func(_, _ string) {
+			if !mounted {
+				mounted = true
+				return
+			}
+			fp.filterScroll.ScrollTo(0, 0)
+		})
 		sf := ui.SearchField(fp.filterSig).Placeholder("筛选文件…")
 		sf.Label("筛选文件").Style(
 			s.FontSize(captionSize), s.Background(s.Transparent),
@@ -102,6 +110,11 @@ func (a *App) fileOutline(ch *chat) {
 	})
 	tree.OnActivate(func(item string) { a.activateFileItem(ch, item) }).
 		OnChange(func() { a.openChosen(ch) })
+	// 若挂载当帧已有待定位项，清掉旧滚动恢复，避免 TrackScroll 覆盖随后的 ScrollTo。
+	if fp.reveal != "" && treeRowIndex(fp.kids[""], fp.openDirs, fp.children, fp.reveal) >= 0 {
+		fp.treeScroll = ui.NewScrollState()
+	}
+	tree.TrackScroll(fp.treeScroll)
 	a.bindFileEntryShortcuts(tree.Element, ch, func() string { return fp.chosen.Peek() })
 	ui.Effect(func() {
 		fp.rev.Get()
@@ -198,7 +211,8 @@ func (a *App) filterResults(ch *chat) {
 		})
 	})
 	ui.Show(func() bool { return len(found.Get()) > 0 }, func() {
-		ui.ScrollView().Style(s.Grow(1), s.Padding(space1, space2, space2, space2)).Children(func() {
+		ui.ScrollView().TrackScroll(fp.filterScroll).
+			Style(s.Grow(1), s.Padding(space1, space2, space2, space2)).Children(func() {
 			ui.For(found, func(p string) string { return p }, func(p string) {
 				a.resultRow(ch, p)
 			})

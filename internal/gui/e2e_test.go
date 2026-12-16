@@ -836,3 +836,179 @@ func TestGUIHeadlessThemeHotSwitchE2E(t *testing.T) {
 	}
 	assertUIReactiveHealth(t, tt)
 }
+
+type scrolledAnchor struct {
+	firstItem string
+	firstY    float32
+	item      string
+	itemY     float32
+}
+
+func scrollTreeDown(t *testing.T, tt *ui.Tester, firstItem string, total int) scrolledAnchor {
+	t.Helper()
+	firstRect, ok := tt.Find(firstItem)
+	if !ok {
+		t.Fatalf("未找到首项 %s", firstItem)
+	}
+	pt := ui.Point{X: firstRect.X + firstRect.W/2, Y: firstRect.Y + 40}
+	tt.Scroll(pt, 0, 600)
+	tt.Frame()
+	if afterFirst, ok := tt.Find(firstItem); ok && afterFirst.Y > firstRect.Y-100 {
+		t.Fatalf("向下滚动后首项 %s 仍在原位置附近（%.1f -> %.1f）", firstItem, firstRect.Y, afterFirst.Y)
+	}
+	for i := total - 1; i >= 0; i-- {
+		name := fmt.Sprintf("file-%02d.txt", i)
+		if r, ok := tt.Find(name); ok && r.H > 0 && r.Y >= firstRect.Y && r.Y <= firstRect.Y+400 {
+			return scrolledAnchor{
+				firstItem: firstItem,
+				firstY:    firstRect.Y,
+				item:      name,
+				itemY:     r.Y,
+			}
+		}
+	}
+	t.Fatalf("滚动后未在可视区内找到任何 file-XX.txt 项，当前文本：%q", tt.Texts())
+	return scrolledAnchor{}
+}
+
+func assertItemPreserved(t *testing.T, tt *ui.Tester, scene string, want scrolledAnchor) {
+	t.Helper()
+	if curFirst, ok := tt.Find(want.firstItem); ok && curFirst.Y > want.firstY-100 {
+		t.Fatalf("%s：首项 %s 回到顶部（%.1f，原顶 %.1f），滚动位置未保留",
+			scene, want.firstItem, curFirst.Y, want.firstY)
+	}
+	got, ok := tt.Find(want.item)
+	if !ok {
+		t.Fatalf("%s：原可视项 %s 未恢复显示，当前文本：%q", scene, want.item, tt.Texts())
+	}
+	if math.Abs(float64(got.Y-want.itemY)) > 2 {
+		t.Fatalf("%s：%s 纵坐标为 %.1f，期望接近 %.1f", scene, want.item, got.Y, want.itemY)
+	}
+}
+
+func seedChangedFiles(t *testing.T, dir string, count int) {
+	t.Helper()
+	initGUIGitRepo(t, dir)
+	for i := range count {
+		p := filepath.Join(dir, fmt.Sprintf("file-%02d.txt", i))
+		if err := os.WriteFile(p, []byte("v1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGUIGit(t, dir, "add", ".")
+	runGUIGit(t, dir, "commit", "-m", "add files")
+	for i := range count {
+		p := filepath.Join(dir, fmt.Sprintf("file-%02d.txt", i))
+		if err := os.WriteFile(p, []byte("v2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func toggleFlatChanges(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if err := tt.Click("视图选项"); err != nil {
+		t.Fatalf("打开视图选项失败：%v", err)
+	}
+	waitForUI(t, tt, "视图选项菜单展开", func() bool { return tt.HasText("平铺文件列表") })
+	if err := tt.Click("平铺文件列表"); err != nil {
+		t.Fatalf("切换平铺文件列表失败：%v", err)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+}
+
+// 桌面 GUI 黑盒回归测试：检查器页签切换、收起重开、树形/平铺切换与筛选往返均保留文件树滚动位置。
+func TestGUIHeadlessInspectorTreeScrollPreservedE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEUsageText(w, "ok", 100)
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	const fileCount = 60
+	seedChangedFiles(t, homeDir, fileCount)
+
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "界面与仓库就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("main")
+	})
+
+	// 1. 文件树与更改树分别滚动，验证切页签往返各自保留位置。
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "文件树加载完成", func() bool { return tt.HasText("file-00.txt") })
+	filesAnchor := scrollTreeDown(t, tt, "file-00.txt", fileCount)
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
+	waitForUI(t, tt, "更改树加载完成", func() bool {
+		return tt.HasText("审阅范围：未提交") && tt.HasText("file-00.txt")
+	})
+	changesAnchor := scrollTreeDown(t, tt, "file-00.txt", fileCount)
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "切回文件面板", func() bool { _, ok := tt.Find("筛选文件"); return ok })
+	assertItemPreserved(t, tt, "切回文件面板", filesAnchor)
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
+	waitForUI(t, tt, "切回更改面板", func() bool { return tt.HasText("审阅范围：未提交") })
+	assertItemPreserved(t, tt, "切回更改面板", changesAnchor)
+
+	// 2. 更改平铺列表滚动后切页签往返保留，切回树形仍保留树形位置。
+	toggleFlatChanges(t, tt)
+	waitForUI(t, tt, "更改平铺列表加载", func() bool { return tt.HasText("file-00.txt") })
+	flatAnchor := scrollTreeDown(t, tt, "file-00.txt", fileCount)
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "再次切到文件面板", func() bool { _, ok := tt.Find("筛选文件"); return ok })
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
+	waitForUI(t, tt, "切回更改平铺列表", func() bool { return tt.HasText("审阅范围：未提交") })
+	assertItemPreserved(t, tt, "切回更改平铺列表", flatAnchor)
+
+	toggleFlatChanges(t, tt)
+	assertItemPreserved(t, tt, "平铺切回树形更改列表", changesAnchor)
+
+	// 3. 收起检查器（等待退场动画卸载）再重开文件面板，滚动位置仍保留。
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
+	for range 20 {
+		tt.Advance(20 * time.Millisecond)
+		tt.Frame()
+	}
+	if tt.HasText("审阅范围：未提交") {
+		t.Fatal("收起检查器后更改面板仍未卸载")
+	}
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "重开文件面板", func() bool { _, ok := tt.Find("筛选文件"); return ok })
+	assertItemPreserved(t, tt, "收起后重开文件面板", filesAnchor)
+
+	// 4. 文件筛选结果跨页签保留位置，清空回到文件树保留树位置，再次筛选回到顶部。
+	if err := tt.Focus("筛选文件"); err != nil {
+		t.Fatalf("聚焦筛选文件输入框失败：%v", err)
+	}
+	tt.Type("file-")
+	waitForUI(t, tt, "筛选列表加载完成", func() bool { return tt.HasText("file-00.txt") })
+	filterAnchor := scrollTreeDown(t, tt, "file-00.txt", fileCount)
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
+	waitForUI(t, tt, "筛选期间切到更改面板", func() bool { return tt.HasText("审阅范围：未提交") })
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "切回文件筛选列表", func() bool { _, ok := tt.Find("筛选文件"); return ok })
+	assertItemPreserved(t, tt, "切回文件筛选列表", filterAnchor)
+
+	if err := tt.Focus("筛选文件"); err != nil {
+		t.Fatalf("再次聚焦筛选文件输入框失败：%v", err)
+	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Key(0, ui.KeyBackspace)
+	tt.Frame()
+	assertItemPreserved(t, tt, "清空筛选回到文件树", filesAnchor)
+
+	tt.Type("file-")
+	waitForUI(t, tt, "重新输入筛选词后结果就绪", func() bool { return tt.HasText("file-00.txt") })
+	topRect, ok := tt.Find("file-00.txt")
+	if !ok || math.Abs(float64(topRect.Y-filterAnchor.firstY)) > 2 {
+		t.Fatalf("重新输入筛选词后未回到顶部：got %.1f (%v)，期望接近 %.1f",
+			topRect.Y, ok, filterAnchor.firstY)
+	}
+	assertUIReactiveHealth(t, tt)
+}
