@@ -230,7 +230,7 @@ func (a *App) disconnectedBanner(ch *chat) {
 		if ch.agentStderrOpen && ch.agentStderr != "" {
 			ui.ScrollView().Style(s.MaxHeight(120)).Children(func() {
 				ui.Text(ch.agentStderr).Style(
-					s.Font(func() string { return codeFont.Family }),
+					s.Font(a.codeFontFamily),
 					s.FontSize(codeSize), s.TextColor(s.Palette.TextMuted),
 				).Selectable()
 			})

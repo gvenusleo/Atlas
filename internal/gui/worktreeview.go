@@ -133,7 +133,7 @@ func (a *App) worktreeCurrentEntry(entry worktreeEntry) {
 	row.Children(func() {
 		ui.Icon(checkIcon).Style(
 			s.FontSize(iconSM), s.NoShrink(true),
-			accentFgAttr(),
+			s.TextColor(s.Palette.Accent),
 		)
 		ui.Text(label).Style(s.FontSize(uiSize), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 		iconButton(folderIcon, revealLabel(), barButton, func() {

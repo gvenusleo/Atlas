@@ -190,7 +190,7 @@ func deleteOnly(edits []editDiff) bool {
 }
 
 // diffBody 画写入与编辑的内容：写入是整份新增，编辑是各处替换的前后对比。
-func diffBody(it *item, v *callView) {
+func (a *App) diffBody(it *item, v *callView) {
 	edit := it.tool == "edit"
 	// 编辑的起始行在执行完附带的数据里，等到那时再建。
 	if edit {
@@ -199,7 +199,7 @@ func diffBody(it *item, v *callView) {
 			return
 		}
 		if deleteOnly(v.edits) {
-			deletedRows(v.args, v.starts)
+			a.deletedRows(v.args, v.starts)
 			return
 		}
 	}
@@ -209,28 +209,18 @@ func diffBody(it *item, v *callView) {
 	if len(v.diffs) == 0 {
 		return
 	}
-	diffBox(v.diffs)
+	a.diffBox(v.diffs)
 	if msg := truncatedNote(v.args.Content); !edit && msg != "" {
 		ui.Text(msg).Style(s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted))
 	}
 }
 
 // diffBox 把对比放进浅底的圆角框，超过 panelHeight 时在框内滚动。
-func diffBox(ds []*editor.DiffState) {
-	c := ui.Current()
-	applyTheme := func(t *ui.Theme) {
-		ct := codeTheme(t)
-		for _, d := range ds {
-			d.Theme, d.Font = ct, codeFont
-		}
+func (a *App) diffBox(ds []*editor.DiffState) {
+	ct := codeTheme(a.peekScheme())
+	for _, d := range ds {
+		d.Theme, d.Font = ct, codeFont
 	}
-	applyTheme(ui.Untrack(c.Theme))
-	ui.Watch(c.Theme, func(t, _ *ui.Theme) {
-		applyTheme(t)
-		for _, d := range ds {
-			d.Refresh()
-		}
-	})
 	boxed(func() {
 		for _, d := range ds {
 			editor.DiffView(d).Style(s.Width(s.Fill))
@@ -239,12 +229,8 @@ func diffBox(ds []*editor.DiffState) {
 }
 
 // codeBox 把只读的代码视图放进同样的圆角框。
-func codeBox(st *editor.State) {
-	c := ui.Current()
-	ui.Effect(func() {
-		st.Theme, st.Font = codeTheme(c.Theme()), codeFont
-		st.Refresh()
-	})
+func (a *App) codeBox(st *editor.State) {
+	st.Theme, st.Font = codeTheme(a.peekScheme()), codeFont
 	boxed(func() {
 		ui.Column().Style(s.Padding(8, 10)).Children(func() {
 			editor.View(st).Style(s.Width(s.Fill))
@@ -254,13 +240,13 @@ func codeBox(st *editor.State) {
 
 func boxed(body func()) {
 	ui.Column().Style(
-		surfaceCodeAttr(), s.Radius(radiusMD), s.Overflow(s.Clip),
+		s.Background(tokenSurfaceCode), s.Radius(radiusMD), s.Overflow(s.Clip),
 	).Children(func() {
 		scrolled(body)
 	})
 }
 
-func fileContent(it *item, v *callView) {
+func (a *App) toolFileContent(it *item, v *callView) {
 	w := v.window
 	if w.Start < 1 || w.End < w.Start {
 		if it.result != "" {
@@ -272,22 +258,22 @@ func fileContent(it *item, v *callView) {
 		text := strings.TrimSuffix(headLines(it.result, w.End-w.Start+1), "\n")
 		v.code = readOnlyCode(text, editor.LanguageFor(v.args.Path), "文件内容")
 	}
-	codeBox(v.code)
+	a.codeBox(v.code)
 }
 
-func overwritten(v *callView) {
+func (a *App) overwritten(v *callView) {
 	if v.old != nil {
 		if v.diffs == nil {
 			v.diffs = []*editor.DiffState{fileDiff(v.args.Path, *v.old, v.args.Content)}
 		}
-		diffBox(v.diffs)
+		a.diffBox(v.diffs)
 		return
 	}
 	if v.code == nil {
 		head := strings.TrimSuffix(headLines(v.args.Content, diffLines), "\n")
 		v.code = readOnlyCode(head, editor.LanguageFor(v.args.Path), "写入的内容")
 	}
-	codeBox(v.code)
+	a.codeBox(v.code)
 	if msg := truncatedNote(v.args.Content); msg != "" {
 		ui.Text(msg).Style(s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted))
 	}
@@ -365,10 +351,10 @@ func inFileOrder(starts []int) []int {
 
 // deletedRows 画只删除、没有新增的编辑：新文本为空时 DiffView 会多出一行空行，
 // 所以这种编辑自己画红色的删除行。
-func deletedRows(a toolArgs, starts []int) {
+func (a *App) deletedRows(args toolArgs, starts []int) {
 	mono := func(text string, extra ...s.Attr) ui.Element {
 		return ui.Text(text).Style(
-			s.Font(func() string { return codeFont.Family }),
+			s.Font(a.codeFontFamily),
 			s.FontSize(codeFont.Size),
 			s.Of(extra...),
 		)
@@ -376,7 +362,7 @@ func deletedRows(a toolArgs, starts []int) {
 	ui.Column().Style(s.Radius(radiusMD), s.Overflow(s.Clip)).Children(func() {
 		scrolled(func() {
 			for _, i := range inFileOrder(starts) {
-				for j, line := range textLines(a.Edits[i].OldText) {
+				for j, line := range textLines(args.Edits[i].OldText) {
 					ui.Row().Style(
 						s.MinHeight(18), s.Gap(space2), s.Padding(0, space2+2),
 						s.Background(bannerBg(s.Palette.Danger)),

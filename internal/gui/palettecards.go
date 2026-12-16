@@ -23,24 +23,23 @@ var paletteCardBaseStyle = s.Of(
 	s.Hover(s.Background(tokenFillHover), s.TextColor(s.Palette.Text)),
 	s.Pressed(s.Background(tokenFillPressed), s.TextColor(s.Palette.Text)),
 	s.Checked(
-		s.Background(s.LightDark(s.Palette.Background, s.Palette.Surface)),
+		s.Background(tokenSurfaceElevated),
 		s.BorderColor(s.Palette.Focus), s.TextColor(s.Palette.Text),
 	),
 )
 
 // paletteRingSwatch 画同心圆形色标：外圈为画布底色，内圆为强调色。
 func paletteRingSwatch(sc scheme) {
-	c := ui.Current()
 	ui.Row().Style(
 		s.Width(paletteSwatchOuter), s.Height(paletteSwatchOuter), s.NoShrink(true),
 		s.Radius(paletteSwatchOuter/2), s.Justify(s.Center), s.Align(s.Center),
-		s.Background(func() s.Color { return schemePalette(sc, c.Theme().Dark).canvas }),
+		s.Background(s.LightDark(sc.light.canvas, sc.dark.canvas)),
 		s.BorderWidth(1), s.BorderColor(s.Palette.Border),
 	).Children(func() {
 		ui.Box().Style(
 			s.Width(paletteSwatchInner), s.Height(paletteSwatchInner),
 			s.Radius(paletteSwatchInner/2),
-			s.Background(func() s.Color { return schemePalette(sc, c.Theme().Dark).accent }),
+			s.Background(s.LightDark(sc.light.accent, sc.dark.accent)),
 		)
 	})
 }
@@ -78,7 +77,9 @@ func (a *App) paletteCard(it schemeChoice, isPicked *ui.Selector[string]) {
 				s.FontSize(uiSize), s.SingleLine(true), s.Grow(1), s.MinWidth(0),
 			)
 			ui.Show(func() bool { return isPicked.Is(it.id) }, func() {
-				ui.Icon(checkIcon).Style(s.FontSize(iconXS), accentFgAttr(), s.NoShrink(true))
+				ui.Icon(checkIcon).Style(
+					s.FontSize(iconXS), s.TextColor(s.Palette.Accent), s.NoShrink(true),
+				)
 			})
 		})
 	})

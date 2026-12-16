@@ -171,12 +171,11 @@ func iconButton[G ui.SVGValue, L ui.StringValue](
 	return uiIconButton(glyph, label, size, false, false, click)
 }
 
-func uiIconButton[G ui.SVGValue, L ui.StringValue, A, D ui.BoolValue](
+func uiIconButton[G ui.SVGValue, L ui.StringValue, A s.BoolValue, D ui.BoolValue](
 	glyph G, label L, size float32, active A, disabled D, click func(),
 ) ui.Element {
-	c := ui.Current()
 	btn := ui.ButtonBase().
-		Style(iconBtnStyle, s.Width(size), s.Height(size), activeFillWhen(active)).
+		Style(iconBtnStyle, s.Width(size), s.Height(size), s.When(active, activeFillStyle)).
 		Label(label).Tooltip(label).Disabled(disabled)
 	if click != nil {
 		btn.OnClick(click)
@@ -186,12 +185,10 @@ func uiIconButton[G ui.SVGValue, L ui.StringValue, A, D ui.BoolValue](
 		glyphSize = iconSM
 	}
 	btn.Children(func() {
-		ui.Icon(glyph).Style(s.FontSize(glyphSize), s.TextColor(func() s.Color {
-			if evalBool(active) {
-				return accentFg(c.Theme())
-			}
-			return s.Palette.TextMuted
-		}))
+		ui.Icon(glyph).Style(
+			s.FontSize(glyphSize), s.TextColor(s.Palette.TextMuted),
+			s.When(active, s.TextColor(s.Palette.Accent)),
+		)
 	})
 	return btn
 }
@@ -474,7 +471,6 @@ func dropdownOptions[T comparable](
 	sel *ui.SelectParts[T], value *ui.Signal[T], options func() []T, name func(T) string,
 	separate func(T, T) bool,
 ) {
-	c := ui.Current()
 	isCur := ui.NewSelector(value)
 	sel.Popup(func(panel ui.Element) {
 		popupPanel(panel).Children(func() {
@@ -489,12 +485,10 @@ func dropdownOptions[T comparable](
 						item.Children(func() {
 							ui.Text(name(option)).Style(
 								s.FontSize(uiSize), s.SingleLine(true),
-								s.Dynamic(func() s.Attr {
-									if isCur.Is(option) {
-										return s.TextColor(accentFg(c.Theme()))
-									}
-									return s.Attr{}
-								}),
+								s.When(
+									func() bool { return isCur.Is(option) },
+									s.TextColor(s.Palette.Accent),
+								),
 							)
 						})
 					}

@@ -88,15 +88,15 @@ func (a *App) contextUsageButton(ch *chat) {
 		btn.Children(func() {
 			ring := ui.Box().Style(s.Width(iconMD), s.Height(iconMD), s.Rotate(-90))
 			ring.Draw(func(p *ui.Painter, r ui.Rect) {
-				t := p.Theme()
 				var used float32
 				if ch.usage.ContextWindow > 0 {
 					used = min(max(float32(ch.usage.Used)/float32(ch.usage.ContextWindow), 0), 1)
 				}
 				cx, cy, radius := r.X+r.W/2, r.Y+r.H/2, r.W/2-1.5
-				p.StrokePath((&ui.Path{}).Circle(cx, cy, radius), 2, usageTrackColor(t))
+				p.StrokePath((&ui.Path{}).Circle(cx, cy, radius), 2, tokenFillHover)
 				if used > 0 {
-					p.StrokePath((&ui.Path{}).Circle(cx, cy, radius).Trim(0, used), 2, usageColor(t, used))
+					arc := (&ui.Path{}).Circle(cx, cy, radius).Trim(0, used)
+					p.StrokePath(arc, 2, usageColor(used))
 				}
 			})
 			ui.Effect(func() {
@@ -183,7 +183,7 @@ func drawContextSection(a *App, ch *chat) {
 		drawContextBar(a, ch)
 		ui.Dynamic(func() {
 			if u := usageFn(); len(u.Segments) > 0 {
-				drawContextLegend(u)
+				drawContextLegend(a.currentScheme(), u)
 			}
 		})
 	})
@@ -192,15 +192,14 @@ func drawContextSection(a *App, ch *chat) {
 func drawContextBar(a *App, ch *chat) {
 	bar := ui.Box().Key("usage-context-bar").Style(s.Height(usageBarHeight))
 	bar.Draw(func(p *ui.Painter, r ui.Rect) {
-		t := p.Theme()
 		u := ch.usage
 		var usedRatio float32
 		if u.ContextWindow > 0 {
 			usedRatio = min(max(float32(u.Used)/float32(u.ContextWindow), 0), 1)
 		}
-		segs, total := buildContextBarSegments(t, u, usedRatio)
+		segs, total := buildContextBarSegments(p.Theme(), a.peekScheme(), u, usedRatio)
 		if r.W <= 0 || len(segs) == 0 || total <= 0 {
-			p.Fill(r, usageTrackColor(t), usageBarRadius)
+			p.Fill(r, tokenFillHover, usageBarRadius)
 			return
 		}
 		widths := allocateBarWidths(r.W, segs, total)
@@ -221,7 +220,7 @@ func drawContextBar(a *App, ch *chat) {
 }
 
 func buildContextBarSegments(
-	t *ui.Theme, u protocol.Usage, usedRatio float32,
+	t *ui.Theme, sc scheme, u protocol.Usage, usedRatio float32,
 ) ([]barSegment, int64) {
 	var segs []barSegment
 	if len(u.Segments) > 0 {
@@ -232,21 +231,22 @@ func buildContextBarSegments(
 			protocol.ContextSegmentMessages,
 		} {
 			if tok := segmentTokens(u.Segments, kind); tok > 0 {
-				segs = append(segs, barSegment{tokens: tok, color: contextSegmentColor(t, kind)})
+				c := contextSegmentDrawColor(t, sc, kind)
+				segs = append(segs, barSegment{tokens: tok, color: c})
 			}
 		}
 		if free := max(0, u.ContextWindow-u.Used-u.Reserved); free > 0 {
-			segs = append(segs, barSegment{tokens: free, color: usageTrackColor(t)})
+			segs = append(segs, barSegment{tokens: free, color: tokenFillHover})
 		}
 		if u.Reserved > 0 {
-			segs = append(segs, barSegment{tokens: u.Reserved, color: usageReservedColor(t)})
+			segs = append(segs, barSegment{tokens: u.Reserved, color: tokenUsageReserved})
 		}
 	} else {
 		if u.Used > 0 {
-			segs = append(segs, barSegment{tokens: u.Used, color: usageColor(t, usedRatio)})
+			segs = append(segs, barSegment{tokens: u.Used, color: usageColor(usedRatio)})
 		}
 		if free := max(0, u.ContextWindow-u.Used); free > 0 {
-			segs = append(segs, barSegment{tokens: free, color: usageTrackColor(t)})
+			segs = append(segs, barSegment{tokens: free, color: tokenFillHover})
 		}
 	}
 	var total int64
@@ -287,13 +287,12 @@ func allocateBarWidths(totalW float32, segs []barSegment, total int64) []float32
 	return widths
 }
 
-func drawContextLegend(u protocol.Usage) {
-	c := ui.Current()
+func drawContextLegend(sc scheme, u protocol.Usage) {
 	free := max(0, u.ContextWindow-u.Used-u.Reserved)
 	type legendEntry struct {
 		label    string
 		tokens   int64
-		color    func(*ui.Theme) s.Color
+		color    s.Color
 		outlined bool
 	}
 	rows := [3][2]legendEntry{
@@ -301,37 +300,37 @@ func drawContextLegend(u protocol.Usage) {
 			{
 				label:  "系统",
 				tokens: segmentTokens(u.Segments, protocol.ContextSegmentSystem),
-				color:  func(t *ui.Theme) s.Color { return contextSegmentColor(t, protocol.ContextSegmentSystem) },
+				color:  contextSegmentColor(sc, protocol.ContextSegmentSystem),
 			},
 			{
 				label:  "工具",
 				tokens: segmentTokens(u.Segments, protocol.ContextSegmentTools),
-				color:  func(t *ui.Theme) s.Color { return contextSegmentColor(t, protocol.ContextSegmentTools) },
+				color:  contextSegmentColor(sc, protocol.ContextSegmentTools),
 			},
 		},
 		{
 			{
 				label:  "技能",
 				tokens: segmentTokens(u.Segments, protocol.ContextSegmentSkills),
-				color:  func(t *ui.Theme) s.Color { return contextSegmentColor(t, protocol.ContextSegmentSkills) },
+				color:  contextSegmentColor(sc, protocol.ContextSegmentSkills),
 			},
 			{
 				label:  "消息",
 				tokens: segmentTokens(u.Segments, protocol.ContextSegmentMessages),
-				color:  func(t *ui.Theme) s.Color { return contextSegmentColor(t, protocol.ContextSegmentMessages) },
+				color:  contextSegmentColor(sc, protocol.ContextSegmentMessages),
 			},
 		},
 		{
 			{
 				label:    "剩余",
 				tokens:   free,
-				color:    surfaceSidebar,
+				color:    s.Palette.Surface,
 				outlined: true,
 			},
 			{
 				label:  "预留",
 				tokens: u.Reserved,
-				color:  usageReservedColor,
+				color:  tokenUsageReserved,
 			},
 		},
 	}
@@ -339,23 +338,22 @@ func drawContextLegend(u protocol.Usage) {
 		for _, pair := range rows {
 			ui.Row().Style(s.Gap(space5), s.Align(s.Center)).Children(func() {
 				for _, item := range pair {
-					it := item
 					ui.Row().Style(
 						s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(space2),
 					).Children(func() {
 						dot := ui.Box().Style(
 							s.Width(usageSwatchSize), s.Height(usageSwatchSize),
 							s.Radius(usageSwatchRadius), s.NoShrink(true),
-							s.Background(func() s.Color { return it.color(c.Theme()) }),
+							s.Background(item.color),
 						)
-						if it.outlined {
+						if item.outlined {
 							dot.Style(s.BorderWidth(1), s.BorderColor(s.Palette.Border))
 						}
-						ui.Text(it.label).Style(
+						ui.Text(item.label).Style(
 							s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
 							s.SingleLine(true), s.Grow(1), s.MinWidth(0),
 						)
-						ui.Text(formatTokens(it.tokens)).Style(
+						ui.Text(formatTokens(item.tokens)).Style(
 							s.FontSize(captionSize), s.SingleLine(true),
 						)
 					})
@@ -588,19 +586,18 @@ func (a *App) drawQuotaBucket(agentID string, groupIdx, bucketIdx int, tick *ui.
 		})
 		bar := ui.Box().Style(s.Height(quotaBarHeight))
 		bar.Draw(func(p *ui.Painter, r ui.Rect) {
-			t := p.Theme()
 			var remaining float32
 			if st := a.quotas[agentID]; st != nil && groupIdx < len(st.groups) &&
 				bucketIdx < len(st.groups[groupIdx].Buckets) {
 				remaining = float32(min(max(st.groups[groupIdx].Buckets[bucketIdx].RemainingFraction, 0), 1))
 			}
 			radius := r.H / 2
-			p.Fill(r, usageTrackColor(t), radius)
+			p.Fill(r, tokenFillHover, radius)
 			if remaining <= 0 || r.W <= 0 {
 				return
 			}
 			fillW := max(min(r.W*remaining, r.W), min(r.W, quotaBarHeight))
-			p.Fill(ui.Rect{X: r.X, Y: r.Y, W: fillW, H: r.H}, quotaColor(t, remaining), radius)
+			p.Fill(ui.Rect{X: r.X, Y: r.Y, W: fillW, H: r.H}, quotaColor(remaining), radius)
 		})
 		ui.Effect(func() {
 			a.quotaRev.Get()

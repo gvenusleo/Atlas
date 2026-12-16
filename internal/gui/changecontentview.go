@@ -539,24 +539,8 @@ func (a *App) renderTextDiff(
 }
 
 func (a *App) bindDiffTheme(diff *editor.DiffState) {
-	c := ui.Current()
-	type diffThemeKey struct {
-		cfg   themeConfig
-		theme *ui.Theme
-	}
-	applyTheme := func(t *ui.Theme) {
-		theme := codeTheme(t)
-		theme.Background = surfaceCanvas(t)
-		diff.Theme = theme
-		diff.Font = codeFont
-	}
-	applyTheme(ui.Untrack(c.Theme))
-	ui.Watch(func() diffThemeKey {
-		return diffThemeKey{cfg: a.themeCfg.Get(), theme: c.Theme()}
-	}, func(cur, _ diffThemeKey) {
-		applyTheme(cur.theme)
-		diff.Refresh()
-	})
+	diff.Theme = canvasCodeTheme(a.peekScheme())
+	diff.Font = codeFont
 }
 
 func (a *App) changeInfoCard(ch *chat, v *changeView, chg fileChange) {

@@ -532,7 +532,6 @@ func (a *App) outlineDot(
 	})
 
 	btn.Children(func() {
-		c := ui.Current()
 		ui.Box().Style(
 			s.Width(outlineDotSize), s.Height(outlineDotSize), s.Radius(outlineDotSize/2),
 			s.Background(func() s.Color {
@@ -540,7 +539,7 @@ func (a *App) outlineDot(
 				case isActive():
 					return s.Palette.Text
 				case idxMemo.Get() >= 0 && currentSel.Is(idxMemo.Get()):
-					return accentFg(c.Theme())
+					return s.Palette.Accent
 				default:
 					return tokenOutlineDot
 				}

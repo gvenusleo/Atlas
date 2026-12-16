@@ -355,7 +355,7 @@ func (a *App) drawAgentStatusPopover(
 		})
 	})
 	if errText != "" || stderr != "" {
-		drawAgentStatusDiagnostics(errText, stderr, stderrOpen)
+		a.drawAgentStatusDiagnostics(errText, stderr, stderrOpen)
 	}
 	if len(capLabels) > 0 {
 		drawAgentCapabilities(capLabels)
@@ -375,7 +375,7 @@ func (a *App) drawAgentStatusPopover(
 	})
 }
 
-func drawAgentStatusDiagnostics(errText, stderr string, stderrOpen *ui.Signal[bool]) {
+func (a *App) drawAgentStatusDiagnostics(errText, stderr string, stderrOpen *ui.Signal[bool]) {
 	ui.Column().Key("agent-status-stderr").Style(s.Gap(space1)).Children(func() {
 		if errText != "" {
 			ui.Text(errText).Style(s.FontSize(captionSize), s.TextColor(s.Palette.Danger)).Selectable()
@@ -396,12 +396,12 @@ func drawAgentStatusDiagnostics(errText, stderr string, stderrOpen *ui.Signal[bo
 		})
 		ui.Show(stderrOpen, func() {
 			ui.Box().Style(
-				s.Radius(radiusSM), surfaceCodeAttr(),
+				s.Radius(radiusSM), s.Background(tokenSurfaceCode),
 				s.BorderWidth(1), s.BorderColor(tokenBorderSubtle), s.Padding(space2),
 			).Children(func() {
 				ui.ScrollView().Style(s.MaxHeight(120)).Children(func() {
 					ui.Text(stderr).Style(
-						s.Font(func() string { return codeFont.Family }),
+						s.Font(a.codeFontFamily),
 						s.FontSize(codeSize), s.TextColor(s.Palette.TextMuted),
 					).Selectable()
 				})
@@ -836,11 +836,11 @@ func (a *App) jumpToLatest(ch *chat, list *ui.ListElement[*chatBlock, int]) {
 			jumpLatestBtnStyle,
 			s.Dynamic(func() s.Attr {
 				t := c.Theme()
-				base := surfaceElevated(t)
+				base := t.Resolve(tokenSurfaceElevated)
 				return s.Of(
 					s.Background(base),
-					s.Hover(s.Background(fillHover(t).Over(base))),
-					s.Pressed(s.Background(fillPressed(t).Over(base))),
+					s.Hover(s.Background(t.SurfaceHover.Over(base))),
+					s.Pressed(s.Background(t.SurfacePressed.Over(base))),
 				)
 			}),
 			s.Width(size), s.Height(size), s.MaxHeight(s.Percent(100)),

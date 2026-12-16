@@ -59,10 +59,6 @@ func (a *App) setPrefs(p prefs) {
 	if source := p.Theme; source != a.prefs.Theme && a.win != nil {
 		a.post(func() { mygo.Theme.SetSource(source) })
 	}
-	if p.Palette != a.prefs.Palette {
-		useScheme(p.Palette)
-		a.rethemeTerminals()
-	}
 	if p.HideTray != a.prefs.HideTray && a.win != nil {
 		a.post(a.syncTray)
 	}

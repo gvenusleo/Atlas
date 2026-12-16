@@ -76,7 +76,7 @@ var (
 
 // overlayPanel 以单层阴影区分面板和底下的内容，暗色模式下辅以边框增强界限。
 func overlayPanel(panel ui.Element) ui.Element {
-	return panel.Style(overlayPanelStyle, surfaceElevatedAttr())
+	return panel.Style(overlayPanelStyle, s.Background(tokenSurfaceElevated))
 }
 
 // popupPanel 是下拉、日历和浮出菜单的面板，默认按锚点方向纵向淡入缩放。

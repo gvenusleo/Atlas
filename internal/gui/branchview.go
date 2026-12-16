@@ -110,9 +110,8 @@ func (a *App) drawNewBranchButton(ch *chat, state *selectSearchState) {
 		a.bumpBranch()
 	})
 	button.Children(func() {
-		accent := accentFgAttr()
-		ui.Icon(plusIcon).Style(s.FontSize(iconSM), accent)
-		ui.Text("新建分支…").Style(s.FontSize(uiSize), accent)
+		ui.Icon(plusIcon).Style(s.FontSize(iconSM), s.TextColor(s.Palette.Accent))
+		ui.Text("新建分支…").Style(s.FontSize(uiSize), s.TextColor(s.Palette.Accent))
 	})
 }
 

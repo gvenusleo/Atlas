@@ -717,15 +717,15 @@ func (a *App) toolDetail(ch *chat, it *item) {
 		switch {
 		case it.failed && (!builtin || it.tool != "shell"):
 		case builtin && it.tool == "shell":
-			shellCommand(v)
+			a.shellCommand(v)
 		case len(it.pictures) > 0 && (!builtin || it.tool == "read"):
 			a.picturePreview(it)
 		case builtin && it.tool == "read":
-			fileContent(it, v)
+			a.toolFileContent(it, v)
 		case builtin && it.verbKey() == "overwrite":
-			overwritten(v)
+			a.overwritten(v)
 		case builtin && (it.tool == "write" || it.tool == "edit"):
-			diffBody(it, v)
+			a.diffBody(it, v)
 		case showDiffs:
 			a.toolDiffsBody(ch, it, v, diffLines)
 		default:
@@ -738,7 +738,7 @@ func (a *App) toolDetail(ch *chat, it *item) {
 			if it.failed && (!builtin || it.tool != "shell") {
 				color = s.Palette.Danger
 			}
-			shellOutput(truncate(it.result, outputRunes), color)
+			a.shellOutput(truncate(it.result, outputRunes), color)
 		}
 	})
 }
@@ -826,7 +826,7 @@ func (a *App) toolDiffsBody(
 			line := diffLines[target]
 			a.toolPathButton(toolPathLabel(cwd, it.toolDiffs[i].Path, line), target, line)
 		}
-		diffBox([]*editor.DiffState{d})
+		a.diffBox([]*editor.DiffState{d})
 	}
 }
 
@@ -834,7 +834,7 @@ func (a *App) toolPathButton(label, target string, line int) {
 	ui.ButtonBase().Style(toolPathBtnStyle).Label(label).Tooltip("在文件面板中打开").
 		OnClick(func() { a.openLinkPath(target, line, 0, "") }).
 		Children(func() {
-			ui.Text(label).Style(s.FontSize(captionSize), accentFgAttr())
+			ui.Text(label).Style(s.FontSize(captionSize), s.TextColor(s.Palette.Accent))
 		})
 }
 
@@ -848,31 +848,27 @@ func readOnlyCode(text string, lang *editor.Language, label string) *editor.Stat
 	}
 }
 
-func shellCommand(v *callView) {
-	c := ui.Current()
+func (a *App) shellCommand(v *callView) {
 	if v.code == nil {
 		v.code = readOnlyCode(v.args.Command, editor.LanguageNamed("bash"), "命令")
 	}
-	ui.Effect(func() {
-		v.code.Theme, v.code.Font = codeTheme(c.Theme()), codeFont
-		v.code.Refresh()
-	})
+	v.code.Theme, v.code.Font = codeTheme(a.peekScheme()), codeFont
 	ui.Row().Style(
 		s.Align(s.Start), s.Padding(space2, space3),
-		surfaceCodeAttr(), s.Radius(radiusMD),
+		s.Background(tokenSurfaceCode), s.Radius(radiusMD),
 	).Children(func() {
 		ui.Text("$").Style(
-			s.Font(func() string { return codeFont.Family }),
+			s.Font(a.codeFontFamily),
 			s.FontSize(codeFont.Size), s.TextColor(s.Palette.TextMuted),
 		)
 		editor.View(v.code).Style(s.Grow(1), s.MinWidth(0))
 	})
 }
 
-func shellOutput(text string, color s.Color) {
+func (a *App) shellOutput(text string, color s.Color) {
 	scrolled(func() {
 		ui.Text(strings.TrimRight(text, "\n")).Selectable().Style(
-			s.Font(func() string { return codeFont.Family }),
+			s.Font(a.codeFontFamily),
 			s.FontSize(codeFont.Size), s.TextColor(color),
 			s.Padding(0, space3, 0, 0),
 		)

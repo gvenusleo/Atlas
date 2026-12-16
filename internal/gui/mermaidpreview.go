@@ -19,19 +19,21 @@ const (
 )
 
 type mermaidPreview struct {
-	layout  *mermaidLayout
-	modeSig *ui.Signal[int]
-	source  *editor.State
-	zoomSig *ui.Signal[float64]
-	scroll  *ui.ScrollState
+	layout   *mermaidLayout
+	themeCfg *ui.Signal[themeConfig]
+	modeSig  *ui.Signal[int]
+	source   *editor.State
+	zoomSig  *ui.Signal[float64]
+	scroll   *ui.ScrollState
 }
 
-func newMermaidPreview(layout *mermaidLayout) *mermaidPreview {
+func newMermaidPreview(layout *mermaidLayout, themeCfg *ui.Signal[themeConfig]) *mermaidPreview {
 	return &mermaidPreview{
-		layout:  layout,
-		modeSig: ui.NewSignal(0),
-		zoomSig: ui.NewSignal[float64](0),
-		scroll:  ui.NewScrollState(),
+		layout:   layout,
+		themeCfg: themeCfg,
+		modeSig:  ui.NewSignal(0),
+		zoomSig:  ui.NewSignal[float64](0),
+		scroll:   ui.NewScrollState(),
 	}
 }
 
@@ -163,18 +165,18 @@ func (p *mermaidPreview) showZoomButtons(curView func() ui.Rect) {
 }
 
 func (p *mermaidPreview) showSource() {
-	c := ui.Current()
 	if p.source == nil {
 		p.source = readOnlyCode(p.layout.source, mermaid.Language, "Mermaid 源码")
 		p.source.FitContent = false
 	}
-	ui.Effect(func() {
-		p.source.Theme, p.source.Font = codeTheme(c.Theme()), codeFont
-		p.source.Refresh()
-	})
+	sc := schemeByID(defaultScheme)
+	if p.themeCfg != nil {
+		sc = schemeByID(p.themeCfg.Peek().palette)
+	}
+	p.source.Theme, p.source.Font = codeTheme(sc), codeFont
 	ui.Column().Key("diagram-source-panel").Style(
 		s.Grow(1), s.MinHeight(0), s.Padding(space3),
-		surfaceCodeAttr(), s.Radius(radiusMD),
+		s.Background(tokenSurfaceCode), s.Radius(radiusMD),
 	).Children(func() {
 		editor.View(p.source).Key("diagram-source").Style(s.Grow(1), s.MinHeight(0))
 	})
@@ -247,7 +249,7 @@ func (p *mermaidPreview) showCanvas(curView func() ui.Rect) {
 				grabbing.Set(false)
 			}
 		})
-		drawMermaid(box, p.layout, func(r ui.Rect) (float32, float32, float64) {
+		drawMermaid(box, p.layout, p.themeCfg, func(r ui.Rect) (float32, float32, float64) {
 			scale := p.scalePeek(curView())
 			w, h := float32(sc.Width*scale), float32(sc.Height*scale)
 			return r.X + max(0, r.W-w)/2, r.Y + max(0, r.H-h)/2, scale
