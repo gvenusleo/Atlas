@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -577,30 +578,26 @@ func writeSolidPNG(t *testing.T, path string, w, h int, c color.RGBA) {
 	}
 }
 
-// magentaSpan 扫描整帧里「红蓝都高、绿很低」的像素，返回其横向跨度。图片预览若塌缩成
-// 一条竖线，跨度会接近 0；正常渲染时接近图片宽度。
-func magentaSpan(img *image.RGBA) int {
-	minX, maxX := -1, -1
-	for y := range img.Rect.Dy() {
-		for x := range img.Rect.Dx() {
-			c := img.RGBAAt(x, y)
-			if c.R > 150 && c.B > 150 && c.G < 80 {
-				if minX < 0 || x < minX {
-					minX = x
-				}
-				if x > maxX {
-					maxX = x
-				}
-			}
+// imageRoleBounds 返回当前画面中指定标签的图片元素布局矩形列表。
+func imageRoleBounds(tt *ui.Tester, name string) []ui.Rect {
+	var out []ui.Rect
+	for _, a := range tt.AccessAll() {
+		if a.Role == ui.RoleImage && a.Name == name {
+			out = append(out, a.Bounds)
 		}
 	}
-	if minX < 0 {
-		return 0
-	}
-	return maxX - minX + 1
+	return out
 }
 
-// 桌面 GUI 黑盒端到端测试：文件面板打开图片后应按位图预览展开，而不是塌缩成一条竖线。
+func assertRectNear(t *testing.T, label string, got ui.Rect, wantW, wantH float32) {
+	t.Helper()
+	if math.Abs(float64(got.W-wantW)) > 0.5 || math.Abs(float64(got.H-wantH)) > 0.5 {
+		t.Fatalf("%s 尺寸为 %.2f×%.2f，期望 %.2f×%.2f", label, got.W, got.H, wantW, wantH)
+	}
+}
+
+// 桌面 GUI 黑盒端到端测试：文件面板位图/SVG 预览与更改面板图片对比应按自然尺寸准确展开，
+// 不因边框宽度缩水，也不因极窄图或零宽 SVG 塌缩成竖线。
 func TestGUIHeadlessImagePreviewE2E(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeGUISSEText(w, "完成")
@@ -609,9 +606,23 @@ func TestGUIHeadlessImagePreviewE2E(t *testing.T) {
 
 	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
 	initGUIGitRepo(t, homeDir)
-	writeSolidPNG(t, filepath.Join(homeDir, "pic.png"), 60, 40, color.RGBA{R: 255, G: 0, B: 255, A: 255})
-	runGUIGit(t, homeDir, "add", "pic.png")
-	runGUIGit(t, homeDir, "commit", "-m", "图片")
+	magenta := color.RGBA{R: 255, G: 0, B: 255, A: 255}
+	writeSolidPNG(t, filepath.Join(homeDir, "pic.png"), 60, 40, magenta)
+	writeSolidPNG(t, filepath.Join(homeDir, "strip.png"), 2, 40, magenta)
+	if err := os.WriteFile(filepath.Join(homeDir, "icon.svg"), []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" width="48" height="32" viewBox="0 0 48 32">`+
+			`<rect width="48" height="32" fill="#000"/></svg>`,
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, "zero.svg"), []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" width="0" height="40" viewBox="0 0 40 40">`+
+			`<rect width="40" height="40" fill="#000"/></svg>`,
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGUIGit(t, homeDir, "add", "pic.png", "strip.png", "icon.svg", "zero.svg")
+	runGUIGit(t, homeDir, "commit", "-m", "图片与 SVG")
 
 	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
 	waitForUI(t, tt, "界面就绪", func() bool {
@@ -621,16 +632,46 @@ func TestGUIHeadlessImagePreviewE2E(t *testing.T) {
 
 	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
 	waitForUI(t, tt, "文件检查器列出图片", func() bool { return tt.HasText("pic.png") })
-	if err := tt.Click("pic.png"); err != nil {
-		t.Fatalf("点击图片文件失败：%v", err)
-	}
-	// 等读取指示消失再扫描，避免在图片异步解码完成前就采样画面。
-	waitForUI(t, tt, "图片加载完成", func() bool {
-		return tt.HasText("关闭文件") && !tt.HasText("正在读取文件…")
-	})
 
-	if span := magentaSpan(tt.Image()); span < 30 {
-		t.Fatalf("图片横向跨度仅 %d 像素，疑似塌缩成一条竖线", span)
+	openPreview := func(name string) ui.Rect {
+		if err := tt.Click(name); err != nil {
+			t.Fatalf("点击 %s 失败：%v", name, err)
+		}
+		var got ui.Rect
+		waitForUI(t, tt, name+" 预览渲染完成", func() bool {
+			bs := imageRoleBounds(tt, name)
+			if len(bs) == 0 {
+				return false
+			}
+			got = bs[0]
+			return true
+		})
+		return got
 	}
+
+	assertRectNear(t, "pic.png", openPreview("pic.png"), 60, 40)
+	assertRectNear(t, "strip.png", openPreview("strip.png"), 2, 40)
+	assertRectNear(t, "icon.svg", openPreview("icon.svg"), 48, 32)
+	zeroRect := openPreview("zero.svg")
+	if zeroRect.W < 10 || zeroRect.H < 39 {
+		t.Fatalf("zero.svg 尺寸为 %.2f×%.2f，疑似被 MaxWidth(0) 压扁", zeroRect.W, zeroRect.H)
+	}
+
+	// 修改工作区图片后打开更改面板，验证新旧两张对比图都按自然尺寸展开。
+	writeSolidPNG(t, filepath.Join(homeDir, "pic.png"), 80, 50, color.RGBA{R: 0, G: 200, B: 255, A: 255})
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
+	waitForUI(t, tt, "更改面板列出 pic.png", func() bool {
+		return tt.HasText("审阅范围：未提交") && tt.HasText("pic.png")
+	})
+	if err := tt.Click("pic.png"); err != nil {
+		t.Fatalf("在更改面板点击 pic.png 失败：%v", err)
+	}
+	var diffRects []ui.Rect
+	waitForUI(t, tt, "更改面板图片对比渲染完成", func() bool {
+		diffRects = imageRoleBounds(tt, "pic.png")
+		return len(diffRects) == 2
+	})
+	assertRectNear(t, "更改前 pic.png", diffRects[0], 60, 40)
+	assertRectNear(t, "更改后 pic.png", diffRects[1], 80, 50)
 	assertUIReactiveHealth(t, tt)
 }

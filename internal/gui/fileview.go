@@ -506,27 +506,36 @@ func (a *App) markdownFile(ch *chat, tb *fileTab) {
 
 func imagePreview(tb *fileTab, src ui.ImageSource) {
 	c := ui.Current()
-	w, h := ui.ImageSize(src)
 	releaseBitmapFromPath(c, src, tb.path, imageEdge)
 	ui.ScrollView().TrackScroll(tb.scroll).Style(s.Grow(1), s.MinHeight(0)).Children(func() {
 		ui.Column().Style(s.Padding(imageInset), s.Align(s.Center)).Children(func() {
-			frame := ui.Column().Style(
-				s.Width(s.Fill), s.MaxWidth(w),
-				s.Radius(radiusMD), s.BorderWidth(1),
-				s.BorderColor(s.Palette.Border), s.Overflow(s.Clip),
-			)
-			frame.Draw(func(p *ui.Painter, r ui.Rect) {
-				t := p.Theme()
-				drawCheckerboard(p, r, checkerCell, checkerLight(t), checkerDark(t))
-			})
-			frame.Children(func() {
-				img := ui.Image(func() ui.ImageSource { return src }).Style(s.Width(s.Fill))
-				if w > 0 && h > 0 {
-					img = img.Style(s.Height(s.Auto), s.AspectRatio(w/h))
-				}
-				img.Label(filepath.Base(tb.path))
-			})
+			checkerboardImageFrame(src, filepath.Base(tb.path))
 		})
+	})
+}
+
+// checkerboardImageFrame 绘制带棋盘格底与细边框的图片预览框，按自然宽度封顶并随可用宽度等比缩放。
+func checkerboardImageFrame(src ui.ImageSource, label string) {
+	w, h := ui.ImageSize(src)
+	frame := ui.Column().Style(
+		s.Width(s.Fill),
+		s.Radius(radiusMD), s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border), s.Overflow(s.Clip),
+	)
+	if w > 0 {
+		// MaxWidth 按 border-box 计算，须计入左右各 1 DIP 的边框宽度，避免自然尺寸缩窄或极窄图归零。
+		frame.Style(s.MaxWidth(w + 2))
+	}
+	frame.Draw(func(p *ui.Painter, r ui.Rect) {
+		t := p.Theme()
+		drawCheckerboard(p, r, checkerCell, checkerLight(t), checkerDark(t))
+	})
+	frame.Children(func() {
+		img := ui.Image(func() ui.ImageSource { return src }).Style(s.Width(s.Fill))
+		if w > 0 && h > 0 {
+			img = img.Style(s.Height(s.Auto), s.AspectRatio(w/h))
+		}
+		img.Label(label)
 	})
 }
 
