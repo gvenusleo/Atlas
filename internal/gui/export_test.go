@@ -23,3 +23,6 @@ func (a *App) Start() {
 
 // Close 释放所有面板与监视器资源。
 func (a *App) Close() { a.closeAllPanels() }
+
+// SetPalette 在无头测试中通过正常偏好入口切换配色，用于验证跨配色热更新。
+func (a *App) SetPalette(id string) { a.choosePalette(id) }

@@ -35,6 +35,19 @@ func (m *mermaidRenderer) showCodeBlock(
 	c := ui.Current()
 	line := b.SourceLine()
 
+	type mermaidFontKey struct {
+		uiFont   string
+		codeFont string
+		fontSize float32
+	}
+	fontKey := ui.NewMemo(func() mermaidFontKey {
+		t := c.Theme()
+		code := codeFont.Family
+		if m.themeCfg != nil {
+			code = m.themeCfg.Get().codeFont
+		}
+		return mermaidFontKey{uiFont: t.Font, codeFont: code, fontSize: t.FontSize}
+	})
 	box := ui.Column().Key("mermaid").Style(s.AlignSelf(s.Stretch), s.MinWidth(0))
 	box.Children(func() {
 		ui.Dynamic(func() {
@@ -45,9 +58,9 @@ func (m *mermaidRenderer) showCodeBlock(
 				delete(*layouts, line)
 			} else {
 				code := b.Code()
-				t := c.Theme()
+				fk := fontKey.Get()
 				job = m.layoutDiagram(
-					layouts, line, code, t.Font, codeFont.Family, float64(t.FontSize),
+					layouts, line, code, fk.uiFont, fk.codeFont, float64(fk.fontSize),
 				)
 				if job == nil {
 					m.queueRev.Get()
@@ -127,7 +140,7 @@ func (m *mermaidRenderer) showDiagram(job *mermaidLayout, maxWidth func() float3
 		box := ui.Box().Key("diagram").Style(
 			s.Width(maxWidth), s.MaxWidth(s.Percent(100)), s.AspectRatio(ratio),
 		)
-		drawMermaid(box, job, func(r ui.Rect) (float32, float32, float64) {
+		drawMermaid(box, job, m.themeCfg, func(r ui.Rect) (float32, float32, float64) {
 			return r.X, r.Y, fitMermaid(r, job)
 		})
 		ui.Row().Key(job).Style(
@@ -171,7 +184,7 @@ func (m *mermaidRenderer) showDiagramActions(job *mermaidLayout) {
 	})
 
 	quietButton("展开图表", func() {
-		m.preview.Set(newMermaidPreview(job))
+		m.preview.Set(newMermaidPreview(job, m.themeCfg))
 	}).Style(diagramActionStyle).Tooltip("展开图表").Children(func() {
 		ui.Icon(expandIcon).Style(s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted))
 	})
@@ -183,7 +196,7 @@ func fitMermaid(r ui.Rect, job *mermaidLayout) float64 {
 }
 
 func drawMermaid(
-	el ui.Element, job *mermaidLayout,
+	el ui.Element, job *mermaidLayout, themeCfg *ui.Signal[themeConfig],
 	place func(ui.Rect) (x, y float32, scale float64),
 ) {
 	sc := job.scene
@@ -191,31 +204,46 @@ func drawMermaid(
 		Draw(func(p *ui.Painter, r ui.Rect) {
 			x, y, scale := place(r)
 			if scale > 0 {
-				opts := limuui.Options{Look: mermaidLook(p.Theme()), Fonts: job.fonts, Scale: scale}
+				var pal scheme
+				if themeCfg != nil {
+					pal = schemeByID(themeCfg.Peek().palette)
+				} else {
+					pal = schemeByID(defaultScheme)
+				}
+				opts := limuui.Options{
+					Look:  mermaidLook(p.Theme(), pal),
+					Fonts: job.fonts,
+					Scale: scale,
+				}
 				p.Clip(r, 0, func() { limuui.Paint(p, sc, x, y, &opts) })
 			}
 		})
+	if themeCfg != nil {
+		ui.Effect(func() {
+			themeCfg.Get()
+			el.Repaint()
+		})
+	}
 }
 
-func mermaidLook(t *ui.Theme) style.Look {
-	accent := accentFg(t)
-	tokens := activeScheme.lightTokens
-	if t.Dark {
-		tokens = activeScheme.darkTokens
+func mermaidLook(t *ui.Theme, sc scheme) style.Look {
+	tokens := schemeTokens(sc, t.Dark)
+	color := func(c s.Color) style.Color {
+		c = t.Resolve(c)
+		return style.Color{R: c.R, G: c.G, B: c.B, A: c.A}
 	}
-	color := func(c s.Color) style.Color { return style.Color{R: c.R, G: c.G, B: c.B, A: c.A} }
 	return style.Look{Theme: &style.Theme{
 		Bg:         color(t.Background),
 		Fg:         color(t.Text),
 		Muted:      color(t.TextMuted),
 		Line:       color(t.TextMuted),
-		Surface:    color(surfaceSidebar(t)),
-		SurfaceAlt: color(fillHover(t)),
+		Surface:    color(t.Surface),
+		SurfaceAlt: color(t.SurfaceHover),
 		Border:     color(t.Border),
-		Accent:     color(accent),
+		Accent:     color(t.Accent),
 		Critical:   color(t.Danger),
 		Series: [8]style.Color{
-			color(accent), color(t.Success), color(t.Warning), color(t.Danger),
+			color(t.Accent), color(t.Success), color(t.Warning), color(t.Danger),
 			color(tokens[3]), color(tokens[4]), color(tokens[5]), color(t.TextMuted),
 		},
 		Radius:      float64(t.Radius),

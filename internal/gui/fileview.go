@@ -335,7 +335,6 @@ func (a *App) fileBanner(ch *chat, tb *fileTab) {
 }
 
 func (a *App) fileBody(ch *chat, tb *fileTab) {
-	c := ui.Current()
 	type bodyKind int
 	const (
 		bodyLoading bodyKind = iota
@@ -388,15 +387,8 @@ func (a *App) fileBody(ch *chat, tb *fileTab) {
 		case bodyMarkdown:
 			a.markdownFile(ch, tb)
 		case bodyEditor:
-			ui.Effect(func() {
-				a.themeCfg.Get()
-				t := c.Theme()
-				theme := codeTheme(t)
-				theme.Background = surfaceCanvas(t)
-				tb.ed.Theme = theme
-				tb.ed.Font = codeFont
-				tb.ed.Refresh()
-			})
+			tb.ed.Theme = canvasCodeTheme(a.peekScheme())
+			tb.ed.Font = codeFont
 			ui.Effect(func() {
 				a.wtRev.Get()
 				tb.rev.Get()
@@ -469,13 +461,20 @@ func (a *App) markdownFile(ch *chat, tb *fileTab) {
 			ui.Column().Style(
 				s.Padding(space1, space6+space1, space6+space1, space6+space1),
 			).Children(func() {
-				ui.DynamicOn(editable, func(canEdit bool) {
+				type markdownFileKey struct {
+					canEdit bool
+					code    codeThemeKey
+				}
+				ui.DynamicOn(func() markdownFileKey {
+					return markdownFileKey{canEdit: editable(), code: a.codeThemeKey()}
+				}, func(k markdownFileKey) {
 					var view *markdown.ViewElement
 					opts := a.makeMarkdownOptions(
 						&a.mdFile, &tb.mdImages, tb.anchorSig, filepath.Dir(tb.path),
-						&tb.diagrams, tb.scroll, &scrollEl, func() *markdown.ViewElement { return view },
+						&tb.diagrams, tb.scroll, &scrollEl,
+						func() *markdown.ViewElement { return view },
 					)
-					if canEdit {
+					if k.canEdit {
 						opts.OnTask = func(line int, checked bool) {
 							buf := tb.ed.Buffer
 							version := buf.Version()
@@ -577,7 +576,6 @@ func (a *App) svgPreview(tb *fileTab) {
 
 // fileTable 渲染 CSV/TSV 表格预览，并内置 ⌘F 查找条定位匹配行。
 func (a *App) fileTable(tb *fileTab) {
-	c := ui.Current()
 	findOpen := tb.findOpen
 	findQuery := ui.NewSignal("")
 	findCurrent := ui.NewSignal(0)
@@ -662,13 +660,10 @@ func (a *App) fileTable(tb *fileTab) {
 					lower := strings.ToLower(text)
 					ui.Text(text).Style(
 						s.FontSize(uiSize), s.SingleLine(true),
-						s.Dynamic(func() s.Attr {
+						s.When(func() bool {
 							q := activeQuery.Get()
-							if q != "" && strings.Contains(lower, q) {
-								return s.TextColor(accentFg(c.Theme()))
-							}
-							return s.Attr{}
-						}),
+							return q != "" && strings.Contains(lower, q)
+						}, s.TextColor(s.Palette.Accent)),
 					)
 				}).Sort(tb.sortSig)
 			if virtual {

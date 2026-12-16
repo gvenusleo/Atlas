@@ -216,7 +216,7 @@ func tabStrip[T any](
 				closeBtn.Children(func() {
 					if spec.dirty != nil {
 						ui.Show(func() bool { return spec.dirty(item) }, func() {
-							ui.Box().Style(tabDirtyDotStyle, accentFgBgAttr())
+							ui.Box().Style(tabDirtyDotStyle, s.Background(s.Palette.Accent))
 							ui.Row().Style(tabDirtyCloseWrapStyle).Children(func() {
 								ui.Icon(closeIcon).Style(s.FontSize(iconXS), s.TextColor(s.Palette.TextMuted))
 							})

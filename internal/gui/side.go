@@ -63,9 +63,9 @@ func panelButton[T ui.StringValue](
 	glyph *ui.SVG, label string, tip T,
 	openFn, disabledFn, dotFn func() bool, click func(),
 ) {
-	c := ui.Current()
+	active := func() bool { return !disabledFn() && openFn() }
 	btn := ui.ButtonBase().Key(label).Role(ui.RoleToggleButton).Checked(openFn).
-		Style(barBtnBaseStyle, activeFillWhen(func() bool { return !disabledFn() && openFn() })).
+		Style(barBtnBaseStyle, s.When(active, activeFillStyle)).
 		Label(label).Tooltip(tip).Disabled(disabledFn).
 		OnClick(func() {
 			if !disabledFn() {
@@ -73,17 +73,15 @@ func panelButton[T ui.StringValue](
 			}
 		})
 	btn.Children(func() {
-		ui.Icon(glyph).Style(s.FontSize(iconMD), s.TextColor(func() s.Color {
-			if !disabledFn() && openFn() {
-				return accentFg(c.Theme())
-			}
-			return s.Palette.TextMuted
-		}))
+		ui.Icon(glyph).Style(
+			s.FontSize(iconMD), s.TextColor(s.Palette.TextMuted),
+			s.When(active, s.TextColor(s.Palette.Accent)),
+		)
 		ui.Show(dotFn, func() {
 			ui.Box().Style(
 				s.Position(s.Absolute), s.Top(space1-1), s.Right(space1-1),
 				s.Width(space1+2), s.Height(space1+2), s.Radius(radiusXS),
-				accentFgBgAttr(),
+				s.Background(s.Palette.Accent),
 			).IgnoreInput(true)
 		})
 	})

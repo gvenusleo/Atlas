@@ -108,10 +108,14 @@ func (a *App) drawPlanState(ch *chat, pl protocol.PlanState) {
 		)
 	}
 	if pl.Markdown != "" {
-		var view *markdown.ViewElement
-		opts := a.makeMarkdownOptions(&a.mdNote, &ch.mdImages, ch.planAnchorSig, ch.cwd,
-			&ch.planMermaid, nil, nil, func() *markdown.ViewElement { return view })
-		view = markdown.View(pl.Markdown, opts)
+		ui.DynamicOn(a.codeThemeKey, func(codeThemeKey) {
+			var view *markdown.ViewElement
+			opts := a.makeMarkdownOptions(
+				&a.mdNote, &ch.mdImages, ch.planAnchorSig, ch.cwd, &ch.planMermaid, nil, nil,
+				func() *markdown.ViewElement { return view },
+			)
+			view = markdown.View(pl.Markdown, opts)
+		})
 		return
 	}
 	ui.Column().Style(s.Gap(space1)).Children(func() {
@@ -125,12 +129,7 @@ func (a *App) drawPlanState(ch *chat, pl protocol.PlanState) {
 					case protocol.PlanCompleted:
 						ui.Icon(checkIcon).Style(s.FontSize(iconXS), s.TextColor(s.Palette.Success))
 					case protocol.PlanInProgress:
-						ui.DynamicOn(a.themeCfg.Get, func(themeConfig) {
-							loading.Ring(loading.Options{
-								Size:  iconXS,
-								Color: s.LightDark(activeScheme.light.accentFg, activeScheme.dark.accentFg),
-							})
-						})
+						loading.Ring(loading.Options{Size: iconXS, Color: s.Palette.Accent})
 					default:
 						ui.Icon(circleIcon).Style(s.FontSize(iconXS), s.TextColor(s.Palette.TextMuted))
 					}

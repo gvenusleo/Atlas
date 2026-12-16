@@ -18,7 +18,6 @@ import (
 	_ "github.com/egoist/mygo/locales/zh-Hans"
 	"github.com/egoist/mygo/plugins/updater"
 	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
 
 	"github.com/gvenusleo/atlas/internal/protocol"
@@ -92,7 +91,6 @@ type App struct {
 	mdNote          markdown.Options // 思考详情、压缩摘要与技能正文使用较小的字号
 	mdFile          markdown.Options // 文件面板里的 Markdown 预览
 	mermaid         mermaidRenderer
-	code            *editor.Theme // 代码高亮，内容不变时沿用同一个指针
 	prefs           prefs
 	themeCfg        *ui.Signal[themeConfig]
 	clockTick       *ui.Signal[int] // 每分钟递增一次，驱动侧栏与消息相对时间更新
@@ -245,9 +243,9 @@ func newApp() *App {
 			preview:  ui.NewSignal[*mermaidPreview](nil),
 		},
 	}
+	a.mermaid.themeCfg = a.themeCfg
 	a.initMarkdown()
 	a.prefs = loadAppPrefs()
-	useScheme(a.prefs.Palette)
 	a.applyFonts()
 	a.syncThemeConfig()
 	a.loadTasks()
@@ -326,19 +324,17 @@ func (a *App) toastSettingsUndo(title string, undo func()) {
 	}
 }
 
-// refreshOpenEditorsAndTerminals 在主题或代码字体变化后同步已打开编辑器、diff 与终端外观。
-func (a *App) refreshOpenEditorsAndTerminals(t *ui.Theme) {
-	ct := codeTheme(t)
-	canvasTheme := *ct
-	canvasTheme.Background = surfaceCanvas(t)
-	lightTerm := termTheme(activeScheme.light, activeScheme.lightANSI)
-	darkTerm := termTheme(activeScheme.dark, activeScheme.darkANSI)
+// refreshOpenEditorsAndTerminals 在配色或代码字体变化后同步已打开编辑器、diff 与终端外观。
+func (a *App) refreshOpenEditorsAndTerminals(sc scheme) {
+	ct := codeTheme(sc)
+	canvasTheme := canvasCodeTheme(sc)
+	lightTerm := termTheme(sc.light, sc.lightANSI)
+	darkTerm := termTheme(sc.dark, sc.darkANSI)
 	for _, ch := range a.allOpenChats() {
 		if ch.files != nil {
 			for _, tb := range ch.files.tabs {
 				if tb.ed != nil {
-					th := canvasTheme
-					tb.ed.Theme, tb.ed.Font = &th, codeFont
+					tb.ed.Theme, tb.ed.Font = canvasTheme, codeFont
 					tb.ed.Refresh()
 				}
 			}
@@ -346,8 +342,7 @@ func (a *App) refreshOpenEditorsAndTerminals(t *ui.Theme) {
 		if ch.changes != nil {
 			for _, entry := range ch.changes.views {
 				if entry.diff != nil {
-					th := canvasTheme
-					entry.diff.Theme, entry.diff.Font = &th, codeFont
+					entry.diff.Theme, entry.diff.Font = canvasTheme, codeFont
 					entry.diff.Refresh()
 				}
 			}
@@ -375,6 +370,29 @@ func (a *App) refreshOpenEditorsAndTerminals(t *ui.Theme) {
 	if a.mermaid.preview != nil {
 		if p := a.mermaid.preview.Peek(); p != nil && p.source != nil {
 			p.source.Theme, p.source.Font = ct, codeFont
+			p.source.Refresh()
+		}
+	}
+}
+
+// refreshOpenEditorScrollbars 在亮暗外观切换时刷新独立 editor.View，同步滚动条拇指色。
+func (a *App) refreshOpenEditorScrollbars() {
+	for _, ch := range a.allOpenChats() {
+		if ch.files != nil {
+			for _, tb := range ch.files.tabs {
+				if tb.ed != nil {
+					tb.ed.Refresh()
+				}
+			}
+		}
+		for _, it := range ch.items {
+			if it.call != nil && it.call.code != nil {
+				it.call.code.Refresh()
+			}
+		}
+	}
+	if a.mermaid.preview != nil {
+		if p := a.mermaid.preview.Peek(); p != nil && p.source != nil {
 			p.source.Refresh()
 		}
 	}

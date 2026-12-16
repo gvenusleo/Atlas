@@ -50,11 +50,12 @@ func (a *App) newTerminalWith(ch *chat, command []string, extraEnv map[string]st
 		findCurrent: ui.NewSignal(0),
 		findTotal:   ui.NewSignal(0),
 	}
+	sc := a.peekScheme()
 	opts := terminal.Options{
 		Dir:              ch.cwd,
 		Font:             termFont,
-		Theme:            termTheme(activeScheme.light, activeScheme.lightANSI),
-		DarkTheme:        termTheme(activeScheme.dark, activeScheme.darkANSI),
+		Theme:            termTheme(sc.light, sc.lightANSI),
+		DarkTheme:        termTheme(sc.dark, sc.darkANSI),
 		MinimumContrast:  termContrast,
 		ShellIntegration: true,
 		OnTitle: func(title string) {
@@ -189,16 +190,6 @@ func termTheme(p palette, ansi [16]s.Color) *terminal.Theme {
 		SearchSelected:     p.accent.Alpha(0.55),
 		SearchSelectedText: p.text,
 		Palette:            ansi,
-	}
-}
-
-func (a *App) rethemeTerminals() {
-	light := termTheme(activeScheme.light, activeScheme.lightANSI)
-	dark := termTheme(activeScheme.dark, activeScheme.darkANSI)
-	for _, ch := range a.allOpenChats() {
-		for _, sh := range ch.terms {
-			sh.term.SetTheme(light, dark)
-		}
 	}
 }
 

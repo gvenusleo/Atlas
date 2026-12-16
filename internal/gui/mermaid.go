@@ -15,6 +15,7 @@ type mermaidRenderer struct {
 	font     string
 	mono     string
 	fonts    *limuui.Fonts
+	themeCfg *ui.Signal[themeConfig]
 	preview  *ui.Signal[*mermaidPreview]
 	queueRev *ui.Signal[int]
 }

@@ -281,7 +281,7 @@ func (a *App) changeScopePicker(ch *chat) {
 			return tip
 		}
 		btn := ui.ButtonBase().Key("change-scope-picker").
-			Style(scopeTriggerStyle, activeFillWhen(st.open)).
+			Style(scopeTriggerStyle, s.When(st.open, activeFillStyle)).
 			Label(func() string { return "审阅范围：" + labelFn() }).
 			Tooltip(tipFn).
 			OnClick(func() {
@@ -516,7 +516,7 @@ func checkSlot(checked bool) {
 		s.Align(s.Center), s.Justify(s.Center),
 	).Children(func() {
 		if checked {
-			ui.Icon(checkIcon).Style(s.FontSize(iconSM), accentFgAttr())
+			ui.Icon(checkIcon).Style(s.FontSize(iconSM), s.TextColor(s.Palette.Accent))
 		}
 	})
 }
@@ -524,19 +524,16 @@ func checkSlot(checked bool) {
 func (a *App) changeOptionsButton(
 	ch *chat, cardW, contentW func() float32, effectiveSplit func() bool,
 ) {
-	c := ui.Current()
 	open := ui.NewSignal(false)
 	btn := ui.ButtonBase().Key("change-options-btn").
-		Style(changeOptBtnStyle, activeFillWhen(open)).
+		Style(changeOptBtnStyle, s.When(open, activeFillStyle)).
 		Label("视图选项").Tooltip("视图选项").
 		OnClick(func() { open.Set(!open.Peek()) })
 	btn.Children(func() {
-		ui.Icon(moreIcon).Style(s.FontSize(iconMD), s.TextColor(func() s.Color {
-			if open.Get() {
-				return accentFg(c.Theme())
-			}
-			return s.Palette.TextMuted
-		}))
+		ui.Icon(moreIcon).Style(
+			s.FontSize(iconMD), s.TextColor(s.Palette.TextMuted),
+			s.When(open, s.TextColor(s.Palette.Accent)),
+		)
 	})
 	ui.PopoverBase(btn, open, func(panel ui.Element) {
 		popupPanel(panel)
@@ -837,7 +834,6 @@ func (a *App) changeMenu(ch *chat, item string) func(*ui.Menu) {
 }
 
 func changeStatusTagReactive(chgFn func() fileChange) {
-	c := ui.Current()
 	ui.Text(func() string { return chgFn().kind.letter() }).Style(
 		s.FontSize(captionSize),
 		s.TextColor(func() s.Color {
@@ -847,7 +843,7 @@ func changeStatusTagReactive(chgFn func() fileChange) {
 			case changeDeleted, changeConflict:
 				return s.Palette.Danger
 			case changeRenamed:
-				return accentFg(c.Theme())
+				return s.Palette.Accent
 			default:
 				return s.Palette.Warning
 			}

@@ -79,16 +79,21 @@ func (a *App) showItemMarkdown(ch *chat, it *item) {
 	if it.kind == itemAssistant {
 		base = &a.md
 	}
-	var view *markdown.ViewElement
-	opts := a.makeMarkdownOptions(base, &ch.mdImages, it.anchorSig, ch.cwd, &it.mermaid, nil, nil,
-		func() *markdown.ViewElement { return view })
-	if it.kind == itemAssistant && !it.doneSig.Peek() {
-		if it.streamRendered {
-			opts.Reveal = &markdown.Reveal{Unit: markdown.AtOnce}
+	// MyGo markdown.build 挂载时按值拷贝主题并缓存代码块 spans，仅在配色或代码字体变化时重建。
+	ui.DynamicOn(a.codeThemeKey, func(codeThemeKey) {
+		var view *markdown.ViewElement
+		opts := a.makeMarkdownOptions(
+			base, &ch.mdImages, it.anchorSig, ch.cwd, &it.mermaid, nil, nil,
+			func() *markdown.ViewElement { return view },
+		)
+		if it.kind == itemAssistant && !it.doneSig.Peek() {
+			if it.streamRendered {
+				opts.Reveal = &markdown.Reveal{Unit: markdown.AtOnce}
+			}
+			it.streamRendered = true
 		}
-		it.streamRendered = true
-	}
-	view = markdown.Stream(it.textSig, it.doneSig, opts)
+		view = markdown.Stream(it.textSig, it.doneSig, opts)
+	})
 }
 
 // compaction 画上下文压缩：进行中是滑动加载指示器，完成后是居中分割线（可展开摘要）。
@@ -228,7 +233,7 @@ func userBubble(ch *chat, it *item) {
 	c := ui.Current()
 	bubbleFill := func() s.Color {
 		t := c.Theme()
-		return fillSubtle(t).Over(surfaceCanvas(t))
+		return t.Resolve(tokenFillSubtle).Over(t.Background)
 	}
 	tooLong := func() bool {
 		txt := it.textSig.Get()

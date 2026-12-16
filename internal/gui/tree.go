@@ -62,20 +62,16 @@ func treeRowIndex(
 
 // treeToggle 是标签栏左端的文件树开关；文件树显示时用强调色标出。
 func treeToggle(hidden *ui.Signal[bool]) {
-	c := ui.Current()
 	shown := func() bool { return !hidden.Get() }
 	ui.ButtonBase().Role(ui.RoleToggleButton).Checked(shown).
-		Style(treeToggleBaseStyle).
-		Style(activeFillWhen(shown)).
+		Style(treeToggleBaseStyle, s.When(shown, activeFillStyle)).
 		Label("文件树").Tooltip("文件树").
 		OnClick(func() { hidden.Set(!hidden.Peek()) }).
 		Children(func() {
-			ui.Icon(listIcon).Style(s.FontSize(iconMD), s.TextColor(func() s.Color {
-				if shown() {
-					return accentFg(c.Theme())
-				}
-				return s.Palette.TextMuted
-			}))
+			ui.Icon(listIcon).Style(
+				s.FontSize(iconMD), s.TextColor(s.Palette.TextMuted),
+				s.When(shown, s.TextColor(s.Palette.Accent)),
+			)
 		})
 }
 

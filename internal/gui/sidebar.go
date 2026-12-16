@@ -287,12 +287,7 @@ func statusDot(color s.Color) {
 }
 
 func statusDotAccent() {
-	ui.Row().Style(
-		s.Width(runningSize), s.Height(runningSize), s.NoShrink(true),
-		s.Justify(s.Center), s.Align(s.Center),
-	).Children(func() {
-		ui.Row().Style(s.Width(space1), s.Height(space1), s.Radius(radiusXS), accentFgBgAttr())
-	})
+	statusDot(s.Palette.Accent)
 }
 
 // groupView 构建一个目录分组：标题可折叠，折叠后标题尾部显示会话数；

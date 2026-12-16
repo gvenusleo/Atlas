@@ -253,7 +253,7 @@ func modelMenuChoice(
 				s.FontSize(uiSize), s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
 			)
 			if isSelected {
-				txt.Style(accentFgAttr())
+				txt.Style(s.TextColor(s.Palette.Accent))
 			}
 			if currentThinking != "" {
 				ui.Text(currentThinking).Style(
@@ -286,22 +286,18 @@ func modelMenuChoice(
 	}, ui.Placement{Side: ui.SideRight, Offset: space2 + 1})
 }
 
-func menuChoiceText[A ui.BoolValue](text string, active A) {
-	c := ui.Current()
+func menuChoiceText[A s.BoolValue](text string, active A) {
 	ui.Text(text).Style(
 		s.FontSize(uiSize), s.SingleLine(true), s.Grow(1), s.MinWidth(0),
-		s.Dynamic(func() s.Attr {
-			if evalBool(active) {
-				return s.TextColor(accentFg(c.Theme()))
-			}
-			return s.Attr{}
-		}),
+		s.When(active, s.TextColor(s.Palette.Accent)),
 	)
 }
 
 func menuCheckSlot[C ui.BoolValue](checked C) {
 	ui.Show(checked, func() {
-		ui.Icon(checkIcon).Style(s.FontSize(iconSM), accentFgAttr(), s.NoShrink(true))
+		ui.Icon(checkIcon).Style(
+			s.FontSize(iconSM), s.TextColor(s.Palette.Accent), s.NoShrink(true),
+		)
 	}, func() {
 		ui.Box().Style(s.Width(iconSM), s.Height(iconSM), s.NoShrink(true))
 	})

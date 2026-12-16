@@ -133,7 +133,7 @@ func (a *App) renderAgentMenuItems(m *ui.MenuParts, open *ui.Signal[bool], ch *c
 				)
 			}
 			if id == ch.agentID {
-				ui.Icon(checkIcon).Style(s.FontSize(iconSM), accentFgAttr())
+				ui.Icon(checkIcon).Style(s.FontSize(iconSM), s.TextColor(s.Palette.Accent))
 			}
 		})
 	}
@@ -321,14 +321,13 @@ func (a *App) drawDynamicConfigOption(ch *chat, id, typ string) {
 }
 
 func (a *App) drawBooleanConfigOption(ch *chat, id string, disabled func() bool) {
-	c := ui.Current()
 	optFn := func() protocol.ConfigOption {
 		ch.stateRev.Get()
 		opt, _ := findConfigOption(ch, id)
 		return opt
 	}
 	btn := ui.ButtonBase().Key("cfg-bool-" + id).Style(boolConfigStyle).
-		Style(activeFillWhen(func() bool { return optFn().BoolValue && !disabled() })).
+		Style(s.When(func() bool { return optFn().BoolValue && !disabled() }, activeFillStyle)).
 		Label(func() string { return optFn().Name }).
 		Tooltip(func() string {
 			opt := optFn()
@@ -344,13 +343,8 @@ func (a *App) drawBooleanConfigOption(ch *chat, id string, disabled func() bool)
 		})
 	btn.Children(func() {
 		ui.Text(func() string { return optFn().Name }).Style(
-			s.FontSize(captionSize),
-			s.TextColor(func() s.Color {
-				if optFn().BoolValue {
-					return accentFg(c.Theme())
-				}
-				return s.Palette.TextMuted
-			}),
+			s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+			s.When(func() bool { return optFn().BoolValue }, s.TextColor(s.Palette.Accent)),
 			s.SingleLine(true), s.MinWidth(0),
 		)
 	})
@@ -390,7 +384,7 @@ func (a *App) renderSelectConfigItems(
 		item.Children(func() {
 			ui.Text(label).Style(s.FontSize(uiSize), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 			if val == opt.CurrentValue {
-				ui.Icon(checkIcon).Style(s.FontSize(iconSM), accentFgAttr())
+				ui.Icon(checkIcon).Style(s.FontSize(iconSM), s.TextColor(s.Palette.Accent))
 			}
 		})
 	}
@@ -455,7 +449,7 @@ func (a *App) renderOverflowBoolItem(
 	item.Children(func() {
 		ui.Text(opt.Name).Style(s.FontSize(uiSize), s.SingleLine(true), s.Grow(1))
 		if opt.BoolValue {
-			ui.Icon(checkIcon).Style(s.FontSize(iconSM), accentFgAttr())
+			ui.Icon(checkIcon).Style(s.FontSize(iconSM), s.TextColor(s.Palette.Accent))
 		}
 	})
 }

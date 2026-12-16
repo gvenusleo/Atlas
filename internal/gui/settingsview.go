@@ -855,14 +855,13 @@ func (a *App) instructions() {
 }
 
 func (a *App) appearancePreview() {
-	c := ui.Current()
 	ui.Dynamic(func() {
 		cfg := a.themeCfg.Get()
-		t := c.Theme()
-		tok := schemeTokens(activeScheme, t.Dark)
+		sc := schemeByID(cfg.palette)
+		tok := func(i int) s.Color { return s.LightDark(sc.lightTokens[i], sc.darkTokens[i]) }
 		ui.Column().Style(
 			s.Gap(space2), s.Padding(space3, space4), s.Radius(radiusMD),
-			surfaceCodeAttr(), s.BorderWidth(1), s.BorderColor(tokenBorderSubtle),
+			s.Background(tokenSurfaceCode), s.BorderWidth(1), s.BorderColor(tokenBorderSubtle),
 		).Children(func() {
 			ui.Text("今天想做点什么？ The quick brown fox").Style(s.FontSize(bodySize))
 			ui.Row().Style(s.Align(s.Center)).Children(func() {
@@ -872,14 +871,14 @@ func (a *App) appearancePreview() {
 						s.TextColor(color), s.SingleLine(true),
 					)
 				}
-				codePart("return", tok[0])
-				codePart(" fmt.", t.Text)
-				codePart("Sprintf", tok[3])
-				codePart("(", t.Text)
-				codePart(`"你好，Atlas %d"`, tok[1])
-				codePart(",", t.Text)
-				codePart(" 2026", tok[2])
-				codePart(")", t.Text)
+				codePart("return", tok(0))
+				codePart(" fmt.", s.Palette.Text)
+				codePart("Sprintf", tok(3))
+				codePart("(", s.Palette.Text)
+				codePart(`"你好，Atlas %d"`, tok(1))
+				codePart(",", s.Palette.Text)
+				codePart(" 2026", tok(2))
+				codePart(")", s.Palette.Text)
 			})
 		})
 	})

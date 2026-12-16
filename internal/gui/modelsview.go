@@ -349,8 +349,7 @@ func (a *App) drawProviderModelRow(
 		drawModelRowTitle(title, subtitle)
 		if p.pickModel == p.provider+"/"+id {
 			ui.Text("默认").Style(
-				s.FontSize(captionSize),
-				s.Dynamic(func() s.Attr { return s.TextColor(accentFg(c.Theme())) }),
+				s.FontSize(captionSize), s.TextColor(s.Palette.Accent),
 				s.Padding(space1/2, space2), s.Radius(radiusXS),
 				s.Background(tokenFillActive), s.SingleLine(true), s.NoShrink(true),
 			)

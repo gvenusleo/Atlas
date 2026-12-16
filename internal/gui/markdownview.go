@@ -46,8 +46,17 @@ func (a *App) makeMarkdownOptions(
 	layouts *mermaidLayouts, scroll *ui.ScrollState, scrollEl *ui.Element,
 	getView func() *markdown.ViewElement,
 ) *markdown.Options {
+	k := a.peekCodeThemeKey()
+	var mdTheme *markdown.Theme
+	if base.Theme != nil {
+		th := *base.Theme
+		th.Link = s.Palette.Accent
+		th.CodeColors = markdownCodeColors(schemeByID(k.palette))
+		th.CodeFont = k.codeFont
+		mdTheme = &th
+	}
 	o := &markdown.Options{
-		Theme:              base.Theme,
+		Theme:              mdTheme,
 		Extensions:         base.Extensions,
 		PreserveLineBreaks: base.PreserveLineBreaks,
 		Math:               base.Math,

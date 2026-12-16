@@ -232,7 +232,7 @@ func (a *App) completionRow(
 		)
 		if opt.tag != "" {
 			ui.Text("["+opt.tag+"]").Style(
-				s.FontSize(captionSize), accentFgAttr(),
+				s.FontSize(captionSize), s.TextColor(s.Palette.Accent),
 				s.SingleLine(true), s.NoShrink(true),
 			)
 		}

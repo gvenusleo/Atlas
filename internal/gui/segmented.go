@@ -16,7 +16,9 @@ var (
 		s.Radius(radiusXS), s.TextColor(s.Palette.TextMuted),
 		s.Hover(s.Background(tokenFillHover), s.TextColor(s.Palette.Text)),
 		s.Pressed(s.Background(tokenFillPressed), s.TextColor(s.Palette.Text)),
-		s.Checked(segmentedShadowAttr, s.TextColor(s.Palette.Text)),
+		s.Checked(
+			s.Background(tokenSegmentedThumb), segmentedShadowAttr, s.TextColor(s.Palette.Text),
+		),
 	)
 )
 
@@ -26,18 +28,14 @@ func segmented(
 	key, label string, selected *ui.Signal[int], n int, width float32,
 	onChange func(), content func(i int), name func(i int) string,
 ) {
-	c := ui.Current()
 	seg := ui.SegmentedBase(selected)
 	seg.Group.Key(key).Style(segmentedTrackStyle).Label(label)
 	if onChange != nil {
 		seg.Group.OnChange(onChange)
 	}
-	thumbChecked := s.Dynamic(func() s.Attr {
-		return s.Checked(s.Background(segmentedThumbBg(c.Theme())))
-	})
 	seg.Group.Children(func() {
 		for i := range n {
-			item := seg.Segment().Style(segmentedItemBaseStyle, thumbChecked).Label(name(i))
+			item := seg.Segment().Style(segmentedItemBaseStyle).Label(name(i))
 			if width > 0 {
 				item.Style(s.Width(width), s.Height(controlHeightSM)).Tooltip(name(i))
 			} else {
@@ -53,14 +51,10 @@ func toggleGroup(
 	key, label string, values []*ui.Signal[bool], onChange func(),
 	name func(i int) string,
 ) {
-	c := ui.Current()
-	thumbChecked := s.Dynamic(func() s.Attr {
-		return s.Checked(s.Background(segmentedThumbBg(c.Theme())))
-	})
 	ui.ToggleGroup(func() {
 		for i, on := range values {
 			item := ui.ToggleBase(on).Key(i).
-				Style(segmentedItemBaseStyle, thumbChecked,
+				Style(segmentedItemBaseStyle,
 					s.Height(controlHeightSM), s.Padding(0, space2)).
 				Label(name(i))
 			if onChange != nil {

@@ -126,13 +126,21 @@ func sendComposerPrompt(t *testing.T, tt *ui.Tester, text string) {
 }
 
 func writeGUISSEText(w http.ResponseWriter, text string) {
+	writeGUISSEUsageText(w, text, 50)
+}
+
+func writeGUISSEUsageText(w http.ResponseWriter, text string, inputTokens int) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	delta, _ := json.Marshal(map[string]any{"type": "response.output_text.delta", "delta": text})
 	completed, _ := json.Marshal(map[string]any{
 		"type": "response.completed",
 		"response": map[string]any{
 			"status": "completed",
-			"usage":  map[string]any{"input_tokens": 50, "output_tokens": 10, "total_tokens": 60},
+			"usage": map[string]any{
+				"input_tokens":  inputTokens,
+				"output_tokens": 10,
+				"total_tokens":  inputTokens + 10,
+			},
 			"output": []map[string]any{{
 				"type": "message", "role": "assistant",
 				"content": []map[string]any{{"type": "output_text", "text": text}},
@@ -673,5 +681,158 @@ func TestGUIHeadlessImagePreviewE2E(t *testing.T) {
 	})
 	assertRectNear(t, "更改前 pic.png", diffRects[0], 60, 40)
 	assertRectNear(t, "更改后 pic.png", diffRects[1], 80, 50)
+	assertUIReactiveHealth(t, tt)
+}
+
+func cropRectRGBA(img *image.RGBA, r ui.Rect) []byte {
+	b := img.Bounds()
+	w := max(0, int(math.Round(float64(r.W))))
+	h := max(0, int(math.Round(float64(r.H))))
+	x0 := max(b.Min.X, int(math.Round(float64(r.X))))
+	y0 := max(b.Min.Y, int(math.Round(float64(r.Y))))
+	x1 := min(b.Max.X, x0+w)
+	y1 := min(b.Max.Y, y0+h)
+	out := make([]byte, 0, max(0, (x1-x0)*(y1-y0)*4))
+	for y := y0; y < y1; y++ {
+		off := img.PixOffset(x0, y)
+		out = append(out, img.Pix[off:off+(x1-x0)*4]...)
+	}
+	return out
+}
+
+func findButtonByPrefix(tt *ui.Tester, prefix string) (ui.AccessInfo, bool) {
+	for _, a := range tt.AccessAll() {
+		if a.Role == ui.RoleButton && strings.HasPrefix(a.Name, prefix) {
+			return a, true
+		}
+	}
+	return ui.AccessInfo{}, false
+}
+
+func assertInactiveKeepsPixels(t *testing.T, tt *ui.Tester, name string, bounds ui.Rect) []byte {
+	t.Helper()
+	tt.SetWindowActive(true)
+	active := cropRectRGBA(tt.Image(), bounds)
+	tt.SetWindowActive(false)
+	inactive := cropRectRGBA(tt.Image(), bounds)
+	if len(active) == 0 || !bytes.Equal(inactive, active) {
+		t.Fatalf("窗口失焦后 %s 未保持原强调色，渲染结果与激活态不一致", name)
+	}
+	return active
+}
+
+func findAccessBoundsContaining(tt *ui.Tester, substr string) (ui.Rect, bool) {
+	for _, a := range tt.AccessAll() {
+		if strings.Contains(a.Name, substr) && a.Bounds.W > 0 && a.Bounds.H > 0 {
+			return a.Bounds, true
+		}
+	}
+	return ui.Rect{}, false
+}
+
+// 桌面 GUI 黑盒回归测试：窗口失焦时保持原强调色，亮暗双模式下占用圆环与主按钮均不透明消失。
+func TestGUIHeadlessContextRingInactiveWindowE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEUsageText(w, "已记录高占用回复", 32000)
+	}))
+	t.Cleanup(server.Close)
+	_, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+
+	var initRing, usedRing ui.AccessInfo
+	waitForUI(t, tt, "输入框与占用圆环就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		var ringOK bool
+		initRing, ringOK = findButtonByPrefix(tt, "上下文已用 ")
+		return ok && ringOK
+	})
+	initPixels := cropRectRGBA(tt.Image(), initRing.Bounds)
+
+	sendComposerPrompt(t, tt, "检查上下文占用")
+	waitForUI(t, tt, "上下文占用更新为半满", func() bool {
+		a, ok := findButtonByPrefix(tt, "上下文已用 ")
+		if ok && a.Name != initRing.Name {
+			usedRing = a
+			return true
+		}
+		return false
+	})
+	lightActive := assertInactiveKeepsPixels(t, tt, "亮色圆环("+usedRing.Name+")", usedRing.Bounds)
+	if len(lightActive) != len(initPixels) || bytes.Equal(lightActive, initPixels) {
+		t.Fatalf("占用圆环（%s）未相对初始态（%s）绘制新增弧段", usedRing.Name, initRing.Name)
+	}
+
+	if err := tt.Focus(composerPlaceholder); err != nil {
+		t.Fatalf("聚焦输入框失败：%v", err)
+	}
+	tt.Type("验证主按钮失焦态")
+	tt.Frame()
+	sendBtn, ok := tt.AccessByRole(ui.RoleButton, "发送")
+	if !ok {
+		t.Fatal("未找到发送按钮")
+	}
+	assertInactiveKeepsPixels(t, tt, "亮色发送按钮", sendBtn.Bounds)
+
+	tt.SetDark(true)
+	darkActive := assertInactiveKeepsPixels(t, tt, "暗色圆环("+usedRing.Name+")", usedRing.Bounds)
+	if bytes.Equal(darkActive, lightActive) {
+		t.Fatalf("切换暗色模式后占用圆环（%s）未随主题更新", usedRing.Name)
+	}
+	assertInactiveKeepsPixels(t, tt, "暗色发送按钮", sendBtn.Bounds)
+	assertUIReactiveHealth(t, tt)
+}
+
+// 桌面 GUI 黑盒端到端测试：切换配色热更新已挂载 Markdown 代码块高亮，切换亮暗同步刷新编辑器。
+func TestGUIHeadlessThemeHotSwitchE2E(t *testing.T) {
+	mdReply := "示例代码：\n```go\npackage demo\nfunc answer() string { return \"ok\" }\n```"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEUsageText(w, mdReply, 32000)
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	initGUIGitRepo(t, homeDir)
+	app, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "界面就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("main")
+	})
+
+	// apple 与 raycast 亮色的画布(#FFFFFF)和正文(#000000)完全一致，仅语法 token 色不同，
+	// 确保断言真正校验 Markdown 代码块高亮色热更新而非背景色变化。
+	app.SetPalette("apple")
+	tt.Frame()
+	sendComposerPrompt(t, tt, "展示代码块")
+	var codeRect ui.Rect
+	waitForUI(t, tt, "Markdown 代码块渲染完成", func() bool {
+		var ok bool
+		codeRect, ok = findAccessBoundsContaining(tt, `return "ok"`)
+		return ok && tt.HasText("示例代码：")
+	})
+	appleCodePix := cropRectRGBA(tt.Image(), codeRect)
+
+	app.SetPalette("raycast")
+	tt.Frame()
+	raycastCodePix := cropRectRGBA(tt.Image(), codeRect)
+	if len(raycastCodePix) != len(appleCodePix) || bytes.Equal(raycastCodePix, appleCodePix) {
+		t.Fatal("切换配色后已挂载 Markdown 代码块高亮色未随新配色更新")
+	}
+
+	// 打开文件编辑器，验证亮暗切换即时热更新且无响应式健康告警。
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "文件检查器列出 tracked.go", func() bool { return tt.HasText("tracked.go") })
+	if err := tt.Click("tracked.go"); err != nil {
+		t.Fatalf("点击 tracked.go 失败：%v", err)
+	}
+	waitForUI(t, tt, "源码编辑器就绪", func() bool {
+		return tt.HasText("tracked.go") && !tt.HasText("正在读取")
+	})
+	editorRect := ui.Rect{X: 820, Y: 120, W: 360, H: 400}
+	lightEdPix := cropRectRGBA(tt.Image(), editorRect)
+	tt.SetDark(true)
+	darkEdPix := cropRectRGBA(tt.Image(), editorRect)
+	if bytes.Equal(darkEdPix, lightEdPix) {
+		t.Fatal("切换暗色模式后已打开的源码编辑器未随之更新")
+	}
 	assertUIReactiveHealth(t, tt)
 }
