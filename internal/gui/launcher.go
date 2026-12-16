@@ -41,6 +41,7 @@ type result struct {
 	trail      string  // 行尾：会话的相对时间，或操作的快捷键
 	icon       *ui.SVG // 名称前的图标
 	fileIcon   bool    // 文件结果保留 Material 自身配色
+	agentIcon  bool    // Agent 单色图标在等宽槽内按较小字号居中，匹配同列 Lucide 图标体量
 	run        func()
 }
 
@@ -115,6 +116,10 @@ func (a *App) sessionResults(terms []string) []result {
 	if len(terms) == 0 {
 		limit = launcherRecent
 	}
+	useAgentIcons := a.hasExternalAgents() ||
+		slices.ContainsFunc(infos, func(info protocol.SessionInfo) bool {
+			return info.AgentID != ""
+		})
 	var first, rest []result
 	for _, info := range infos {
 		title := cmp.Or(info.Title, "新会话")
@@ -129,9 +134,13 @@ func (a *App) sessionResults(terms []string) []result {
 		if !matchAll(haystack, terms) {
 			continue
 		}
+		rowIcon := scrollIcon
+		if useAgentIcons {
+			rowIcon = a.sessionAgentIcon(info)
+		}
 		r := result{
 			group: "会话", id: info.SessionID, name: title, hint: hint, trail: ago(info.UpdatedAt),
-			icon: scrollIcon, run: func() { a.openSession(info) },
+			icon: rowIcon, agentIcon: useAgentIcons, run: func() { a.openSession(info) },
 		}
 		if len(terms) > 0 && strings.HasPrefix(strings.ToLower(title), terms[0]) {
 			first = append(first, r)
@@ -158,14 +167,14 @@ func (a *App) actionResults(terms []string) []result {
 	}
 	if a.hasExternalAgents() && a.defaultAgentID() != "" {
 		actions = append(actions, result{
-			name: "用 Atlas（内置）新建会话", icon: plusIcon,
+			name: "用 Atlas（内置）新建会话", icon: atlasAgentIcon, agentIcon: true,
 			run: func() { a.newChatWithAgent(a.newCwd, "") },
 		})
 	}
 	for _, ag := range a.externalAgents() {
 		id := ag.ID
 		actions = append(actions, result{
-			name: "用 " + ag.Name + " 新建会话", icon: plugIcon,
+			name: "用 " + ag.Name + " 新建会话", icon: a.agentIconByID(id, ag.Name), agentIcon: true,
 			run: func() { a.newChatWithAgent(a.newCwd, id) },
 		})
 	}

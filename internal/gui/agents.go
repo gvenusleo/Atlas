@@ -113,11 +113,31 @@ func matchAgentIcon(sources []string) *ui.SVG {
 	return nil
 }
 
-func (a *App) sessionAgentIcon(info protocol.SessionInfo) *ui.SVG {
-	if info.AgentID == "" {
+func (a *App) agentIconByID(id, name string) *ui.SVG {
+	if id == "" {
 		return atlasAgentIcon
 	}
-	return agentIcon(info.AgentID, a.sessionAgentName(info), a.agentCmds[info.AgentID])
+	return agentIcon(id, cmp.Or(name, a.agentDisplayName(id)), a.agentCmds[id])
+}
+
+func (a *App) sessionAgentIcon(info protocol.SessionInfo) *ui.SVG {
+	return a.agentIconByID(info.AgentID, info.AgentName)
+}
+
+func agentLaunchArgs(cmd string, args []string) []string {
+	launch := make([]string, 0, 1+len(args))
+	if cmd != "" {
+		launch = append(launch, cmd)
+	}
+	return append(launch, args...)
+}
+
+func agentConfigIcon(ag config.AgentConfig) *ui.SVG {
+	return agentIcon(ag.ID, ag.Name, agentLaunchArgs(ag.Command, ag.Args))
+}
+
+func agentPresetIcon(p agentPreset) *ui.SVG {
+	return agentIcon(p.id, p.name, agentLaunchArgs(p.command, p.args))
 }
 
 type envEntry struct {
@@ -691,12 +711,7 @@ func (a *App) refreshAgents() {
 			if cfg, cfgErr := config.LoadAgentsFrom(dir); cfgErr == nil {
 				cmds = make(map[string][]string, len(cfg.Agents))
 				for _, ag := range cfg.Agents {
-					launch := make([]string, 0, 1+len(ag.Args))
-					if ag.Command != "" {
-						launch = append(launch, ag.Command)
-					}
-					launch = append(launch, ag.Args...)
-					cmds[ag.ID] = launch
+					cmds[ag.ID] = agentLaunchArgs(ag.Command, ag.Args)
 				}
 			}
 		}
