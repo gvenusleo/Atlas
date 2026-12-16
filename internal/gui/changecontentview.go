@@ -638,7 +638,6 @@ func imageDiffPane(title, rel string, img *changeImage, grow bool) {
 	} else {
 		col.Style(s.Width(s.Fill))
 	}
-	w, h := ui.ImageSize(img.src)
 	col.Children(func() {
 		ui.Row().Style(s.Align(s.Center), s.Gap(space2)).Children(func() {
 			ui.Text(title).Style(
@@ -649,22 +648,7 @@ func imageDiffPane(title, rel string, img *changeImage, grow bool) {
 				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
 			)
 		})
-		frame := ui.Column().Style(
-			s.Width(s.Fill), s.MaxWidth(w),
-			s.Radius(radiusMD), s.BorderWidth(1),
-			s.BorderColor(s.Palette.Border), s.Overflow(s.Clip),
-		)
-		frame.Draw(func(p *ui.Painter, r ui.Rect) {
-			t := p.Theme()
-			drawCheckerboard(p, r, checkerCell, checkerLight(t), checkerDark(t))
-		})
-		frame.Children(func() {
-			el := ui.Image(func() ui.ImageSource { return img.src }).Style(s.Width(s.Fill))
-			if w > 0 && h > 0 {
-				el = el.Style(s.Height(s.Auto), s.AspectRatio(w/h))
-			}
-			el.Label(path.Base(rel))
-		})
+		checkerboardImageFrame(img.src, path.Base(rel))
 	})
 }
 
