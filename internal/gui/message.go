@@ -311,7 +311,7 @@ func (a *App) userActions(ch *chat, it *item) {
 			if !it.at.IsZero() {
 				ui.Text(func() string {
 					a.clockTick.Get()
-					return since(it.at)
+					return ago(it.at)
 				}).Style(
 					s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
 					s.SingleLine(true), s.Padding(0, space1, 0, 0),
@@ -352,7 +352,7 @@ func (a *App) assistantActions(rg *replyGroup) {
 		ui.Show(func() bool { return !info.Get().at.IsZero() }, func() {
 			ui.Text(func() string {
 				a.clockTick.Get()
-				return since(info.Get().at)
+				return ago(info.Get().at)
 			}).Style(
 				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
 				s.SingleLine(true), s.Padding(0, space1, 0, 0),
@@ -435,11 +435,11 @@ func (a *App) runStatus(ch *chat, alpha *ui.Animated) {
 func runTime(d time.Duration) string {
 	switch sec := int(d.Seconds()); {
 	case sec < 60:
-		return fmt.Sprintf("%d 秒", sec)
+		return fmt.Sprintf("%ds", sec)
 	case sec < 3600:
-		return fmt.Sprintf("%d 分 %02d 秒", sec/60, sec%60)
+		return fmt.Sprintf("%dm %02ds", sec/60, sec%60)
 	default:
-		return fmt.Sprintf("%d 小时 %02d 分", sec/3600, sec%3600/60)
+		return fmt.Sprintf("%dh %02dm", sec/3600, sec%3600/60)
 	}
 }
 
@@ -472,14 +472,6 @@ func copyActionButton(getText func() string) {
 		}
 		cancel = c.After(copiedFor, func() { copied.Set(false) })
 	}).Key("copy-action")
-}
-
-func since(at time.Time) string {
-	str := ago(at)
-	if str == "刚刚" {
-		return str
-	}
-	return str + "前"
 }
 
 // replySummary 仅判断回复是否含非空正文并取最后一段非空正文的时间戳，与 replyText 口径一致。

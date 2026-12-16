@@ -20,7 +20,7 @@ const (
 	// groupLimit 是每组默认显示的会话数，其余收在“显示更多”之后。
 	groupLimit = 8
 	// timeWidth 是行尾时间的槽宽：宽度固定，各行标题截断在同一处，悬停换成按钮时也不跳动。
-	timeWidth = 44
+	timeWidth = 34
 	// moreSize 是行尾 ⋯ 按钮的边长。
 	moreSize = 20
 	// runningSize 是行尾运行中指示器的边长。
@@ -705,24 +705,24 @@ func (a *App) trail(id string, updatedFn func() time.Time, menu func(*ui.Menu)) 
 	})
 }
 
-// ago 把过去的时刻说成简短的相对时间，用在窄槽宽的会话行尾。
+// ago 把过去的时刻格式化为紧凑的相对时间。
 func ago(at time.Time) string {
 	d := time.Since(at)
 	switch {
 	case d < time.Minute:
-		return "刚刚"
+		return "<1m"
 	case d < time.Hour:
-		return fmt.Sprintf("%d 分钟", int(d.Minutes()))
+		return fmt.Sprintf("%dm", int(d.Minutes()))
 	case d < 24*time.Hour:
-		return fmt.Sprintf("%d 小时", int(d.Hours()))
+		return fmt.Sprintf("%dh", int(d.Hours()))
 	case d < 7*24*time.Hour:
-		return fmt.Sprintf("%d 天", int(d.Hours()/24))
+		return fmt.Sprintf("%dd", int(d.Hours()/24))
 	case d < 30*24*time.Hour:
-		return fmt.Sprintf("%d 周", int(d.Hours()/(7*24)))
+		return fmt.Sprintf("%dw", int(d.Hours()/(7*24)))
 	case d < 365*24*time.Hour:
-		return fmt.Sprintf("%d 个月", int(d.Hours()/(30*24)))
+		return fmt.Sprintf("%dmo", int(d.Hours()/(30*24)))
 	}
-	return fmt.Sprintf("%d 年", int(d.Hours()/(365*24)))
+	return fmt.Sprintf("%dy", int(d.Hours()/(365*24)))
 }
 
 // sessionMenu 是会话的菜单，右键与行尾的 ⋯ 共用。
