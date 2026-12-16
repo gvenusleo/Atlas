@@ -506,11 +506,12 @@ func (a *App) markdownFile(ch *chat, tb *fileTab) {
 
 func imagePreview(tb *fileTab, src ui.ImageSource) {
 	c := ui.Current()
-	w, _ := ui.ImageSize(src)
+	w, h := ui.ImageSize(src)
 	releaseBitmapFromPath(c, src, tb.path, imageEdge)
 	ui.ScrollView().TrackScroll(tb.scroll).Style(s.Grow(1), s.MinHeight(0)).Children(func() {
 		ui.Column().Style(s.Padding(imageInset), s.Align(s.Center)).Children(func() {
 			frame := ui.Column().Style(
+				s.Width(s.Fill), s.MaxWidth(w),
 				s.Radius(radiusMD), s.BorderWidth(1),
 				s.BorderColor(s.Palette.Border), s.Overflow(s.Clip),
 			)
@@ -519,8 +520,11 @@ func imagePreview(tb *fileTab, src ui.ImageSource) {
 				drawCheckerboard(p, r, checkerCell, checkerLight(t), checkerDark(t))
 			})
 			frame.Children(func() {
-				ui.Image(func() ui.ImageSource { return src }).
-					Style(s.Width(s.Fill), s.MaxWidth(w)).Label(filepath.Base(tb.path))
+				img := ui.Image(func() ui.ImageSource { return src }).Style(s.Width(s.Fill))
+				if w > 0 && h > 0 {
+					img = img.Style(s.Height(s.Auto), s.AspectRatio(w/h))
+				}
+				img.Label(filepath.Base(tb.path))
 			})
 		})
 	})

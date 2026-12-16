@@ -1,9 +1,13 @@
 package gui_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -551,6 +555,82 @@ func TestGUIHeadlessAllFilesDiffExpandCollapseE2E(t *testing.T) {
 	tt.Frame()
 	if tt.Animating() {
 		t.Fatal("改变 diff 面板宽度后标题区增删行数徽标不应触发位移动画")
+	}
+	assertUIReactiveHealth(t, tt)
+}
+
+// writeSolidPNG 写一张纯色 PNG，供文件面板图片预览测试使用。
+func writeSolidPNG(t *testing.T, path string, w, h int, c color.RGBA) {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// magentaSpan 扫描整帧里「红蓝都高、绿很低」的像素，返回其横向跨度。图片预览若塌缩成
+// 一条竖线，跨度会接近 0；正常渲染时接近图片宽度。
+func magentaSpan(img *image.RGBA) int {
+	minX, maxX := -1, -1
+	for y := range img.Rect.Dy() {
+		for x := range img.Rect.Dx() {
+			c := img.RGBAAt(x, y)
+			if c.R > 150 && c.B > 150 && c.G < 80 {
+				if minX < 0 || x < minX {
+					minX = x
+				}
+				if x > maxX {
+					maxX = x
+				}
+			}
+		}
+	}
+	if minX < 0 {
+		return 0
+	}
+	return maxX - minX + 1
+}
+
+// 桌面 GUI 黑盒端到端测试：文件面板打开图片后应按位图预览展开，而不是塌缩成一条竖线。
+func TestGUIHeadlessImagePreviewE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEText(w, "完成")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	initGUIGitRepo(t, homeDir)
+	writeSolidPNG(t, filepath.Join(homeDir, "pic.png"), 60, 40, color.RGBA{R: 255, G: 0, B: 255, A: 255})
+	runGUIGit(t, homeDir, "add", "pic.png")
+	runGUIGit(t, homeDir, "commit", "-m", "图片")
+
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "界面就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("main")
+	})
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "文件检查器列出图片", func() bool { return tt.HasText("pic.png") })
+	if err := tt.Click("pic.png"); err != nil {
+		t.Fatalf("点击图片文件失败：%v", err)
+	}
+	// 等读取指示消失再扫描，避免在图片异步解码完成前就采样画面。
+	waitForUI(t, tt, "图片加载完成", func() bool {
+		return tt.HasText("关闭文件") && !tt.HasText("正在读取文件…")
+	})
+
+	if span := magentaSpan(tt.Image()); span < 30 {
+		t.Fatalf("图片横向跨度仅 %d 像素，疑似塌缩成一条竖线", span)
 	}
 	assertUIReactiveHealth(t, tt)
 }
