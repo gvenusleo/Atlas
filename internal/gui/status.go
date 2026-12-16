@@ -80,9 +80,20 @@ func (a *App) agentPicker(ch *chat) {
 			a.agentsRev.Get()
 			return cmp.Or(ch.agentName, a.agentDisplayName(ch.agentID))
 		}
+		iconFn := func() *ui.SVG {
+			ch.stateRev.Get()
+			a.agentsRev.Get()
+			return a.agentIconByID(ch.agentID, ch.agentName)
+		}
 		ui.Box().Key("agent-picker").Style(s.MinWidth(0), s.Shrink(1)).Children(func() {
 			m := ui.MenuBase(open)
 			styleSelectTrigger(m.Trigger, "选择 Agent", nil, name, false, disabled)
+			m.Trigger.Children(func() {
+				ui.Icon(iconFn).Style(
+					s.Order(-1), s.FontSize(iconXS), s.TextColor(s.Palette.TextMuted),
+					s.NoShrink(true),
+				)
+			})
 			m.Popup(func(panel ui.Element) {
 				popupPanel(panel).Style(
 					s.MinWidth(sidebarMin), s.MaxWidth(agentPopoverW),
@@ -113,6 +124,7 @@ func (a *App) renderAgentMenuItems(m *ui.MenuParts, open *ui.Signal[bool], ch *c
 			a.setAgent(ch, id)
 		})
 		item.Children(func() {
+			agentIconSlot(a.agentIconByID(id, ag.Name), iconSM, iconXS)
 			ui.Text(label).Style(s.FontSize(uiSize), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 			if ag.Status == protocol.AgentDisconnected || ag.Status == protocol.AgentError {
 				ui.Row().Style(

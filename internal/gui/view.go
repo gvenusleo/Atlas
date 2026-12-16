@@ -264,6 +264,10 @@ func (a *App) titleAgentPill(ch *chat) {
 		_, _, name, _ := info()
 		return name
 	}
+	iconFn := func() *ui.SVG {
+		_, _, name, _ := info()
+		return a.agentIconByID(ch.agentID, name)
+	}
 	disconnectedFn := func() bool {
 		_, _, _, st := info()
 		return st == protocol.AgentDisconnected || st == protocol.AgentError
@@ -286,6 +290,9 @@ func (a *App) titleAgentPill(ch *chat) {
 				s.Radius(radiusXS), s.Background(s.Palette.Danger),
 			)
 		})
+		ui.Icon(iconFn).Style(
+			s.FontSize(iconXS), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+		)
 		ui.Text(nameFn).Style(
 			s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
 		)
@@ -325,6 +332,7 @@ func (a *App) drawAgentStatusPopover(
 
 	ui.Row().Style(s.Align(s.Center), s.Gap(space2)).Children(func() {
 		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(space1+2)).Children(func() {
+			agentIconSlot(a.agentIconByID(ch.agentID, name), iconSM, iconXS)
 			ui.Text(name).Style(
 				s.FontSize(uiSize), s.FontWeight(s.Bold), s.SingleLine(true),
 				s.MinWidth(0), s.Shrink(1),

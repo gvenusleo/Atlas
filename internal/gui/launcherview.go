@@ -175,6 +175,8 @@ func launcherRow(r result, selected func() bool, choose func()) ui.Element {
 	row.Children(func() {
 		if r.fileIcon {
 			renderFileIcon(r.icon)
+		} else if r.agentIcon && r.icon != nil {
+			agentIconSlot(r.icon, iconSM, iconXS)
 		} else if r.icon != nil {
 			ui.Icon(r.icon).Style(
 				s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
@@ -201,7 +203,7 @@ func equalResults(a, b []result) bool {
 		if a[i].group != b[i].group || a[i].id != b[i].id ||
 			a[i].name != b[i].name || a[i].hint != b[i].hint ||
 			a[i].trail != b[i].trail || a[i].icon != b[i].icon ||
-			a[i].fileIcon != b[i].fileIcon {
+			a[i].fileIcon != b[i].fileIcon || a[i].agentIcon != b[i].agentIcon {
 			return false
 		}
 	}

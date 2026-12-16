@@ -192,6 +192,7 @@ func (a *App) drawPresetMenuButton(p *agentsPage, variant btnVariant) {
 				a.newAgentForm(&preset)
 			})
 			item.Children(func() {
+				agentIconSlot(agentPresetIcon(preset), iconSM, iconXS)
 				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 					ui.Text(preset.name).Style(s.FontSize(uiSize), s.SingleLine(true))
 					cmdLine := strings.TrimSpace(preset.command + " " +
@@ -255,9 +256,18 @@ func (a *App) drawAgentRowByID(p *agentsPage, id string) {
 		}
 		return name
 	}
+	iconFn := func() *ui.SVG {
+		_ = a.settingsRev.Get()
+		ag, ok := find()
+		if !ok {
+			return acpAgentIcon
+		}
+		return agentConfigIcon(ag)
+	}
 	row := ui.ButtonBase().Style(modelSettingsRowStyle).
 		Label(nameFn).Tooltip(tipFn).OnClick(func() { a.editAgentForm(id) })
 	row.Children(func() {
+		agentIconSlot(iconFn, iconMD, iconSM)
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(space1/2)).Children(func() {
 			ui.Text(nameFn).Style(s.FontSize(uiSize), s.SingleLine(true))
 			ui.Show(func() bool { return cmdFn() != "" }, func() {
@@ -544,4 +554,14 @@ func (a *App) confirmAgentSettingsAction() {
 		"删除 Agent", true,
 		func() { a.deleteAgent(p.deleteID) },
 	)
+}
+
+// agentIconSlot 在定宽居中槽内绘制单色 Agent 图标，以便与同列 Lucide 图标对齐且体量一致。
+func agentIconSlot[V ui.SVGValue](svg V, slot, glyph float32) {
+	ui.Row().Style(
+		s.Width(slot), s.Height(slot), s.NoShrink(true),
+		s.Justify(s.Center), s.Align(s.Center),
+	).Children(func() {
+		ui.Icon(svg).Style(s.FontSize(glyph), s.TextColor(s.Palette.TextMuted))
+	})
 }
