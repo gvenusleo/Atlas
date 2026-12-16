@@ -79,6 +79,7 @@ type App struct {
 	newAgent        string // 新建页选择的外部 Agent，空表示内置 Atlas
 	newAgentPicked  bool   // 用户在本次运行中是否手动切换过新建页 Agent
 	agents          []protocol.AgentInfo
+	agentCmds       map[string][]string // agents.json 中各外部 Agent 的启动命令与参数，供图标识别
 	agentsLoaded    bool
 	agentsRev       *ui.Signal[int]
 	quotas          map[string]*agentQuotaState // 外部 Agent 账号级订阅额度缓存，按 agentID
