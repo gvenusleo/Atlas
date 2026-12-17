@@ -313,7 +313,7 @@ func (a *App) openSettings() {
 
 func (a *App) confirmSettingsClose(e *mygo.CloseEvent) {
 	s := &a.settings
-	if a.quitting || s.forceClose || !a.settingsHasUnsaved() {
+	if e.Quitting || s.forceClose || !a.settingsHasUnsaved() {
 		return
 	}
 	e.PreventDefault()
@@ -568,15 +568,25 @@ func (a *App) resetFonts() {
 	a.chooseFonts()
 }
 
-func (a *App) revealConfigDir() {
-	if dir, err := config.Dir(); err == nil {
-		mygo.Shell.ShowItemInFolder(dir)
+func (a *App) revealConfigDir() { a.revealConfigFile("") }
+
+func (a *App) revealConfigFile(name string) {
+	dir, err := config.Dir()
+	if err != nil {
+		a.reportRevealErr(err, true)
+		return
 	}
+	target := dir
+	if name != "" {
+		target = filepath.Join(dir, name)
+	}
+	a.revealSettingsItem(target)
 }
 
 func (a *App) revealInstructions() {
 	path, err := instructionsPath()
 	if err != nil {
+		a.reportRevealErr(err, true)
 		return
 	}
 	go func() {
@@ -584,11 +594,12 @@ func (a *App) revealInstructions() {
 		if _, statErr := os.Stat(path); statErr != nil {
 			dir, dirErr := config.Dir()
 			if dirErr != nil {
+				a.post(func() { a.reportRevealErr(dirErr, true) })
 				return
 			}
 			target = dir
 		}
-		mygo.Shell.ShowItemInFolder(target)
+		a.revealPathSync(target, true)
 	}()
 }
 

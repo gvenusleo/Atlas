@@ -105,19 +105,14 @@ type changeView struct {
 	loading          bool
 	loaded           bool
 	fingerprint      string
-	ignoreWS         bool
 	forceLoad        bool
 	kind             diffContentKind
 	title            string
 	detail           string
 	canForce         bool
-	wsNoDiff         bool
 	oldImg           *changeImage
 	newImg           *changeImage
 	diff             *editor.DiffState
-	isPatch          bool
-	oldLines         []int
-	newLines         []int
 	firstHunkPending bool
 	pendingScrollY   float64
 	hasPendingScroll bool
@@ -426,10 +421,25 @@ func (a *App) openChangeFile(ch *chat, rel string) {
 	}
 	a.showFile(ch, rel)
 	v := cp.views[rel]
-	if v != nil && v.diff != nil && !v.firstHunkPending && !v.diff.Comparing() {
+	if cp.hasActiveDiff(v) {
 		tb := ch.files.tabs[ch.files.active]
 		tb.showPosition(v.findSourcePosition())
 	}
+}
+
+// isWSNoDiff 报告文件在开启忽略空白差异且完成比较后是否无实质改动。
+func (cp *changePanel) isWSNoDiff(v *changeView, chg fileChange) bool {
+	return cp.opts.ignoreWhitespace && v != nil && v.diff != nil &&
+		chg.oldRef != "" && chg.newRef != "" &&
+		!v.diff.Comparing() && len(v.diff.Hunks()) == 0
+}
+
+// hasActiveDiff 报告该文件视图当前是否存在已就绪且正在展示的文本差异视图。
+func (cp *changePanel) hasActiveDiff(v *changeView) bool {
+	if v == nil || v.diff == nil || v.firstHunkPending || v.diff.Comparing() {
+		return false
+	}
+	return !cp.isWSNoDiff(v, cp.files[v.path])
 }
 
 // activeChangeView 返回当前应响应快捷键（⌘L/⌘F/⌥↑/⌥↓）的对比视图：
@@ -442,18 +452,18 @@ func (cp *changePanel) activeChangeView() *changeView {
 		if !cp.isExpanded(rel) {
 			continue
 		}
-		if v := cp.views[rel]; v != nil && v.diff != nil {
+		if v := cp.views[rel]; cp.hasActiveDiff(v) {
 			if _, hasSel := v.diff.SelectedLines(); hasSel {
 				return v
 			}
 		}
 	}
-	if cp.view != nil && cp.isExpanded(cp.view.path) {
+	if cp.view != nil && cp.isExpanded(cp.view.path) && cp.hasActiveDiff(cp.view) {
 		return cp.view
 	}
 	for _, rel := range cp.paths {
 		if cp.isExpanded(rel) {
-			if v := cp.views[rel]; v != nil && v.diff != nil {
+			if v := cp.views[rel]; cp.hasActiveDiff(v) {
 				return v
 			}
 		}
@@ -475,7 +485,7 @@ func (a *App) quoteDiffToComposer(ch *chat, v *changeView) {
 		a.showToast("请先点击或拖选代码行号，再引用到对话")
 		return
 	}
-	start, end := v.mapLine(r.Side, r.Start)+1, v.mapLine(r.Side, r.End)+1
+	start, end := r.Start+1, r.End+1
 	if end < start {
 		start, end = end, start
 	}
@@ -527,11 +537,10 @@ func (a *App) loadDiffFor(ch *chat, rel string, force bool) {
 	if rel == cp.selected {
 		cp.view = view
 	}
-	ignoreWS := cp.opts.ignoreWhitespace
 	effectiveForce := force || view.forceLoad
-	// 文件内容、范围与选项均未变化时跳过重复读取，避免闪烁与无谓 IO。
+	// 文件内容与加载上限均未变化时跳过重复读取，避免闪烁与无谓 IO。
 	if view.loaded && !view.loading && view.fingerprint == chg.fingerprint &&
-		view.ignoreWS == ignoreWS && view.forceLoad == effectiveForce {
+		view.forceLoad == effectiveForce {
 		return
 	}
 	cwd, gen := cp.cwd, cp.gen
@@ -541,7 +550,7 @@ func (a *App) loadDiffFor(ch *chat, rel string, force bool) {
 	view.bump()
 	go func() {
 		diffReadSem <- struct{}{}
-		data := readChange(cwd, chg, ignoreWS, effectiveForce)
+		data := readChange(cwd, chg, effectiveForce)
 		<-diffReadSem
 		a.post(func() {
 			if cp.gen != gen || view.seq != seq || !a.chatActive(ch) || ch.changes != cp {
@@ -550,7 +559,6 @@ func (a *App) loadDiffFor(ch *chat, rel string, force bool) {
 			view.loading = false
 			view.loaded = true
 			view.fingerprint = chg.fingerprint
-			view.ignoreWS = ignoreWS
 			view.forceLoad = effectiveForce
 			savedY, hasSaved := cp.scrollY[rel]
 			if hasSaved {
@@ -596,29 +604,16 @@ func (cp *changePanel) pruneViews() {
 func (v *changeView) apply(
 	data changeData, opts changeOptions, savedScroll float64, hasSaved bool,
 ) {
-	wasPatch := v.isPatch
 	v.kind = data.kind
 	v.title, v.detail = data.title, data.detail
-	v.canForce, v.wsNoDiff = data.canForce, data.wsNoDiff
+	v.canForce = data.canForce
 	v.oldImg, v.newImg = data.oldImg, data.newImg
-	v.oldLines, v.newLines = data.oldLines, data.newLines
-	v.isPatch = data.patch != nil
 	if data.kind != diffViewText {
 		v.diff = nil
 		v.firstHunkPending = false
 		return
 	}
-	if data.patch != nil {
-		d := v.newDiffState(opts)
-		d.SetPatch(*data.patch)
-		v.diff = d
-		v.firstHunkPending = !hasSaved
-		if hasSaved {
-			v.pendingScrollY, v.hasPendingScroll = savedScroll, true
-		}
-		return
-	}
-	if v.diff != nil && !wasPatch {
+	if v.diff != nil {
 		if v.diff.Old.String() != data.before {
 			v.diff.Old.Reset(data.before)
 		}
@@ -642,29 +637,19 @@ func (v *changeView) apply(
 
 func (v *changeView) newDiffState(opts changeOptions) *editor.DiffState {
 	return &editor.DiffState{
-		Wrap:            !opts.noWrap,
-		Font:            codeFont,
-		ScrollPastEnd:   !opts.allFiles,
-		FitContent:      opts.allFiles,
-		LineSelection:   true,
-		OnLineSelection: func(editor.DiffLineRange) { v.bump() },
+		Wrap:             !opts.noWrap,
+		IgnoreWhitespace: opts.ignoreWhitespace,
+		Font:             codeFont,
+		ScrollPastEnd:    !opts.allFiles,
+		FitContent:       opts.allFiles,
+		LineSelection:    true,
+		OnLineSelection:  func(editor.DiffLineRange) { v.bump() },
 		// 释放 ⌘L 与 ⌘K，让光标在 diff 内时也能由外层快捷键引用选中行或打开启动器。
 		Bindings: []editor.Binding{
 			{Mods: ui.Cmd, Key: ui.KeyL, Command: editor.NoCommand},
 			{Mods: ui.Cmd, Key: ui.KeyK, Command: editor.NoCommand},
 		},
 	}
-}
-
-func (v *changeView) mapLine(side editor.DiffSide, line int) int {
-	lines := v.newLines
-	if side == editor.DiffOld {
-		lines = v.oldLines
-	}
-	if line >= 0 && line < len(lines) {
-		return lines[line]
-	}
-	return line
 }
 
 func (v *changeView) navigateDiff(command editor.Command) {
@@ -678,10 +663,6 @@ func (v *changeView) navigateDiff(command editor.Command) {
 func (v *changeView) findSourcePosition() editor.Pos {
 	d := v.diff
 	pos := d.CursorPos()
-	if len(v.oldLines) > 0 || len(v.newLines) > 0 {
-		pos.Line = v.mapLine(d.ActiveSide(), pos.Line)
-		return pos
-	}
 	if d.ActiveSide() != editor.DiffOld {
 		return pos
 	}
@@ -699,17 +680,9 @@ func (v *changeView) findSourcePosition() editor.Pos {
 	return pos
 }
 
-func (a *App) applyDiffOptionChange(ch *chat, reload bool) {
+func (a *App) applyDiffOptionChange(ch *chat) {
 	cp := ch.changes
 	if cp == nil {
-		return
-	}
-	if reload {
-		for _, v := range cp.views {
-			v.loaded = false
-		}
-		a.loadActiveDiffs(ch)
-		cp.bump()
 		return
 	}
 	for _, v := range cp.views {
@@ -717,6 +690,7 @@ func (a *App) applyDiffOptionChange(ch *chat, reload bool) {
 			continue
 		}
 		v.diff.Wrap = !cp.opts.noWrap
+		v.diff.IgnoreWhitespace = cp.opts.ignoreWhitespace
 		v.diff.FitContent = cp.opts.allFiles
 		v.diff.ScrollPastEnd = !cp.opts.allFiles
 		v.diff.Refresh()

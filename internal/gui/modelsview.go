@@ -5,11 +5,9 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
-	"path/filepath"
 	"slices"
 	"strings"
 
-	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -94,9 +92,7 @@ func (a *App) drawModelSettings() {
 			}, "重新读取", a.loadModels)
 			ui.Row().Style(s.Justify(s.Center), s.Padding(0, settingsPad, settingsPad)).Children(func() {
 				uiButton(btnSecondary, folderIcon, revealLabel(), false, func() {
-					if dir, err := config.Dir(); err == nil {
-						mygo.Shell.ShowItemInFolder(filepath.Join(dir, "settings.json"))
-					}
+					a.revealConfigFile("settings.json")
 				})
 			})
 		case k.providerForm != nil:

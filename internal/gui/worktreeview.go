@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -137,7 +136,7 @@ func (a *App) worktreeCurrentEntry(entry worktreeEntry) {
 		)
 		ui.Text(label).Style(s.FontSize(uiSize), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 		iconButton(folderIcon, revealLabel(), barButton, func() {
-			mygo.Shell.ShowItemInFolder(entry.cwd)
+			a.revealItem(entry.cwd)
 		})
 	})
 }
@@ -150,7 +149,7 @@ func (a *App) worktreeMenuEntry(
 	row := popupHoverItem(ui.Row().Key(entry.cwd).Group().Style(s.Align(s.Center), s.Gap(space1))).
 		Tooltip(shortPath(entry.cwd))
 	row.ContextMenu(func(m *ui.Menu) {
-		dirItems(m, entry.cwd)
+		a.dirItems(m, entry.cwd)
 		if canRemove {
 			m.Separator()
 			m.Item("移除工作树…").Disabled(busy).OnClick(func() {
@@ -173,7 +172,7 @@ func (a *App) worktreeMenuEntry(
 		// 为行内操作保留空间，避免浮层在悬停或聚焦时改变宽度。
 		ui.Row().Key("actions").Style(wtEntryActionsStyle).Children(func() {
 			iconButton(folderIcon, revealLabel(), barButton, func() {
-				mygo.Shell.ShowItemInFolder(entry.cwd)
+				a.revealItem(entry.cwd)
 			})
 			if canRemove {
 				uiIconButton(trashIcon, "移除工作树…", barButton, false, busy,

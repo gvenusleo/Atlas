@@ -125,7 +125,7 @@ func TestLoadChangesScopesAndRename(t *testing.T) {
 	if len(root.files) != 2 {
 		t.Fatalf("根提交文件数 = %d，期望 2", len(root.files))
 	}
-	data := readChange(repo, cm.files[0], false, false)
+	data := readChange(repo, cm.files[0], false)
 	if data.kind != diffViewText || data.after != "feature line\n" {
 		t.Fatalf("读取提交内容错误：%+v", data)
 	}

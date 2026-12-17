@@ -1012,3 +1012,128 @@ func TestGUIHeadlessInspectorTreeScrollPreservedE2E(t *testing.T) {
 	}
 	assertUIReactiveHealth(t, tt)
 }
+
+// 桌面 GUI 黑盒端到端测试：原生 DiffState.IgnoreWhitespace 忽略空白差异切换、纯空白无差异卡片与一键回切。
+func TestGUIHeadlessDiffIgnoreWhitespaceE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEText(w, "ok")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	runGUIGit(t, homeDir, "init", "-b", "main")
+	if err := os.WriteFile(
+		filepath.Join(homeDir, ".gitignore"), []byte(".atlas/\n"), 0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, "a_ws.txt"),
+		[]byte("alpha = 1\nbeta = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, "b_code.txt"),
+		[]byte("line1\nline2\nline3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, "c_ws_only.txt"),
+		[]byte("foo = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGUIGit(t, homeDir, "add", ".")
+	runGUIGit(t, homeDir, "commit", "-m", "初始提交")
+	if err := os.WriteFile(filepath.Join(homeDir, "a_ws.txt"),
+		[]byte("  alpha  =  1\n\tbeta = 2  \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, "b_code.txt"),
+		[]byte("  line1\n  line2 changed\n  line3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, "c_ws_only.txt"),
+		[]byte("  foo  =  1  \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "输入框就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("main")
+	})
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
+	waitForUI(t, tt, "更改面板载入纯空白改动文件", func() bool {
+		return tt.HasText("a_ws.txt") && tt.HasText("下一处改动 (⌥↓)")
+	})
+	if err := tt.Click("扩展面板"); err != nil {
+		t.Fatalf("扩展更改面板失败：%v", err)
+	}
+	waitForUI(t, tt, "宽视图展示 a_ws.txt 的 2 行空白增删统计", func() bool {
+		return tt.HasText("+2") && tt.HasText("−2") && !tt.HasText("忽略空白后无内容差异")
+	})
+
+	// 1. 开启「忽略空白差异」，纯空白文件立即显示无差异提示卡片。
+	if err := tt.Click("视图选项"); err != nil {
+		t.Fatalf("打开视图选项菜单失败：%v", err)
+	}
+	waitForUI(t, tt, "视图选项菜单出现忽略空白差异", func() bool {
+		return tt.HasText("忽略空白差异")
+	})
+	if err := tt.Click("忽略空白差异"); err != nil {
+		t.Fatalf("开启忽略空白差异失败：%v", err)
+	}
+	tt.Key(0, ui.KeyEscape)
+	waitForUI(t, tt, "纯空白文件展示忽略空白后无内容差异卡片", func() bool {
+		return tt.HasText("忽略空白后无内容差异") && tt.HasText("显示空白差异")
+	})
+
+	// 2. 切到既有缩进又有内容修改的 b_code.txt，忽略空白后仅保留 1 处内容改动。
+	if err := tt.Click("b_code.txt"); err != nil {
+		t.Fatalf("切换到 b_code.txt 失败：%v", err)
+	}
+	waitForUI(t, tt, "b_code.txt 仅显示 1 行内容增删", func() bool {
+		return !tt.HasText("忽略空白后无内容差异") &&
+			tt.HasText("+1") && tt.HasText("−1") && tt.HasText("下一处改动 (⌥↓)")
+	})
+
+	// 3. 首次在开启忽略空白时点开从未加载过的纯空白文件 c_ws_only.txt，不应卡在「正在比较…」。
+	if err := tt.Click("c_ws_only.txt"); err != nil {
+		t.Fatalf("切换到 c_ws_only.txt 失败：%v", err)
+	}
+	waitForUI(t, tt, "首次打开纯空白文件展示无差异卡片且不卡在正在比较", func() bool {
+		return tt.HasText("忽略空白后无内容差异") && tt.HasText("显示空白差异") &&
+			!tt.HasText("正在比较…")
+	})
+
+	// 4. 切回此前已挂载过的 a_ws.txt（无差异卡片态），按 ⌘F 不应激活隐藏查找条，按 ⌘L 不应误触发引用提示。
+	if err := tt.Click("a_ws.txt"); err != nil {
+		t.Fatalf("切回 a_ws.txt 失败：%v", err)
+	}
+	waitForUI(t, tt, "切回 a_ws.txt 展示无差异卡片", func() bool {
+		return tt.HasText("忽略空白后无内容差异") && tt.HasText("显示空白差异")
+	})
+	tt.Key(ui.Cmd, ui.KeyL)
+	tt.Key(ui.Cmd, ui.KeyF)
+	tt.Frame()
+	if tt.HasText("请先点击或拖选代码行号") {
+		t.Fatal("无差异卡片态按 ⌘L 不应触发差异引用")
+	}
+	if err := tt.Click("显示空白差异"); err != nil {
+		t.Fatalf("点击显示空白差异失败：%v", err)
+	}
+	waitForUI(t, tt, "关闭忽略空白后恢复 a_ws.txt 差异统计", func() bool {
+		return !tt.HasText("忽略空白后无内容差异") && tt.HasText("+2") && tt.HasText("−2")
+	})
+	if _, findOpen := tt.Find("查找"); findOpen {
+		t.Fatal("无差异卡片态按 ⌘F 不应激活已卸载 DiffState 的查找条")
+	}
+
+	// 5. 切回 c_ws_only.txt 确认同样恢复差异统计且首个改动块正常定位。
+	if err := tt.Click("c_ws_only.txt"); err != nil {
+		t.Fatalf("切回 c_ws_only.txt 失败：%v", err)
+	}
+	waitForUI(t, tt, "c_ws_only.txt 恢复 1 行空白差异统计", func() bool {
+		return !tt.HasText("忽略空白后无内容差异") && !tt.HasText("正在比较…") &&
+			tt.HasText("+1") && tt.HasText("−1")
+	})
+	assertUIReactiveHealth(t, tt)
+}

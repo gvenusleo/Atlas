@@ -76,7 +76,7 @@ func (a *App) openLinkPath(p string, line, col int, heading string) {
 		return
 	}
 	if info.IsDir() {
-		mygo.Shell.ShowItemInFolder(p)
+		a.revealItem(p)
 		return
 	}
 	ch := a.current
@@ -102,7 +102,7 @@ func (a *App) linkMenu(m *ui.Menu, base, dest string) {
 			cwd = "" // 工作目录之外的路径没有相对路径，各项都用绝对路径
 		}
 		_, err := os.Stat(p)
-		pathItems(m, cwd, rel, err == nil)
+		a.pathItems(m, cwd, rel, err == nil)
 	} else {
 		a.urlItems(m, dest)
 	}

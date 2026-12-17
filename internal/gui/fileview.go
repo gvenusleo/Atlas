@@ -22,7 +22,7 @@ const (
 )
 
 // filesCard 渲染检查器中的「文件」面板正文：顶部文件标签栏、左侧文件树、右侧文件内容。
-func (a *App) filesCard(ch *chat, cardW func() float32) {
+func (a *App) filesCard(ch *chat) {
 	fp := ch.files
 	if fp == nil {
 		return
@@ -77,14 +77,10 @@ func (a *App) filesCard(ch *chat, cardW func() float32) {
 		sp := quietSplit(fp.treeWidthSig, func(t *ui.Theme) s.Color { return t.Border },
 			func() { a.fileTree(ch) },
 			func() { a.fileContent(ch) },
-		).Reset(treeDefault).Limits(ui.SplitLimits{FirstMin: treeMin}).Collapsed(fp.treeHiddenSig)
+		).Reset(treeDefault).LimitsFunc(func(room float32) ui.SplitLimits {
+			return ui.SplitLimits{FirstMin: treeMin, FirstMax: max(room*0.45, treeMin)}
+		}).Collapsed(fp.treeHiddenSig)
 		sp.Style(s.Grow(1), s.MinHeight(0))
-		ui.Watch(func() float32 { return max(cardW()*0.45, treeMin) }, func(maxW, _ float32) {
-			sp.Limits(ui.SplitLimits{FirstMin: treeMin, FirstMax: maxW})
-			if fp.treeWidthSig.Peek() > maxW {
-				fp.treeWidthSig.Set(maxW)
-			}
-		})
 	})
 }
 

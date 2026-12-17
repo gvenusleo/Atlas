@@ -130,8 +130,7 @@ type App struct {
 	quitDirtySig *ui.Signal[int] // 等待确认退出时，有未保存修改的文件标签数
 	discardOK    bool            // 用户确认了丢弃未保存的修改，再退出一次就不再问
 
-	tray     *mygo.Tray // 托盘图标；偏好为不显示、或建不起来时为空
-	quitting bool       // 退出已经确认，窗口接着关闭；退出被取消时清除
+	tray *mygo.Tray // 托盘图标；偏好为不显示、或建不起来时为空
 }
 
 // canPost 报告主界面是否已就绪，可接收后台 goroutine 投递回主线程的回调。
@@ -158,8 +157,7 @@ func Run(
 	shellenv.Warm()
 	a := newApp()
 	mygo.Theme.SetSource(a.prefs.Theme) // 窗口创建之前定下主题，启动时不闪一下系统的
-	mygo.App.OnBeforeQuit(a.beforeQuit)
-	mygo.App.OnQuitCanceled(func() { a.quitting = false })
+	mygo.App.OnBeforeQuit(a.confirmQuit)
 	mygo.App.OnActivate(func(visible bool) { // 点 Dock 图标：窗口隐藏着就显示它
 		if !visible && a.win != nil {
 			a.post(a.reveal)
@@ -322,6 +320,27 @@ func (a *App) toastSettingsUndo(title string, undo func()) {
 			ID: title, Title: title, Timeout: 8 * time.Second, Action: "撤销", OnAction: undo,
 		})
 	}
+}
+
+// revealItem 在系统文件管理器中显示文件或目录，失败时在主窗口提示错误。
+func (a *App) revealItem(path string) { go a.revealPathSync(path, false) }
+
+// revealSettingsItem 在系统文件管理器中显示文件或目录，失败时在设置窗口提示错误。
+func (a *App) revealSettingsItem(path string) { go a.revealPathSync(path, true) }
+
+func (a *App) revealPathSync(path string, inSettings bool) {
+	if err := mygo.Shell.RevealItem(path); err != nil {
+		a.post(func() { a.reportRevealErr(err, inSettings) })
+	}
+}
+
+func (a *App) reportRevealErr(err error, inSettings bool) {
+	msg := "无法在文件管理器中显示：" + err.Error()
+	if inSettings {
+		a.toastSettingsError(msg)
+		return
+	}
+	a.showToast(msg)
 }
 
 // refreshOpenEditorsAndTerminals 在配色或代码字体变化后同步已打开编辑器、diff 与终端外观。
