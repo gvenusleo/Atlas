@@ -8,7 +8,7 @@ require (
 	github.com/anthropics/anthropic-sdk-go v1.84.0
 	github.com/caelyreth/untie v0.5.1
 	github.com/coder/acp-go-sdk v0.20.1-0.20261124145003-35272678141a
-	github.com/egoist/mygo v1.0.0-beta.13
+	github.com/egoist/mygo v1.0.0-beta.13.0.20261217031910-bf8c9b5604e8
 	github.com/firede/limu v0.5.1
 	github.com/openai/openai-go/v3 v3.102.0
 	go.yaml.in/yaml/v4 v4.0.0
