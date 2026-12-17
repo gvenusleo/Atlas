@@ -39,10 +39,11 @@ Atlas 的会话核心只有一组对外接口 `protocol.Service`。桌面 GUI �
 ## 分层
 
 ```text
-cmd/atlas ───── 组装入口：桌面端打开库、建核心与 hub 并按需启 ws 服务端，交给 gui；移动端（规划中）经 ws 客户端连桌面端
+cmd/atlas ───── 组装入口：桌面端打开库、建核心与 hub 并按需启 ws 服务端，交给 gui/desktop；移动端（规划中）经 ws 客户端连桌面端
    │
-   ├─► gui ──────────────────► protocol（接口与数据类型，不依赖内部包）
-   │    ├─► limuui（Mermaid 绘制与高亮适配，含 limuui/mermaid）
+   ├─► gui/desktop ───────────► protocol（接口与数据类型，不依赖内部包）
+   │    ├─► gui/kit（共享主题、图标、Markdown/公式/Mermaid 与图片解码）
+   │    │    └─► limuui（Mermaid 绘制与高亮适配，含 limuui/mermaid）
    │    └─► ws（仅控制启停与读取监听状态）
    ├─► acp（预留服务端）───────┤        ▲
    ├─► ws（远程 WebSocket 适配）┘        │ 实现              tools ─► protocol（rawOutput 形状）
@@ -79,8 +80,9 @@ cmd/icon ────── 生成应用图标与托盘图标的独立开发工�
 | `systemprompt`、`skills` | 按工作目录组装系统提示词、发现并加载技能 |
 | `imaging`、`shellenv` | 图片校验缩放与 EXIF 转正；从登录 shell 读取子进程环境；供 `tools`、`acpclient` 与 `gui` 复用 |
 | `schedule` | 定时任务类型、`schedule.json` 存取与触发判定；仅依赖标准库，由 `gui` 驱动，当前仅面向内置 Agent |
-| `limuui` | 将 `limu` Mermaid 图表场景（线条、描边、文字、字体度量）与 `limuui/mermaid` 源码高亮适配到 MyGo 1.0 绘制接口的本地薄适配层；仅依赖 `limu` 与 `mygo`，供 `gui` 复用 |
-| `gui` | 桌面客户端；会话功能只经 `protocol` 使用后端，禁止 import `core`、`agent`、`store`、`hub`、`acpclient`；文件树、编辑器、更改对比、终端、工作树管理、数学公式（直调 `untie`）与 Mermaid 图表（经 `limuui`）为本地功能 |
+| `limuui` | 将 `limu` Mermaid 图表场景（线条、描边、文字、字体度量）与 `limuui/mermaid` 源码高亮适配到 MyGo 1.0 绘制接口的本地薄适配层；仅依赖 `limu` 与 `mygo`，供 `gui/kit` 与 `gui/desktop` 复用 |
+| `gui/kit` | 桌面端与移动端共享的界面基础层：视觉 Token、配色方案、嵌入图标、Markdown/公式（`untie`）/Mermaid（`limuui`）渲染与图片解码；仅依赖 `protocol`、`imaging`、`limuui` 与 `mygo` |
+| `gui/desktop` | 桌面客户端；会话功能只经 `protocol` 使用后端，禁止 import `core`、`agent`、`store`、`hub`、`acpclient`；复用 `gui/kit`，本地实现检查器（更改、文件、终端）、工作树隔离、定时任务驱动与设置窗口 |
 | `acp` | 预留服务端远程/协议适配包，负责在 `protocol` 与 ACP 线上格式之间转换 |
 | `ws` | 远程 WebSocket 服务端与客户端适配包，负责在 `protocol` 与 JSON/WebSocket 线上格式之间转换，仅依赖 `protocol` 与标准/WebSocket 库；客户端实现 `protocol.Service` |
 
@@ -208,7 +210,7 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 
 全仓彻底禁用单元测试，只保留**端到端（E2E）黑盒测试**与**子包集成测试**两层，优先从最高层公开入口验证用户可见行为，减少内部实现耦合：
 
-- **测试分层与黑盒约束**：测试默认使用外部测试包（`package xxx_test`），只通过公开接口与真实入口驱动，禁止直接断言私有字段或以内部 mock 拼接孤立单测；仅 `internal/core`（显式并发同步点测试）与 `internal/gui`（本地文件系统/Git/安装集成及仅测试编译的 `export_test.go`）保留同包集成测试，避免为测试扩大生产导出面。除最外层不可控边界（本地 `httptest` 假模型服务、假 ACP 对端、临时目录与 Git 仓库、注入时钟或废纸篓回调）外，内部组件按真实路径装配。异步等待使用事件通知或带超时的状态轮询，禁止固定 `time.Sleep`，全量测试须可并行且通过 `-race`。
+- **测试分层与黑盒约束**：测试默认使用外部测试包（`package xxx_test`），只通过公开接口与真实入口驱动，禁止直接断言私有字段或以内部 mock 拼接孤立单测；仅 `internal/core`（显式并发同步点测试）与 `internal/gui/desktop`（本地文件系统/Git/安装集成及仅测试编译的 `export_test.go`）保留同包集成测试，避免为测试扩大生产导出面。除最外层不可控边界（本地 `httptest` 假模型服务、假 ACP 对端、临时目录与 Git 仓库、注入时钟或废纸篓回调）外，内部组件按真实路径装配。异步等待使用事件通知或带超时的状态轮询，禁止固定 `time.Sleep`，全量测试须可并行且通过 `-race`。
 - **端到端（E2E）黑盒测试优先**：覆盖所有能从顶层入口观察到的产品行为，分为三条路径：无头应用全链路（`hub_test` 真实装配 `hub`、`core`、`acpclient`、`agent`、`llm`、`tools`、`store`、`config` 与 `skills` 验证完整会话、路由、工具、重试、压缩与冲突恢复）、独立命令行（`cmd/atlas-cli` 编译真实 `atlas` 二进制对真实数据库执行子命令并校验输出与分页截断）、桌面界面核心旅程（`gui_test` 基于 `ui.NewTester` 驱动真实 `hub`/`core`/`httptest` 做黑盒语义、状态与 MyGo 响应式健康断言，不做像素比对；一次性外观核对的临时截图测试仍用完即删）。
 - **子包集成测试兜底**：仅用于端到端入口难以稳定触达或精准定位的子包边界，包括数据库结构迁移与只读兼容（`store`）、配置文件并发保存与损坏恢复（`config`、`schedule`）、外部协议流式适配与真实 stdio 子进程交互（`llm`、`acpclient`）、图片缩放与 EXIF 转正（`imaging`）、真实系统进程与文件系统集成（`git`、工作树、`shell`、排他重命名、CLI 软链安装与 Windows 注册表），以及需要显式同步点才能稳定复现的并发竞态窗口。
 
@@ -227,4 +229,4 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 
 - **会话列表与跨进程同步**：新建、删除会话不推送跨连接通知；多进程间无实时通道，仅在写入时通过序号发现冲突；多个 App 进程并发运行可能重复触发定时任务。
 - **运行与资源限制**：单轮仅限制模型请求次数（200 次），没有时长或费用上限；任何订阅者均可取消当前轮；`ListHistory` 仍内联返回历史图片数据；高频定时任务产生的历史会话目前仅随删除任务清理。
-- **远程协议扩展（`acp`、`ws`）**：适配包负责向外部协议映射，不反过来污染 `protocol`。当前 `ws` 处于阶段 1 链路联调态，采用明文 `ws://`（默认关闭，桌面端「设置 → 通用 → 远程访问」显式开启，默认监听回环地址 `127.0.0.1` 并支持切换局域网监听），提供全量会话控制 `protocol.Service` 映射、有界推送队列（溢出以关闭码 `4001` 断开慢客户端）与断连会话订阅清理，并预留 HTTP 升级鉴权钩子与 TLS 入口；由于 Atlas 无权限审核，正式对外发布远程访问前必须补齐单设备认证与传输加密（TLS 指纹钉扎或 CA 校验）。后续阶段 2/3 将把 `internal/gui` 拆分为 `internal/gui/kit`（共享层）、`internal/gui/desktop`（桌面端）与 `internal/gui/mobile`（移动端）。
+- **远程协议扩展（`acp`、`ws`）**：适配包负责向外部协议映射，不反过来污染 `protocol`。当前 `ws` 处于调试期联调态，采用明文 `ws://`（默认关闭，桌面端「设置 → 通用 → 远程访问」显式开启，默认监听回环地址 `127.0.0.1` 并支持切换局域网监听），提供全量会话控制 `protocol.Service` 映射、有界推送队列（溢出以关闭码 `4001` 断开慢客户端）与断连会话订阅清理，并预留 HTTP 升级鉴权钩子与 TLS 入口；由于 Atlas 无权限审核，正式对外发布远程访问前必须补齐单设备认证与传输加密（TLS 指纹钉扎或 CA 校验）。界面层已拆分为共享层 `internal/gui/kit` 与桌面端 `internal/gui/desktop`，后续阶段 3 将新增移动端 `internal/gui/mobile`。
