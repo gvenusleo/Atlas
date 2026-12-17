@@ -8,7 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-func pathItems(m *ui.Menu, cwd, rel string, exists bool) {
+func (a *App) pathItems(m *ui.Menu, cwd, rel string, exists bool) {
 	abs := filepath.Join(cwd, rel)
 	m.Submenu("复制", func(m *ui.Menu) {
 		m.Item("文件名").OnClick(func() {
@@ -22,7 +22,7 @@ func pathItems(m *ui.Menu, cwd, rel string, exists bool) {
 		})
 	})
 	m.Item(revealLabel()).Disabled(!exists).OnClick(func() {
-		mygo.Shell.ShowItemInFolder(abs)
+		a.revealItem(abs)
 	})
 }
 
@@ -34,7 +34,7 @@ func (a *App) pathMenu(ch *chat, rel string) func(*ui.Menu) {
 		}
 		a.createItems(m, ch, dir)
 		m.Separator()
-		pathItems(m, ch.cwd, rel, true)
+		a.pathItems(m, ch.cwd, rel, true)
 		m.Separator()
 		m.Item("重命名…").Shortcut(ui.Cmd, ui.KeyR).OnClick(func() {
 			a.beginFileRename(ch, rel)

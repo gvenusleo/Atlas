@@ -215,7 +215,7 @@ func (a *App) inspectorCard(ch *chat, cardW func() float32) {
 					ch.stateRev.Get()
 					return ch.files != nil
 				}, func() {
-					a.filesCard(ch, cardW)
+					a.filesCard(ch)
 				})
 			case termPanel:
 				a.drawTerminalPanel(ch)

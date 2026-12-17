@@ -58,10 +58,12 @@ func (a *App) fileTree(ch *chat) {
 			s.FontSize(captionSize), s.Background(s.Transparent),
 			s.PaddingY(space1), s.Margin(space2, space2, space1, space2),
 		)
-		ui.Show(func() bool { return fp.filterSig.Get() != "" },
-			func() { a.filterResults(ch) },
-			func() { a.fileOutline(ch) },
-		)
+		listTooltipScope(func() {
+			ui.Show(func() bool { return fp.filterSig.Get() != "" },
+				func() { a.filterResults(ch) },
+				func() { a.fileOutline(ch) },
+			)
+		})
 	})
 }
 

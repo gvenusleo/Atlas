@@ -1,6 +1,7 @@
 package gui
 
 import (
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -21,7 +22,7 @@ func (a *App) drawTerminalPanel(ch *chat) {
 		}).
 		OnShortcut(ui.Cmd, ui.KeyW, func() {
 			if len(ch.terms) > 0 && ch.termTab >= 0 && ch.termTab < len(ch.terms) {
-				ch.closeSelectedTerms([]*shell{ch.terms[ch.termTab]})
+				a.requestCloseTerms(ch, []*shell{ch.terms[ch.termTab]})
 			}
 		}).
 		OnShortcut(ui.Cmd|ui.Shift, ui.KeyBracketLeft, func() { stepTermTab(ch, -1) }).
@@ -132,7 +133,7 @@ func (a *App) drawTerminalTabs(ch *chat) {
 			},
 			onClose: func(idx int) {
 				if idx >= 0 && idx < len(ch.terms) {
-					ch.closeSelectedTerms([]*shell{ch.terms[idx]})
+					a.requestCloseTerms(ch, []*shell{ch.terms[idx]})
 				}
 			},
 			onReorder: ch.moveTerm,
@@ -154,15 +155,46 @@ func (a *App) buildTerminalTabMenu(m *ui.Menu, ch *chat, sh *shell) {
 		sh.term.ClearScrollback()
 	})
 	m.Item("关闭").Shortcut(ui.Cmd, ui.KeyW).OnClick(func() {
-		ch.closeSelectedTerms([]*shell{sh})
+		a.requestCloseTerms(ch, []*shell{sh})
 	})
 	m.Item("关闭其他终端").Disabled(len(ch.terms) < 2).OnClick(func() {
 		others := slices.DeleteFunc(slices.Clone(ch.terms), func(other *shell) bool {
 			return other == sh
 		})
-		ch.closeSelectedTerms(others)
+		a.requestCloseTerms(ch, others)
 	})
 	m.Item("关闭全部终端").OnClick(func() {
-		ch.closeTerms()
+		a.requestCloseTerms(ch, slices.Clone(ch.terms))
 	})
+}
+
+func (a *App) termCloseDialog() {
+	tc := &a.termClose
+	ui.Watch(tc.open.Get, func(open, prev bool) {
+		if prev && !open {
+			tc.ch, tc.terms, tc.running = nil, nil, 0
+		}
+	})
+	title := func() string {
+		tc.rev.Get()
+		if len(tc.terms) <= 1 {
+			return "关闭正在运行的终端？"
+		}
+		return fmt.Sprintf("关闭 %d 个终端？", len(tc.terms))
+	}
+	msg := func() string {
+		tc.rev.Get()
+		if len(tc.terms) <= 1 {
+			return "该终端仍有命令正在运行，关闭将中断当前进程"
+		}
+		return fmt.Sprintf("其中 %d 个终端仍有命令正在运行，关闭将中断当前进程", tc.running)
+	}
+	action := func() string {
+		tc.rev.Get()
+		if len(tc.terms) <= 1 {
+			return "关闭终端"
+		}
+		return "全部关闭"
+	}
+	confirmDialog("close-terminal", tc.open, title, msg, action, true, a.confirmCloseTerms)
 }

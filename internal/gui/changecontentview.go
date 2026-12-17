@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
@@ -242,7 +241,7 @@ func (a *App) changeHeader(
 		ui.Dynamic(func() {
 			changePathTitle(chgFn())
 		})
-		a.changeStats(v, compact)
+		a.changeStats(ch.changes, v, chgFn, compact)
 		ui.DynamicOn(compact, func(isCompact bool) {
 			a.changeActions(ch, v, chgFn, !isCompact)
 		})
@@ -302,14 +301,19 @@ func (a *App) changeFiles(ch *chat) {
 	})
 }
 
-func (a *App) changeStats(v *changeView, compact func() bool) {
+func (a *App) changeStats(
+	cp *changePanel, v *changeView, chgFn func() fileChange, compact func() bool,
+) {
 	comparing := func() bool {
 		v.rev.Get()
-		return v.diff != nil && (v.firstHunkPending || v.diff.Comparing())
+		chg := chgFn()
+		return v.diff != nil && !cp.isWSNoDiff(v, chg) &&
+			(v.firstHunkPending || v.diff.Comparing())
 	}
 	ready := func() bool {
 		v.rev.Get()
-		return v.diff != nil && !v.firstHunkPending && !v.diff.Comparing()
+		chgFn()
+		return cp.hasActiveDiff(v)
 	}
 	ui.Show(comparing, func() {
 		ui.Text("正在比较…").Style(
@@ -367,13 +371,13 @@ func (a *App) changeStats(v *changeView, compact func() bool) {
 func (a *App) changeActions(
 	ch *chat, v *changeView, chgFn func() fileChange, showFind bool,
 ) {
+	cp := ch.changes
 	ui.Dynamic(func() {
 		v.rev.Get()
 		chg := chgFn()
-		if v.diff != nil && !v.firstHunkPending && !v.diff.Comparing() {
+		if cp.hasActiveDiff(v) {
 			if selection, hasSel := v.diff.SelectedLines(); hasSel {
-				start, end := v.mapLine(selection.Side, selection.Start)+1,
-					v.mapLine(selection.Side, selection.End)+1
+				start, end := selection.Start+1, selection.End+1
 				if end < start {
 					start, end = end, start
 				}
@@ -398,32 +402,41 @@ func (a *App) changeActions(
 	})
 }
 
+type changeBodyKey struct {
+	mode uint8 // 0=loading, 1=image, 2=info, 3=note, 4=text, 5=wsNoDiff
+	diff *editor.DiffState
+}
+
+func resolveChangeBodyKey(
+	cp *changePanel, v *changeView, chgFn func() fileChange,
+) changeBodyKey {
+	v.rev.Get()
+	switch {
+	case !v.loaded && v.loading:
+		return changeBodyKey{mode: 0}
+	case v.kind == diffViewImage:
+		return changeBodyKey{mode: 1}
+	case v.kind == diffViewInfo:
+		return changeBodyKey{mode: 2}
+	case v.kind == diffViewNote:
+		return changeBodyKey{mode: 3}
+	case v.diff == nil:
+		return changeBodyKey{mode: 0}
+	case cp.isWSNoDiff(v, chgFn()):
+		return changeBodyKey{mode: 5, diff: v.diff}
+	default:
+		return changeBodyKey{mode: 4, diff: v.diff}
+	}
+}
+
 func (a *App) changeViewBody(
 	ch *chat, v *changeView, chgFn func() fileChange,
 	effectiveSplit func() bool, fitContent bool,
 ) {
-	type bodyKey struct {
-		mode uint8 // 0=loading, 1=image, 2=info, 3=note, 4=text
-		diff *editor.DiffState
-	}
-	keyFn := func() bodyKey {
-		v.rev.Get()
-		switch {
-		case !v.loaded && v.loading:
-			return bodyKey{mode: 0}
-		case v.kind == diffViewImage:
-			return bodyKey{mode: 1}
-		case v.kind == diffViewInfo:
-			return bodyKey{mode: 2}
-		case v.kind == diffViewNote:
-			return bodyKey{mode: 3}
-		case v.diff == nil:
-			return bodyKey{mode: 0}
-		default:
-			return bodyKey{mode: 4, diff: v.diff}
-		}
-	}
-	ui.DynamicOn(keyFn, func(k bodyKey) {
+	cp := ch.changes
+	ui.DynamicOn(func() changeBodyKey {
+		return resolveChangeBodyKey(cp, v, chgFn)
+	}, func(k changeBodyKey) {
 		switch k.mode {
 		case 0:
 			panelLoading("正在读取对比…")
@@ -448,7 +461,12 @@ func (a *App) changeViewBody(
 				a.changeNoteCard(ch, v, chgFn())
 			})
 		case 4:
-			a.renderTextDiff(ch.changes, v, effectiveSplit, fitContent)
+			a.renderTextDiff(cp, v, effectiveSplit, fitContent)
+		case 5:
+			ui.Dynamic(func() {
+				v.rev.Get()
+				a.changeWSNoDiffCard(ch, v, chgFn())
+			})
 		}
 	})
 }
@@ -545,12 +563,25 @@ func (a *App) bindDiffTheme(diff *editor.DiffState) {
 
 func (a *App) changeInfoCard(ch *chat, v *changeView, chg fileChange) {
 	panelEmptyActions(diffIcon, v.title, v.detail, func() {
-		if v.wsNoDiff {
-			uiButton(btnSecondary, nil, "显示空白差异", false, func() {
-				ch.changes.opts.ignoreWhitespace = false
-				a.applyDiffOptionChange(ch, true)
+		if canOpenChangeFile(chg) {
+			uiButton(btnSecondary, nil, "在文件面板打开", false, func() {
+				a.openChangeFile(ch, v.path)
 			})
 		}
+	})
+}
+
+func (a *App) changeWSNoDiffCard(ch *chat, v *changeView, chg fileChange) {
+	detail := "仅存在空白字符或缩进差异"
+	if chg.oldMode != "" && chg.newMode != "" && chg.oldMode != chg.newMode {
+		detail += fmt.Sprintf("；文件权限由 %s 变更为 %s",
+			shortMode(chg.oldMode), shortMode(chg.newMode))
+	}
+	panelEmptyActions(diffIcon, "忽略空白后无内容差异", detail, func() {
+		uiButton(btnSecondary, nil, "显示空白差异", false, func() {
+			ch.changes.opts.ignoreWhitespace = false
+			a.applyDiffOptionChange(ch)
+		})
 		if canOpenChangeFile(chg) {
 			uiButton(btnSecondary, nil, "在文件面板打开", false, func() {
 				a.openChangeFile(ch, v.path)
@@ -573,7 +604,7 @@ func (a *App) changeNoteCard(ch *chat, v *changeView, chg fileChange) {
 		}
 		if chg.worktreeExists {
 			uiButton(btnSecondary, nil, revealLabel(), false, func() {
-				mygo.Shell.ShowItemInFolder(filepath.Join(ch.cwd, v.path))
+				a.revealItem(filepath.Join(ch.cwd, v.path))
 			})
 		}
 	})

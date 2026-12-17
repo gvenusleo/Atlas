@@ -2,10 +2,8 @@ package gui
 
 import (
 	"cmp"
-	"path/filepath"
 	"strings"
 
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/loading"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -73,9 +71,7 @@ func (a *App) drawAgentSettings() {
 			}, "重新读取", a.loadAgentSettings)
 			ui.Row().Style(s.Justify(s.Center), s.Padding(0, settingsPad, settingsPad)).Children(func() {
 				uiButton(btnSecondary, folderIcon, revealLabel(), false, func() {
-					if dir, err := config.Dir(); err == nil {
-						mygo.Shell.ShowItemInFolder(filepath.Join(dir, config.AgentsFile))
-					}
+					a.revealConfigFile(config.AgentsFile)
 				})
 			})
 		case k.form != nil:

@@ -309,6 +309,7 @@ func (a *App) dialogs() {
 	a.worktreeDialogs()
 	a.reopenDialog()
 	a.unsavedDialog()
+	a.termCloseDialog()
 	a.fileCreateDialog()
 	a.fileDeleteDialog()
 	a.fileRenameDialog()

@@ -21,9 +21,9 @@ import (
 type diffContentKind uint8
 
 const (
-	diffViewText  diffContentKind = iota // 正常文本或忽略空白补丁对比
+	diffViewText  diffContentKind = iota // 正常文本对比
 	diffViewImage                        // 图片新旧预览对比
-	diffViewInfo                         // 纯重命名、权限变更、符号链接、子模块或忽略空白无差异
+	diffViewInfo                         // 纯重命名、权限变更、符号链接或子模块
 	diffViewNote                         // 大文件按需加载、二进制或读取错误提示
 )
 
@@ -40,19 +40,16 @@ type changeData struct {
 	kind     diffContentKind
 	before   string
 	after    string
-	patch    *editor.FilePatch
-	oldLines []int // SetPatch 模式下缓冲区行号到原文件 0 基行号的映射
-	newLines []int // SetPatch 模式下缓冲区行号到新文件 0 基行号的映射
+	flags    []editor.DiffFlag // 合并冲突文件在新侧高亮的冲突标记行区间
 	oldImg   *changeImage
 	newImg   *changeImage
 	title    string
 	detail   string
 	canForce bool // 超软上限（1 MiB）但未超硬上限（10 MiB），允许用户手动强制加载
-	wsNoDiff bool // 忽略空白后无差异，可提供一键关闭忽略空白入口
 }
 
 // readChange 按当前比较范围与选项读取单个变更文件的对比数据。
-func readChange(cwd string, c fileChange, ignoreWS, force bool) changeData {
+func readChange(cwd string, c fileChange, force bool) changeData {
 	ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
 	defer cancel()
 	repoDir := filepath.Join(cwd, c.repo)
@@ -86,7 +83,7 @@ func readChange(cwd string, c fileChange, ignoreWS, force bool) changeData {
 	if isRaster(c.path) {
 		return readImageChange(ctx, cwd, repoDir, c)
 	}
-	return readTextChange(ctx, cwd, repoDir, c, ignoreWS, force)
+	return readTextChange(ctx, cwd, repoDir, c, force)
 }
 
 func readSubmoduleChange(c fileChange) changeData {
@@ -252,7 +249,7 @@ func loadSideImage(
 }
 
 func readTextChange(
-	ctx context.Context, cwd, repoDir string, c fileChange, ignoreWS, force bool,
+	ctx context.Context, cwd, repoDir string, c fileChange, force bool,
 ) changeData {
 	limit := int64(diffSoftBytes)
 	if force {
@@ -269,10 +266,41 @@ func readTextChange(
 	if before == after && c.oldRef != "" && c.newRef != "" {
 		return metadataOnlyInfo(c)
 	}
-	if ignoreWS && c.oldRef != "" && c.newRef != "" {
-		return readIgnoreWhitespaceChange(ctx, repoDir, c, before, after)
+	var flags []editor.DiffFlag
+	if c.kind == changeConflict && c.newRef == refWorktree {
+		flags = conflictFlags(after)
 	}
-	return changeData{kind: diffViewText, before: before, after: after}
+	return changeData{kind: diffViewText, before: before, after: after, flags: flags}
+}
+
+// conflictFlags 扫描工作区文件中的 Git 合并冲突标记区间，供 DiffView 以警告色标出。
+func conflictFlags(text string) []editor.DiffFlag {
+	var flags []editor.DiffFlag
+	start := -1
+	lineNo := 0
+	for line := range strings.SplitSeq(text, "\n") {
+		switch {
+		case strings.HasPrefix(line, "<<<<<<<"):
+			if start >= 0 {
+				flags = append(flags, editor.DiffFlag{
+					Side: editor.DiffNew, First: start, Last: start,
+				})
+			}
+			start = lineNo
+		case start >= 0 && strings.HasPrefix(line, ">>>>>>>"):
+			flags = append(flags, editor.DiffFlag{
+				Side: editor.DiffNew, First: start, Last: lineNo,
+			})
+			start = -1
+		}
+		lineNo++
+	}
+	if start >= 0 {
+		flags = append(flags, editor.DiffFlag{
+			Side: editor.DiffNew, First: start, Last: start,
+		})
+	}
+	return flags
 }
 
 func readTextSide(
@@ -370,106 +398,6 @@ func shortMode(mode string) string {
 		return mode[len(mode)-3:]
 	}
 	return mode
-}
-
-func readIgnoreWhitespaceChange(
-	ctx context.Context, repoDir string, c fileChange, before, after string,
-) changeData {
-	args := []string{
-		"diff", "-w", "-U3", "--no-ext-diff", "--no-color", "--no-textconv", "-M",
-	}
-	switch {
-	case c.oldRef == refIndex && c.newRef == refWorktree:
-		// 暂存区 ↔ 工作区
-	case c.newRef == refIndex:
-		args = append(args, "--cached")
-		if c.oldRef != "" {
-			args = append(args, c.oldRef)
-		}
-	case c.newRef == refWorktree:
-		args = append(args, c.oldRef)
-	default:
-		args = append(args, c.oldRef, c.newRef)
-	}
-	args = append(args, "--")
-	if c.orig != "" && c.orig != c.repoPath {
-		args = append(args, ":(top,literal)"+c.orig)
-	}
-	args = append(args, ":(top,literal)"+c.repoPath)
-	out, err := gitOut(ctx, repoDir, args...)
-	if err != nil {
-		return changeData{kind: diffViewText, before: before, after: after}
-	}
-	patches, err := editor.ParsePatch(string(out))
-	if err != nil {
-		return changeData{kind: diffViewText, before: before, after: after}
-	}
-	p, ok := selectFilePatch(patches, c)
-	if !ok || len(p.Hunks) == 0 {
-		detail := "仅存在空白字符或缩进差异"
-		if c.oldMode != "" && c.newMode != "" && c.oldMode != c.newMode {
-			detail += fmt.Sprintf("；文件权限由 %s 变更为 %s",
-				shortMode(c.oldMode), shortMode(c.newMode))
-		}
-		return changeData{
-			kind:     diffViewInfo,
-			title:    "忽略空白后无内容差异",
-			detail:   detail,
-			wsNoDiff: true,
-		}
-	}
-	oldLines, newLines := patchLineMaps(p)
-	return changeData{
-		kind:     diffViewText,
-		before:   before,
-		after:    after,
-		patch:    &p,
-		oldLines: oldLines,
-		newLines: newLines,
-	}
-}
-
-func selectFilePatch(patches []editor.FilePatch, c fileChange) (editor.FilePatch, bool) {
-	for _, p := range patches {
-		if c.kind == changeDeleted {
-			if p.OldName == c.orig {
-				return p, true
-			}
-		} else if p.NewName == c.repoPath {
-			return p, true
-		}
-	}
-	if len(patches) == 1 {
-		return patches[0], true
-	}
-	return editor.FilePatch{}, false
-}
-
-// patchLineMaps 为 SetPatch 生成的局部缓冲区建立“缓冲区 0 基行号 → 文件 0 基行号”映射。
-func patchLineMaps(p editor.FilePatch) (oldLines, newLines []int) {
-	for _, h := range p.Hunks {
-		oldNo := max(0, h.OldStart-1)
-		newNo := max(0, h.NewStart-1)
-		for _, l := range h.Lines {
-			if l == "" || l[0] == '\\' {
-				continue
-			}
-			switch l[0] {
-			case '-':
-				oldLines = append(oldLines, oldNo)
-				oldNo++
-			case '+':
-				newLines = append(newLines, newNo)
-				newNo++
-			default:
-				oldLines = append(oldLines, oldNo)
-				newLines = append(newLines, newNo)
-				oldNo++
-				newNo++
-			}
-		}
-	}
-	return oldLines, newLines
 }
 
 func gitRefSpec(ref, repoPath string) string {

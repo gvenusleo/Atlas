@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/egoist/mygo/ui/editor"
 )
 
 func runGit(t *testing.T, dir string, args ...string) string {
@@ -125,7 +127,7 @@ func TestLoadChangesScopesAndRename(t *testing.T) {
 	if len(root.files) != 2 {
 		t.Fatalf("根提交文件数 = %d，期望 2", len(root.files))
 	}
-	data := readChange(repo, cm.files[0], false, false)
+	data := readChange(repo, cm.files[0], false)
 	if data.kind != diffViewText || data.after != "feature line\n" {
 		t.Fatalf("读取提交内容错误：%+v", data)
 	}
@@ -165,5 +167,64 @@ func TestLoadChangesFallsBackToRawWhenNumstatFails(t *testing.T) {
 	if len(uncommitted.files) != 1 || uncommitted.files[0].path != "secret.txt" ||
 		uncommitted.files[0].added != 0 || uncommitted.files[0].removed != 0 {
 		t.Fatalf("降级结果异常：%+v", uncommitted.files)
+	}
+}
+
+func TestReadChangeFlagsMergeConflictMarkers(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-b", "main")
+	writeTestFile(t, repo, "conflict.txt", "head\nline\ntail\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "初始提交")
+
+	runGit(t, repo, "switch", "-c", "side")
+	writeTestFile(t, repo, "conflict.txt", "head\nside\ntail\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "侧支提交")
+
+	runGit(t, repo, "switch", "main")
+	writeTestFile(t, repo, "conflict.txt", "head\nmain\ntail\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "主支提交")
+
+	mergeCmd := exec.CommandContext(t.Context(), "git", "-C", repo, "merge", "side")
+	mergeCmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Atlas Test", "GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Atlas Test", "GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	if err := mergeCmd.Run(); err == nil {
+		t.Fatal("预期 git merge 产生冲突，实际却成功合并")
+	}
+
+	cs := loadChanges(repo, changeScope{kind: scopeUncommitted})
+	if len(cs.files) != 1 || cs.files[0].kind != changeConflict {
+		t.Fatalf("冲突识别异常：%+v", cs.files)
+	}
+	data := readChange(repo, cs.files[0], false)
+	want := []editor.DiffFlag{{Side: editor.DiffNew, First: 1, Last: 5}}
+	if data.kind != diffViewText || !slices.Equal(data.flags, want) {
+		t.Fatalf("冲突标记行区间 = %+v (kind=%v)，期望 %+v", data.flags, data.kind, want)
+	}
+
+	// 含孤立未闭合起始标记后再接正常冲突块时，不应把中间正常正文一并吞并标黄。
+	writeTestFile(
+		t, repo, "conflict.txt",
+		"<<<<<<< orphan\nnormal line\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> side\n",
+	)
+	data = readChange(repo, cs.files[0], false)
+	wantTwo := []editor.DiffFlag{
+		{Side: editor.DiffNew, First: 0, Last: 0},
+		{Side: editor.DiffNew, First: 2, Last: 6},
+	}
+	if !slices.Equal(data.flags, wantTwo) {
+		t.Fatalf("未闭合标记后冲突区间 = %+v，期望 %+v", data.flags, wantTwo)
+	}
+
+	// 解决冲突清除标记后不应再产出警告行区间。
+	writeTestFile(t, repo, "conflict.txt", "head\nresolved\ntail\n")
+	data = readChange(repo, cs.files[0], false)
+	if len(data.flags) != 0 {
+		t.Fatalf("已清除冲突标记仍残留 flags：%+v", data.flags)
 	}
 }

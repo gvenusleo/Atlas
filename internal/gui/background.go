@@ -60,17 +60,10 @@ func (a *App) reveal() {
 	a.win.Focus()
 }
 
-// beforeQuit 在退出开始、窗口关闭之前先确认；确认通过后记下正在退出，之后窗口的关闭才不会
-// 被当作隐藏而拦下。
-func (a *App) beforeQuit(e *mygo.QuitEvent) {
-	a.confirmQuit(e)
-	a.quitting = !e.DefaultPrevented()
-}
-
 // closeWindow 处理用户关闭窗口：只隐藏窗口，应用、核心与定时任务继续运行，有未保存修改的
 // 文件也不询问；退出过程中关闭的窗口放行。回到窗口靠 Dock 图标或托盘。
 func (a *App) closeWindow(e *mygo.CloseEvent) {
-	if a.quitting {
+	if e.Quitting {
 		return
 	}
 	e.PreventDefault()

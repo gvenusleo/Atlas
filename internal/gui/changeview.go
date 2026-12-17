@@ -20,6 +20,7 @@ const (
 	changeBarStatsMinW   = 380
 	changeHeaderCompactW = 380
 	changeSectionHeadH   = controlHeightMD + space1
+	changeTreeMaxRatio   = 0.42
 )
 
 var (
@@ -54,7 +55,7 @@ func (a *App) changesCard(ch *chat, cardW func() float32) {
 		if cp.treeHiddenSig.Get() {
 			return cw
 		}
-		maxTree := max(cw*0.42, treeMin)
+		maxTree := max(cw*changeTreeMaxRatio, treeMin)
 		tw := min(max(cp.treeWidthSig.Get(), treeMin), maxTree)
 		return max(cw-tw-1, 0)
 	}
@@ -141,14 +142,13 @@ func (a *App) changesCard(ch *chat, cardW func() float32) {
 				sp := quietSplit(cp.treeWidthSig, func(t *ui.Theme) s.Color { return t.Border },
 					func() { a.changeSidebar(ch) },
 					func() { a.changeContent(ch, contentW, effectiveSplit, hasBanner) },
-				).Reset(treeDefault).Limits(ui.SplitLimits{FirstMin: treeMin}).Collapsed(cp.treeHiddenSig)
-				sp.Style(s.Grow(1), s.MinHeight(0))
-				ui.Watch(func() float32 { return max(cardW()*0.42, treeMin) }, func(maxW, _ float32) {
-					sp.Limits(ui.SplitLimits{FirstMin: treeMin, FirstMax: maxW})
-					if cp.treeWidthSig.Peek() > maxW {
-						cp.treeWidthSig.Set(maxW)
+				).Reset(treeDefault).LimitsFunc(func(room float32) ui.SplitLimits {
+					return ui.SplitLimits{
+						FirstMin: treeMin,
+						FirstMax: max(room*changeTreeMaxRatio, treeMin),
 					}
-				})
+				}).Collapsed(cp.treeHiddenSig)
+				sp.Style(s.Grow(1), s.MinHeight(0))
 			}
 		})
 	})
@@ -197,14 +197,14 @@ func (a *App) bindChangeShortcuts(root ui.Element, ch *chat) {
 			v.navigateDiff(editor.NextHunk)
 		}
 	}).OnShortcut(ui.Cmd, ui.KeyF, func() {
-		if v := cp.activeChangeView(); v != nil && v.diff != nil && !v.firstHunkPending && !v.diff.Comparing() {
+		if v := cp.activeChangeView(); cp.hasActiveDiff(v) {
 			v.diff.Run(editor.Find)
 		}
 	}).OnShortcut(ui.Cmd, ui.KeyL, func() {
 		if cp.filterBox != nil && cp.filterBox.Focused() {
 			return
 		}
-		if v := cp.activeChangeView(); v != nil && v.diff != nil && !v.firstHunkPending && !v.diff.Comparing() {
+		if v := cp.activeChangeView(); cp.hasActiveDiff(v) {
 			a.quoteDiffToComposer(ch, v)
 		}
 	})
@@ -568,16 +568,16 @@ func (a *App) drawChangeOptionsMenu(
 	})
 	a.optionToggleRow("opt-wrap", "自动换行", "", !cp.opts.noWrap, func() {
 		cp.opts.noWrap = !cp.opts.noWrap
-		a.applyDiffOptionChange(ch, false)
+		a.applyDiffOptionChange(ch)
 	})
 	a.optionToggleRow("opt-ws", "忽略空白差异", "", cp.opts.ignoreWhitespace, func() {
 		cp.opts.ignoreWhitespace = !cp.opts.ignoreWhitespace
-		a.applyDiffOptionChange(ch, true)
+		a.applyDiffOptionChange(ch)
 	})
 	ui.Divider().Style(s.Margin(space1, space1))
 	a.optionToggleRow("opt-all", "全部文件连续视图", "", cp.opts.allFiles, func() {
 		cp.opts.allFiles = !cp.opts.allFiles
-		a.applyDiffOptionChange(ch, false)
+		a.applyDiffOptionChange(ch)
 	})
 	a.optionToggleRow("opt-flat", "平铺文件列表", "", cp.opts.flatList, func() {
 		cp.opts.flatList = !cp.opts.flatList
@@ -662,18 +662,20 @@ func (a *App) changeSidebar(ch *chat) {
 			}
 			return listTree
 		}
-		ui.DynamicOn(mode, func(m listMode) {
-			switch m {
-			case listEmpty:
-				panelEmpty(searchIcon, "没有匹配的更改", "", "清除筛选", func() {
-					cp.filterSig.Set("")
-					a.onChangeFilterChanged(ch)
-				})
-			case listFlat:
-				a.changeFlatList(ch)
-			case listTree:
-				a.changeOutline(ch)
-			}
+		listTooltipScope(func() {
+			ui.DynamicOn(mode, func(m listMode) {
+				switch m {
+				case listEmpty:
+					panelEmpty(searchIcon, "没有匹配的更改", "", "清除筛选", func() {
+						cp.filterSig.Set("")
+						a.onChangeFilterChanged(ch)
+					})
+				case listFlat:
+					a.changeFlatList(ch)
+				case listTree:
+					a.changeOutline(ch)
+				}
+			})
 		})
 	})
 }
@@ -838,7 +840,7 @@ func (a *App) changeMenu(ch *chat, item string) func(*ui.Menu) {
 			})
 			m.Separator()
 		}
-		pathItems(m, ch.cwd, rel, exists)
+		a.pathItems(m, ch.cwd, rel, exists)
 	}
 }
 

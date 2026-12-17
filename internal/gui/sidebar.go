@@ -170,7 +170,7 @@ func (a *App) sidebarBody() {
 		case modeEmpty:
 			panelEmpty(nil, "没有会话", "发送消息后，会话会列在这里", "", nil)
 		case modeList:
-			a.sessionGroups()
+			listTooltipScope(a.sessionGroups)
 			ui.Show(func() bool { return a.errSig.Get() != "" }, func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(space2), s.Padding(space1, sidebarInset)).
 					Children(func() {
@@ -436,7 +436,7 @@ func (a *App) groupMenu(g group) func(*ui.Menu) {
 				}
 			}
 			m.Separator()
-			dirItems(m, g.cwd)
+			a.dirItems(m, g.cwd)
 			m.Separator()
 		}
 		m.Item("删除组内所有会话…").Disabled(len(a.dialog.groupDelete.ids) > 0).OnClick(func() {
@@ -753,7 +753,7 @@ func (a *App) sessionMenu(info protocol.SessionInfo, groupCwd string) func(*ui.M
 				m.Separator()
 			}
 			hasAbove = true
-			dirItems(m, info.Cwd)
+			a.dirItems(m, info.Cwd)
 		}
 		if hasAbove {
 			m.Separator()
@@ -769,9 +769,9 @@ func (a *App) sessionMenu(info protocol.SessionInfo, groupCwd string) func(*ui.M
 }
 
 // dirItems 是针对一个目录的菜单项：在文件管理器中显示，复制路径。
-func dirItems(m *ui.Menu, dir string) {
+func (a *App) dirItems(m *ui.Menu, dir string) {
 	m.Item(revealLabel()).OnClick(func() {
-		mygo.Shell.ShowItemInFolder(dir)
+		a.revealItem(dir)
 	})
 	m.Item("复制目录路径").OnClick(func() {
 		mygo.Clipboard.WriteText(dir)

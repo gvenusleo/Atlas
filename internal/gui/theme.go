@@ -319,6 +319,16 @@ func quietSplit(
 	return sp
 }
 
+// listTooltipScope 包裹长列表区域，禁用连续悬停时的 Tooltip 预热瞬弹，每次悬停均完整等待延迟。
+func listTooltipScope(fn func()) {
+	c := ui.Current()
+	ui.Themed(func() *ui.Theme {
+		t := *c.Theme()
+		t.TooltipWarm = -1
+		return &t
+	}).Style(s.Grow(1), s.MinWidth(0), s.MinHeight(0), s.Background(s.Transparent)).Children(fn)
+}
+
 // buildTheme 根据指定配色、亮暗模式与界面字体构造完整的 MyGo 主题。
 func buildTheme(sc scheme, dark bool, uiFont string) *ui.Theme {
 	var t ui.Theme

@@ -51,7 +51,7 @@ var (
 	)
 	thumbRemoveBtnStyle = s.Of(
 		s.Position(s.Absolute), s.Top(space1), s.Right(space1),
-		s.Width(removeSize), s.Height(removeSize), s.Padding(0),
+		s.Width(removeSize), s.Height(removeSize), s.Padding(0), s.HitSlop(4),
 		s.Radius(radiusMD), s.Justify(s.Center), s.Align(s.Center),
 		s.Background(onMediaOverlayBg()),
 		s.Opacity(0),

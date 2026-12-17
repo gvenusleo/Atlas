@@ -22,7 +22,7 @@ const (
 )
 
 // filesCard 渲染检查器中的「文件」面板正文：顶部文件标签栏、左侧文件树、右侧文件内容。
-func (a *App) filesCard(ch *chat, cardW func() float32) {
+func (a *App) filesCard(ch *chat) {
 	fp := ch.files
 	if fp == nil {
 		return
@@ -77,14 +77,10 @@ func (a *App) filesCard(ch *chat, cardW func() float32) {
 		sp := quietSplit(fp.treeWidthSig, func(t *ui.Theme) s.Color { return t.Border },
 			func() { a.fileTree(ch) },
 			func() { a.fileContent(ch) },
-		).Reset(treeDefault).Limits(ui.SplitLimits{FirstMin: treeMin}).Collapsed(fp.treeHiddenSig)
+		).Reset(treeDefault).LimitsFunc(func(room float32) ui.SplitLimits {
+			return ui.SplitLimits{FirstMin: treeMin, FirstMax: max(room*0.45, treeMin)}
+		}).Collapsed(fp.treeHiddenSig)
 		sp.Style(s.Grow(1), s.MinHeight(0))
-		ui.Watch(func() float32 { return max(cardW()*0.45, treeMin) }, func(maxW, _ float32) {
-			sp.Limits(ui.SplitLimits{FirstMin: treeMin, FirstMax: maxW})
-			if fp.treeWidthSig.Peek() > maxW {
-				fp.treeWidthSig.Set(maxW)
-			}
-		})
 	})
 }
 
@@ -415,6 +411,7 @@ func (a *App) fileBody(ch *chat, tb *fileTab) {
 
 // markdownFile 渲染 Markdown 预览，并内置 ⌘F 页内查找条与任务清单勾选回写。
 func (a *App) markdownFile(ch *chat, tb *fileTab) {
+	c := ui.Current()
 	findOpen := tb.findOpen
 	findQuery := ui.NewSignal("")
 	findCurrent := ui.NewSignal(0)
@@ -447,6 +444,9 @@ func (a *App) markdownFile(ch *chat, tb *fileTab) {
 		return a.canEditMarkdown(ch, tb)
 	}
 
+	mdViewSig := ui.NewSignal[*markdown.ViewElement](nil)
+	tracker := newTOCTracker()
+
 	root := ui.Column().Style(s.Grow(1), s.MinHeight(0)).Focusable()
 	root.OnPointer(func(ev ui.PointerEvent) {
 		if ev.Kind == ui.PointerPress {
@@ -455,52 +455,90 @@ func (a *App) markdownFile(ch *chat, tb *fileTab) {
 	})
 	root.Children(func() {
 		atlasFindBar(findOpen, findQuery, found.Count, findCurrent)
+		stage := ui.Box().Style(s.Grow(1), s.MinHeight(0))
+		stage.Children(func() {
+			var scrollEl ui.Element
+			a.markdownFileView(
+				c, ch, tb, docMemo, found, editable, mdViewSig, tracker, &scrollEl,
+			)
+			markdownTOCOverlay(tb, mdViewSig, tracker, &scrollEl, stage.Size())
+		})
+	})
+}
 
-		var scrollEl ui.Element
-		ui.ScrollView().Ref(&scrollEl).TrackScroll(tb.scroll).Style(s.Grow(1), s.MinHeight(0)).Children(func() {
-			ui.Column().Style(
-				s.Padding(space1, space6+space1, space6+space1, space6+space1),
-			).Children(func() {
-				type markdownFileKey struct {
-					canEdit bool
-					code    codeThemeKey
+func (a *App) markdownFileView(
+	c *ui.Context, ch *chat, tb *fileTab, docMemo *ui.Memo[*markdownPreview],
+	found *ui.TextHighlight, editable func() bool,
+	mdViewSig *ui.Signal[*markdown.ViewElement], tracker *tocTracker, scrollEl *ui.Element,
+) {
+	ui.ScrollView().Ref(scrollEl).TrackScroll(tb.scroll).
+		OnScroll(func(ui.ScrollEvent) bool { tracker.unpin(); return false }).
+		OnPointer(func(ev ui.PointerEvent) {
+			if ev.Kind == ui.PointerPress {
+				tracker.unpin()
+			}
+		}).
+		Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		ui.Column().Style(
+			s.Padding(space1, space6+space1, space6+space1, space6+space1),
+		).Children(func() {
+			type markdownFileKey struct {
+				canEdit bool
+				code    codeThemeKey
+			}
+			ui.DynamicOn(func() markdownFileKey {
+				return markdownFileKey{canEdit: editable(), code: a.codeThemeKey()}
+			}, func(k markdownFileKey) {
+				var view *markdown.ViewElement
+				opts := a.makeMarkdownOptions(
+					&a.mdFile, &tb.mdImages, tb.anchorSig, filepath.Dir(tb.path),
+					&tb.diagrams, tb.scroll, scrollEl,
+					func() *markdown.ViewElement { return view },
+				)
+				attachHeadingTracker(opts, tracker)
+				if k.canEdit {
+					opts.OnTask = a.markdownTaskHandler(ch, tb, opts)
 				}
-				ui.DynamicOn(func() markdownFileKey {
-					return markdownFileKey{canEdit: editable(), code: a.codeThemeKey()}
-				}, func(k markdownFileKey) {
-					var view *markdown.ViewElement
-					opts := a.makeMarkdownOptions(
-						&a.mdFile, &tb.mdImages, tb.anchorSig, filepath.Dir(tb.path),
-						&tb.diagrams, tb.scroll, &scrollEl,
-						func() *markdown.ViewElement { return view },
-					)
-					if k.canEdit {
-						opts.OnTask = func(line int, checked bool) {
-							buf := tb.ed.Buffer
-							version := buf.Version()
-							ext := opts.Extensions
-							a.post(func() {
-								if a.canEditMarkdown(ch, tb) && tb.ed.Buffer == buf && buf.Version() == version {
-									editMarkdownTask(buf, ext, line, checked)
-									tb.bump()
-								}
-							})
-						}
+				view = markdown.View(func() string {
+					return docMemo.Get().text
+				}, opts)
+				view.HighlightText(found)
+				tb.mdView = view
+				c.Post(func() {
+					if tb.mdView == view {
+						mdViewSig.Set(view)
 					}
-					view = markdown.View(func() string {
-						return docMemo.Get().text
-					}, opts)
-					view.HighlightText(found)
-					tb.mdView = view
-					ui.OnCleanup(func() {
-						if tb.mdView == view {
-							tb.mdView = nil
-						}
-					})
+				})
+				ui.OnCleanup(func() {
+					if tb.mdView == view {
+						tb.mdView = nil
+						c.Post(func() {
+							if tb.mdView == nil {
+								mdViewSig.Set(nil)
+							}
+						})
+					}
 				})
 			})
 		})
 	})
+}
+
+func (a *App) markdownTaskHandler(
+	ch *chat, tb *fileTab, opts *markdown.Options,
+) func(int, bool) {
+	ext := opts.Extensions
+	return func(line int, checked bool) {
+		buf := tb.ed.Buffer
+		version := buf.Version()
+		a.post(func() {
+			if a.canEditMarkdown(ch, tb) &&
+				tb.ed.Buffer == buf && buf.Version() == version {
+				editMarkdownTask(buf, ext, line, checked)
+				tb.bump()
+			}
+		})
+	}
 }
 
 func imagePreview(tb *fileTab, src ui.ImageSource) {
