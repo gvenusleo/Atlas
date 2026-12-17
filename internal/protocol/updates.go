@@ -264,6 +264,12 @@ type AgentStateUpdate struct {
 	Auth         *AuthChallenge `json:"auth,omitempty"`
 }
 
+// SessionListUpdate 报告同进程内其他连接新建入库、重命名或删除了会话，供订阅方刷新列表。
+type SessionListUpdate struct {
+	SessionID string `json:"sessionId,omitempty"`
+	Deleted   bool   `json:"deleted,omitzero"`
+}
+
 func (UserMessageChunk) Type() string        { return "user_message_chunk" }
 func (AgentMessageChunk) Type() string       { return "agent_message_chunk" }
 func (AgentThoughtChunk) Type() string       { return "agent_thought_chunk" }
@@ -280,3 +286,4 @@ func (RequestRetryUpdate) Type() string      { return "request_retry" }
 func (PlanUpdate) Type() string              { return "plan_update" }
 func (AvailableCommandsUpdate) Type() string { return "available_commands_update" }
 func (AgentStateUpdate) Type() string        { return "agent_state_update" }
+func (SessionListUpdate) Type() string       { return "session_list" }

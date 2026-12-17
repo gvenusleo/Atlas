@@ -249,6 +249,8 @@ func decodeUpdate(w wireUpdate) (protocol.Update, error) {
 		return decodeConcrete[protocol.AvailableCommandsUpdate](w.Data)
 	case "agent_state_update":
 		return decodeConcrete[protocol.AgentStateUpdate](w.Data)
+	case "session_list":
+		return decodeConcrete[protocol.SessionListUpdate](w.Data)
 	default:
 		return nil, fmt.Errorf("ws: 未知更新类型 %q", w.Type)
 	}

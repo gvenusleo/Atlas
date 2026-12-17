@@ -1553,3 +1553,74 @@ func TestE2ERemoteAccessSettings(t *testing.T) {
 	})
 	assertUIReactiveHealth(t, tt)
 }
+
+type guiSubBox struct {
+	fn func(protocol.Notification)
+}
+
+func (b *guiSubBox) Receive(n protocol.Notification) { b.fn(n) }
+
+// 跨连接实时同步测试：同进程内另一连接（模拟移动端）新建会话、发送消息、重命名与删除时，
+// 桌面端侧栏应通过 SessionListUpdate 自动刷新，无需手动触发。
+func TestGUIHeadlessRemoteSessionListLiveSyncE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEText(w, "远端消息已回复")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	_, tt, h := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "桌面端初始空白侧栏就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("没有会话")
+	})
+
+	doneCh := make(chan struct{}, 1)
+	peer := h.Connect(&guiSubBox{fn: func(n protocol.Notification) {
+		if u, ok := n.Update.(protocol.RunStateUpdate); ok && !u.Running {
+			select {
+			case doneCh <- struct{}{}:
+			default:
+			}
+		}
+	}})
+	created, err := peer.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: homeDir})
+	if err != nil {
+		t.Fatalf("远端连接新建会话失败：%v", err)
+	}
+	if _, err := peer.SendPrompt(t.Context(), protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{{Type: protocol.ContentText, Text: "来自移动端的会话"}},
+	}); err != nil {
+		t.Fatalf("远端连接发送消息失败：%v", err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待远端会话完成一轮超时")
+	}
+
+	waitForUI(t, tt, "桌面端侧栏自动出现远端新建的会话", func() bool {
+		return tt.HasText("来自移动端的会话")
+	})
+
+	if err := peer.RenameSession(t.Context(), protocol.RenameSessionRequest{
+		SessionID: created.SessionID,
+		Title:     "移动端改名后的会话",
+	}); err != nil {
+		t.Fatalf("远端连接重命名会话失败：%v", err)
+	}
+	waitForUI(t, tt, "桌面端侧栏自动同步重命名后的标题", func() bool {
+		return tt.HasText("移动端改名后的会话")
+	})
+
+	if err := peer.DeleteSession(t.Context(), protocol.DeleteSessionRequest{
+		SessionID: created.SessionID,
+	}); err != nil {
+		t.Fatalf("远端连接删除会话失败：%v", err)
+	}
+	waitForUI(t, tt, "桌面端侧栏自动移除远端删除的会话", func() bool {
+		return !tt.HasText("移动端改名后的会话") && tt.HasText("没有会话")
+	})
+	assertUIReactiveHealth(t, tt)
+}

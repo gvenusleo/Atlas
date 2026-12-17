@@ -71,14 +71,33 @@ func New(builtin func(protocol.Subscriber) protocol.Service, opts Options) *Hub 
 func (h *Hub) Connect(sub protocol.Subscriber) protocol.Service {
 	c := &conn{
 		hub:        h,
-		builtin:    h.builtin(sub),
 		sub:        sub,
 		subscribed: make(map[string]bool),
 	}
+	c.builtin = h.builtin(&builtinSub{conn: c})
 	h.mu.Lock()
 	h.conns = append(h.conns, c)
 	h.mu.Unlock()
 	return c
+}
+
+// builtinSub 代理内置核心推送，向当前连接转发通知并在会话列表变化时通知同进程其他连接。
+type builtinSub struct {
+	conn *conn
+}
+
+func (b *builtinSub) Receive(n protocol.Notification) {
+	if b.conn.sub != nil {
+		b.conn.sub.Receive(n)
+	}
+	switch u := n.Update.(type) {
+	case protocol.SessionInfoUpdate:
+		b.conn.hub.broadcastSessionList(b.conn, n.SessionID, false)
+	case protocol.RunStateUpdate:
+		if !u.Running {
+			b.conn.hub.broadcastSessionList(b.conn, n.SessionID, false)
+		}
+	}
 }
 
 // Close 关闭全部外部 ACP 客户端子进程并在 ctx 期限内等待收尾。
@@ -176,11 +195,31 @@ func (h *Hub) newClient(a config.AgentConfig) *acpclient.Client {
 				UpdatedAt: info.UpdatedAt,
 				CanReload: info.Capabilities.CanReload,
 			}, titleExplicit)
+			h.broadcastSessionList(nil, encodeSessionID(agentID, info.SessionID), false)
 		},
 		OnSessionRemoved: func(remoteID string) {
 			h.index.remove(agentID, remoteID)
+			h.broadcastSessionList(nil, encodeSessionID(agentID, remoteID), true)
 		},
 	})
+}
+
+func (h *Hub) broadcastSessionList(exclude *conn, sessionID string, deleted bool) {
+	n := protocol.Notification{
+		Update: protocol.SessionListUpdate{
+			SessionID: sessionID,
+			Deleted:   deleted,
+		},
+	}
+	h.mu.RLock()
+	conns := slices.Clone(h.conns)
+	h.mu.RUnlock()
+	for _, c := range conns {
+		if c == exclude || c.sub == nil {
+			continue
+		}
+		c.sub.Receive(n)
+	}
 }
 
 func (h *Hub) broadcast(n protocol.Notification) {
@@ -466,26 +505,40 @@ func fetchConnectedRemoteSessions(
 func (c *conn) DeleteSession(ctx context.Context, req protocol.DeleteSessionRequest) error {
 	agentID, remoteID, isACP := parseSessionID(req.SessionID)
 	if !isACP {
-		return c.builtin.DeleteSession(ctx, req)
+		if err := c.builtin.DeleteSession(ctx, req); err != nil {
+			return err
+		}
+		c.hub.broadcastSessionList(c, req.SessionID, true)
+		return nil
 	}
 	cli, err := c.hub.client(agentID)
 	if err != nil {
 		c.markSubscribed(req.SessionID, false)
 		c.hub.index.hide(agentID, remoteID)
+		c.hub.broadcastSessionList(c, req.SessionID, true)
 		return nil
 	}
 	// LocalOnly，或未连接且未声明支持远端删除时仅在本地隐藏，避免因二进制不可用而无法移除侧栏项。
 	if req.LocalOnly || (!cli.Connected() && !cli.Info(false).Capabilities.Delete) {
-		return c.hideACPSession(ctx, cli, agentID, remoteID, req.SessionID)
+		if err := c.hideACPSession(ctx, cli, agentID, remoteID, req.SessionID); err != nil {
+			return err
+		}
+		c.hub.broadcastSessionList(c, req.SessionID, true)
+		return nil
 	}
 	if err := cli.DeleteSession(ctx, remoteID); err != nil {
 		if !errors.Is(err, protocol.ErrUnsupported) {
 			return err
 		}
-		return c.hideACPSession(ctx, cli, agentID, remoteID, req.SessionID)
+		if err := c.hideACPSession(ctx, cli, agentID, remoteID, req.SessionID); err != nil {
+			return err
+		}
+		c.hub.broadcastSessionList(c, req.SessionID, true)
+		return nil
 	}
 	c.markSubscribed(req.SessionID, false)
 	c.hub.index.remove(agentID, remoteID)
+	c.hub.broadcastSessionList(c, req.SessionID, true)
 	return nil
 }
 
@@ -533,13 +586,21 @@ func (h *Hub) hasOtherSubscriber(exclude *conn, sessionID string) bool {
 func (c *conn) RenameSession(ctx context.Context, req protocol.RenameSessionRequest) error {
 	agentID, remoteID, isACP := parseSessionID(req.SessionID)
 	if !isACP {
-		return c.builtin.RenameSession(ctx, req)
+		if err := c.builtin.RenameSession(ctx, req); err != nil {
+			return err
+		}
+		c.hub.broadcastSessionList(c, req.SessionID, false)
+		return nil
 	}
 	cli, err := c.hub.client(agentID)
 	if err != nil {
 		return err
 	}
-	return cli.RenameSession(ctx, remoteID, req.Title)
+	if err := cli.RenameSession(ctx, remoteID, req.Title); err != nil {
+		return err
+	}
+	c.hub.broadcastSessionList(c, req.SessionID, false)
+	return nil
 }
 
 func (c *conn) SendPrompt(

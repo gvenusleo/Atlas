@@ -337,6 +337,16 @@ func (a *App) handleNotification(n protocol.Notification) {
 		bump(a.sessionsRev)
 		return
 	}
+	if u, ok := n.Update.(protocol.SessionListUpdate); ok {
+		if u.Deleted && u.SessionID != "" {
+			delete(a.chats, u.SessionID)
+			if a.activeChatID == u.SessionID {
+				a.leaveChat()
+			}
+		}
+		a.refreshSessions()
+		return
+	}
 	ch := a.chats[n.SessionID]
 	if ch == nil {
 		return

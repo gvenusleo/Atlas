@@ -526,6 +526,9 @@ func TestAllUpdateTypesAndAuthHook(t *testing.T) {
 		protocol.AgentStateUpdate{
 			AgentID: "claude", Status: protocol.AgentReady, Subscription: "Pro",
 		},
+		protocol.SessionListUpdate{
+			SessionID: "s1", Deleted: true,
+		},
 	}
 
 	subCh := make(chan protocol.Subscriber, 1)

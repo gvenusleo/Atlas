@@ -448,6 +448,13 @@ func (a *App) Receive(n protocol.Notification) {
 		if u, ok := n.Update.(protocol.AgentStateUpdate); ok {
 			a.applyAgentStateUpdate(u)
 		}
+		if u, ok := n.Update.(protocol.SessionListUpdate); ok {
+			if u.Deleted && u.SessionID != "" {
+				a.dropChat(u.SessionID)
+			}
+			a.refresh()
+			return
+		}
 		if n.SessionID == "" {
 			return
 		}
