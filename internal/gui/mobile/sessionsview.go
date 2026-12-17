@@ -71,17 +71,11 @@ func (a *App) disconnectedLanding(safe ui.Reader[ui.Insets]) {
 					ui.Icon(kit.PlugIcon).Style(
 						s.FontSize(kit.IconMD+4), s.TextColor(s.Palette.Accent),
 					)
-					ui.Text("连接 Atlas 桌面端").Style(
+					ui.Text("配对并连接 Atlas 桌面端").Style(
 						s.FontSize(kit.HeadingSize+1), s.FontWeight(s.Semibold),
 					)
 				})
-				ui.Text("在桌面端「设置 → 通用 → 远程访问」中启用远程访问后，输入桌面端地址开始远程控制").Style(
-					s.FontSize(kit.UISize), s.TextColor(s.Palette.TextMuted),
-				)
-				ui.TextInput(a.urlInput).
-					Placeholder("ws://192.168.1.10:3791/ws").
-					OnSubmit(func() { a.connect(a.urlInput.Peek()) }).
-					Style(s.Width(s.Fill))
+				a.pairingControls()
 				ui.Dynamic(func() {
 					a.connRev.Get()
 					if a.connErr != "" {
@@ -89,15 +83,8 @@ func (a *App) disconnectedLanding(safe ui.Reader[ui.Insets]) {
 							s.FontSize(kit.CaptionSize), s.TextColor(s.Palette.Danger),
 						)
 					}
-					label := "连接桌面端"
-					if a.connState == connConnecting {
-						label = "连接中…"
-					}
-					ui.PrimaryButton(label).
-						Disabled(a.connState == connConnecting).
-						OnClick(func() { a.connect(a.urlInput.Peek()) }).
-						Style(s.Width(s.Fill))
 				})
+				a.manualConnectCollapsible()
 			})
 		})
 	})
@@ -244,11 +231,15 @@ func (a *App) reconnectBanner() {
 		ui.Text(msg).Style(
 			s.Grow(1), s.FontSize(kit.CaptionSize), s.TextColor(s.Palette.Text), s.MaxLines(2),
 		)
-		ui.Button("重新连接").
+		btnLabel := "重新连接"
+		if a.authRevoked || a.serverURL == "" {
+			btnLabel = "重新配对"
+		}
+		ui.Button(btnLabel).
 			Disabled(a.connState == connConnecting).
 			OnClick(func() {
-				if a.serverURL != "" {
-					a.connect(a.serverURL)
+				if !a.authRevoked && a.serverURL != "" {
+					a.connectCurrent()
 				} else {
 					a.connectOpen.Set(true)
 				}

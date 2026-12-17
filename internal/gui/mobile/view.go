@@ -38,6 +38,7 @@ func (a *App) view() {
 			a.chatOptionsSheet()
 			a.selectTextSheet()
 			a.mermaidSheet()
+			a.scannerOverlay()
 			a.toastOverlay()
 		})
 }

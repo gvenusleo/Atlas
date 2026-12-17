@@ -7,14 +7,20 @@ package mobile
 
 import (
 	"context"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
 	_ "github.com/egoist/mygo/locales/zh-Hans"
+	"github.com/egoist/mygo/plugins/camera"
 	"github.com/egoist/mygo/plugins/preferences"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
@@ -27,6 +33,7 @@ import (
 
 const (
 	prefsKey       = "atlas.mobile.prefs"
+	secretCredsKey = "atlas.mobile.remote.v1"
 	historyPage    = 100
 	connectTimeout = 10 * time.Second
 	requestTimeout = 15 * time.Second
@@ -43,9 +50,15 @@ const (
 )
 
 type mobilePrefs struct {
-	ServerURL string           `json:"serverUrl,omitempty"`
-	Theme     mygo.ThemeSource `json:"theme,omitempty"`
-	Palette   string           `json:"palette,omitempty"`
+	Theme   mygo.ThemeSource `json:"theme,omitempty"`
+	Palette string           `json:"palette,omitempty"`
+}
+
+type remoteCredentials struct {
+	ServerURL   string `json:"serverUrl,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	Token       string `json:"token,omitempty"`
+	DeviceID    string `json:"deviceId,omitempty"`
 }
 
 type savedRoute struct {
@@ -67,16 +80,31 @@ type App struct {
 	mdNote   markdown.Options
 	mermaid  *kit.MermaidRenderer
 
-	// 远程连接状态。
+	// 远程连接与配对鉴权状态。
 	client           *ws.Client
 	connGen          int
+	pairGen          int
 	manualDisconnect bool
+	authRevoked      bool
+	pairing          bool
+	pairErr          string
 	serverURL        string
+	fingerprint      string
+	token            string
+	deviceID         string
 	urlInput         *ui.Signal[string]
+	fpInput          *ui.Signal[string]
+	tokenInput       *ui.Signal[string]
+	pairInput        *ui.Signal[string]
+	manualOpen       *ui.Signal[bool]
 	connState        connState
 	connErr          string
 	connRev          *ui.Signal[int]
 	connectOpen      *ui.Signal[bool]
+	scannerCam       *ui.Signal[*camera.Camera]
+	scannerOpen      *ui.Signal[bool]
+	secretsMu        sync.Mutex
+	secretsGen       atomic.Uint64
 
 	// 会话列表、工作目录与 Agent 状态。
 	sessions           []protocol.SessionInfo
@@ -133,9 +161,7 @@ func Run() error {
 		})
 		a.mermaid.Update = a.post
 		a.bindLifecycle()
-		if a.serverURL != "" {
-			a.connect(a.serverURL)
-		}
+		a.loadCredentialsAndConnect()
 	})
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 		a.closeAll()
@@ -143,30 +169,40 @@ func Run() error {
 	return mygo.App.Run()
 }
 
-func newApp(persist bool) *App {
+func loadMobilePrefs(persist bool) mobilePrefs {
 	p := mobilePrefs{Theme: mygo.ThemeSystem, Palette: kit.DefaultScheme}
-	if persist {
-		var saved mobilePrefs
-		if preferences.Get(prefsKey, &saved) {
-			p.ServerURL = strings.TrimSpace(saved.ServerURL)
-			if saved.Theme == mygo.ThemeLight || saved.Theme == mygo.ThemeDark {
-				p.Theme = saved.Theme
-			}
-			if saved.Palette != "" {
-				p.Palette = kit.SchemeChoices[kit.SchemeIndex(saved.Palette)].ID
-			}
+	if !persist {
+		return p
+	}
+	var saved mobilePrefs
+	if preferences.Get(prefsKey, &saved) {
+		if saved.Theme == mygo.ThemeLight || saved.Theme == mygo.ThemeDark {
+			p.Theme = saved.Theme
+		}
+		if saved.Palette != "" {
+			p.Palette = kit.SchemeChoices[kit.SchemeIndex(saved.Palette)].ID
 		}
 	}
+	return p
+}
+
+func newApp(persist bool) *App {
+	p := loadMobilePrefs(persist)
 	a := &App{
 		persistPrefs:       persist,
 		prefs:              p,
 		router:             ui.NewRouter("/"),
 		themeCfg:           ui.NewSignal(kit.ThemeConfig{Palette: p.Palette}),
 		themeSrc:           ui.NewSignal(p.Theme),
-		serverURL:          p.ServerURL,
-		urlInput:           ui.NewSignal(p.ServerURL),
+		urlInput:           ui.NewSignal(""),
+		fpInput:            ui.NewSignal(""),
+		tokenInput:         ui.NewSignal(""),
+		pairInput:          ui.NewSignal(""),
+		manualOpen:         ui.NewSignal(false),
 		connRev:            ui.NewSignal(0),
 		connectOpen:        ui.NewSignal(false),
+		scannerCam:         ui.NewSignal[*camera.Camera](nil),
+		scannerOpen:        ui.NewSignal(false),
 		sessionsRefreshing: ui.NewSignal(false),
 		sessionsRev:        ui.NewSignal(0),
 		searchQuery:        ui.NewSignal(""),
@@ -189,6 +225,11 @@ func newApp(persist bool) *App {
 		mermaidZoom:        ui.NewSignal(uimobile.Zoom{Scale: 1}),
 		toastSig:           ui.NewSignal(""),
 	}
+	a.initRenderers()
+	return a
+}
+
+func (a *App) initRenderers() {
 	math := kit.NewMathRenderer()
 	kit.InitMarkdownOptions(&a.md, kit.BodySize, kit.CodeSize, math)
 	kit.InitMarkdownOptions(&a.mdNote, kit.UISize, kit.CodeSize, math)
@@ -198,7 +239,6 @@ func newApp(persist bool) *App {
 		a.mermaidOpen.Set(true)
 	})
 	a.router.BeforeNavigate = a.onBeforeNavigate
-	return a
 }
 
 // onBeforeNavigate 同步路由器目标与当前会话状态，确保 iOS 边缘右滑返回与 Android
@@ -239,6 +279,7 @@ func (a *App) bindLifecycle() {
 }
 
 func (a *App) closeAll() {
+	a.closeScanner()
 	for _, off := range a.lifecycleOff {
 		off()
 	}
@@ -276,6 +317,92 @@ func (a *App) savePrefs() {
 	}
 	p := a.prefs
 	go func() { _ = preferences.Set(prefsKey, p) }()
+}
+
+func (a *App) loadCredentialsAndConnect() {
+	if !a.persistPrefs {
+		return
+	}
+	go func() {
+		a.secretsMu.Lock()
+		raw, err := mygo.Secrets.Get(secretCredsKey)
+		a.secretsMu.Unlock()
+		if err != nil {
+			if !errors.Is(err, mygo.ErrSecretNotFound) && !errors.Is(err, errors.ErrUnsupported) {
+				a.post(func() { a.showToast("读取已保存配对凭据失败：" + err.Error()) })
+			}
+			return
+		}
+		var creds remoteCredentials
+		if json.Unmarshal(raw, &creds) != nil || strings.TrimSpace(creds.ServerURL) == "" {
+			return
+		}
+		a.post(func() {
+			if a.serverURL != "" || a.connState == connConnected || a.connState == connConnecting {
+				return
+			}
+			a.applyCredentials(creds, false)
+			a.connectCurrent()
+		})
+	}()
+}
+
+// saveCredentials 与 deleteSavedCredentials 通过互斥锁加单调代次串行化，防止并发写删乱序覆盖。
+func (a *App) saveCredentials() {
+	if !a.persistPrefs {
+		return
+	}
+	creds := remoteCredentials{
+		ServerURL:   a.serverURL,
+		Fingerprint: a.fingerprint,
+		Token:       a.token,
+		DeviceID:    a.deviceID,
+	}
+	data, err := json.Marshal(creds)
+	if err != nil {
+		return
+	}
+	gen := a.secretsGen.Add(1)
+	go func() {
+		a.secretsMu.Lock()
+		defer a.secretsMu.Unlock()
+		if a.secretsGen.Load() != gen {
+			return
+		}
+		if err := mygo.Secrets.Set(secretCredsKey, data); err != nil &&
+			!errors.Is(err, errors.ErrUnsupported) {
+			a.post(func() { a.showToast("保存配对凭据失败：" + err.Error()) })
+		}
+	}()
+}
+
+func (a *App) deleteSavedCredentials() {
+	if !a.persistPrefs {
+		return
+	}
+	gen := a.secretsGen.Add(1)
+	go func() {
+		a.secretsMu.Lock()
+		defer a.secretsMu.Unlock()
+		if a.secretsGen.Load() != gen {
+			return
+		}
+		if err := mygo.Secrets.Delete(secretCredsKey); err != nil &&
+			!errors.Is(err, errors.ErrUnsupported) {
+			a.post(func() { a.showToast("清除已保存凭据失败：" + err.Error()) })
+		}
+	}()
+}
+
+func mobileDeviceName() string {
+	switch runtime.GOOS {
+	case "ios":
+		return "iPhone / iPad"
+	case "android":
+		return "Android 设备"
+	default:
+		return "Atlas 移动端"
+	}
 }
 
 func (a *App) setThemeSource(src mygo.ThemeSource) {

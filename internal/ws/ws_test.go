@@ -608,3 +608,215 @@ func TestAllUpdateTypesAndAuthHook(t *testing.T) {
 		}
 	}
 }
+
+func TestTLSPinningPairingAuthAndImmediateRevocation(t *testing.T) {
+	t.Parallel()
+	secDir := t.TempDir()
+	db, err := store.Open(t.Context(), filepath.Join(secDir, "atlas.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := core.New(db, core.Options{})
+	h := hub.New(c.Connect, hub.Options{ConfigDir: secDir})
+	auth, err := ws.OpenAuthStore(secDir)
+	if err != nil {
+		t.Fatalf("打开授权存储失败：%v", err)
+	}
+	srv := ws.NewServer(h.Connect, ws.ServerOptions{
+		CertDir: secDir,
+		Auth:    auth,
+	})
+	st, err := srv.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("启动 TLS ws.Server 失败：%v", err)
+	}
+	t.Cleanup(func() {
+		_ = srv.Close(context.Background())
+		_ = h.Close(context.Background())
+		_ = c.Close(context.Background())
+	})
+
+	if !st.TLS || len(st.URLs) == 0 || !strings.HasPrefix(st.URLs[0], "wss://") {
+		t.Fatalf("期望启用 TLS 且返回 wss:// 地址，实际：%#v", st)
+	}
+	if len(st.Fingerprint) != 64 {
+		t.Fatalf("期望 64 位 SHA-256 证书指纹，实际：%q", st.Fingerprint)
+	}
+	wsURL := st.URLs[0]
+
+	// 1. 重启同目录服务应复用已持久化的自签名证书，指纹保持一致。
+	st2, err := srv.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("重启 TLS ws.Server 失败：%v", err)
+	}
+	if st2.Fingerprint != st.Fingerprint {
+		t.Fatalf("重启后证书指纹变化：%q != %q", st2.Fingerprint, st.Fingerprint)
+	}
+	wsURL = st2.URLs[0]
+
+	// 2. 缺少令牌应返回 ErrUnauthorized；错误证书指纹应返回 ErrFingerprintMismatch；
+	// 明文 ws:// 携带指纹应拒绝降级。
+	if _, err := ws.Dial(t.Context(), wsURL, nil, ws.ClientOptions{
+		Fingerprint: st2.Fingerprint,
+	}); !errors.Is(err, ws.ErrUnauthorized) {
+		t.Fatalf("无令牌建连期望 ErrUnauthorized，实际：%v", err)
+	}
+	wrongFP := strings.Repeat("0", 64)
+	if _, err := ws.Dial(t.Context(), wsURL, nil, ws.ClientOptions{
+		Fingerprint: wrongFP,
+		Token:       "any",
+	}); !errors.Is(err, ws.ErrFingerprintMismatch) {
+		t.Fatalf("错误指纹建连期望 ErrFingerprintMismatch，实际：%v", err)
+	}
+	plainURL := "ws://" + strings.TrimPrefix(wsURL, "wss://")
+	if _, err := ws.Dial(t.Context(), plainURL, nil, ws.ClientOptions{
+		Fingerprint: st2.Fingerprint,
+	}); err == nil {
+		t.Fatal("明文 ws:// 携带指纹时不应允许连接")
+	}
+
+	// 3. 过期配对码必须拒绝。
+	expired, err := auth.CreatePairing(-time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ws.Pair(t.Context(), wsURL, st2.Fingerprint, expired.Code, "旧手机"); !errors.Is(
+		err, ws.ErrUnauthorized,
+	) {
+		t.Fatalf("过期配对码期望 ErrUnauthorized，实际：%v", err)
+	}
+
+	// 4. 正常生成一次性配对码、往返解析 URI 并经钉扎 TLS 交换令牌；重放同一配对码须失败。
+	pairing, err := auth.CreatePairing(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uri := ws.BuildPairingURI(wsURL, st2.Fingerprint, pairing.Code)
+	payload, err := ws.ParsePairingURI(uri)
+	if err != nil {
+		t.Fatalf("解析配对码失败：%v", err)
+	}
+	if _, err := ws.Pair(t.Context(), payload.URL, wrongFP, payload.Code, "手机"); !errors.Is(
+		err, ws.ErrFingerprintMismatch,
+	) {
+		t.Fatalf("配对错误指纹期望 ErrFingerprintMismatch，实际：%v", err)
+	}
+	pairResp, err := ws.Pair(t.Context(), payload.URL, payload.Fingerprint, payload.Code, "我的 iPhone")
+	if err != nil {
+		t.Fatalf("配对换取令牌失败：%v", err)
+	}
+	if pairResp.DeviceID == "" || pairResp.Token == "" {
+		t.Fatalf("配对响应缺少设备 ID 或令牌：%#v", pairResp)
+	}
+	if _, err := ws.Pair(t.Context(), payload.URL, payload.Fingerprint, payload.Code, "重放"); !errors.Is(
+		err, ws.ErrUnauthorized,
+	) {
+		t.Fatalf("重复使用一次性配对码期望 ErrUnauthorized，实际：%v", err)
+	}
+
+	// 5. 核对桌面端落盘文件不含明文令牌，且重启加载后仍保留该设备。
+	rawDevices, err := os.ReadFile(filepath.Join(secDir, "remote-devices.json"))
+	if err != nil {
+		t.Fatalf("读取 remote-devices.json 失败：%v", err)
+	}
+	if strings.Contains(string(rawDevices), pairResp.Token) {
+		t.Fatal("桌面端持久化文件不得包含明文 Bearer 令牌")
+	}
+	reloaded, err := ws.OpenAuthStore(secDir)
+	if err != nil || len(reloaded.ListDevices()) != 1 {
+		t.Fatalf("重读设备列表异常：%v（%d）", err, len(reloaded.ListDevices()))
+	}
+
+	// 6. 使用钉扎指纹 + Bearer 令牌建连成功，并验证即时撤销会以 4003 踢下线且阻止重连。
+	cli, err := ws.Dial(t.Context(), payload.URL, nil, ws.ClientOptions{
+		Fingerprint: payload.Fingerprint,
+		Token:       pairResp.Token,
+	})
+	if err != nil {
+		t.Fatalf("鉴权建连失败：%v", err)
+	}
+	defer cli.Close()
+	if _, err := cli.ListSessions(t.Context(), protocol.ListSessionsRequest{}); err != nil {
+		t.Fatalf("已鉴权调用 ListSessions 失败：%v", err)
+	}
+	waitUntil(t, "在线设备计数更新", func() bool {
+		return srv.Status().OnlineDevices[pairResp.DeviceID] == 1
+	})
+
+	if err := srv.RevokeDevice(pairResp.DeviceID); err != nil {
+		t.Fatalf("撤销设备失败：%v", err)
+	}
+	select {
+	case <-cli.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("撤销设备后在线连接未被即时断开")
+	}
+	if !errors.Is(cli.Err(), ws.ErrUnauthorized) {
+		t.Fatalf("撤销断开期望 ErrUnauthorized，实际：%v", cli.Err())
+	}
+	if _, err := ws.Dial(t.Context(), payload.URL, nil, ws.ClientOptions{
+		Fingerprint: payload.Fingerprint,
+		Token:       pairResp.Token,
+	}); !errors.Is(err, ws.ErrUnauthorized) {
+		t.Fatalf("撤销后重连期望 ErrUnauthorized，实际：%v", err)
+	}
+
+	// 7. 连续输错配对码达到上限（10 次）应自动作废当前配对码，即使随后提交正确码也须拒绝。
+	limited, err := auth.CreatePairing(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 10 {
+		if _, _, err := auth.ExchangePairing("wrong-code", "恶意设备"); !errors.Is(
+			err, ws.ErrUnauthorized,
+		) {
+			t.Fatalf("错误配对码期望 ErrUnauthorized，实际：%v", err)
+		}
+	}
+	if _, active := auth.ActivePairing(); active {
+		t.Fatal("连续 10 次失败后当前配对码应自动作废")
+	}
+	if _, _, err := auth.ExchangePairing(limited.Code, "正常设备"); !errors.Is(
+		err, ws.ErrUnauthorized,
+	) {
+		t.Fatalf("已因连续失败作废的配对码不应再通过校验，实际：%v", err)
+	}
+
+	// 8. 配对码到期时应通过 OnChange 主动通知上层自动收起过期二维码。
+	expiredCh := make(chan struct{}, 2)
+	off := auth.OnChange(func() {
+		if _, active := auth.ActivePairing(); !active {
+			select {
+			case expiredCh <- struct{}{}:
+			default:
+			}
+		}
+	})
+	defer off()
+	if _, err := auth.CreatePairing(30 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-expiredCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待配对码到期自动通知超时")
+	}
+
+	// 9. remote-devices.json 损坏时 OpenAuthStore 应改名备份并以空列表继续，不阻断桌面启动。
+	corruptDir := t.TempDir()
+	corruptPath := filepath.Join(corruptDir, "remote-devices.json")
+	if err := os.WriteFile(corruptPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := ws.OpenAuthStore(corruptDir)
+	if err != nil {
+		t.Fatalf("损坏的 remote-devices.json 不应阻断 OpenAuthStore：%v", err)
+	}
+	if len(recovered.ListDevices()) != 0 {
+		t.Fatalf("损坏恢复后设备列表应为空，实际 %d", len(recovered.ListDevices()))
+	}
+	backups, err := filepath.Glob(filepath.Join(corruptDir, "remote-devices.json.corrupt-*"))
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("期望生成 1 份损坏备份文件，实际 %v（%v）", backups, err)
+	}
+}

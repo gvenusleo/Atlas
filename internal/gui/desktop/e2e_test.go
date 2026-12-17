@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -1423,7 +1424,8 @@ func TestGUIHeadlessTerminalCloseConfirmE2E(t *testing.T) {
 	assertUIReactiveHealth(t, tt)
 }
 
-// TestE2ERemoteAccessSettings 验证桌面设置页开启远程访问、实时展示连接数、接受远端客户端并关闭的全流程。
+// TestE2ERemoteAccessSettings 验证桌面设置页开启加密远程访问、展示 TLS 指纹与配对二维码、
+// 接受真实配对与鉴权建连、点击撤销即时踢下线以及关闭服务的全流程。
 func TestE2ERemoteAccessSettings(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
@@ -1450,11 +1452,18 @@ func TestE2ERemoteAccessSettings(t *testing.T) {
 	}
 	c := core.New(db, core.Options{})
 	h := hub.New(c.Connect, hub.Options{ConfigDir: atlasDir})
-	remote := ws.NewServer(h.Connect, ws.ServerOptions{})
+	remoteAuth, err := ws.OpenAuthStore(atlasDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := ws.NewServer(h.Connect, ws.ServerOptions{
+		CertDir: atlasDir,
+		Auth:    remoteAuth,
+	})
 	app := desktop.New(h.Connect)
 	app.AttachRemote(remote)
 
-	tt := ui.NewTester(app.SettingsView(), 820, 620)
+	tt := ui.NewTester(app.SettingsView(), 820, 760)
 	t.Cleanup(func() {
 		app.Close()
 		tt.Close()
@@ -1470,7 +1479,7 @@ func TestE2ERemoteAccessSettings(t *testing.T) {
 		return tt.HasText("远程访问") && tt.HasText("开启远程访问")
 	})
 
-	// 1. 开启远程访问开关，界面应显示连接地址与「等待连接」。
+	// 1. 开启远程访问开关，界面应显示 wss:// 地址、TLS 指纹与配对入口。
 	toggle, ok := tt.AccessByRole(ui.RoleSwitch, "开启远程访问")
 	if !ok {
 		t.Fatal("未找到「开启远程访问」开关")
@@ -1479,25 +1488,62 @@ func TestE2ERemoteAccessSettings(t *testing.T) {
 		X: toggle.Bounds.X + toggle.Bounds.W/2,
 		Y: toggle.Bounds.Y + toggle.Bounds.H/2,
 	})
-	wantURL := "ws://127.0.0.1:" + strconv.Itoa(port) + ws.Path
-	waitForUI(t, tt, "远程服务端启动并展示连接地址", func() bool {
-		return remote.Status().Running && tt.HasText(wantURL) && tt.HasText("等待连接")
+	wantURL := "wss://127.0.0.1:" + strconv.Itoa(port) + ws.Path
+	waitForUI(t, tt, "远程服务端以 TLS 启动并展示配对按钮", func() bool {
+		st := remote.Status()
+		return st.Running && st.TLS && st.Fingerprint != "" &&
+			tt.HasText(wantURL) && tt.HasText("配对新设备")
 	})
 
-	// 2. 使用真实 ws.Client 连入，界面连接数实时更新为「已连接 1 台设备」。
-	cli, err := ws.Dial(t.Context(), wantURL, nil, ws.ClientOptions{})
+	// 2. 点击「配对新设备」，验证二维码与配对码展示，并用真实客户端经钉扎 TLS 完成配对与建连。
+	if err := tt.Click("配对新设备"); err != nil {
+		t.Fatalf("点击配对新设备失败：%v", err)
+	}
+	waitForUI(t, tt, "展示配对二维码与复制按钮", func() bool {
+		_, hasQR := tt.AccessByRole(ui.RoleImage, "远程配对二维码")
+		return hasQR && tt.HasText("复制配对码")
+	})
+	pairing, active := remoteAuth.ActivePairing()
+	if !active {
+		t.Fatal("期望生成有效配对码")
+	}
+	fp := remote.Status().Fingerprint
+	pairResp, err := ws.Pair(t.Context(), wantURL, fp, pairing.Code, "测试手机")
 	if err != nil {
-		t.Fatalf("远端客户端连入失败: %v", err)
+		t.Fatalf("远端配对失败：%v", err)
+	}
+	waitForUI(t, tt, "已配对设备列表展示测试手机", func() bool {
+		return tt.HasText("测试手机") && tt.HasText("撤销")
+	})
+
+	cli, err := ws.Dial(t.Context(), wantURL, nil, ws.ClientOptions{
+		Fingerprint: fp,
+		Token:       pairResp.Token,
+	})
+	if err != nil {
+		t.Fatalf("鉴权客户端连入失败: %v", err)
 	}
 	waitForUI(t, tt, "界面更新在线设备数", func() bool {
 		return tt.HasText("已连接 1 台设备")
 	})
-	_ = cli.Close()
-	waitForUI(t, tt, "远端断开后恢复等待连接", func() bool {
-		return tt.HasText("等待连接")
+
+	// 3. 在桌面端点击「撤销」，在线客户端应被即时踢断且设备从列表消失。
+	if err := tt.Click("撤销"); err != nil {
+		t.Fatalf("点击撤销设备失败：%v", err)
+	}
+	select {
+	case <-cli.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("撤销后在线客户端未被即时断开")
+	}
+	if !errors.Is(cli.Err(), ws.ErrUnauthorized) {
+		t.Fatalf("撤销踢线期望 ErrUnauthorized，实际：%v", cli.Err())
+	}
+	waitForUI(t, tt, "撤销后恢复等待连接并清空设备列表", func() bool {
+		return tt.HasText("等待连接") && !tt.HasText("测试手机")
 	})
 
-	// 3. 关闭开关，服务端停止并隐藏连接地址卡片。
+	// 4. 关闭开关，服务端停止并隐藏连接地址卡片。
 	tt.ClickAt(ui.Point{
 		X: toggle.Bounds.X + toggle.Bounds.W/2,
 		Y: toggle.Bounds.Y + toggle.Bounds.H/2,

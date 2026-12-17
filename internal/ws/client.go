@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -17,11 +18,15 @@ import (
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
-// ClientOptions 配置 WebSocket 远程客户端的读上限、心跳与预留建连选项。
+// ClientOptions 配置 WebSocket 远程客户端的读上限、心跳、TLS 指纹钉扎与 Bearer 令牌。
 type ClientOptions struct {
 	ReadLimit    int64
 	PingInterval time.Duration
-	// DialOptions 预留给阶段 4 注入 TLS 证书指纹校验与 Authorization 请求头。
+	// Fingerprint 指定服务端叶证书的 SHA-256 指纹；非空时要求 wss:// 并在握手阶段强制钉扎校验。
+	Fingerprint string
+	// Token 指定单设备 Bearer 访问令牌，随升级请求 Authorization 头发送。
+	Token string
+	// DialOptions 允许调用方进一步定制底层 WebSocket 建连选项。
 	DialOptions *websocket.DialOptions
 }
 
@@ -79,11 +84,19 @@ func Dial(
 	if err != nil {
 		return nil, err
 	}
+	dialOpts, cleanup, err := buildDialOptions(target, opts)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
 	opts.ReadLimit = cmp.Or(opts.ReadLimit, defaultReadLimit)
 	opts.PingInterval = cmp.Or(opts.PingInterval, defaultPingInterval)
 
-	raw, _, err := websocket.Dial(ctx, target, opts.DialOptions)
+	raw, resp, err := websocket.Dial(ctx, target, dialOpts)
 	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
+			return nil, ErrUnauthorized
+		}
 		return nil, err
 	}
 	raw.SetReadLimit(opts.ReadLimit)
@@ -101,6 +114,43 @@ func Dial(
 	}
 	go c.run()
 	return c, nil
+}
+
+func buildDialOptions(target string, opts ClientOptions) (*websocket.DialOptions, func(), error) {
+	noop := func() {}
+	fp, err := NormalizeFingerprint(opts.Fingerprint)
+	if err != nil {
+		return nil, noop, err
+	}
+	if fp != "" && strings.HasPrefix(target, "ws://") {
+		return nil, noop, errors.New("配置了证书指纹时必须使用 wss:// 加密连接")
+	}
+	if opts.DialOptions == nil && fp == "" && strings.TrimSpace(opts.Token) == "" {
+		return nil, noop, nil
+	}
+	var out websocket.DialOptions
+	if opts.DialOptions != nil {
+		out = *opts.DialOptions
+	}
+	cleanup := noop
+	if fp != "" && out.HTTPClient == nil {
+		tlsCfg, err := PinnedTLSConfig(fp)
+		if err != nil {
+			return nil, noop, err
+		}
+		tr := &http.Transport{TLSClientConfig: tlsCfg}
+		out.HTTPClient = &http.Client{Transport: tr}
+		cleanup = tr.CloseIdleConnections
+	}
+	if tok := strings.TrimSpace(opts.Token); tok != "" {
+		hdr := out.HTTPHeader.Clone()
+		if hdr == nil {
+			hdr = make(http.Header)
+		}
+		hdr.Set("Authorization", "Bearer "+tok)
+		out.HTTPHeader = hdr
+	}
+	return &out, cleanup, nil
 }
 
 // Done 在连接关闭后关闭，供上层监听断连并触发重连。
@@ -155,6 +205,9 @@ func (c *Client) readLoop() {
 	for {
 		_, data, err := c.ws.Read(c.ctx)
 		if err != nil {
+			if websocket.CloseStatus(err) == CloseUnauthorized {
+				err = ErrUnauthorized
+			}
 			c.finish(err)
 			return
 		}

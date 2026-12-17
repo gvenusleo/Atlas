@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	mobileURLPlaceholder    = "ws://192.168.1.10:3791/ws"
+	mobilePairPlaceholder   = "粘贴桌面端配对码 atlas-pair://v1?…"
 	mobilePromptPlaceholder = "输入消息…"
 )
 
@@ -33,8 +33,19 @@ type remoteStack struct {
 	homeDir  string
 	atlasDir string
 	wsServer *ws.Server
+	auth     *ws.AuthStore
 	addr     string
 	wsURL    string
+	fp       string
+}
+
+func (s *remoteStack) newPairingURI(t *testing.T) string {
+	t.Helper()
+	p, err := s.auth.CreatePairing(time.Minute)
+	if err != nil {
+		t.Fatalf("生成配对码失败：%v", err)
+	}
+	return ws.BuildPairingURI(s.wsURL, s.fp, p.Code)
 }
 
 func setupRemoteStack(t *testing.T, llmURL string) *remoteStack {
@@ -73,7 +84,13 @@ func setupRemoteStack(t *testing.T, llmURL string) *remoteStack {
 	}
 	c := core.New(db, core.Options{})
 	h := hub.New(c.Connect, hub.Options{ConfigDir: atlasDir})
+	auth, err := ws.OpenAuthStore(atlasDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	srv := ws.NewServer(h.Connect, ws.ServerOptions{
+		CertDir:    atlasDir,
+		Auth:       auth,
 		DefaultCwd: func() string { return homeDir },
 	})
 	st, err := srv.Start("127.0.0.1:0")
@@ -89,8 +106,10 @@ func setupRemoteStack(t *testing.T, llmURL string) *remoteStack {
 		homeDir:  homeDir,
 		atlasDir: atlasDir,
 		wsServer: srv,
+		auth:     auth,
 		addr:     st.Addr,
-		wsURL:    "ws://" + st.Addr + ws.Path,
+		wsURL:    st.URLs[0],
+		fp:       st.Fingerprint,
 	}
 }
 
@@ -135,21 +154,21 @@ func assertReactiveHealth(t *testing.T, tt *ui.Tester) {
 	}
 }
 
-func connectFromLanding(t *testing.T, tt *ui.Tester, wsURL string) {
+func pairFromLanding(t *testing.T, tt *ui.Tester, pairingURI string) {
 	t.Helper()
-	waitForUI(t, tt, "未连接引导页就绪", func() bool {
-		_, ok := tt.Find(mobileURLPlaceholder)
+	waitForUI(t, tt, "配对引导页就绪", func() bool {
+		_, ok := tt.Find(mobilePairPlaceholder)
 		return ok
 	})
-	if err := tt.Focus(mobileURLPlaceholder); err != nil {
-		t.Fatalf("聚焦连接地址输入框失败：%v", err)
+	if err := tt.Focus(mobilePairPlaceholder); err != nil {
+		t.Fatalf("聚焦配对码输入框失败：%v", err)
 	}
-	tt.Type(wsURL)
+	tt.Type(pairingURI)
 	tt.Frame()
-	if err := tt.Click("连接桌面端"); err != nil {
-		t.Fatalf("点击连接桌面端失败：%v", err)
+	if err := tt.Click("配对并连接"); err != nil {
+		t.Fatalf("点击配对并连接失败：%v", err)
 	}
-	waitForUI(t, tt, "连接成功并完成初始同步", func() bool {
+	waitForUI(t, tt, "TLS 配对建连成功并完成初始同步", func() bool {
 		return tt.HasText("已连接") && tt.HasText("暂无会话")
 	})
 }
@@ -247,7 +266,7 @@ func TestMobileRemoteConnectCreateStreamAndToolE2E(t *testing.T) {
 	stack := setupRemoteStack(t, llmSrv.URL)
 	_, tt := mountMobileApp(t)
 
-	connectFromLanding(t, tt, stack.wsURL)
+	pairFromLanding(t, tt, stack.newPairingURI(t))
 	createFirstSession(t, tt)
 	sendMobilePrompt(t, tt, "请在桌面工作目录创建文件")
 
@@ -286,21 +305,39 @@ func TestMobileRemoteConnectCreateStreamAndToolE2E(t *testing.T) {
 	tt.FingerUp(ui.Point{X: 195, Y: 380})
 	tt.Frame()
 
-	// 切换到另一台干净的桌面端实例，验证旧主机的会话缓存会被清空且不会串会话。
+	// 在已连接桌面端 A 时提交无效配对码，应仅提示配对码无效且不破坏桌面端 A 的活跃连接；
+	// 随后改用桌面端 B 的有效配对码，验证旧主机会话缓存被清空且不会串会话。
 	stack2 := setupRemoteStack(t, llmSrv.URL)
 	if err := tt.Click("远程连接"); err != nil {
 		t.Fatalf("打开远程连接面板失败：%v", err)
 	}
-	waitForUI(t, tt, "远程连接面板打开", func() bool { return tt.HasText("重新连接") })
-	if err := tt.Focus(mobileURLPlaceholder); err != nil {
-		t.Fatalf("聚焦连接地址输入框失败：%v", err)
+	waitForUI(t, tt, "远程连接面板打开", func() bool {
+		_, ok := tt.Find(mobilePairPlaceholder)
+		return ok && tt.HasText("配对并连接")
+	})
+	badURI := ws.BuildPairingURI(stack2.wsURL, stack2.fp, "00000000000000000000000000000000")
+	if err := tt.Focus(mobilePairPlaceholder); err != nil {
+		t.Fatalf("聚焦配对码输入框失败：%v", err)
+	}
+	tt.Type(badURI)
+	tt.Frame()
+	if err := tt.Click("配对并连接"); err != nil {
+		t.Fatalf("点击配对并连接失败：%v", err)
+	}
+	waitForUI(t, tt, "无效配对码提示且原连接保持已连接", func() bool {
+		return tt.HasText("配对码无效或已过期，请在桌面端重新生成") &&
+			tt.HasText("已连接") && !tt.HasText("授权失效")
+	})
+
+	if err := tt.Focus(mobilePairPlaceholder); err != nil {
+		t.Fatalf("重新聚焦配对码输入框失败：%v", err)
 	}
 	tt.Key(ui.Cmd, ui.KeyA)
 	tt.Key(0, ui.KeyBackspace)
-	tt.Type(stack2.wsURL)
+	tt.Type(stack2.newPairingURI(t))
 	tt.Frame()
-	if err := tt.Click("重新连接"); err != nil {
-		t.Fatalf("点击重新连接失败：%v", err)
+	if err := tt.Click("配对并连接"); err != nil {
+		t.Fatalf("点击配对并连接失败：%v", err)
 	}
 	waitForUI(t, tt, "切换桌面端后旧会话已清空", func() bool {
 		return tt.HasText("暂无会话") && !tt.HasText("请在桌面工作目录创建文件")
@@ -350,7 +387,7 @@ func TestMobileRemoteConfigCancelAndReconnectCatchupE2E(t *testing.T) {
 	stack := setupRemoteStack(t, llmSrv.URL)
 	app, tt := mountMobileApp(t)
 
-	connectFromLanding(t, tt, stack.wsURL)
+	pairFromLanding(t, tt, stack.newPairingURI(t))
 	createFirstSession(t, tt)
 
 	// 1. 打开会话设置面板并将模型从 m1 切换为 m2。
@@ -424,6 +461,23 @@ func TestMobileRemoteConfigCancelAndReconnectCatchupE2E(t *testing.T) {
 	})
 	if !strings.Contains(strings.Join(tt.Texts(), "\n"), "断连期间桌面端后台完成的回复") {
 		t.Fatal("重连追平后未找到离线回复")
+	}
+
+	// 4. 在桌面端撤销当前移动设备授权，验证移动端被即时踢下线并提示重新配对，回前台不静默重连。
+	devices := stack.auth.ListDevices()
+	if len(devices) != 1 {
+		t.Fatalf("期望 1 台已配对设备，实际 %d", len(devices))
+	}
+	if err := stack.wsServer.RevokeDevice(devices[0].ID); err != nil {
+		t.Fatalf("桌面端撤销设备失败：%v", err)
+	}
+	waitForUI(t, tt, "移动端感知设备授权被撤销", func() bool {
+		return tt.HasText("设备授权已被桌面端撤销，请重新配对") && tt.HasText("重新配对")
+	})
+	app.SimulateForeground()
+	tt.Frame()
+	if stack.wsServer.Status().Clients != 0 {
+		t.Fatalf("设备被撤销后回前台不应自动重连，当前在线数 = %d", stack.wsServer.Status().Clients)
 	}
 	assertReactiveHealth(t, tt)
 }

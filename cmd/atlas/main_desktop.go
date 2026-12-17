@@ -58,7 +58,13 @@ func main() {
 			log.Printf("清理命令日志失败: %v", err)
 		}
 	}()
+	remoteAuth, err := ws.OpenAuthStore(dir)
+	if err != nil {
+		log.Fatal(err)
+	}
 	remote := ws.NewServer(h.Connect, ws.ServerOptions{
+		CertDir: dir,
+		Auth:    remoteAuth,
 		DefaultCwd: func() string {
 			home, _ := os.UserHomeDir()
 			return home

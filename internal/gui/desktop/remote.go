@@ -5,11 +5,14 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo"
 
 	"github.com/gvenusleo/atlas/internal/ws"
 )
+
+const remotePairingTTL = 5 * time.Minute
 
 func (r remotePrefs) listenAddr() string {
 	host := "127.0.0.1"
@@ -25,11 +28,22 @@ func (a *App) attachRemote(srv *ws.Server) {
 	if srv == nil {
 		return
 	}
-	a.remoteUnsub = srv.OnChange(func() {
+	notify := func() {
 		if a.canPost() {
 			a.post(func() { bump(a.remoteRev) })
 		}
-	})
+	}
+	offSrv := srv.OnChange(notify)
+	var offAuth func()
+	if auth := srv.Auth(); auth != nil {
+		offAuth = auth.OnChange(notify)
+	}
+	a.remoteUnsub = func() {
+		offSrv()
+		if offAuth != nil {
+			offAuth()
+		}
+	}
 	if a.prefs.Remote.Enabled {
 		a.syncRemoteServer()
 	}
@@ -42,10 +56,22 @@ func (a *App) remoteStatus() ws.ServerStatus {
 	return a.remote.Status()
 }
 
+func (a *App) remoteAuth() *ws.AuthStore {
+	if a.remote == nil {
+		return nil
+	}
+	return a.remote.Auth()
+}
+
 func (a *App) setRemoteEnabled(on bool) {
 	p := a.prefs
 	p.Remote.Enabled = on
 	a.remoteErr = ""
+	if !on {
+		if auth := a.remoteAuth(); auth != nil {
+			auth.CancelPairing()
+		}
+	}
 	a.setPrefs(p)
 	a.syncRemoteServer()
 }
@@ -117,14 +143,60 @@ func (a *App) syncRemoteServer() {
 	}()
 }
 
-func (a *App) copyRemoteURL(u string) {
-	if u == "" {
+func (a *App) startRemotePairing() {
+	auth := a.remoteAuth()
+	if auth == nil {
 		return
 	}
-	mygo.Clipboard.WriteText(u)
+	if _, err := auth.CreatePairing(remotePairingTTL); err != nil {
+		a.remoteErr = "生成配对码失败：" + err.Error()
+		bump(a.remoteRev)
+		return
+	}
+	a.remoteErr = ""
+	bump(a.remoteRev)
+}
+
+func (a *App) cancelRemotePairing() {
+	if auth := a.remoteAuth(); auth != nil {
+		auth.CancelPairing()
+	}
+}
+
+func (a *App) revokeRemoteDevice(deviceID string) {
+	srv := a.remote
+	if srv == nil || deviceID == "" {
+		return
+	}
+	go func() {
+		err := srv.RevokeDevice(deviceID)
+		if !a.canPost() {
+			return
+		}
+		a.post(func() {
+			if err != nil {
+				a.remoteErr = "撤销设备失败：" + err.Error()
+			} else {
+				a.remoteErr = ""
+				a.toastRemote("已撤销设备授权")
+			}
+			bump(a.remoteRev)
+		})
+	}()
+}
+
+func (a *App) copyRemoteText(text, toast string) {
+	if text == "" {
+		return
+	}
+	mygo.Clipboard.WriteText(text)
+	a.toastRemote(toast)
+}
+
+func (a *App) toastRemote(msg string) {
 	if a.settingsCtx != nil {
-		a.settingsCtx.Toast("已复制连接地址")
+		a.settingsCtx.Toast(msg)
 		return
 	}
-	a.showToast("已复制连接地址")
+	a.showToast(msg)
 }

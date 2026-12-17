@@ -3,6 +3,7 @@ package ws
 import (
 	"cmp"
 	"context"
+	"crypto/tls"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -31,23 +32,32 @@ const (
 	cleanupTimeout      = 3 * time.Second
 )
 
-// ServerOptions 配置 WebSocket 远程服务端的队列上限、心跳与预留安全钩子。
+// ServerOptions 配置 WebSocket 远程服务端的队列上限、心跳、TLS 与鉴权选项。
 type ServerOptions struct {
 	QueueSize    int
 	PingInterval time.Duration
 	ReadLimit    int64
-	// Authenticate 预留升级前鉴权钩子；阶段 1 调试期留空，阶段 4 接入单设备 Token 校验。
+	// CertDir 启用自签名 TLS（wss://）并将证书持久化到该目录；优先级低于 TLSConfig。
+	CertDir string
+	// TLSConfig 允许注入自定义 TLS 配置；与 CertDir 均为空时使用明文 ws://（仅用于测试）。
+	TLSConfig *tls.Config
+	// Auth 启用一次性配对端点（POST /pair）与单设备 Bearer 令牌鉴权。
+	Auth *AuthStore
+	// Authenticate 额外的升级前自定义鉴权钩子，可与 Auth 叠加使用。
 	Authenticate func(*http.Request) error
 	// DefaultCwd 返回桌面端默认工作目录，用于 ListWorkspaces 的默认项。
 	DefaultCwd func() string
 }
 
-// ServerStatus 描述远程服务端的运行状态、监听地址、可达连接串与在线客户端数。
+// ServerStatus 描述远程服务端的运行状态、监听地址、可达连接串、TLS 指纹与在线客户端数。
 type ServerStatus struct {
-	Running bool
-	Addr    string
-	URLs    []string
-	Clients int
+	Running       bool
+	TLS           bool
+	Fingerprint   string
+	Addr          string
+	URLs          []string
+	Clients       int
+	OnlineDevices map[string]int
 }
 
 // Server 托管桌面端内置的 WebSocket 远程服务，负责把连接映射到 protocol.Service。
@@ -57,15 +67,17 @@ type Server struct {
 
 	lifecycleMu sync.Mutex // 串行化 Start 与 Stop，防止并发启停交错泄漏监听
 
-	mu        sync.Mutex
-	httpSrv   *http.Server
-	ln        net.Listener
-	addr      string
-	stopping  bool
-	conns     map[*serverConn]struct{}
-	listeners map[int]func()
-	nextSub   int
-	wg        sync.WaitGroup
+	mu          sync.Mutex
+	httpSrv     *http.Server
+	ln          net.Listener
+	addr        string
+	tlsOn       bool
+	fingerprint string
+	stopping    bool
+	conns       map[*serverConn]struct{}
+	listeners   map[int]func()
+	nextSub     int
+	wg          sync.WaitGroup
 }
 
 // NewServer 创建一个未启动的远程服务端，可通过 Start/Stop 反复启停。
@@ -81,10 +93,16 @@ func NewServer(connect func(protocol.Subscriber) protocol.Service, opts ServerOp
 	}
 }
 
-// Handler 返回可直接挂载到 HTTP 服务的处理器（暴露 GET /ws）。
+// Auth 返回关联的设备授权存储；未配置鉴权时返回 nil。
+func (s *Server) Auth() *AuthStore { return s.opts.Auth }
+
+// Handler 返回可直接挂载到 HTTP 服务的处理器（暴露 GET /ws 与配对 POST /pair）。
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+Path, s.handleWS)
+	if s.opts.Auth != nil {
+		mux.HandleFunc("POST "+PairPath, s.handlePair)
+	}
 	return mux
 }
 
@@ -100,9 +118,17 @@ func (s *Server) Start(addr string) (ServerStatus, error) {
 	defer cancel()
 	_ = s.stopLocked(stopCtx)
 
-	ln, err := net.Listen("tcp", addr)
+	tlsCfg, fp, err := s.resolveTLS()
 	if err != nil {
 		return s.Status(), err
+	}
+	rawLn, err := net.Listen("tcp", addr)
+	if err != nil {
+		return s.Status(), err
+	}
+	ln := rawLn
+	if tlsCfg != nil {
+		ln = tls.NewListener(rawLn, tlsCfg)
 	}
 	httpSrv := &http.Server{
 		Handler:           s.Handler(),
@@ -112,7 +138,9 @@ func (s *Server) Start(addr string) (ServerStatus, error) {
 	s.mu.Lock()
 	s.ln = ln
 	s.httpSrv = httpSrv
-	s.addr = ln.Addr().String()
+	s.addr = rawLn.Addr().String()
+	s.tlsOn = tlsCfg != nil
+	s.fingerprint = fp
 	s.stopping = false
 	s.mu.Unlock()
 
@@ -123,6 +151,21 @@ func (s *Server) Start(addr string) (ServerStatus, error) {
 	})
 	s.emitChange()
 	return s.Status(), nil
+}
+
+func (s *Server) resolveTLS() (*tls.Config, string, error) {
+	if s.opts.TLSConfig != nil {
+		fp := ""
+		if len(s.opts.TLSConfig.Certificates) > 0 &&
+			len(s.opts.TLSConfig.Certificates[0].Certificate) > 0 {
+			fp = CertFingerprint(s.opts.TLSConfig.Certificates[0].Certificate[0])
+		}
+		return s.opts.TLSConfig, fp, nil
+	}
+	if s.opts.CertDir != "" {
+		return LoadOrCreateTLS(s.opts.CertDir)
+	}
+	return nil, "", nil
 }
 
 // Stop 关闭监听并断开所有在线客户端，等待连接清理 goroutine 退出。
@@ -138,6 +181,8 @@ func (s *Server) stopLocked(ctx context.Context) error {
 	s.httpSrv = nil
 	s.ln = nil
 	s.addr = ""
+	s.tlsOn = false
+	s.fingerprint = ""
 	s.stopping = true
 	active := slices.Collect(maps.Keys(s.conns))
 	s.mu.Unlock()
@@ -164,24 +209,72 @@ func (s *Server) stopLocked(ctx context.Context) error {
 	return err
 }
 
-// Close 等价于 Stop，供应用退出时的 shutdown 链路调用。
-func (s *Server) Close(ctx context.Context) error { return s.Stop(ctx) }
+// Close 等价于 Stop 并清理尚未过期的配对码定时器，供应用退出时的 shutdown 链路调用。
+func (s *Server) Close(ctx context.Context) error {
+	if s.opts.Auth != nil {
+		s.opts.Auth.CancelPairing()
+	}
+	return s.Stop(ctx)
+}
+
+// RevokeDevice 撤销指定设备授权并立即断开该设备的全部在线连接。
+func (s *Server) RevokeDevice(deviceID string) error {
+	if s.opts.Auth != nil {
+		if err := s.opts.Auth.Revoke(deviceID); err != nil {
+			return err
+		}
+	}
+	s.DisconnectDevice(deviceID)
+	return nil
+}
+
+// DisconnectDevice 立即以 4003 关闭码断开属于指定设备的全部在线 WebSocket 连接。
+func (s *Server) DisconnectDevice(deviceID string) {
+	if deviceID == "" {
+		return
+	}
+	s.mu.Lock()
+	var targets []*serverConn
+	for c := range s.conns {
+		if c.deviceID == deviceID {
+			targets = append(targets, c)
+		}
+	}
+	s.mu.Unlock()
+	for _, c := range targets {
+		c.close(CloseUnauthorized, "device revoked")
+	}
+}
 
 // Status 返回当前服务端状态快照。
 func (s *Server) Status() ServerStatus {
 	s.mu.Lock()
 	running := s.httpSrv != nil
 	addr := s.addr
+	tlsOn := s.tlsOn
+	fp := s.fingerprint
 	clients := len(s.conns)
+	var online map[string]int
+	if clients > 0 {
+		online = make(map[string]int)
+		for c := range s.conns {
+			if c.deviceID != "" {
+				online[c.deviceID]++
+			}
+		}
+	}
 	s.mu.Unlock()
 	if !running {
 		return ServerStatus{}
 	}
 	return ServerStatus{
-		Running: true,
-		Addr:    addr,
-		URLs:    reachableURLs(addr),
-		Clients: clients,
+		Running:       true,
+		TLS:           tlsOn,
+		Fingerprint:   fp,
+		Addr:          addr,
+		URLs:          reachableURLs(addr, tlsOn),
+		Clients:       clients,
+		OnlineDevices: online,
 	}
 }
 
@@ -208,7 +301,45 @@ func (s *Server) emitChange() {
 	}
 }
 
+func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxPairBodyBytes))
+	if err != nil {
+		http.Error(w, "读取配对请求失败", http.StatusBadRequest)
+		return
+	}
+	var req pairRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		http.Error(w, "配对请求格式无效", http.StatusBadRequest)
+		return
+	}
+	dev, token, err := s.opts.Auth.ExchangePairing(req.Code, req.DeviceName)
+	if err != nil {
+		if errors.Is(err, ErrUnauthorized) {
+			http.Error(w, "配对码无效或已过期", http.StatusUnauthorized)
+			return
+		}
+		http.Error(w, "配对处理失败", http.StatusInternalServerError)
+		return
+	}
+	data, err := json.Marshal(PairResponse{DeviceID: dev.ID, Token: token})
+	if err != nil {
+		http.Error(w, "编码配对响应失败", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(data)
+}
+
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+	var deviceID string
+	if s.opts.Auth != nil {
+		id, err := s.opts.Auth.Authenticate(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		deviceID = id
+	}
 	if s.opts.Authenticate != nil {
 		if err := s.opts.Authenticate(r); err != nil {
 			http.Error(w, err.Error(), http.StatusUnauthorized)
@@ -227,6 +358,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	sc := &serverConn{
 		srv:          s,
 		ws:           raw,
+		deviceID:     deviceID,
 		ctx:          ctx,
 		cancel:       cancel,
 		notifyCh:     make(chan protocol.Notification, s.opts.QueueSize),
@@ -248,23 +380,31 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.conns[sc] = struct{}{}
 	s.wg.Add(1)
 	s.mu.Unlock()
-	defer s.wg.Done()
+	defer func() {
+		s.mu.Lock()
+		delete(s.conns, sc)
+		s.mu.Unlock()
+		s.wg.Done()
+		s.emitChange()
+	}()
+	// 在连接已注册进 s.conns 后二次确认授权未被并发撤销，彻底消除 Authenticate 与 Revoke 的 TOCTOU 窗口。
+	if s.opts.Auth != nil && !s.opts.Auth.HasDevice(deviceID) {
+		sc.close(CloseUnauthorized, "device revoked")
+		sc.cleanup()
+		return
+	}
 	s.emitChange()
 
 	sc.serve()
-
-	s.mu.Lock()
-	delete(s.conns, sc)
-	s.mu.Unlock()
-	s.emitChange()
 }
 
 type serverConn struct {
-	srv    *Server
-	ws     *websocket.Conn
-	svc    protocol.Service
-	ctx    context.Context
-	cancel context.CancelFunc
+	srv      *Server
+	ws       *websocket.Conn
+	svc      protocol.Service
+	deviceID string
+	ctx      context.Context
+	cancel   context.CancelFunc
 
 	notifyCh chan protocol.Notification
 	respCh   chan frame
@@ -599,14 +739,18 @@ func unmarshalParams(params jsontext.Value, dst any) error {
 	return json.Unmarshal(params, dst)
 }
 
-func reachableURLs(boundAddr string) []string {
+func reachableURLs(boundAddr string, tlsOn bool) []string {
+	scheme := "ws://"
+	if tlsOn {
+		scheme = "wss://"
+	}
 	host, port, err := net.SplitHostPort(boundAddr)
 	if err != nil {
-		return []string{"ws://" + boundAddr + Path}
+		return []string{scheme + boundAddr + Path}
 	}
 	ip := net.ParseIP(host)
 	if ip == nil || !ip.IsUnspecified() {
-		return []string{"ws://" + net.JoinHostPort(host, port) + Path}
+		return []string{scheme + net.JoinHostPort(host, port) + Path}
 	}
 	var urls []string
 	if addrs, err := net.InterfaceAddrs(); err == nil {
@@ -619,7 +763,7 @@ func reachableURLs(boundAddr string) []string {
 			if v4 == nil {
 				continue
 			}
-			u := "ws://" + net.JoinHostPort(v4.String(), port) + Path
+			u := scheme + net.JoinHostPort(v4.String(), port) + Path
 			if !slices.Contains(urls, u) {
 				urls = append(urls, u)
 			}
@@ -627,7 +771,7 @@ func reachableURLs(boundAddr string) []string {
 	}
 	slices.Sort(urls)
 	if len(urls) == 0 {
-		urls = append(urls, "ws://"+net.JoinHostPort("127.0.0.1", port)+Path)
+		urls = append(urls, scheme+net.JoinHostPort("127.0.0.1", port)+Path)
 	}
 	return urls
 }
