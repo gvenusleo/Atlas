@@ -39,12 +39,13 @@ Atlas 的会话核心只有一组对外接口 `protocol.Service`。桌面 GUI �
 ## 分层
 
 ```text
-cmd/atlas ───── 组装桌面入口：打开库，建核心与 hub，交给 gui
+cmd/atlas ───── 组装入口：桌面端打开库、建核心与 hub 并按需启 ws 服务端，交给 gui；移动端（规划中）经 ws 客户端连桌面端
    │
    ├─► gui ──────────────────► protocol（接口与数据类型，不依赖内部包）
-   │    └─► limuui（Mermaid 绘制与高亮适配，含 limuui/mermaid）
+   │    ├─► limuui（Mermaid 绘制与高亮适配，含 limuui/mermaid）
+   │    └─► ws（仅控制启停与读取监听状态）
    ├─► acp（预留服务端）───────┤        ▲
-   ├─► ws（预留服务端）────────┘        │ 实现              tools ─► protocol（rawOutput 形状）
+   ├─► ws（远程 WebSocket 适配）┘        │ 实现              tools ─► protocol（rawOutput 形状）
    └─► hub（多后端路由与索引）──────────┤
          ├──► core ──► agent（不依赖内部包）
          │     ├────► llm ───► agent
@@ -80,7 +81,8 @@ cmd/icon ────── 生成应用图标与托盘图标的独立开发工�
 | `schedule` | 定时任务类型、`schedule.json` 存取与触发判定；仅依赖标准库，由 `gui` 驱动，当前仅面向内置 Agent |
 | `limuui` | 将 `limu` Mermaid 图表场景（线条、描边、文字、字体度量）与 `limuui/mermaid` 源码高亮适配到 MyGo 1.0 绘制接口的本地薄适配层；仅依赖 `limu` 与 `mygo`，供 `gui` 复用 |
 | `gui` | 桌面客户端；会话功能只经 `protocol` 使用后端，禁止 import `core`、`agent`、`store`、`hub`、`acpclient`；文件树、编辑器、更改对比、终端、工作树管理、数学公式（直调 `untie`）与 Mermaid 图表（经 `limuui`）为本地功能 |
-| `acp`、`ws` | 预留服务端远程/协议适配包，负责在 `protocol` 与各自线上格式之间转换 |
+| `acp` | 预留服务端远程/协议适配包，负责在 `protocol` 与 ACP 线上格式之间转换 |
+| `ws` | 远程 WebSocket 服务端与客户端适配包，负责在 `protocol` 与 JSON/WebSocket 线上格式之间转换，仅依赖 `protocol` 与标准/WebSocket 库；客户端实现 `protocol.Service` |
 
 ## 核心数据流转
 
@@ -192,7 +194,7 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 | `agents.json` | `config`（`hub` 只读，`gui` 设置页保存，权限 `0o600`） | 外部 ACP Agent 配置列表（标识、名称、命令、参数、环境变量、启停）与默认 Agent |
 | `acp-sessions.json` | `hub` | 已使用或已同步的外部 ACP 会话本地索引（标识、归属 Agent、目录、标题、更新时间与可重载标记） |
 | `AGENTS.md` | `systemprompt` 读取，`gui` 全局指令页保存 | 对内置 Atlas 会话生效的全局系统提示词 |
-| `gui.json` | 仅 `gui` | 界面主题、配色、字体、工作树目录、托盘、侧栏分组与更改面板视图偏好 |
+| `gui.json` | 仅 `gui` | 界面主题、配色、字体、工作树目录、托盘、侧栏分组、更改面板视图与远程访问监听偏好 |
 | `schedule.json` | `schedule`（由 `gui` 驱动） | 定时任务配置；损坏时改名备份而不阻止启动 |
 
 ### `cmd/atlas-cli`、`schedule` 与 `gui`
@@ -225,4 +227,4 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 
 - **会话列表与跨进程同步**：新建、删除会话不推送跨连接通知；多进程间无实时通道，仅在写入时通过序号发现冲突；多个 App 进程并发运行可能重复触发定时任务。
 - **运行与资源限制**：单轮仅限制模型请求次数（200 次），没有时长或费用上限；任何订阅者均可取消当前轮；`ListHistory` 仍内联返回历史图片数据；高频定时任务产生的历史会话目前仅随删除任务清理。
-- **远程协议扩展（`acp`、`ws`）**：适配包负责向外部协议映射，不反过来污染 `protocol`。由于 Atlas 无权限审核，开放远程入口前必须补齐认证机制、默认仅监听回环地址并明确传输加密方案。
+- **远程协议扩展（`acp`、`ws`）**：适配包负责向外部协议映射，不反过来污染 `protocol`。当前 `ws` 处于阶段 1 链路联调态，采用明文 `ws://`（默认关闭，桌面端「设置 → 通用 → 远程访问」显式开启，默认监听回环地址 `127.0.0.1` 并支持切换局域网监听），提供全量会话控制 `protocol.Service` 映射、有界推送队列（溢出以关闭码 `4001` 断开慢客户端）与断连会话订阅清理，并预留 HTTP 升级鉴权钩子与 TLS 入口；由于 Atlas 无权限审核，正式对外发布远程访问前必须补齐单设备认证与传输加密（TLS 指纹钉扎或 CA 校验）。后续阶段 2/3 将把 `internal/gui` 拆分为 `internal/gui/kit`（共享层）、`internal/gui/desktop`（桌面端）与 `internal/gui/mobile`（移动端）。
