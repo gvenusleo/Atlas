@@ -22,6 +22,7 @@ import (
 
 	"github.com/gvenusleo/atlas/internal/protocol"
 	"github.com/gvenusleo/atlas/internal/shellenv"
+	"github.com/gvenusleo/atlas/internal/ws"
 )
 
 const (
@@ -132,12 +133,18 @@ type App struct {
 	discardOK    bool            // 用户确认了丢弃未保存的修改，再退出一次就不再问
 
 	tray *mygo.Tray // 托盘图标；偏好为不显示、或建不起来时为空
+
+	remote      *ws.Server // 桌面端内置 WebSocket 远程服务，测试时可为空
+	remoteGen   int
+	remoteErr   string
+	remoteRev   *ui.Signal[int]
+	remoteUnsub func()
 }
 
 // canPost 报告主界面是否已就绪，可接收后台 goroutine 投递回主线程的回调。
-func (a *App) canPost() bool { return a.win != nil || a.mainCtx != nil }
+func (a *App) canPost() bool { return a.win != nil || a.mainCtx != nil || a.settingsCtx != nil }
 
-// post 把后台结果投递回主线程：真实窗口走 Window.Update，无头测试走 mainCtx.Post。
+// post 把后台结果投递回主线程：真实窗口走 Window.Update，无头测试走 mainCtx/settingsCtx.Post。
 func (a *App) post(fn func()) {
 	if a.win != nil {
 		a.win.Update(fn)
@@ -145,12 +152,18 @@ func (a *App) post(fn func()) {
 	}
 	if a.mainCtx != nil {
 		a.mainCtx.Post(fn)
+		return
+	}
+	if a.settingsCtx != nil {
+		a.settingsCtx.Post(fn)
 	}
 }
 
-// Run 打开窗口，连接核心，阻塞到应用退出；退出时用 shutdown 关闭核心。
+// Run 打开窗口，连接核心，阻塞到应用退出；退出时用 shutdown 关闭核心与远程服务。
 func Run(
-	connect func(protocol.Subscriber) protocol.Service, shutdown func(context.Context) error,
+	connect func(protocol.Subscriber) protocol.Service,
+	remote *ws.Server,
+	shutdown func(context.Context) error,
 ) error {
 	// 界面是中文的：控件自带的文字（搜索框、编辑菜单等）也用中文。
 	mygo.App.SetLanguages("zh-Hans")
@@ -165,6 +178,10 @@ func Run(
 		}
 	})
 	mygo.App.OnQuit(func() {
+		if a.remoteUnsub != nil {
+			a.remoteUnsub()
+			a.remoteUnsub = nil
+		}
 		a.closeAllPanels()
 		ctx, cancel := context.WithTimeout(context.Background(), closeTimeout)
 		defer cancel()
@@ -197,6 +214,7 @@ func Run(
 		syncUpdate()
 		// 窗口就绪后再连接后端订阅，确保任何推送到达 Receive 时 a.win 已初始化完成。
 		a.service = connect(a)
+		a.attachRemote(remote)
 		a.refresh()
 		a.refreshAgents()
 		a.start(a.current)
@@ -232,6 +250,7 @@ func newApp() *App {
 		unsaved:         newUnsavedAsk(),
 		termClose:       newTermCloseAsk(),
 		quitDirtySig:    ui.NewSignal(0),
+		remoteRev:       ui.NewSignal(0),
 		settings: settingsPage{
 			models: newModelsPage(),
 			agents: newAgentsPage(),

@@ -248,6 +248,28 @@ func (c *conn) isSubscribed(fullID string) bool {
 	return c.subscribed[fullID]
 }
 
+// Close 从 Hub 摘除该连接并取消其尚未显式关闭的外部会话订阅，避免远端反复重连后泄漏连接表。
+func (c *conn) Close() error {
+	c.hub.mu.Lock()
+	c.hub.conns = slices.DeleteFunc(c.hub.conns, func(item *conn) bool { return item == c })
+	c.hub.mu.Unlock()
+
+	c.subMu.Lock()
+	ids := slices.Collect(maps.Keys(c.subscribed))
+	clear(c.subscribed)
+	c.subMu.Unlock()
+
+	var errs []error
+	ctx, cancel := context.WithTimeout(context.Background(), listSyncTimeout)
+	defer cancel()
+	for _, id := range ids {
+		if err := c.CloseSession(ctx, protocol.CloseSessionRequest{SessionID: id}); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func (c *conn) requireExternal(fullID string) (*acpclient.Client, string, error) {
 	agentID, remoteID, _ := parseSessionID(fullID)
 	if !c.isSubscribed(fullID) {

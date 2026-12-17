@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -213,6 +214,9 @@ type settingsPage struct {
 	diffBrowse         *ui.Signal[int] // 0: 单文件, 1: 连续滚动
 	diffList           *ui.Signal[int] // 0: 目录树, 1: 平铺
 	diffWrap           *ui.Signal[bool]
+	remoteOn           *ui.Signal[bool]
+	remoteScope        *ui.Signal[int] // 0: 仅本机, 1: 局域网
+	remotePort         *ui.Signal[string]
 	cli                cliInstallState
 	global             globalInstructions
 	models             modelsPage
@@ -271,6 +275,9 @@ func (a *App) openSettings() {
 		diffBrowse:       ui.NewSignal(boolIndex(a.prefs.Diff.AllFiles)),
 		diffList:         ui.NewSignal(boolIndex(a.prefs.Diff.FlatList)),
 		diffWrap:         ui.NewSignal(!a.prefs.Diff.NoWrap),
+		remoteOn:         ui.NewSignal(a.prefs.Remote.Enabled),
+		remoteScope:      ui.NewSignal(boolIndex(a.prefs.Remote.LAN)),
+		remotePort:       ui.NewSignal(strconv.Itoa(a.prefs.Remote.effectivePort())),
 		global:           globalInstructions{text: ui.NewSignal("")},
 		models:           newModelsPage(),
 		agents:           newAgentsPage(),

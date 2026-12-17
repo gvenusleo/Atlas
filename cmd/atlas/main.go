@@ -21,6 +21,7 @@ import (
 	"github.com/gvenusleo/atlas/internal/hub"
 	"github.com/gvenusleo/atlas/internal/store"
 	"github.com/gvenusleo/atlas/internal/tools"
+	"github.com/gvenusleo/atlas/internal/ws"
 )
 
 func main() {
@@ -55,10 +56,16 @@ func main() {
 			log.Printf("清理命令日志失败: %v", err)
 		}
 	}()
+	remote := ws.NewServer(h.Connect, ws.ServerOptions{
+		DefaultCwd: func() string {
+			home, _ := os.UserHomeDir()
+			return home
+		},
+	})
 	shutdown := func(ctx context.Context) error {
-		return errors.Join(h.Close(ctx), c.Close(ctx))
+		return errors.Join(remote.Close(ctx), h.Close(ctx), c.Close(ctx))
 	}
-	if err := gui.Run(h.Connect, shutdown); err != nil {
+	if err := gui.Run(h.Connect, remote, shutdown); err != nil {
 		log.Fatal(err)
 	}
 }

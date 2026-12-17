@@ -532,6 +532,9 @@ func (a *App) generalSettings() {
 			}).Style(s.FontSize(captionSize), s.TextColor(s.Palette.Danger), s.Padding(0, space1))
 		})
 	})
+	settingSection("远程访问", func() {
+		a.remoteSettings()
+	})
 	settingSection("关于", func() {
 		a.aboutSettings()
 	})

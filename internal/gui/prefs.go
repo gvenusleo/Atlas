@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo"
+
+	"github.com/gvenusleo/atlas/internal/ws"
 )
 
 // 这个文件只管偏好的内容与它在磁盘上的格式；偏好怎样生效、怎样改，见 settings.go。
@@ -22,7 +24,22 @@ const (
 	groupOrderKey     = "session_group_order"
 	groupCollapsedKey = "session_group_collapsed"
 	diffPrefsKey      = "diff"
+	remotePrefsKey    = "remote"
 )
+
+// remotePrefs 是桌面端远程访问的本地调试监听偏好；零值表示关闭、仅监听回环默认端口。
+type remotePrefs struct {
+	Enabled bool `json:"enabled,omitzero"`
+	LAN     bool `json:"lan,omitzero"`
+	Port    int  `json:"port,omitzero"`
+}
+
+func (r remotePrefs) effectivePort() int {
+	if r.Port <= 0 || r.Port > 65535 {
+		return ws.DefaultPort
+	}
+	return r.Port
+}
 
 // diffPrefs 是设置页里更改面板的全局默认视图偏好；零值即默认行为（合并对比、
 // 单文件切换、目录树、自动换行），首次打开会话的更改面板时继承，会话内调整互不影响。
@@ -45,6 +62,7 @@ type prefs struct {
 	SessionGroupOrder     []string         `json:"session_group_order,omitempty"`
 	SessionGroupCollapsed []string         `json:"session_group_collapsed,omitempty"`
 	Diff                  diffPrefs        `json:"diff,omitzero"`
+	Remote                remotePrefs      `json:"remote,omitzero"`
 }
 
 // loadPrefs 读取 dir 下的偏好。文件缺失、损坏或值不认识时用默认值，不阻止启动。
@@ -70,6 +88,12 @@ func loadPrefs(dir string) prefs {
 			var d diffPrefs
 			if json.Unmarshal(value, &d) != nil {
 				delete(fields, diffPrefsKey)
+			}
+		}
+		if value, ok := fields[remotePrefsKey]; ok {
+			var r remotePrefs
+			if json.Unmarshal(value, &r) != nil {
+				delete(fields, remotePrefsKey)
 			}
 		}
 		data, err = json.Marshal(fields)

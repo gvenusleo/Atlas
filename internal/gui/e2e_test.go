@@ -9,12 +9,14 @@ import (
 	"image/color"
 	"image/png"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -28,6 +30,7 @@ import (
 	"github.com/gvenusleo/atlas/internal/protocol"
 	"github.com/gvenusleo/atlas/internal/schedule"
 	"github.com/gvenusleo/atlas/internal/store"
+	"github.com/gvenusleo/atlas/internal/ws"
 )
 
 const composerPlaceholder = "/ 调用技能 · @ 引用文件 · 拖入图片或文件"
@@ -1416,6 +1419,91 @@ func TestGUIHeadlessTerminalCloseConfirmE2E(t *testing.T) {
 	})
 	waitForUI(t, tt, "确认后关闭运行中终端并收起面板", func() bool {
 		return !tt.HasText("关闭终端") && !tt.HasText("关闭正在运行的终端？")
+	})
+	assertUIReactiveHealth(t, tt)
+}
+
+// TestE2ERemoteAccessSettings 验证桌面设置页开启远程访问、实时展示连接数、接受远端客户端并关闭的全流程。
+func TestE2ERemoteAccessSettings(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	_, atlasDir, dbPath := setupGUIEnv(t, srv.URL)
+
+	// 预先分配一个空闲端口写入 gui.json，避免与本机可能运行的 Atlas 进程冲突。
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	guiPrefs := fmt.Sprintf(`{"remote":{"port":%d}}`, port)
+	if err := os.WriteFile(filepath.Join(atlasDir, "gui.json"), []byte(guiPrefs), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := store.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := core.New(db, core.Options{})
+	h := hub.New(c.Connect, hub.Options{ConfigDir: atlasDir})
+	remote := ws.NewServer(h.Connect, ws.ServerOptions{})
+	app := gui.New(h.Connect)
+	app.AttachRemote(remote)
+
+	tt := ui.NewTester(app.SettingsView(), 820, 620)
+	t.Cleanup(func() {
+		app.Close()
+		tt.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = remote.Close(ctx)
+		_ = h.Close(ctx)
+		_ = c.Close(ctx)
+	})
+	tt.Frame()
+
+	waitForUI(t, tt, "远程访问分节就绪", func() bool {
+		return tt.HasText("远程访问") && tt.HasText("开启远程访问")
+	})
+
+	// 1. 开启远程访问开关，界面应显示连接地址与「等待连接」。
+	toggle, ok := tt.AccessByRole(ui.RoleSwitch, "开启远程访问")
+	if !ok {
+		t.Fatal("未找到「开启远程访问」开关")
+	}
+	tt.ClickAt(ui.Point{
+		X: toggle.Bounds.X + toggle.Bounds.W/2,
+		Y: toggle.Bounds.Y + toggle.Bounds.H/2,
+	})
+	wantURL := "ws://127.0.0.1:" + strconv.Itoa(port) + ws.Path
+	waitForUI(t, tt, "远程服务端启动并展示连接地址", func() bool {
+		return remote.Status().Running && tt.HasText(wantURL) && tt.HasText("等待连接")
+	})
+
+	// 2. 使用真实 ws.Client 连入，界面连接数实时更新为「已连接 1 台设备」。
+	cli, err := ws.Dial(t.Context(), wantURL, nil, ws.ClientOptions{})
+	if err != nil {
+		t.Fatalf("远端客户端连入失败: %v", err)
+	}
+	waitForUI(t, tt, "界面更新在线设备数", func() bool {
+		return tt.HasText("已连接 1 台设备")
+	})
+	_ = cli.Close()
+	waitForUI(t, tt, "远端断开后恢复等待连接", func() bool {
+		return tt.HasText("等待连接")
+	})
+
+	// 3. 关闭开关，服务端停止并隐藏连接地址卡片。
+	tt.ClickAt(ui.Point{
+		X: toggle.Bounds.X + toggle.Bounds.W/2,
+		Y: toggle.Bounds.Y + toggle.Bounds.H/2,
+	})
+	waitForUI(t, tt, "关闭开关后停止监听并隐藏连接地址", func() bool {
+		return !remote.Status().Running && !tt.HasText(wantURL)
 	})
 	assertUIReactiveHealth(t, tt)
 }
