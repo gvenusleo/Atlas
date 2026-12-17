@@ -481,3 +481,51 @@ func TestMobileRemoteConfigCancelAndReconnectCatchupE2E(t *testing.T) {
 	}
 	assertReactiveHealth(t, tt)
 }
+
+// 移动端安全区与软键盘布局回归测试：MyGo 根节点已自动应用窗口 SafeArea，
+// 页面与输入栏不得重复叠加顶部/底部安全区，弹出软键盘后发送栏应紧贴键盘上方。
+func TestMobileSafeAreaNoDoubleInsetE2E(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "ok")
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	stack := setupRemoteStack(t, llmSrv.URL)
+	_, tt := mountMobileApp(t)
+
+	// 会话页 TopBar 顶部应紧贴状态栏安全区（59），不得重复叠加到 118+。
+	connBtn, ok := tt.Find("远程连接")
+	if !ok {
+		t.Fatal("未找到会话页顶部远程连接按钮")
+	}
+	if connBtn.Y >= 95 {
+		t.Fatalf("会话页 TopBar 顶部位置 = %.1f，存在 SafeArea.Top 重复留白", connBtn.Y)
+	}
+
+	pairFromLanding(t, tt, stack.newPairingURI(t))
+	createFirstSession(t, tt)
+
+	// 模拟系统弹出 320 DIP 高的软键盘：窗口高 844，键盘顶边位于 Y = 524。
+	tt.SetInsets(59, 0, 320, 0)
+	tt.Frame()
+
+	backBtn, ok := tt.Find("返回")
+	if !ok {
+		t.Fatal("未找到对话页顶部返回按钮")
+	}
+	if backBtn.Y >= 95 {
+		t.Fatalf("对话页 TopBar 顶部位置 = %.1f，存在 SafeArea.Top 重复留白", backBtn.Y)
+	}
+
+	sendBtn, ok := tt.Find("发送")
+	if !ok {
+		t.Fatal("未找到对话页发送按钮")
+	}
+	const keyboardTop = 844 - 320
+	gap := keyboardTop - (sendBtn.Y + sendBtn.H)
+	if gap < 0 || gap > 32 {
+		t.Fatalf("软键盘弹出后发送按钮底边 = %.1f，距键盘顶边(%d) 间隙 %.1f 超出预期，疑似重复叠加 SafeArea.Bottom",
+			sendBtn.Y+sendBtn.H, keyboardTop, gap)
+	}
+	assertReactiveHealth(t, tt)
+}

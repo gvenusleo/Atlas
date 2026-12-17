@@ -44,15 +44,11 @@ func (a *App) view() {
 }
 
 func (a *App) toastOverlay() {
-	c := ui.Current()
-	safe := c.SafeArea()
 	ui.Show(func() bool { return a.toastSig.Get() != "" }, func() {
-		ui.Box().Style(s.Dynamic(func() s.Attr {
-			return s.Of(
-				s.Position(s.Absolute), s.Left(kit.Space4), s.Right(kit.Space4),
-				s.Top(safe.Get().Top+52), s.Align(s.Center),
-			)
-		})).Children(func() {
+		ui.Box().Style(
+			s.Position(s.Absolute), s.Left(kit.Space4), s.Right(kit.Space4),
+			s.Top(52), s.Align(s.Center),
+		).Children(func() {
 			ui.Box().Style(
 				s.Padding(kit.Space2, kit.Space4), s.Radius(kit.RadiusLG),
 				s.Background(s.Palette.Inverse), kit.PopoverShadowAttr,

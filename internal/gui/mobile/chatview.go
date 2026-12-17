@@ -14,8 +14,6 @@ import (
 )
 
 func (a *App) chatView(rawID string) {
-	c := ui.Current()
-	safe := c.SafeArea()
 	id, err := url.PathUnescape(rawID)
 	if err != nil {
 		id = rawID
@@ -24,10 +22,6 @@ func (a *App) chatView(rawID string) {
 
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background)).
 		Children(func() {
-			ui.Box().Style(s.Dynamic(func() s.Attr {
-				return s.Of(s.Height(safe.Get().Top), s.NoShrink(true),
-					s.Background(s.Palette.Background))
-			}))
 			a.chatTopBar(ch)
 			ui.Divider()
 			ui.Dynamic(func() {
@@ -39,7 +33,7 @@ func (a *App) chatView(rawID string) {
 			a.chatPlanCard(ch)
 			a.chatMessagesArea(ch)
 			a.chatStatusAndQueue(ch)
-			a.chatComposer(ch, safe)
+			a.chatComposer(ch)
 		})
 }
 
@@ -289,14 +283,12 @@ func (a *App) queuedPromptsStrip(ch *chatSession) {
 	})
 }
 
-func (a *App) chatComposer(ch *chatSession, safe ui.Reader[ui.Insets]) {
-	ui.Column().Style(s.Dynamic(func() s.Attr {
-		return s.Of(
-			s.Width(s.Fill), s.Background(s.Palette.Background), kit.TopSubtleBorderStyle,
-			s.Padding(kit.Space2, kit.Space3, max(kit.Space2, safe.Get().Bottom), kit.Space3),
-			s.Gap(kit.Space2), s.NoShrink(true),
-		)
-	})).Children(func() {
+func (a *App) chatComposer(ch *chatSession) {
+	ui.Column().Style(
+		s.Width(s.Fill), s.Background(s.Palette.Background), kit.TopSubtleBorderStyle,
+		s.Padding(kit.Space2, kit.Space3),
+		s.Gap(kit.Space2), s.NoShrink(true),
+	).Children(func() {
 		a.composerAttachments(ch)
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.End), s.Gap(kit.Space2)).Children(func() {
 			ui.ButtonBase().OnClick(func() { a.pickImages(ch) }).

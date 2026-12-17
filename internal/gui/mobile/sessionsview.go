@@ -12,14 +12,8 @@ import (
 )
 
 func (a *App) sessionsView() {
-	c := ui.Current()
-	safe := c.SafeArea()
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background)).
 		Children(func() {
-			ui.Box().Style(s.Dynamic(func() s.Attr {
-				return s.Of(s.Height(safe.Get().Top), s.NoShrink(true),
-					s.Background(s.Palette.Background))
-			}))
 			uimobile.TopBar(uimobile.TopBarOptions{
 				Title: "Atlas",
 				Leading: func() {
@@ -45,23 +39,21 @@ func (a *App) sessionsView() {
 			ui.Dynamic(func() {
 				a.connRev.Get()
 				if a.connState != connConnected && len(a.sessions) == 0 {
-					a.disconnectedLanding(safe)
+					a.disconnectedLanding()
 					return
 				}
-				a.connectedSessionsBody(safe)
+				a.connectedSessionsBody()
 			})
 		})
 }
 
-func (a *App) disconnectedLanding(safe ui.Reader[ui.Insets]) {
+func (a *App) disconnectedLanding() {
 	ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill)).Children(func() {
-		ui.Column().Style(s.Dynamic(func() s.Attr {
-			return s.Of(
-				s.Width(s.Fill),
-				s.Padding(kit.Space6, kit.Space4, max(kit.Space6, safe.Get().Bottom), kit.Space4),
-				s.Gap(kit.Space4),
-			)
-		})).Children(func() {
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Padding(kit.Space6, kit.Space4),
+			s.Gap(kit.Space4),
+		).Children(func() {
 			ui.Column().Style(
 				s.Padding(kit.Space5), s.Gap(kit.Space3),
 				s.Radius(kit.RadiusLG), s.Background(s.Palette.Surface),
@@ -90,7 +82,7 @@ func (a *App) disconnectedLanding(safe ui.Reader[ui.Insets]) {
 	})
 }
 
-func (a *App) connectedSessionsBody(safe ui.Reader[ui.Insets]) {
+func (a *App) connectedSessionsBody() {
 	ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
 		ui.Dynamic(func() {
 			a.connRev.Get()
@@ -107,13 +99,11 @@ func (a *App) connectedSessionsBody(safe ui.Reader[ui.Insets]) {
 			PullToRefresh(a.sessionsRefreshing, a.refreshSessions).
 			Style(s.Grow(1), s.Width(s.Fill)).
 			Children(func() {
-				ui.Column().Style(s.Dynamic(func() s.Attr {
-					return s.Of(
-						s.Width(s.Fill),
-						s.Padding(kit.Space2, 0, max(kit.Space5, safe.Get().Bottom), 0),
-						s.Gap(kit.Space4),
-					)
-				})).Children(func() {
+				ui.Column().Style(
+					s.Width(s.Fill),
+					s.Padding(kit.Space2, 0, kit.Space5, 0),
+					s.Gap(kit.Space4),
+				).Children(func() {
 					a.sessionsListContent()
 				})
 			})
