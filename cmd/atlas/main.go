@@ -17,7 +17,7 @@ import (
 
 	"github.com/gvenusleo/atlas/internal/config"
 	"github.com/gvenusleo/atlas/internal/core"
-	"github.com/gvenusleo/atlas/internal/gui"
+	"github.com/gvenusleo/atlas/internal/gui/desktop"
 	"github.com/gvenusleo/atlas/internal/hub"
 	"github.com/gvenusleo/atlas/internal/store"
 	"github.com/gvenusleo/atlas/internal/tools"
@@ -26,7 +26,7 @@ import (
 
 func main() {
 	if runtime.GOOS == "windows" && len(os.Args) == 2 && os.Args[1] == "--uninstall-cli" {
-		if err := gui.UninstallCLI(); err != nil {
+		if err := desktop.UninstallCLI(); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -65,7 +65,7 @@ func main() {
 	shutdown := func(ctx context.Context) error {
 		return errors.Join(remote.Close(ctx), h.Close(ctx), c.Close(ctx))
 	}
-	if err := gui.Run(h.Connect, remote, shutdown); err != nil {
+	if err := desktop.Run(h.Connect, remote, shutdown); err != nil {
 		log.Fatal(err)
 	}
 }

@@ -62,4 +62,4 @@ jobs:
       - name: 测试命令超时与日志清理
         run: go test ./internal/tools -count=1
       - name: 测试命令行工具的用户 PATH 安装与卸载
-        run: go test ./internal/gui -run '^TestCLIUserPath' -count=1
+        run: go test ./internal/gui/desktop -run '^TestCLIUserPath' -count=1
