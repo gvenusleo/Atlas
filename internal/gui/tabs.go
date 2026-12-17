@@ -40,6 +40,7 @@ var (
 	)
 	tabCloseBtnStyle = s.Of(
 		s.Width(tabCloseSize), s.Height(tabCloseSize), s.Radius(radiusSM),
+		s.HitSlop(3),
 		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
 		s.Hover(s.Background(tokenFillHover)),
 		s.Pressed(s.Background(tokenFillPressed)),

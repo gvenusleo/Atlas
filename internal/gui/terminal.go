@@ -17,6 +17,7 @@ import (
 type shell struct {
 	id          int
 	term        *terminal.Terminal
+	customCmd   bool // 直接执行一次性命令（如外部 Agent 登录），未套交互式 shell
 	titleSig    *ui.Signal[string]
 	dirSig      *ui.Signal[string]
 	findOpen    *ui.Signal[bool]
@@ -25,6 +26,38 @@ type shell struct {
 	findTotal   *ui.Signal[int]
 	findSynced  int // 上次由 Ghostty OnSearch 同步的 0-based 序号，避免回调与 Watch 互触发
 	el          ui.Element
+}
+
+// isRunning 报告终端当前是否仍在执行前台命令（或一次性登录命令尚未退出）。
+func (sh *shell) isRunning() bool {
+	if sh == nil || sh.term == nil {
+		return false
+	}
+	select {
+	case <-sh.term.Done():
+		return false
+	default:
+	}
+	if sh.customCmd {
+		return true
+	}
+	return sh.term.ShellStatus().Phase == terminal.ShellRunning
+}
+
+// termCloseAsk 记录待确认关闭的终端标签集合。
+type termCloseAsk struct {
+	ch      *chat
+	terms   []*shell
+	running int
+	open    *ui.Signal[bool]
+	rev     *ui.Signal[int]
+}
+
+func newTermCloseAsk() termCloseAsk {
+	return termCloseAsk{
+		open: ui.NewSignal(false),
+		rev:  ui.NewSignal(0),
+	}
 }
 
 func (a *App) toggleTerminal() { a.togglePanel(termPanel) }
@@ -64,6 +97,8 @@ func (a *App) newTerminalWith(ch *chat, command []string, extraEnv map[string]st
 		OnDirChange: func(dir string) {
 			a.post(func() { sh.dirSig.Set(dir) })
 		},
+		// 注册空回调以开启任意 shell 的 OSC 133 追踪，供关闭标签前查询 ShellStatus。
+		OnShellStatus: func(terminal.ShellStatus) {},
 		OnSearch: func(st terminal.SearchStatus) {
 			a.post(func() {
 				sh.findTotal.Set(st.Total)
@@ -92,6 +127,7 @@ func (a *App) newTerminalWith(ch *chat, command []string, extraEnv map[string]st
 		opts.Command = append([]string{bin}, command[1:]...)
 		opts.Env = env
 		opts.ShellIntegration = false
+		sh.customCmd = true
 	}
 	term, err := terminal.New(opts)
 	if err != nil {
@@ -202,6 +238,36 @@ func (ch *chat) moveTerm(from, to int) {
 	ch.terms = ui.MoveItems(slices.Clone(ch.terms), []int{from}, to)
 	ch.termTab = slices.Index(ch.terms, active)
 	ch.syncTerms()
+}
+
+// requestCloseTerms 处理用户主动关闭终端标签：全为空闲时直接关闭，有运行中命令时先弹确认框。
+func (a *App) requestCloseTerms(ch *chat, terms []*shell) {
+	if ch == nil || len(terms) == 0 || peekSig(a.termClose.open) {
+		return
+	}
+	running := 0
+	for _, sh := range terms {
+		if sh.isRunning() {
+			running++
+		}
+	}
+	if running == 0 {
+		ch.closeSelectedTerms(terms)
+		return
+	}
+	a.termClose.ch = ch
+	a.termClose.terms = slices.Clone(terms)
+	a.termClose.running = running
+	bump(a.termClose.rev)
+	setSig(a.termClose.open, true)
+}
+
+func (a *App) confirmCloseTerms() {
+	ch, terms := a.termClose.ch, a.termClose.terms
+	a.termClose.ch, a.termClose.terms, a.termClose.running = nil, nil, 0
+	if ch != nil && len(terms) > 0 {
+		ch.closeSelectedTerms(terms)
+	}
 }
 
 func (ch *chat) closeSelectedTerms(terms []*shell) {

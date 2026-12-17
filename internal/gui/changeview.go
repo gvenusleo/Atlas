@@ -662,18 +662,20 @@ func (a *App) changeSidebar(ch *chat) {
 			}
 			return listTree
 		}
-		ui.DynamicOn(mode, func(m listMode) {
-			switch m {
-			case listEmpty:
-				panelEmpty(searchIcon, "没有匹配的更改", "", "清除筛选", func() {
-					cp.filterSig.Set("")
-					a.onChangeFilterChanged(ch)
-				})
-			case listFlat:
-				a.changeFlatList(ch)
-			case listTree:
-				a.changeOutline(ch)
-			}
+		listTooltipScope(func() {
+			ui.DynamicOn(mode, func(m listMode) {
+				switch m {
+				case listEmpty:
+					panelEmpty(searchIcon, "没有匹配的更改", "", "清除筛选", func() {
+						cp.filterSig.Set("")
+						a.onChangeFilterChanged(ch)
+					})
+				case listFlat:
+					a.changeFlatList(ch)
+				case listTree:
+					a.changeOutline(ch)
+				}
+			})
 		})
 	})
 }

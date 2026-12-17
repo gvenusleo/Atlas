@@ -170,7 +170,7 @@ func (a *App) sidebarBody() {
 		case modeEmpty:
 			panelEmpty(nil, "没有会话", "发送消息后，会话会列在这里", "", nil)
 		case modeList:
-			a.sessionGroups()
+			listTooltipScope(a.sessionGroups)
 			ui.Show(func() bool { return a.errSig.Get() != "" }, func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(space2), s.Padding(space1, sidebarInset)).
 					Children(func() {

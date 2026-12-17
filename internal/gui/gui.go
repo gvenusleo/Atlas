@@ -127,6 +127,7 @@ type App struct {
 	branchRev    *ui.Signal[int]
 
 	unsaved      unsavedAsk      // 关闭有未保存修改的文件标签时的确认
+	termClose    termCloseAsk    // 关闭正在运行命令的终端标签时的确认
 	quitDirtySig *ui.Signal[int] // 等待确认退出时，有未保存修改的文件标签数
 	discardOK    bool            // 用户确认了丢弃未保存的修改，再退出一次就不再问
 
@@ -229,6 +230,7 @@ func newApp() *App {
 		fileDlgRev:      ui.NewSignal(0),
 		branchRev:       ui.NewSignal(0),
 		unsaved:         newUnsavedAsk(),
+		termClose:       newTermCloseAsk(),
 		quitDirtySig:    ui.NewSignal(0),
 		settings: settingsPage{
 			models: newModelsPage(),

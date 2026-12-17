@@ -139,7 +139,7 @@ func (a *App) closeActiveInspectorTab(ch *chat) bool {
 		}
 		return true
 	case ch.panelOpen(termPanel) && len(ch.terms) > 0:
-		ch.closeSelectedTerms([]*shell{ch.terms[ch.termTab]})
+		a.requestCloseTerms(ch, []*shell{ch.terms[ch.termTab]})
 		return true
 	default:
 		return false

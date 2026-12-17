@@ -620,9 +620,13 @@ func (v *changeView) apply(
 		if v.diff.New.String() != data.after {
 			v.diff.New.Reset(data.after)
 		}
+		if !slices.Equal(v.diff.Flagged, data.flags) {
+			v.diff.Flagged = data.flags
+			v.diff.Refresh()
+		}
 		return
 	}
-	d := v.newDiffState(opts)
+	d := v.newDiffState(opts, data.flags)
 	oldBuf, newBuf := editor.NewBuffer(data.before), editor.NewBuffer(data.after)
 	lang := editor.LanguageFor(v.path)
 	oldBuf.SetLanguage(lang)
@@ -635,10 +639,11 @@ func (v *changeView) apply(
 	}
 }
 
-func (v *changeView) newDiffState(opts changeOptions) *editor.DiffState {
+func (v *changeView) newDiffState(opts changeOptions, flags []editor.DiffFlag) *editor.DiffState {
 	return &editor.DiffState{
 		Wrap:             !opts.noWrap,
 		IgnoreWhitespace: opts.ignoreWhitespace,
+		Flagged:          flags,
 		Font:             codeFont,
 		ScrollPastEnd:    !opts.allFiles,
 		FitContent:       opts.allFiles,

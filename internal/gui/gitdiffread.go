@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 
 	"github.com/gvenusleo/atlas/internal/imaging"
 )
@@ -39,6 +40,7 @@ type changeData struct {
 	kind     diffContentKind
 	before   string
 	after    string
+	flags    []editor.DiffFlag // 合并冲突文件在新侧高亮的冲突标记行区间
 	oldImg   *changeImage
 	newImg   *changeImage
 	title    string
@@ -264,7 +266,41 @@ func readTextChange(
 	if before == after && c.oldRef != "" && c.newRef != "" {
 		return metadataOnlyInfo(c)
 	}
-	return changeData{kind: diffViewText, before: before, after: after}
+	var flags []editor.DiffFlag
+	if c.kind == changeConflict && c.newRef == refWorktree {
+		flags = conflictFlags(after)
+	}
+	return changeData{kind: diffViewText, before: before, after: after, flags: flags}
+}
+
+// conflictFlags 扫描工作区文件中的 Git 合并冲突标记区间，供 DiffView 以警告色标出。
+func conflictFlags(text string) []editor.DiffFlag {
+	var flags []editor.DiffFlag
+	start := -1
+	lineNo := 0
+	for line := range strings.SplitSeq(text, "\n") {
+		switch {
+		case strings.HasPrefix(line, "<<<<<<<"):
+			if start >= 0 {
+				flags = append(flags, editor.DiffFlag{
+					Side: editor.DiffNew, First: start, Last: start,
+				})
+			}
+			start = lineNo
+		case start >= 0 && strings.HasPrefix(line, ">>>>>>>"):
+			flags = append(flags, editor.DiffFlag{
+				Side: editor.DiffNew, First: start, Last: lineNo,
+			})
+			start = -1
+		}
+		lineNo++
+	}
+	if start >= 0 {
+		flags = append(flags, editor.DiffFlag{
+			Side: editor.DiffNew, First: start, Last: start,
+		})
+	}
+	return flags
 }
 
 func readTextSide(
