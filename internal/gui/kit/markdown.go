@@ -3,6 +3,7 @@ package kit
 import (
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/egoist/mygo/ui/markdown/parser"
 )
@@ -35,6 +36,41 @@ func InitMarkdownOptions(
 	o.Extensions = parser.Default | parser.ExtDollarMath
 	o.EnableFrontmatter()
 	math.Bind(o)
+}
+
+// CloneMarkdownOptions 为单个 Markdown 视图生成独立的选项副本并绑定当前配色与代码字体。
+func CloneMarkdownOptions(
+	base *markdown.Options, palette, codeFont string,
+) *markdown.Options {
+	var mdTheme *markdown.Theme
+	if base.Theme != nil {
+		th := *base.Theme
+		th.Link = s.Palette.Accent
+		th.CodeColors = MarkdownCodeColors(SchemeByID(palette))
+		if codeFont != "" {
+			th.CodeFont = codeFont
+		}
+		mdTheme = &th
+	}
+	o := &markdown.Options{
+		Theme:              mdTheme,
+		Extensions:         base.Extensions,
+		PreserveLineBreaks: base.PreserveLineBreaks,
+		Math:               base.Math,
+		InlineMath:         base.InlineMath,
+		Reveal:             base.Reveal,
+		ShareSelection:     base.ShareSelection,
+	}
+	o.EnableFrontmatter()
+	return o
+}
+
+// IsSafeExternalURL 判断链接是否为允许交由系统打开的安全协议（http/https/mailto）。
+func IsSafeExternalURL(dest string) bool {
+	lower := strings.ToLower(strings.TrimSpace(dest))
+	return strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "mailto:")
 }
 
 // IsImageParagraph 沿用 MyGo 对纯图片段落的判定，混有文字的段落交给默认渲染器。

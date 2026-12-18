@@ -1,6 +1,9 @@
 package kit
 
 import (
+	"slices"
+
+	"github.com/egoist/mygo/plugins/loading"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
@@ -144,5 +147,94 @@ func StatusDot(boxSize float32, color s.Color) {
 		ui.Row().Style(
 			s.Width(Space1), s.Height(Space1), s.Radius(RadiusXS), s.Background(color),
 		)
+	})
+}
+
+// PaletteGridOptions 配置跨端共享的配色选择网格版式。
+type PaletteGridOptions struct {
+	Columns    int
+	ItemHeight float32
+	FontSize   float32
+	IconSize   float32
+	Radius     float32
+	Gap        float32
+	CardPadX   float32
+	InnerGap   float32
+	CardStyle  s.Attr
+	KeyPrefix  string
+}
+
+// PaletteGrid 渲染跨端共享的配色方案单选网格（同心圆色标 + 名称 + 选中勾标）。
+func PaletteGrid(
+	key, label string, selected *ui.Signal[string],
+	onChange func(id string), opts PaletteGridOptions,
+) {
+	isPicked := ui.NewSelector(selected)
+	cols := max(opts.Columns, 1)
+	cardStyle := s.Of(
+		s.Grow(1), s.MinWidth(0), s.Height(opts.ItemHeight),
+		s.Padding(0, opts.CardPadX), s.Radius(opts.Radius),
+		s.BorderWidth(1), s.BorderColor(s.Transparent),
+		s.TextColor(s.Palette.TextMuted),
+		s.Hover(s.Background(TokenFillHover), s.TextColor(s.Palette.Text)),
+		s.Pressed(s.Background(TokenFillPressed), s.TextColor(s.Palette.Text)),
+		s.Checked(
+			s.Background(TokenSurfaceElevated),
+			s.BorderColor(s.Palette.Focus), s.TextColor(s.Palette.Text),
+		),
+		opts.CardStyle,
+	)
+	ui.RadioGroup(func() {
+		for row := range slices.Chunk(SchemeChoices, cols) {
+			ui.Row().Style(s.Width(s.Fill), s.Gap(opts.Gap)).Children(func() {
+				for _, sc := range row {
+					card := ui.RadioBase(selected, sc.ID).Key(opts.KeyPrefix + sc.ID).
+						Style(cardStyle).Label(sc.Name)
+					card.OnChange(func() {
+						if onChange != nil {
+							onChange(selected.Peek())
+						}
+					})
+					card.Children(func() {
+						ui.Row().Style(
+							s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(opts.InnerGap),
+						).Children(func() {
+							PaletteRingSwatch(sc.Scheme)
+							ui.Text(sc.Name).Style(
+								s.FontSize(opts.FontSize), s.SingleLine(true),
+								s.Grow(1), s.MinWidth(0),
+							)
+							ui.Show(func() bool { return isPicked.Is(sc.ID) }, func() {
+								ui.Icon(CheckIcon).Style(
+									s.FontSize(opts.IconSize), s.TextColor(s.Palette.Accent),
+									s.NoShrink(true),
+								)
+							})
+						})
+					})
+				}
+				for range cols - len(row) {
+					ui.Row().Style(s.Grow(1), s.MinWidth(0))
+				}
+			})
+		}
+	}).Key(key).Style(s.Width(s.Fill), s.Gap(opts.Gap)).Label(label)
+}
+
+// PagingToastCapsule 渲染不挤动消息列表的顶部居中分页加载浮层胶囊。
+func PagingToastCapsule(label string, fontSize float32) {
+	ui.Row().Style(
+		s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(Space2),
+		s.Justify(s.Center),
+	).PassThrough(true).Children(func() {
+		ui.Row().Style(
+			s.Align(s.Center), s.Gap(Space1+2), s.Padding(Space1, Space3),
+			s.Radius(RadiusLG), s.Background(TokenSurfaceElevated),
+			s.BorderWidth(1), s.BorderColor(TokenBorderSubtle), CardShadowAttr,
+		).Children(func() {
+			loading.Ring(loading.Options{Size: IconXS, Color: s.Palette.TextMuted}).
+				Style(s.NoShrink(true))
+			ui.Text(label).Style(s.FontSize(fontSize), s.TextColor(s.Palette.TextMuted))
+		})
 	})
 }

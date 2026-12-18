@@ -1103,3 +1103,47 @@ func ToolPathLabel(cwd, path string, line int) string {
 	}
 	return label
 }
+
+// AcceptsRunState 报告新收到的运行态更新版本是否应覆盖当前运行态。
+func AcceptsRunState(cur, next protocol.RunStateUpdate) bool {
+	return next.Version > cur.Version || next.Version == 0 && cur.Version == 0
+}
+
+// ApplyPlan 将单条 PlanUpdate 合入计划列表，并在全部计划移除后返回清空的切片。
+func ApplyPlan(plans []protocol.PlanState, u protocol.PlanUpdate) []protocol.PlanState {
+	match := func(p protocol.PlanState) bool { return p.ID == u.Plan.ID }
+	if u.Removed {
+		return slices.DeleteFunc(plans, match)
+	}
+	if i := slices.IndexFunc(plans, match); i >= 0 {
+		plans[i] = u.Plan
+		return plans
+	}
+	return append(plans, u.Plan)
+}
+
+// RefreshToolThemes 在配色或代码字体变化后同步对话流中已展开工具的代码块与 Diff 主题。
+func RefreshToolThemes(st *Stream, theme *editor.Theme, font *editor.Font) {
+	if st == nil {
+		return
+	}
+	for _, it := range st.Items {
+		if it.Call == nil {
+			continue
+		}
+		if it.Call.Code != nil {
+			it.Call.Code.Theme = theme
+			if font != nil {
+				it.Call.Code.Font = *font
+			}
+			it.Call.Code.Refresh()
+		}
+		for _, d := range it.Call.Diffs {
+			d.Theme = theme
+			if font != nil {
+				d.Font = *font
+			}
+			d.Refresh()
+		}
+	}
+}

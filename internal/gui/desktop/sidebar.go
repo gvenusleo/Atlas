@@ -19,7 +19,7 @@ import (
 
 const (
 	// groupLimit 是每组默认显示的会话数，其余收在“显示更多”之后。
-	groupLimit = 8
+	groupLimit = kit.GroupSessionLimit
 	// moreSize 是行尾 ⋯ 按钮的边长，同时作为行尾槽最小宽度以防悬停时跳动。
 	moreSize = 20
 	// runningSize 是行尾运行中指示器的边长。
@@ -528,18 +528,7 @@ func (a *App) groupSessions(groupKey string, selectedSel *ui.Selector[string]) {
 
 // visible 保留最近的会话和选中的旧会话。“显示更多”展开其余会话。
 func (a *App) visible(g group, selected string, showAll bool) []protocol.SessionInfo {
-	if len(g.infos) <= groupLimit || showAll {
-		return g.infos
-	}
-	if selected == "" {
-		return g.infos[:groupLimit]
-	}
-	for _, info := range g.infos[groupLimit:] {
-		if info.SessionID == selected {
-			return append(slices.Clone(g.infos[:groupLimit]), info)
-		}
-	}
-	return g.infos[:groupLimit]
+	return kit.VisibleGroupSessions(g.infos, selected, showAll)
 }
 
 // session 构建一个会话项：启用外部 Agent 或列表含外部会话时在标题左侧显示单色 Agent 图标，

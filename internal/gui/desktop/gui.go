@@ -85,11 +85,10 @@ type App struct {
 	agentCmds       map[string][]string // agents.json 中各外部 Agent 的启动命令与参数，供图标识别
 	agentsLoaded    bool
 	agentsRev       *ui.Signal[int]
-	quotas          map[string]*agentQuotaState // 外部 Agent 账号级订阅额度缓存，按 agentID
-	quotaRev        *ui.Signal[int]
-	newModel        string // 新建页选择的模型，未选择时由核心决定
-	newThinking     string // 新建页选择的思考深度
-	cwd             string // 定时任务表单的默认工作目录
+	quotas          *kit.QuotaStore // 外部 Agent 账号级订阅额度缓存，按 agentID
+	newModel        string          // 新建页选择的模型，未选择时由核心决定
+	newThinking     string          // 新建页选择的思考深度
+	cwd             string          // 定时任务表单的默认工作目录
 	keys            int
 	md              markdown.Options
 	mdNote          markdown.Options // 思考详情、压缩摘要与技能正文使用较小的字号
@@ -238,7 +237,7 @@ func newApp() *App {
 		currentSig:      ui.NewSignal[*chat](nil),
 		mountedChatsSig: ui.NewSignalFunc([]*chat(nil), slices.Equal),
 		agentsRev:       ui.NewSignal(0),
-		quotaRev:        ui.NewSignal(0),
+		quotas:          kit.NewQuotaStore(),
 		themeCfg:        ui.NewSignal(themeConfig{}),
 		clockTick:       ui.NewSignal(0),
 		settingsRev:     ui.NewSignal(0),
@@ -313,7 +312,6 @@ func (a *App) syncSelectedSession() {
 
 func (a *App) bumpNav()      { bump(a.nav.rev) }
 func (a *App) bumpAgents()   { bump(a.agentsRev) }
-func (a *App) bumpQuota()    { bump(a.quotaRev) }
 func (a *App) bumpTasks()    { bump(a.tasksRev) }
 func (a *App) bumpSettings() { bump(a.settingsRev) }
 func (a *App) bumpWorktree() { bump(a.wtRev) }
@@ -398,19 +396,7 @@ func (a *App) refreshOpenEditorsAndTerminals(sc scheme) {
 				sh.term.SetFont(termFont)
 			}
 		}
-		for _, it := range ch.stream.Items {
-			if it.Call == nil {
-				continue
-			}
-			if it.Call.Code != nil {
-				it.Call.Code.Theme, it.Call.Code.Font = ct, codeFont
-				it.Call.Code.Refresh()
-			}
-			for _, d := range it.Call.Diffs {
-				d.Theme, d.Font = ct, codeFont
-				d.Refresh()
-			}
-		}
+		kit.RefreshToolThemes(ch.stream, ct, &codeFont)
 	}
 	if a.mermaidPreview != nil {
 		if p := a.mermaidPreview.Peek(); p != nil && p.source != nil {

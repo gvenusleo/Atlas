@@ -348,23 +348,14 @@ func (ch *chat) apply(u protocol.Update) {
 }
 
 func (ch *chat) acceptsRunState(u protocol.RunStateUpdate) bool {
-	return u.Version > ch.run.Version || u.Version == 0 && ch.run.Version == 0
+	return kit.AcceptsRunState(ch.run, u)
 }
 
 func (ch *chat) applyPlan(u protocol.PlanUpdate) {
-	match := func(p protocol.PlanState) bool { return p.ID == u.Plan.ID }
-	if u.Removed {
-		ch.plans = slices.DeleteFunc(ch.plans, match)
-		if len(ch.plans) == 0 {
-			setSig(ch.planOpen, false)
-		}
-		return
+	ch.plans = kit.ApplyPlan(ch.plans, u)
+	if len(ch.plans) == 0 {
+		setSig(ch.planOpen, false)
 	}
-	if i := slices.IndexFunc(ch.plans, match); i >= 0 {
-		ch.plans[i] = u.Plan
-		return
-	}
-	ch.plans = append(ch.plans, u.Plan)
 }
 
 // option 返回会话的一个配置项。

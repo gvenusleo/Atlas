@@ -291,7 +291,7 @@ func (a *App) remoteDevicesCard(statusFn func() ws.ServerStatus) {
 					sub = "最近活跃 " + dev.LastSeenAt.Local().Format("01-02 15:04")
 				}
 				settingItem(dev.Name, sub, func() {
-					uiButton(btnDanger, nil, "撤销", false, func() {
+					uiButton(btnDangerGhost, nil, "撤销", false, func() {
 						a.revokeRemoteDevice(dev.ID)
 					})
 				})

@@ -682,22 +682,7 @@ func (a *App) messages(ch *chat, showRun *ui.Memo[bool], runAlpha *ui.Animated) 
 				ch.stateRev.Get()
 				return ch.paging
 			}, func() {
-				ui.Row().Style(
-					s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(space2),
-					s.Justify(s.Center),
-				).PassThrough(true).Children(func() {
-					ui.Row().Style(
-						s.Align(s.Center), s.Gap(space1+2), s.Padding(space1, space3),
-						s.Radius(radiusLG), s.Background(tokenSurfaceElevated),
-						s.BorderWidth(1), s.BorderColor(tokenBorderSubtle), cardShadowAttr,
-					).Children(func() {
-						loading.Ring(loading.Options{Size: iconXS, Color: s.Palette.TextMuted}).
-							Style(s.NoShrink(true))
-						ui.Text("正在加载更早记录…").Style(
-							s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
-						)
-					})
-				})
+				kit.PagingToastCapsule("正在加载更早记录…", captionSize)
 			})
 			ui.Show(func() bool {
 				return len(rows.Get()) > 0 && !list.AtEnd()

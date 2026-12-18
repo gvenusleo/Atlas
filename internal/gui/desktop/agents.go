@@ -694,7 +694,7 @@ func (a *App) reloadAgentsBackend() {
 				a.toastSettingsError("重新加载外部 Agent 失败：" + err.Error())
 				return
 			}
-			clear(a.quotas)
+			a.quotas.Clear()
 			a.refreshAgents()
 			a.refresh()
 		})
@@ -722,7 +722,7 @@ func (a *App) refreshAgents() {
 			a.agents = resp.Agents
 			a.agentCmds = cmds
 			a.agentsLoaded = true
-			maps.DeleteFunc(a.quotas, func(id string, _ *agentQuotaState) bool {
+			a.quotas.DeleteFunc(func(id string) bool {
 				return !a.agentSupportsQuota(id)
 			})
 			for _, ag := range a.agents {

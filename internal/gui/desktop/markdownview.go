@@ -27,24 +27,7 @@ func (a *App) makeMarkdownOptions(
 	getView func() *markdown.ViewElement,
 ) *markdown.Options {
 	k := a.peekCodeThemeKey()
-	var mdTheme *markdown.Theme
-	if base.Theme != nil {
-		th := *base.Theme
-		th.Link = s.Palette.Accent
-		th.CodeColors = markdownCodeColors(schemeByID(k.Palette))
-		th.CodeFont = k.CodeFont
-		mdTheme = &th
-	}
-	o := &markdown.Options{
-		Theme:              mdTheme,
-		Extensions:         base.Extensions,
-		PreserveLineBreaks: base.PreserveLineBreaks,
-		Math:               base.Math,
-		InlineMath:         base.InlineMath,
-		Reveal:             base.Reveal,
-		ShareSelection:     base.ShareSelection,
-	}
-	o.EnableFrontmatter()
+	o := kit.CloneMarkdownOptions(base, k.Palette, k.CodeFont)
 	if images.base != baseDir {
 		*images = markdownImages{base: baseDir}
 	}
