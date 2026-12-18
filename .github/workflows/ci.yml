@@ -21,9 +21,10 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: 格式、vet、测试、漏洞扫描
+      - name: 格式、依赖清单、vet、测试、漏洞扫描
         run: |
           test -z "$(gofmt -l .)"
+          go mod tidy -diff
           go vet ./...
           go tool mygo vet .
           go test ./... -count=1 -race
