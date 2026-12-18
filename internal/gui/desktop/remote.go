@@ -15,11 +15,7 @@ import (
 const remotePairingTTL = 5 * time.Minute
 
 func (r remotePrefs) listenAddr() string {
-	host := "127.0.0.1"
-	if r.LAN {
-		host = "0.0.0.0"
-	}
-	return net.JoinHostPort(host, strconv.Itoa(r.effectivePort()))
+	return net.JoinHostPort("0.0.0.0", strconv.Itoa(r.effectivePort()))
 }
 
 // attachRemote 绑定桌面内置 WebSocket 服务端，并在偏好开启时自动恢复监听。
@@ -71,19 +67,11 @@ func (a *App) setRemoteEnabled(on bool) {
 		if auth := a.remoteAuth(); auth != nil {
 			auth.CancelPairing()
 		}
+		// 关闭远程连接时恢复端口输入框为当前生效端口，避免隐藏高级设置后残留非法端口报错。
+		setSig(a.settings.remotePort, strconv.Itoa(p.Remote.effectivePort()))
 	}
 	a.setPrefs(p)
 	a.syncRemoteServer()
-}
-
-func (a *App) setRemoteScope(scope int) {
-	p := a.prefs
-	p.Remote.LAN = scope == 1
-	a.remoteErr = ""
-	a.setPrefs(p)
-	if p.Remote.Enabled {
-		a.syncRemoteServer()
-	}
 }
 
 func parseRemotePort(raw string) (int, string) {
@@ -115,9 +103,15 @@ func (a *App) syncRemoteServer() {
 	}
 	a.remoteGen++
 	gen := a.remoteGen
+	opGen := a.remoteOpGen.Add(1)
 	enabled := a.prefs.Remote.Enabled
 	addr := a.prefs.Remote.listenAddr()
 	go func() {
+		a.remoteMu.Lock()
+		if a.remoteOpGen.Load() != opGen {
+			a.remoteMu.Unlock()
+			return
+		}
 		var err error
 		if enabled {
 			_, err = srv.Start(addr)
@@ -126,6 +120,7 @@ func (a *App) syncRemoteServer() {
 			err = srv.Stop(ctx)
 			cancel()
 		}
+		a.remoteMu.Unlock()
 		if !a.canPost() {
 			return
 		}
@@ -134,7 +129,11 @@ func (a *App) syncRemoteServer() {
 				return
 			}
 			if err != nil {
-				a.remoteErr = "远程访问启动失败：" + err.Error()
+				if enabled {
+					a.remoteErr = "启动远程连接失败：" + err.Error()
+				} else {
+					a.remoteErr = "停止远程连接失败：" + err.Error()
+				}
 			} else {
 				a.remoteErr = ""
 			}

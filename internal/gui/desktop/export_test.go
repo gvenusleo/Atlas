@@ -35,7 +35,7 @@ func (a *App) SettingsView() func() {
 		diffList:         ui.NewSignal(boolIndex(a.prefs.Diff.FlatList)),
 		diffWrap:         ui.NewSignal(!a.prefs.Diff.NoWrap),
 		remoteOn:         ui.NewSignal(a.prefs.Remote.Enabled),
-		remoteScope:      ui.NewSignal(boolIndex(a.prefs.Remote.LAN)),
+		remoteAdvanced:   ui.NewSignal(false),
 		remotePort:       ui.NewSignal(strconv.Itoa(a.prefs.Remote.effectivePort())),
 		global:           globalInstructions{text: ui.NewSignal("")},
 		models:           newModelsPage(),
@@ -47,6 +47,7 @@ func (a *App) SettingsView() func() {
 		generalScroll:    ui.NewScrollState(),
 		appearanceScroll: ui.NewScrollState(),
 		gitScroll:        ui.NewScrollState(),
+		remoteScroll:     ui.NewScrollState(),
 		closeConfirmOpen: ui.NewSignal(false),
 	}
 	return a.settingsView

@@ -215,7 +215,7 @@ type settingsPage struct {
 	diffList           *ui.Signal[int] // 0: 目录树, 1: 平铺
 	diffWrap           *ui.Signal[bool]
 	remoteOn           *ui.Signal[bool]
-	remoteScope        *ui.Signal[int] // 0: 仅本机, 1: 局域网
+	remoteAdvanced     *ui.Signal[bool]
 	remotePort         *ui.Signal[string]
 	cli                cliInstallState
 	global             globalInstructions
@@ -226,6 +226,7 @@ type settingsPage struct {
 	generalScroll      *ui.ScrollState
 	appearanceScroll   *ui.ScrollState
 	gitScroll          *ui.ScrollState
+	remoteScroll       *ui.ScrollState
 
 	closeConfirmOpen *ui.Signal[bool]
 	confirmQuit      bool
@@ -276,7 +277,7 @@ func (a *App) openSettings() {
 		diffList:         ui.NewSignal(boolIndex(a.prefs.Diff.FlatList)),
 		diffWrap:         ui.NewSignal(!a.prefs.Diff.NoWrap),
 		remoteOn:         ui.NewSignal(a.prefs.Remote.Enabled),
-		remoteScope:      ui.NewSignal(boolIndex(a.prefs.Remote.LAN)),
+		remoteAdvanced:   ui.NewSignal(false),
 		remotePort:       ui.NewSignal(strconv.Itoa(a.prefs.Remote.effectivePort())),
 		global:           globalInstructions{text: ui.NewSignal("")},
 		models:           newModelsPage(),
@@ -288,6 +289,7 @@ func (a *App) openSettings() {
 		generalScroll:    ui.NewScrollState(),
 		appearanceScroll: ui.NewScrollState(),
 		gitScroll:        ui.NewScrollState(),
+		remoteScroll:     ui.NewScrollState(),
 		closeConfirmOpen: ui.NewSignal(false),
 	}
 	a.loadFonts(s.gen)

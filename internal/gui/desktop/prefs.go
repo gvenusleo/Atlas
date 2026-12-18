@@ -27,10 +27,9 @@ const (
 	remotePrefsKey    = "remote"
 )
 
-// remotePrefs 是桌面端远程访问的本地调试监听偏好；零值表示关闭、仅监听回环默认端口。
+// remotePrefs 是桌面端远程连接偏好；零值表示关闭、使用默认端口监听局域网。
 type remotePrefs struct {
 	Enabled bool `json:"enabled,omitzero"`
-	LAN     bool `json:"lan,omitzero"`
 	Port    int  `json:"port,omitzero"`
 }
 

@@ -35,6 +35,7 @@ const (
 	categoryModels
 	categoryInstructions
 	categoryAgents
+	categoryRemote
 )
 
 var settingsCategories = []settingsCategory{
@@ -44,6 +45,7 @@ var settingsCategories = []settingsCategory{
 	{"模型服务", packageIcon},
 	{"全局指令", scrollIcon},
 	{"外部 Agent", plugIcon},
+	{"远程连接", monitorIcon},
 }
 
 var (
@@ -200,6 +202,8 @@ func (a *App) settingsContentScrolled() bool {
 		return st.appearanceScroll.Y() > 0
 	case categoryGit:
 		return st.gitScroll.Y() > 0
+	case categoryRemote:
+		return st.remoteScroll.Y() > 0
 	case categoryModels:
 		switch {
 		case st.models.cfg == nil:
@@ -276,6 +280,8 @@ func (a *App) settingsContent() {
 				settingsScroll(st.appearanceScroll, func() { a.appearance() })
 			case categoryGit:
 				settingsScroll(st.gitScroll, func() { a.gitSettings() })
+			case categoryRemote:
+				settingsScroll(st.remoteScroll, func() { a.remoteSettings() })
 			}
 		})
 	})
@@ -531,9 +537,6 @@ func (a *App) generalSettings() {
 				return st.cli.err
 			}).Style(s.FontSize(captionSize), s.TextColor(s.Palette.Danger), s.Padding(0, space1))
 		})
-	})
-	settingSection("远程访问", func() {
-		a.remoteSettings()
 	})
 	settingSection("关于", func() {
 		a.aboutSettings()
