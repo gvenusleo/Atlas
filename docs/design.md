@@ -39,12 +39,15 @@ Atlas 的会话核心只有一组对外接口 `protocol.Service`。桌面 GUI �
 ## 分层
 
 ```text
-cmd/atlas ───── 组装桌面入口：打开库，建核心与 hub，交给 gui
+cmd/atlas ───── 按平台构建标签拆分入口：桌面端（!ios && !android）建库、核心与 hub 并按需启 ws 服务端，交给 gui/desktop；移动端（ios || android）仅交给 gui/mobile 经 ws 客户端连桌面端
    │
-   ├─► gui ──────────────────► protocol（接口与数据类型，不依赖内部包）
-   │    └─► limuui（Mermaid 绘制与高亮适配，含 limuui/mermaid）
+   ├─► gui/desktop ───────────► protocol（接口与数据类型，不依赖内部包）
+   │    ├─► gui/kit（共享主题、图标、Markdown/公式/Mermaid 与图片解码）
+   │    │    └─► limuui（Mermaid 绘制与高亮适配，含 limuui/mermaid）
+   │    └─► ws（仅控制启停与读取监听状态）
+   ├─► gui/mobile ────────────► protocol、gui/kit、ws、imaging（零本地 core/store/hub/终端依赖）
    ├─► acp（预留服务端）───────┤        ▲
-   ├─► ws（预留服务端）────────┘        │ 实现              tools ─► protocol（rawOutput 形状）
+   ├─► ws（远程 WebSocket 适配）┘        │ 实现              tools ─► protocol（rawOutput 形状）
    └─► hub（多后端路由与索引）──────────┤
          ├──► core ──► agent（不依赖内部包）
          │     ├────► llm ───► agent
@@ -63,7 +66,7 @@ cmd/icon ────── 生成应用图标与托盘图标的独立开发工�
 
 | 包 | 职责与依赖边界 |
 | --- | --- |
-| `cmd/atlas` | 桌面应用入口，初始化数据库、`core`、`hub` 与 `gui` |
+| `cmd/atlas` | 应用主入口，按构建标签拆分：桌面端（`main_desktop.go`）初始化数据库、`core`、`hub`、`ws.Server` 与 `gui/desktop`；移动端（`main_mobile.go`）只启动 `gui/mobile` |
 | `cmd/atlas-cli` | 独立轻量 CLI 入口（产物 `atlas`，禁止依赖 `mygo`/`gui`），提供 `history` 只读回查与 `version`，预留 `acp`、`ws` 扩展 |
 | `cmd/icon` | 独立开发工具，生成应用图标与托盘图标资源 |
 | `protocol` | 对外接口（`Service`、`Subscriber`）与请求、响应、更新、能力、错误类型；只有数据定义，不依赖其他内部包 |
@@ -78,9 +81,12 @@ cmd/icon ────── 生成应用图标与托盘图标的独立开发工�
 | `systemprompt`、`skills` | 按工作目录组装系统提示词、发现并加载技能 |
 | `imaging`、`shellenv` | 图片校验缩放与 EXIF 转正；从登录 shell 读取子进程环境；供 `tools`、`acpclient` 与 `gui` 复用 |
 | `schedule` | 定时任务类型、`schedule.json` 存取与触发判定；仅依赖标准库，由 `gui` 驱动，当前仅面向内置 Agent |
-| `limuui` | 将 `limu` Mermaid 图表场景（线条、描边、文字、字体度量）与 `limuui/mermaid` 源码高亮适配到 MyGo 1.0 绘制接口的本地薄适配层；仅依赖 `limu` 与 `mygo`，供 `gui` 复用 |
-| `gui` | 桌面客户端；会话功能只经 `protocol` 使用后端，禁止 import `core`、`agent`、`store`、`hub`、`acpclient`；文件树、编辑器、更改对比、终端、工作树管理、数学公式（直调 `untie`）与 Mermaid 图表（经 `limuui`）为本地功能 |
-| `acp`、`ws` | 预留服务端远程/协议适配包，负责在 `protocol` 与各自线上格式之间转换 |
+| `limuui` | 将 `limu` Mermaid 图表场景（线条、描边、文字、字体度量）与 `limuui/mermaid` 源码高亮适配到 MyGo 1.0 绘制接口的本地薄适配层；仅依赖 `limu` 与 `mygo`，供 `gui/kit` 与 `gui/desktop` 复用 |
+| `gui/kit` | 桌面端与移动端共享的界面基础层：视觉 Token、配色方案、嵌入图标、Markdown/公式（`untie`）/Mermaid（`limuui`）渲染、图片解码、对话流状态机、工具步骤/Diff/计划/输入卡/待发队列/上下文圆环与分段用量/配色色标/分段控件/渐隐边缘等共享组件与配置摘要逻辑；仅依赖 `protocol`、`imaging`、`limuui` 与 `mygo` |
+| `gui/desktop` | 桌面客户端；会话功能只经 `protocol` 使用后端，禁止 import `core`、`agent`、`store`、`hub`、`acpclient`；复用 `gui/kit`，本地实现检查器（更改、文件、终端）、工作树隔离、定时任务驱动与设置窗口 |
+| `gui/mobile` | 移动端远程控制客户端；仅经 `ws` 客户端与 `protocol.Service` 连接桌面端实例，禁止 import `core`、`agent`、`store`、`hub`、`acpclient` 及桌面终端插件；复用 `gui/kit` 对话流、工具步骤、计划卡片、附着式待发队列、上下文圆环与用量详情、静默输入卡、原生分段控件与同心色标配色卡并适配移动端字号与触控热区，提供底部固定输入栏的新建会话空白主页、滚动近顶自动加载更早历史、左侧会话抽屉栏（含目录重名消歧、运行态/未读/错误状态与二次删除确认）、独立全屏设置页（扫码/粘贴配对码接入与外观设置）、证书指纹钉扎 `wss://`、系统钥匙串凭据存储、自由文本选择与断连重连恢复 |
+| `acp` | 预留服务端远程/协议适配包，负责在 `protocol` 与 ACP 线上格式之间转换 |
+| `ws` | 远程 WebSocket 服务端与客户端适配包，负责在 `protocol` 与 JSON/WebSocket 线上格式之间转换，提供自签名 ECDSA TLS 证书与 SHA-256 指纹钉扎、一次性配对码换取单设备 Bearer 令牌（`/pair`）及设备撤销踢线；仅依赖 `protocol`、标准库与 WebSocket 库，客户端实现 `protocol.Service` |
 
 ## 核心数据流转
 
@@ -192,22 +198,23 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 | `agents.json` | `config`（`hub` 只读，`gui` 设置页保存，权限 `0o600`） | 外部 ACP Agent 配置列表（标识、名称、命令、参数、环境变量、启停）与默认 Agent |
 | `acp-sessions.json` | `hub` | 已使用或已同步的外部 ACP 会话本地索引（标识、归属 Agent、目录、标题、更新时间与可重载标记） |
 | `AGENTS.md` | `systemprompt` 读取，`gui` 全局指令页保存 | 对内置 Atlas 会话生效的全局系统提示词 |
-| `gui.json` | 仅 `gui` | 界面主题、配色、字体、工作树目录、托盘、侧栏分组与更改面板视图偏好 |
+| `gui.json` | 仅 `gui` | 界面主题、配色、字体、工作树目录、托盘、侧栏分组、更改面板视图与远程访问监听偏好 |
 | `schedule.json` | `schedule`（由 `gui` 驱动） | 定时任务配置；损坏时改名备份而不阻止启动 |
+| `remote-tls.pem`、`remote-devices.json` | `ws`（桌面端初始化并经设置页管理，权限 `0o600`） | 桌面端远程访问自签名 TLS 证书私钥与已配对设备列表（仅存令牌 SHA-256 哈希，不落盘明文令牌；损坏时改名备份而不阻止启动） |
 
 ### `cmd/atlas-cli`、`schedule` 与 `gui`
 
 - **`cmd/atlas-cli`**：独立只读二进制（编译产物 `atlas`），按平台置于 `resources/<os>-<arch>/bin/` 随桌面应用打包签名。通过 `store.OpenReadOnly` 提供 `history list/search/show/tool`，输出受 10 KiB 上限保护并支持超长单行 `--byte-offset` 续读。
 - **`schedule`**：只负责任务规则存取与触发点计算（本机时区、5 分钟容忍窗口、不重复触发）；由桌面进程定时轮询驱动，到点创建内置 `scheduled` 会话并发出内容。
-- **`gui`**：仅在主线程读写界面状态，后台请求结果经 `Window.Update` 回到主线程并在界面切换后丢弃过期结果。除经 `protocol` 驱动内置与外部会话外，本地实现检查器（只读 Git 更改对比、文件编辑器/预览、工作目录终端）、Git 分支与工作树隔离（分支切换与同工作树运行互斥）、后台空闲会话回收（仅回收支持重载的会话，LRU 释放监视器与订阅）、独立设置窗口（含 CLI 手动安装/卸载与外部 Agent 管理）与内置更新；详细交互与视觉标准见 [gui.md](gui.md)。
+- **`gui`**：桌面端（`gui/desktop`）与移动端（`gui/mobile`）共享 `gui/kit`，均只在主线程读写界面状态，后台请求结果经 `Window.Update` 回到主线程并在界面切换后丢弃过期结果。桌面端除经 `protocol` 驱动内置与外部会话外，本地实现检查器（只读 Git 更改对比、文件编辑器/预览、工作目录终端）、Git 分支与工作树隔离（分支切换与同工作树运行互斥）、后台空闲会话回收（仅回收支持重载的会话，LRU 释放监视器与订阅）、独立设置窗口（含 CLI 手动安装/卸载、远程访问与外部 Agent 管理）与内置更新；详细桌面交互与视觉标准见 [gui.md](gui.md)。移动端不运行本地 Agent 与 SQLite，仅通过 `ws.Client` 控制远端桌面实例，使用 `mygo.Secrets` 持久化配对凭据（地址、指纹与令牌）、`plugins/preferences` 持久化外观偏好，并在应用回前台或网络恢复时自动重连并经 `OpenSession` 与 `ListHistory` 追平会话状态。
 - **系统终端中的 CLI**：由用户在设置中安装或卸载。macOS 和 Linux 使用指向随包 CLI 的符号链接。Windows 将随包 CLI 所在目录加入用户 `PATH`，排在旧版副本目录之前。卸载命令行工具时只移除 Atlas 添加的条目，Windows 安装包的卸载程序复用同一清理逻辑。各平台的 CLI 均随桌面应用原地更新。
 
 ## 测试策略与自动测试范围
 
 全仓彻底禁用单元测试，只保留**端到端（E2E）黑盒测试**与**子包集成测试**两层，优先从最高层公开入口验证用户可见行为，减少内部实现耦合：
 
-- **测试分层与黑盒约束**：测试默认使用外部测试包（`package xxx_test`），只通过公开接口与真实入口驱动，禁止直接断言私有字段或以内部 mock 拼接孤立单测；仅 `internal/core`（显式并发同步点测试）与 `internal/gui`（本地文件系统/Git/安装集成及仅测试编译的 `export_test.go`）保留同包集成测试，避免为测试扩大生产导出面。除最外层不可控边界（本地 `httptest` 假模型服务、假 ACP 对端、临时目录与 Git 仓库、注入时钟或废纸篓回调）外，内部组件按真实路径装配。异步等待使用事件通知或带超时的状态轮询，禁止固定 `time.Sleep`，全量测试须可并行且通过 `-race`。
-- **端到端（E2E）黑盒测试优先**：覆盖所有能从顶层入口观察到的产品行为，分为三条路径：无头应用全链路（`hub_test` 真实装配 `hub`、`core`、`acpclient`、`agent`、`llm`、`tools`、`store`、`config` 与 `skills` 验证完整会话、路由、工具、重试、压缩与冲突恢复）、独立命令行（`cmd/atlas-cli` 编译真实 `atlas` 二进制对真实数据库执行子命令并校验输出与分页截断）、桌面界面核心旅程（`gui_test` 基于 `ui.NewTester` 驱动真实 `hub`/`core`/`httptest` 做黑盒语义、状态与 MyGo 响应式健康断言，不做像素比对；一次性外观核对的临时截图测试仍用完即删）。
+- **测试分层与黑盒约束**：测试默认使用外部测试包（`package xxx_test`），只通过公开接口与真实入口驱动，禁止直接断言私有字段或以内部 mock 拼接孤立单测；仅 `internal/core`（显式并发同步点测试）与 `internal/gui/{desktop,mobile}`（本地集成及仅测试编译的 `export_test.go`）保留同包测试辅助，避免为测试扩大生产导出面。除最外层不可控边界（本地 `httptest` 假模型服务、假 ACP 对端、临时目录与 Git 仓库、注入时钟或废纸篓回调）外，内部组件按真实路径装配。异步等待使用事件通知或带超时的状态轮询，禁止固定 `time.Sleep`，全量测试须可并行且通过 `-race`。
+- **端到端（E2E）黑盒测试优先**：覆盖所有能从顶层入口观察到的产品行为，分为四条路径：无头应用全链路（`hub_test` 真实装配 `hub`、`core`、`acpclient`、`agent`、`llm`、`tools`、`store`、`config` 与 `skills` 验证完整会话、路由、工具、重试、压缩与冲突恢复）、独立命令行（`cmd/atlas-cli` 编译真实 `atlas` 二进制对真实数据库执行子命令并校验输出与分页截断）、桌面界面核心旅程（`desktop_test` 基于 `ui.NewTester` 驱动真实 `hub`/`core`/`httptest` 做黑盒语义、状态与 MyGo 响应式健康断言，不做像素比对；一次性外观核对的临时截图测试仍用完即删）、移动端界面核心旅程（`mobile_test` 基于 `ui.NewTester` 触控手势与安全区模拟，经真实 `ws.Server` 连接 `hub`/`core`/`httptest`，验证远程建连、建会话流式回复、配置切换、取消、消息复制/自由选择与断连重连追平）。
 - **子包集成测试兜底**：仅用于端到端入口难以稳定触达或精准定位的子包边界，包括数据库结构迁移与只读兼容（`store`）、配置文件并发保存与损坏恢复（`config`、`schedule`）、外部协议流式适配与真实 stdio 子进程交互（`llm`、`acpclient`）、图片缩放与 EXIF 转正（`imaging`）、真实系统进程与文件系统集成（`git`、工作树、`shell`、排他重命名、CLI 软链安装与 Windows 注册表），以及需要显式同步点才能稳定复现的并发竞态窗口。
 
 需要自动测试持续保证的核心契约：
@@ -223,6 +230,6 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 
 ## 已知边界与预留扩展
 
-- **会话列表与跨进程同步**：新建、删除会话不推送跨连接通知；多进程间无实时通道，仅在写入时通过序号发现冲突；多个 App 进程并发运行可能重复触发定时任务。
+- **会话列表与跨进程同步**：同进程内由 `hub` 经 `SessionListUpdate` 实时同步各连接（含桌面端与远程移动端）的会话列表；跨进程间无实时通道，仅在写入时通过序号发现冲突；多个 App 进程并发运行可能重复触发定时任务。
 - **运行与资源限制**：单轮仅限制模型请求次数（200 次），没有时长或费用上限；任何订阅者均可取消当前轮；`ListHistory` 仍内联返回历史图片数据；高频定时任务产生的历史会话目前仅随删除任务清理。
-- **远程协议扩展（`acp`、`ws`）**：适配包负责向外部协议映射，不反过来污染 `protocol`。由于 Atlas 无权限审核，开放远程入口前必须补齐认证机制、默认仅监听回环地址并明确传输加密方案。
+- **远程协议扩展（`acp`、`ws`）**：适配包负责向外部协议映射，不反过来污染 `protocol`。桌面端「设置 → 远程连接」默认关闭，开启后在局域网启用自签名 ECDSA TLS（`wss://`，证书持久化于 `~/.atlas/remote-tls.pem`）与单设备 Bearer 令牌鉴权（设备哈希表持久化于 `~/.atlas/remote-devices.json`）；移动端仅通过扫码或粘贴 5 分钟有效的一次性配对码（二维码或 `atlas-pair://v1` 文本串），经钉扎 TLS 的 `POST /pair` 换取设备令牌，并将令牌与证书指纹存入系统安全存储（`mygo.Secrets`），桌面端撤销设备时立即以关闭码 `4003` 断开该设备在线连接。服务端维护有界推送队列（溢出以关闭码 `4001` 断开慢客户端）与断连会话订阅清理。

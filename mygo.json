@@ -18,6 +18,21 @@
     "categories": ["Development", "Utility"],
     "webview": false
   },
+  "ios": {
+    "minimumSystemVersion": "17.0",
+    "infoPlist": {
+      "NSLocalNetworkUsageDescription": "用于连接局域网内的 Atlas 桌面端",
+      "NSCameraUsageDescription": "用于扫描桌面端 Atlas 的配对二维码"
+    },
+    "launchScreen": {
+      "background": "#16171A"
+    }
+  },
+  "android": {
+    "minSdk": 26,
+    "splash": "#FCFCFD",
+    "splashDark": "#16171A"
+  },
   "updates": {
     "publicKey": "cK3eKJKpvjVcNK+ym8OfCN8b7zofE7cQnFHqOIEbMZ8=",
     "github": "gvenusleo/Atlas"

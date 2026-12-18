@@ -70,15 +70,35 @@ func New(builtin func(protocol.Subscriber) protocol.Service, opts Options) *Hub 
 // Connect 创建一个绑定 sub 的统一 protocol.Service 连接。
 func (h *Hub) Connect(sub protocol.Subscriber) protocol.Service {
 	c := &conn{
-		hub:        h,
-		builtin:    h.builtin(sub),
-		sub:        sub,
-		subscribed: make(map[string]bool),
+		hub:         h,
+		sub:         sub,
+		subscribed:  make(map[string]bool),
+		builtinSubs: make(map[string]bool),
 	}
+	c.builtin = h.builtin(&builtinSub{conn: c})
 	h.mu.Lock()
 	h.conns = append(h.conns, c)
 	h.mu.Unlock()
 	return c
+}
+
+// builtinSub 代理内置核心推送，向当前连接转发通知并在会话列表变化时通知未订阅该会话的其他连接。
+type builtinSub struct {
+	conn *conn
+}
+
+func (b *builtinSub) Receive(n protocol.Notification) {
+	if b.conn.sub != nil {
+		b.conn.sub.Receive(n)
+	}
+	switch u := n.Update.(type) {
+	case protocol.SessionInfoUpdate:
+		b.conn.hub.broadcastBuiltinSessionList(b.conn, n.SessionID)
+	case protocol.RunStateUpdate:
+		if !u.Running {
+			b.conn.hub.broadcastBuiltinSessionList(b.conn, n.SessionID)
+		}
+	}
 }
 
 // Close 关闭全部外部 ACP 客户端子进程并在 ctx 期限内等待收尾。
@@ -176,11 +196,58 @@ func (h *Hub) newClient(a config.AgentConfig) *acpclient.Client {
 				UpdatedAt: info.UpdatedAt,
 				CanReload: info.Capabilities.CanReload,
 			}, titleExplicit)
+			h.broadcastSessionList(nil, encodeSessionID(agentID, info.SessionID), false)
 		},
 		OnSessionRemoved: func(remoteID string) {
 			h.index.remove(agentID, remoteID)
+			h.broadcastSessionList(nil, encodeSessionID(agentID, remoteID), true)
 		},
 	})
+}
+
+// broadcastBuiltinSessionList 在内置会话发生列表级变化时，仅由首个订阅该会话的连接触发一次广播，
+// 且只推送给未订阅该会话的连接，避免多订阅者互相回声和 N*(N-1) 广播放大。
+func (h *Hub) broadcastBuiltinSessionList(sender *conn, sessionID string) {
+	h.mu.RLock()
+	conns := slices.Clone(h.conns)
+	h.mu.RUnlock()
+	var leader *conn
+	for _, c := range conns {
+		if c.isBuiltinSubscribed(sessionID) {
+			leader = c
+			break
+		}
+	}
+	if leader != nil && leader != sender {
+		return
+	}
+	n := protocol.Notification{
+		Update: protocol.SessionListUpdate{SessionID: sessionID},
+	}
+	for _, c := range conns {
+		if c == sender || c.sub == nil || c.isBuiltinSubscribed(sessionID) {
+			continue
+		}
+		c.sub.Receive(n)
+	}
+}
+
+func (h *Hub) broadcastSessionList(exclude *conn, sessionID string, deleted bool) {
+	n := protocol.Notification{
+		Update: protocol.SessionListUpdate{
+			SessionID: sessionID,
+			Deleted:   deleted,
+		},
+	}
+	h.mu.RLock()
+	conns := slices.Clone(h.conns)
+	h.mu.RUnlock()
+	for _, c := range conns {
+		if c == exclude || c.sub == nil {
+			continue
+		}
+		c.sub.Receive(n)
+	}
 }
 
 func (h *Hub) broadcast(n protocol.Notification) {
@@ -228,8 +295,28 @@ type conn struct {
 	builtin protocol.Service
 	sub     protocol.Subscriber
 
-	subMu      sync.RWMutex
-	subscribed map[string]bool
+	subMu       sync.RWMutex
+	subscribed  map[string]bool
+	builtinSubs map[string]bool
+}
+
+func (c *conn) markBuiltinSubscribed(id string, ok bool) {
+	if id == "" {
+		return
+	}
+	c.subMu.Lock()
+	if ok {
+		c.builtinSubs[id] = true
+	} else {
+		delete(c.builtinSubs, id)
+	}
+	c.subMu.Unlock()
+}
+
+func (c *conn) isBuiltinSubscribed(id string) bool {
+	c.subMu.RLock()
+	defer c.subMu.RUnlock()
+	return c.builtinSubs[id]
 }
 
 func (c *conn) markSubscribed(fullID string, ok bool) {
@@ -248,6 +335,29 @@ func (c *conn) isSubscribed(fullID string) bool {
 	return c.subscribed[fullID]
 }
 
+// Close 从 Hub 摘除该连接并取消其尚未显式关闭的外部会话订阅，避免远端反复重连后泄漏连接表。
+func (c *conn) Close() error {
+	c.hub.mu.Lock()
+	c.hub.conns = slices.DeleteFunc(c.hub.conns, func(item *conn) bool { return item == c })
+	c.hub.mu.Unlock()
+
+	c.subMu.Lock()
+	ids := slices.Collect(maps.Keys(c.subscribed))
+	clear(c.subscribed)
+	clear(c.builtinSubs)
+	c.subMu.Unlock()
+
+	var errs []error
+	ctx, cancel := context.WithTimeout(context.Background(), listSyncTimeout)
+	defer cancel()
+	for _, id := range ids {
+		if err := c.CloseSession(ctx, protocol.CloseSessionRequest{SessionID: id}); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func (c *conn) requireExternal(fullID string) (*acpclient.Client, string, error) {
 	agentID, remoteID, _ := parseSessionID(fullID)
 	if !c.isSubscribed(fullID) {
@@ -264,7 +374,11 @@ func (c *conn) NewSession(
 	ctx context.Context, req protocol.NewSessionRequest,
 ) (protocol.NewSessionResponse, error) {
 	if req.AgentID == "" {
-		return c.builtin.NewSession(ctx, req)
+		resp, err := c.builtin.NewSession(ctx, req)
+		if err == nil {
+			c.markBuiltinSubscribed(resp.SessionID, true)
+		}
+		return resp, err
 	}
 	if req.Type == protocol.SessionScheduled || req.OwnerID != "" {
 		return protocol.NewSessionResponse{}, fmt.Errorf(
@@ -289,7 +403,11 @@ func (c *conn) OpenSession(
 ) (protocol.OpenSessionResponse, error) {
 	agentID, remoteID, isACP := parseSessionID(req.SessionID)
 	if !isACP {
-		return c.builtin.OpenSession(ctx, req)
+		resp, err := c.builtin.OpenSession(ctx, req)
+		if err == nil {
+			c.markBuiltinSubscribed(req.SessionID, true)
+		}
+		return resp, err
 	}
 	cli, err := c.hub.client(agentID)
 	if err != nil {
@@ -444,26 +562,41 @@ func fetchConnectedRemoteSessions(
 func (c *conn) DeleteSession(ctx context.Context, req protocol.DeleteSessionRequest) error {
 	agentID, remoteID, isACP := parseSessionID(req.SessionID)
 	if !isACP {
-		return c.builtin.DeleteSession(ctx, req)
+		if err := c.builtin.DeleteSession(ctx, req); err != nil {
+			return err
+		}
+		c.markBuiltinSubscribed(req.SessionID, false)
+		c.hub.broadcastSessionList(c, req.SessionID, true)
+		return nil
 	}
 	cli, err := c.hub.client(agentID)
 	if err != nil {
 		c.markSubscribed(req.SessionID, false)
 		c.hub.index.hide(agentID, remoteID)
+		c.hub.broadcastSessionList(c, req.SessionID, true)
 		return nil
 	}
 	// LocalOnly，或未连接且未声明支持远端删除时仅在本地隐藏，避免因二进制不可用而无法移除侧栏项。
 	if req.LocalOnly || (!cli.Connected() && !cli.Info(false).Capabilities.Delete) {
-		return c.hideACPSession(ctx, cli, agentID, remoteID, req.SessionID)
+		if err := c.hideACPSession(ctx, cli, agentID, remoteID, req.SessionID); err != nil {
+			return err
+		}
+		c.hub.broadcastSessionList(c, req.SessionID, true)
+		return nil
 	}
 	if err := cli.DeleteSession(ctx, remoteID); err != nil {
 		if !errors.Is(err, protocol.ErrUnsupported) {
 			return err
 		}
-		return c.hideACPSession(ctx, cli, agentID, remoteID, req.SessionID)
+		if err := c.hideACPSession(ctx, cli, agentID, remoteID, req.SessionID); err != nil {
+			return err
+		}
+		c.hub.broadcastSessionList(c, req.SessionID, true)
+		return nil
 	}
 	c.markSubscribed(req.SessionID, false)
 	c.hub.index.remove(agentID, remoteID)
+	c.hub.broadcastSessionList(c, req.SessionID, true)
 	return nil
 }
 
@@ -483,6 +616,7 @@ func (c *conn) hideACPSession(
 func (c *conn) CloseSession(ctx context.Context, req protocol.CloseSessionRequest) error {
 	agentID, remoteID, isACP := parseSessionID(req.SessionID)
 	if !isACP {
+		c.markBuiltinSubscribed(req.SessionID, false)
 		return c.builtin.CloseSession(ctx, req)
 	}
 	c.markSubscribed(req.SessionID, false)
@@ -511,13 +645,21 @@ func (h *Hub) hasOtherSubscriber(exclude *conn, sessionID string) bool {
 func (c *conn) RenameSession(ctx context.Context, req protocol.RenameSessionRequest) error {
 	agentID, remoteID, isACP := parseSessionID(req.SessionID)
 	if !isACP {
-		return c.builtin.RenameSession(ctx, req)
+		if err := c.builtin.RenameSession(ctx, req); err != nil {
+			return err
+		}
+		c.hub.broadcastSessionList(c, req.SessionID, false)
+		return nil
 	}
 	cli, err := c.hub.client(agentID)
 	if err != nil {
 		return err
 	}
-	return cli.RenameSession(ctx, remoteID, req.Title)
+	if err := cli.RenameSession(ctx, remoteID, req.Title); err != nil {
+		return err
+	}
+	c.hub.broadcastSessionList(c, req.SessionID, false)
+	return nil
 }
 
 func (c *conn) SendPrompt(

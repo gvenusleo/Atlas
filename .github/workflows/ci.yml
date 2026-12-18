@@ -21,9 +21,10 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: 格式、vet、测试、漏洞扫描
+      - name: 格式、依赖清单、vet、测试、漏洞扫描
         run: |
           test -z "$(gofmt -l .)"
+          go mod tidy -diff
           go vet ./...
           go tool mygo vet .
           go test ./... -count=1 -race
@@ -62,4 +63,4 @@ jobs:
       - name: 测试命令超时与日志清理
         run: go test ./internal/tools -count=1
       - name: 测试命令行工具的用户 PATH 安装与卸载
-        run: go test ./internal/gui -run '^TestCLIUserPath' -count=1
+        run: go test ./internal/gui/desktop -run '^TestCLIUserPath' -count=1

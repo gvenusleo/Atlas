@@ -14,7 +14,7 @@ Atlas 是用 Go 编写的桌面 AI Agent，界面用 MyGo，没有权限审核�
 ## 分层与依赖
 
 - `protocol` 只有接口和数据类型，不依赖其他包；`agent`、`store`、`skills`、`config`、`schedule` 也不依赖其他内部包。
-- `gui` 的会话功能只通过 `protocol` 使用核心，不 import `core`、`agent`、`store`；文件树、编辑器、终端是 GUI 本地功能，直接使用 `tools` 等包。
+- `gui` 目录下的界面包（`gui/kit`、`gui/desktop`、`gui/mobile`）会话功能只通过 `protocol` 使用核心，不 import `core`、`agent`、`store`、`hub`、`acpclient`；文件树、编辑器、终端是 `gui/desktop` 本地功能，直接使用 `tools` 等包。
 - `core` 是会话运行时数据的唯一权威，对模型提供方只通过 `llm.Supports` 与 `llm.NewStream` 使用，不知道有哪些提供方。
 - `store` 只存取不透明的记录正文和二进制，不理解消息内容。
 - 新增依赖前先对照设计文档的分层图；需要打破时先改设计。

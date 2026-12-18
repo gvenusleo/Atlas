@@ -1,0 +1,240 @@
+package kit
+
+import (
+	"slices"
+
+	"github.com/egoist/mygo/plugins/loading"
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
+
+// 跨端共用基础控件的尺寸约定。
+const (
+	PaletteSwatchOuter = 14
+	PaletteSwatchInner = 8
+	// SegmentedFill 传入 Segmented 的 width 参数，表示各分段等宽撑满容器宽度。
+	SegmentedFill float32 = -1
+)
+
+var (
+	SegmentedTrackStyle = s.Of(
+		s.Gap(2), s.Padding(2), s.Radius(RadiusSM),
+		s.Background(TokenFillSubtle),
+		s.BorderWidth(1), s.BorderColor(TokenBorderSubtle),
+	)
+	SegmentedItemBaseStyle = s.Of(
+		s.Align(s.Center), s.Justify(s.Center), s.Gap(Space1),
+		s.Radius(RadiusXS), s.TextColor(s.Palette.TextMuted),
+		s.Hover(s.Background(TokenFillHover), s.TextColor(s.Palette.Text)),
+		s.Pressed(s.Background(TokenFillPressed), s.TextColor(s.Palette.Text)),
+		s.Checked(
+			s.Background(TokenSegmentedThumb), SegmentedShadowAttr, s.TextColor(s.Palette.Text),
+		),
+	)
+	jumpLatestBaseStyle = s.Of(
+		s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+		PopoverShadowAttr,
+	)
+)
+
+// PaletteRingSwatch 画同心圆形色标：外圈为画布底色，内圆为强调色。
+func PaletteRingSwatch(sc Scheme) {
+	ui.Row().Style(
+		s.Width(PaletteSwatchOuter), s.Height(PaletteSwatchOuter), s.NoShrink(true),
+		s.Radius(PaletteSwatchOuter/2), s.Justify(s.Center), s.Align(s.Center),
+		s.Background(s.LightDark(sc.Light.Canvas, sc.Dark.Canvas)),
+		s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+	).Children(func() {
+		ui.Box().Style(
+			s.Width(PaletteSwatchInner), s.Height(PaletteSwatchInner),
+			s.Radius(PaletteSwatchInner/2),
+			s.Background(s.LightDark(sc.Light.Accent, sc.Dark.Accent)),
+		)
+	})
+}
+
+// Segmented 渲染跨端共享的安静分段控件（原生 ui.SegmentedBase）：
+// width > 0 定宽，width == SegmentedFill 等宽撑满，width == 0 按内容撑开。
+func Segmented(
+	key, label string, selected *ui.Signal[int], n int, width, height float32,
+	onChange func(), content func(i int), name func(i int) string,
+) {
+	seg := ui.SegmentedBase(selected)
+	seg.Group.Key(key).Style(SegmentedTrackStyle).Label(label)
+	if width == SegmentedFill {
+		seg.Group.Style(s.Width(s.Fill))
+	}
+	if onChange != nil {
+		seg.Group.OnChange(onChange)
+	}
+	seg.Group.Children(func() {
+		for i := range n {
+			item := seg.Segment().Style(SegmentedItemBaseStyle).Label(name(i))
+			switch {
+			case width > 0:
+				item.Style(s.Width(width), s.Height(height)).Tooltip(name(i))
+			case width == SegmentedFill:
+				item.Style(
+					s.Grow(1), s.MinWidth(0), s.NoShrink(false), s.Shrink(1),
+					s.Height(height),
+				)
+			default:
+				item.Style(s.Height(height), s.Padding(0, Space3))
+			}
+			item.Children(func() { content(i) })
+		}
+	})
+}
+
+// ListFadeEdges 在滚动列表上下边缘叠加二次衰减渐隐遮罩，消除消息滚动时的硬切边。
+func ListFadeEdges(height float32) {
+	c := ui.Current()
+	for _, bottom := range []bool{false, true} {
+		angle := float32(180)
+		posAttr := s.Top(0)
+		if bottom {
+			angle = 0
+			posAttr = s.Bottom(0)
+		}
+		ui.Box().Style(
+			s.Position(s.Absolute), s.Left(0), s.Right(0), posAttr, s.Height(height),
+			s.Dynamic(func() s.Attr {
+				t := c.Theme()
+				const steps = 8
+				fade := make([]ui.GradientStop, steps+1)
+				for i := range fade {
+					u := float32(i) / steps
+					fade[i] = ui.GradientStop{Color: t.Background.Alpha((1 - u) * (1 - u)), At: u}
+				}
+				return ui.GradientFill(ui.LinearGradient{Angle: angle, Stops: fade})
+			}),
+		).PassThrough(true)
+	}
+}
+
+// JumpToLatestButton 渲染列表底部居中的「回到最新」圆形浮动按钮。
+func JumpToLatestButton(size, bottomGap float32, onClick func()) {
+	c := ui.Current()
+	ui.Column().Key("jump-to-latest").Style(
+		s.Position(s.Absolute), s.Left(0), s.Right(0), s.Bottom(0),
+		s.Height(size+bottomGap), s.MaxHeight(s.Percent(100)), s.Align(s.Center),
+	).Children(func() {
+		ui.ButtonBase().Style(
+			jumpLatestBaseStyle,
+			s.Radius(size/2),
+			s.Dynamic(func() s.Attr {
+				t := c.Theme()
+				base := t.Resolve(TokenSurfaceElevated)
+				return s.Of(
+					s.Background(base),
+					s.Hover(s.Background(t.SurfaceHover.Over(base))),
+					s.Pressed(s.Background(t.SurfacePressed.Over(base))),
+				)
+			}),
+			s.Width(size), s.Height(size), s.MaxHeight(s.Percent(100)),
+		).Label("回到最新").Tooltip("回到最新").OnClick(onClick).Children(func() {
+			ui.Icon(ArrowDownIcon).Style(s.FontSize(IconMD), s.TextColor(s.Palette.TextMuted))
+		})
+	})
+}
+
+// StatusDot 在固定方槽内居中画一个小圆点，便于与同尺寸脉动环中心对齐。
+func StatusDot(boxSize float32, color s.Color) {
+	ui.Row().Style(
+		s.Width(boxSize), s.Height(boxSize), s.NoShrink(true),
+		s.Justify(s.Center), s.Align(s.Center),
+	).Children(func() {
+		ui.Row().Style(
+			s.Width(Space1), s.Height(Space1), s.Radius(RadiusXS), s.Background(color),
+		)
+	})
+}
+
+// PaletteGridOptions 配置跨端共享的配色选择网格版式。
+type PaletteGridOptions struct {
+	Columns    int
+	ItemHeight float32
+	FontSize   float32
+	IconSize   float32
+	Radius     float32
+	Gap        float32
+	CardPadX   float32
+	InnerGap   float32
+	CardStyle  s.Attr
+	KeyPrefix  string
+}
+
+// PaletteGrid 渲染跨端共享的配色方案单选网格（同心圆色标 + 名称 + 选中勾标）。
+func PaletteGrid(
+	key, label string, selected *ui.Signal[string],
+	onChange func(id string), opts PaletteGridOptions,
+) {
+	isPicked := ui.NewSelector(selected)
+	cols := max(opts.Columns, 1)
+	cardStyle := s.Of(
+		s.Grow(1), s.MinWidth(0), s.Height(opts.ItemHeight),
+		s.Padding(0, opts.CardPadX), s.Radius(opts.Radius),
+		s.BorderWidth(1), s.BorderColor(s.Transparent),
+		s.TextColor(s.Palette.TextMuted),
+		s.Hover(s.Background(TokenFillHover), s.TextColor(s.Palette.Text)),
+		s.Pressed(s.Background(TokenFillPressed), s.TextColor(s.Palette.Text)),
+		s.Checked(
+			s.Background(TokenSurfaceElevated),
+			s.BorderColor(s.Palette.Focus), s.TextColor(s.Palette.Text),
+		),
+		opts.CardStyle,
+	)
+	ui.RadioGroup(func() {
+		for row := range slices.Chunk(SchemeChoices, cols) {
+			ui.Row().Style(s.Width(s.Fill), s.Gap(opts.Gap)).Children(func() {
+				for _, sc := range row {
+					card := ui.RadioBase(selected, sc.ID).Key(opts.KeyPrefix + sc.ID).
+						Style(cardStyle).Label(sc.Name)
+					card.OnChange(func() {
+						if onChange != nil {
+							onChange(selected.Peek())
+						}
+					})
+					card.Children(func() {
+						ui.Row().Style(
+							s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(opts.InnerGap),
+						).Children(func() {
+							PaletteRingSwatch(sc.Scheme)
+							ui.Text(sc.Name).Style(
+								s.FontSize(opts.FontSize), s.SingleLine(true),
+								s.Grow(1), s.MinWidth(0),
+							)
+							ui.Show(func() bool { return isPicked.Is(sc.ID) }, func() {
+								ui.Icon(CheckIcon).Style(
+									s.FontSize(opts.IconSize), s.TextColor(s.Palette.Accent),
+									s.NoShrink(true),
+								)
+							})
+						})
+					})
+				}
+				for range cols - len(row) {
+					ui.Row().Style(s.Grow(1), s.MinWidth(0))
+				}
+			})
+		}
+	}).Key(key).Style(s.Width(s.Fill), s.Gap(opts.Gap)).Label(label)
+}
+
+// PagingToastCapsule 渲染不挤动消息列表的顶部居中分页加载浮层胶囊。
+func PagingToastCapsule(label string, fontSize float32) {
+	ui.Row().Style(
+		s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(Space2),
+		s.Justify(s.Center),
+	).PassThrough(true).Children(func() {
+		ui.Row().Style(
+			s.Align(s.Center), s.Gap(Space1+2), s.Padding(Space1, Space3),
+			s.Radius(RadiusLG), s.Background(TokenSurfaceElevated),
+			s.BorderWidth(1), s.BorderColor(TokenBorderSubtle), CardShadowAttr,
+		).Children(func() {
+			loading.Ring(loading.Options{Size: IconXS, Color: s.Palette.TextMuted}).
+				Style(s.NoShrink(true))
+			ui.Text(label).Style(s.FontSize(fontSize), s.TextColor(s.Palette.TextMuted))
+		})
+	})
+}

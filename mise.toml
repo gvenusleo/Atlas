@@ -6,6 +6,14 @@ description = "启动桌面应用（热重载）"
 depends = ["build-cli"]
 run = "go tool mygo dev -background"
 
+[tasks.dev-ios]
+description = "启动 iOS 移动端开发运行（热重载）"
+run = "go tool mygo dev -platform ios"
+
+[tasks.dev-android]
+description = "启动 Android 移动端开发运行（热重载）"
+run = "go tool mygo dev -platform android"
+
 [tasks.build]
 description = "编译安装包"
 depends = ["build-cli"]
@@ -30,7 +38,7 @@ depends = ["build"]
 run = "rm -rf /Applications/Atlas.app && ditto build/darwin-arm64/Atlas.app /Applications/Atlas.app"
 
 [tasks.icon]
-description = "重新生成应用图标（resources/icon.png、icon-dev.png）与托盘图标（internal/gui/tray.png）"
+description = "重新生成应用图标（resources/icon.png、icon-dev.png）与托盘图标（internal/gui/desktop/tray.png）"
 run = "go run ./cmd/icon"
 
 [tasks.skills]

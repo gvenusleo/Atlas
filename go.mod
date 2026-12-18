@@ -8,6 +8,7 @@ require (
 	github.com/anthropics/anthropic-sdk-go v1.84.0
 	github.com/caelyreth/untie v0.5.1
 	github.com/coder/acp-go-sdk v0.20.1-0.20261124145003-35272678141a
+	github.com/coder/websocket v1.8.15
 	github.com/egoist/mygo v1.0.0-beta.13.0.20261217031910-bf8c9b5604e8
 	github.com/firede/limu v0.5.1
 	github.com/openai/openai-go/v3 v3.102.0
@@ -15,6 +16,7 @@ require (
 	golang.org/x/image v0.48.0
 	golang.org/x/sys v0.50.0
 	modernc.org/sqlite v1.62.0
+	rsc.io/qr v0.2.0
 )
 
 require (
@@ -23,7 +25,6 @@ require (
 	github.com/buger/jsonparser v1.1.2 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/cloudflare/circl v1.6.2 // indirect
-	github.com/coder/websocket v1.8.15 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/ebitengine/purego v0.11.3 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect

@@ -1,0 +1,1084 @@
+package mobile
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"os"
+	"slices"
+	"strings"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/imagepicker"
+	"github.com/egoist/mygo/ui"
+
+	"github.com/gvenusleo/atlas/internal/gui/kit"
+	"github.com/gvenusleo/atlas/internal/imaging"
+	"github.com/gvenusleo/atlas/internal/protocol"
+)
+
+const maxIdleChats = 5
+
+type pendingAttachment struct {
+	data     string
+	mimeType string
+	bmp      *ui.Bitmap
+}
+
+type chatSession struct {
+	key       string // 本地稳定标识，新会话入库前后不变
+	id        string // 远端会话 ID；空白新建态启动前为空
+	cwd       string
+	title     string
+	agentID   string
+	agentName string
+
+	agentStatus    protocol.AgentStatus
+	agentError     string
+	auth           *protocol.AuthChallenge
+	authErr        string
+	reconnecting   bool
+	authenticating bool
+
+	used        uint64
+	epoch       uint64
+	historyEnd  int64
+	starts      int
+	saved       bool
+	loading     bool
+	paging      bool
+	pagingErr   string
+	ready       bool
+	invalidated bool
+	sending     bool
+	choosing    bool
+	unread      bool
+	err         string
+	retryNote   string
+	lastRunText string
+
+	caps     protocol.SessionCapabilities
+	options  []protocol.ConfigOption
+	boolOpts map[string]*ui.Signal[bool]
+	usage    protocol.Usage
+	run      protocol.RunStateUpdate
+	runSig   *ui.Signal[protocol.RunStateUpdate]
+	queue    protocol.PromptQueue
+	plans    []protocol.PlanState
+
+	stream  *kit.Stream
+	pending []protocol.Notification // 历史加载期间到达的实时通知
+
+	rev         *ui.Signal[int]
+	inputSig    *ui.Signal[string]
+	attachments []pendingAttachment
+	attachRev   *ui.Signal[int]
+	planOpen    *ui.Signal[bool]
+	listEl      *ui.ListElement[*kit.ChatBlock, int]
+	listScroll  *ui.ScrollState
+}
+
+func (a *App) newChatSession(id string, info protocol.SessionInfo) *chatSession {
+	st := kit.NewStream()
+	st.External = info.AgentID != ""
+	return &chatSession{
+		key:        a.nextLocalChatKey(),
+		id:         id,
+		cwd:        info.Cwd,
+		title:      info.Title,
+		agentID:    info.AgentID,
+		agentName:  a.agentDisplayName(info.AgentID, info.AgentName),
+		caps:       info.Capabilities,
+		boolOpts:   make(map[string]*ui.Signal[bool]),
+		runSig:     ui.NewSignal(protocol.RunStateUpdate{}),
+		stream:     st,
+		rev:        ui.NewSignal(0),
+		inputSig:   ui.NewSignal(""),
+		attachRev:  ui.NewSignal(0),
+		planOpen:   ui.NewSignal(false),
+		listScroll: ui.NewScrollState(),
+	}
+}
+
+func (ch *chatSession) resetInFlight() {
+	ch.ready = false
+	ch.loading = false
+	ch.paging = false
+	ch.pagingErr = ""
+	ch.sending = false
+	ch.choosing = false
+	ch.reconnecting = false
+	ch.authenticating = false
+	ch.pending = nil
+	bump(ch.rev)
+}
+
+func (ch *chatSession) acceptsImages() bool {
+	return kit.AcceptsImages(ch.agentID, ch.caps, ch.options)
+}
+
+func (ch *chatSession) noImagesHint() string {
+	if ch.agentID != "" {
+		return "当前外部 Agent 不接受图片"
+	}
+	return "当前模型不接受图片"
+}
+
+func (ch *chatSession) fresh() bool {
+	return !ch.saved && !ch.loading && !ch.sending && !ch.run.Running &&
+		len(ch.stream.Items) == 0 && ch.stream.Oldest == 0
+}
+
+func (ch *chatSession) setRun(u protocol.RunStateUpdate) {
+	ch.run = u
+	ch.runSig.Set(u)
+}
+
+func (a *App) ensureChat(id string, info protocol.SessionInfo) *chatSession {
+	if ch := a.chats[id]; ch != nil {
+		if info.Title != "" {
+			ch.title = info.Title
+		}
+		if info.Cwd != "" {
+			ch.cwd = info.Cwd
+		}
+		return ch
+	}
+	ch := a.newChatSession(id, info)
+	ch.saved = true
+	a.chats[id] = ch
+	return ch
+}
+
+func (a *App) touchChat(ch *chatSession) {
+	if ch == nil {
+		return
+	}
+	a.chatUse++
+	ch.used = a.chatUse
+}
+
+// evictIdleChats 按最近查看时间淘汰超出上限的后台空闲会话并通知服务端退订，
+// 避免长期浏览历史在移动端累积内存并在桌面端钉死过多会话订阅。
+func (a *App) evictIdleChats() {
+	var idle []*chatSession
+	for _, ch := range a.chats {
+		if ch == a.current || ch.id == "" || ch.run.Running ||
+			ch.sending || ch.loading || len(ch.queue.Items) > 0 {
+			continue
+		}
+		idle = append(idle, ch)
+	}
+	if len(idle) <= maxIdleChats {
+		return
+	}
+	slices.SortFunc(idle, func(x, y *chatSession) int {
+		return cmp.Compare(x.used, y.used)
+	})
+	cli := a.client
+	for _, ch := range idle[:len(idle)-maxIdleChats] {
+		id := ch.id
+		delete(a.chats, id)
+		if cli != nil {
+			go func(sessionID string) {
+				ctx, cancel := withTimeout()
+				_ = cli.CloseSession(ctx, protocol.CloseSessionRequest{SessionID: sessionID})
+				cancel()
+			}(id)
+		}
+	}
+}
+
+// startBlankSession 切换到空白新建会话主页（类似桌面端新建工作区），不落库直到发送首条消息。
+func (a *App) startBlankSession(cwd, agentID string) {
+	if a.current != nil && a.current.fresh() && a.current.id != "" {
+		a.closeUnusedDraft(a.current)
+	}
+	ch := a.newChatSession("", protocol.SessionInfo{
+		Cwd:     cwd,
+		AgentID: agentID,
+	})
+	a.current = ch
+	a.touchChat(ch)
+	a.restored.SessionID = ""
+	a.currentSig.Set(ch)
+	a.drawerOpen.Set(false)
+	a.optionsOpen.Set(false)
+	a.evictIdleChats()
+	if cwd != "" && a.client != nil && agentID == "" {
+		a.startDraftSession(ch)
+	}
+}
+
+func (a *App) closeUnusedDraft(ch *chatSession) {
+	id := ch.id
+	if id == "" || ch.saved || len(ch.stream.Items) > 0 {
+		return
+	}
+	delete(a.chats, id)
+	ch.id = ""
+	if cli := a.client; cli != nil {
+		go func() {
+			ctx, cancel := withTimeout()
+			_ = cli.CloseSession(ctx, protocol.CloseSessionRequest{SessionID: id})
+			cancel()
+		}()
+	}
+}
+
+// fillBlankWorkspace 在拉取到桌面工作目录后自动补全空白主页目录并预建内置草稿会话以加载模型选项。
+func (a *App) fillBlankWorkspace() {
+	ch := a.current
+	if ch == nil || !ch.fresh() || ch.cwd != "" {
+		return
+	}
+	def := a.preferredWorkspace()
+	if def == "" {
+		return
+	}
+	ch.cwd = def
+	bump(ch.rev)
+	if ch.agentID == "" && a.client != nil {
+		a.startDraftSession(ch)
+	}
+}
+
+// startDraftSession 为空白内置主页调用 NewSession（不写 SQLite）以获取实时模型与思考深度配置项。
+func (a *App) startDraftSession(ch *chatSession) {
+	cli := a.client
+	if cli == nil || ch.cwd == "" {
+		return
+	}
+	ch.starts++
+	gen, cgen, cwd, agentID := ch.starts, a.connGen, ch.cwd, ch.agentID
+	ch.ready = false
+	ch.err = ""
+	bump(ch.rev)
+
+	go func() {
+		ctx, cancel := withTimeout()
+		resp, err := cli.NewSession(ctx, protocol.NewSessionRequest{
+			Cwd:     cwd,
+			AgentID: agentID,
+		})
+		cancel()
+		a.post(func() {
+			if a.connGen != cgen || ch.starts != gen || a.current != ch || ch.id != "" || ch.sending {
+				if err == nil && resp.SessionID != "" {
+					go func() {
+						cctx, cc := withTimeout()
+						_ = cli.CloseSession(cctx, protocol.CloseSessionRequest{SessionID: resp.SessionID})
+						cc()
+					}()
+				}
+				return
+			}
+			if err != nil {
+				ch.err = "准备会话失败：" + err.Error()
+				bump(ch.rev)
+				return
+			}
+			ch.id = resp.SessionID
+			a.chats[ch.id] = ch
+			ch.attach(resp.ConfigOptions, resp.State)
+			ch.ready = true
+			bump(ch.rev)
+		})
+	}()
+}
+
+// selectWorkspace 在空白主页切换工作目录，重置草稿会话以按新目录加载配置。
+func (a *App) selectWorkspace(cwd string) {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return
+	}
+	a.workspaceOpen.Set(false)
+	if a.current == nil || !a.current.fresh() {
+		a.startBlankSession(cwd, "")
+		return
+	}
+	ch := a.current
+	if ch.cwd == cwd && ch.id != "" {
+		return
+	}
+	a.closeUnusedDraft(ch)
+	ch.cwd = cwd
+	ch.options = nil
+	clear(ch.boolOpts)
+	ch.choosing = false
+	ch.ready = false
+	ch.err = ""
+	bump(ch.rev)
+	if ch.agentID == "" && a.client != nil {
+		a.startDraftSession(ch)
+	}
+}
+
+// selectAgent 在空白主页切换内置 Atlas 或外部 Agent。
+func (a *App) selectAgent(agentID string) {
+	a.workspaceOpen.Set(false)
+	ch := a.current
+	if ch == nil || !ch.fresh() {
+		a.startBlankSession(a.preferredWorkspace(), agentID)
+		return
+	}
+	if ch.agentID == agentID {
+		return
+	}
+	a.closeUnusedDraft(ch)
+	ch.agentID = agentID
+	ch.agentName = a.agentDisplayName(agentID, "")
+	ch.stream.External = agentID != ""
+	ch.options = nil
+	clear(ch.boolOpts)
+	ch.choosing = false
+	ch.ready = false
+	ch.err = ""
+	bump(ch.rev)
+	if ch.cwd != "" && a.client != nil {
+		a.startDraftSession(ch)
+	}
+}
+
+func (a *App) openSessionInfo(info protocol.SessionInfo) {
+	if a.current != nil && a.current.fresh() && a.current.id != "" &&
+		a.current.id != info.SessionID {
+		a.closeUnusedDraft(a.current)
+	}
+	ch := a.ensureChat(info.SessionID, info)
+	if ch.unread {
+		ch.unread = false
+		bump(a.sessionsRev)
+	}
+	a.current = ch
+	a.touchChat(ch)
+	a.restored.SessionID = ch.id
+	a.currentSig.Set(ch)
+	a.drawerOpen.Set(false)
+	a.optionsOpen.Set(false)
+	a.usageOpen.Set(false)
+	a.evictIdleChats()
+	a.openSavedChat(ch)
+}
+
+func (a *App) openChatByID(id string) {
+	info := protocol.SessionInfo{SessionID: id}
+	for _, s := range a.sessions {
+		if s.SessionID == id {
+			info = s
+			break
+		}
+	}
+	a.openSessionInfo(info)
+}
+
+// openSavedChat 订阅远端会话并拉取最近一页历史，用于初次打开及断连重连后的状态追平。
+func (a *App) openSavedChat(ch *chatSession) {
+	cli := a.client
+	if cli == nil || ch.id == "" {
+		return
+	}
+	ch.starts++
+	gen, cgen, id := ch.starts, a.connGen, ch.id
+	ch.loading = true
+	ch.paging = false
+	ch.pagingErr = ""
+	ch.ready = false
+	ch.invalidated = false
+	ch.pending = nil
+	ch.err = ""
+	bump(ch.rev)
+
+	go func() {
+		ctx, cancel := withTimeout()
+		defer cancel()
+		openResp, openErr := cli.OpenSession(ctx, protocol.OpenSessionRequest{SessionID: id})
+		histReq := protocol.ListHistoryRequest{SessionID: id, Limit: historyPage}
+		if openErr == nil && openResp.LastSeq > 0 {
+			histReq.Before = openResp.LastSeq + 1
+		}
+		histResp, histErr := cli.ListHistory(ctx, histReq)
+
+		a.post(func() {
+			if a.connGen != cgen || ch.starts != gen || a.chats[id] != ch {
+				return
+			}
+			ch.loading = false
+			if openErr != nil {
+				ch.err = "打开会话失败：" + openErr.Error()
+			} else {
+				ch.attach(openResp.ConfigOptions, openResp.State)
+				ch.historyEnd = openResp.LastSeq
+				ch.invalidated = openResp.State.Run.Invalidated
+				ch.ready = !ch.invalidated
+			}
+			if histErr == nil {
+				ch.stream.External = ch.agentID != ""
+				ch.stream.Load(histResp.Updates, histResp.Oldest)
+			} else if ch.err == "" {
+				ch.err = "读取历史失败：" + histErr.Error()
+			}
+			pending := ch.pending
+			ch.pending = nil
+			for _, n := range pending {
+				a.handleNotification(n)
+			}
+			bump(ch.rev)
+		})
+	}()
+}
+
+// maybeLoadOlder 在消息列表滚近顶部时自动拉取上一页更早记录；出错后暂停自动重试，改由首行提示手动重试。
+func (a *App) maybeLoadOlder(ch *chatSession) {
+	if ch == nil || ch.listEl == nil {
+		return
+	}
+	first, last := ch.listEl.Visible()
+	if last < first || first >= olderNear {
+		return
+	}
+	if ch.loading || ch.paging || ch.pagingErr != "" || ch.stream.Oldest <= 1 {
+		return
+	}
+	a.loadOlderHistory(ch)
+}
+
+func (a *App) loadOlderHistory(ch *chatSession) {
+	cli := a.client
+	if cli == nil || ch.paging || ch.stream.Oldest <= 1 || ch.id == "" {
+		return
+	}
+	cgen, gen, id, before := a.connGen, ch.starts, ch.id, ch.stream.Oldest
+	ch.paging = true
+	ch.pagingErr = ""
+	bump(ch.rev)
+
+	go func() {
+		ctx, cancel := withTimeout()
+		resp, err := cli.ListHistory(ctx, protocol.ListHistoryRequest{
+			SessionID: id,
+			Before:    before,
+			Limit:     historyPage,
+		})
+		cancel()
+		a.post(func() {
+			if a.connGen != cgen || ch.starts != gen || a.chats[id] != ch {
+				return
+			}
+			ch.paging = false
+			if err != nil {
+				ch.pagingErr = err.Error()
+				bump(ch.rev)
+				return
+			}
+			ch.pagingErr = ""
+			if len(resp.Updates) > 0 {
+				ch.stream.Prepend(resp.Updates, resp.Oldest)
+			} else {
+				ch.stream.Oldest = resp.Oldest
+			}
+			bump(ch.rev)
+		})
+	}()
+}
+
+func (ch *chatSession) attach(options []protocol.ConfigOption, state protocol.SessionState) {
+	ch.options = slices.Clone(options)
+	ch.syncOptionSignals()
+	ch.epoch = state.Epoch
+	ch.agentID = state.AgentID
+	ch.stream.External = ch.agentID != ""
+	if state.AgentName != "" {
+		ch.agentName = state.AgentName
+	}
+	ch.agentStatus = state.AgentStatus
+	ch.agentError = state.AgentError
+	ch.auth = state.Auth
+	ch.caps = state.Capabilities
+	if state.Cwd != "" {
+		ch.cwd = state.Cwd
+	}
+	if state.Title != "" {
+		ch.title = state.Title
+	}
+	ch.usage = state.Usage
+	ch.setRun(state.Run)
+	ch.queue = state.Queue
+	ch.plans = slices.Clone(state.Plans)
+}
+
+func (ch *chatSession) syncOptionSignals() {
+	if ch.boolOpts == nil {
+		ch.boolOpts = make(map[string]*ui.Signal[bool])
+	}
+	for _, opt := range ch.options {
+		if opt.Type != protocol.ConfigTypeBoolean {
+			continue
+		}
+		if sig := ch.boolOpts[opt.ID]; sig != nil {
+			if sig.Peek() != opt.BoolValue {
+				sig.Set(opt.BoolValue)
+			}
+		} else {
+			ch.boolOpts[opt.ID] = ui.NewSignal(opt.BoolValue)
+		}
+	}
+}
+
+func (ch *chatSession) boolOptionSignal(id string, initial bool) *ui.Signal[bool] {
+	if ch.boolOpts == nil {
+		ch.boolOpts = make(map[string]*ui.Signal[bool])
+	}
+	if sig := ch.boolOpts[id]; sig != nil {
+		return sig
+	}
+	sig := ui.NewSignal(initial)
+	ch.boolOpts[id] = sig
+	return sig
+}
+
+func (a *App) handleNotification(n protocol.Notification) {
+	if u, ok := n.Update.(protocol.AgentStateUpdate); ok {
+		a.applyAgentStateUpdate(u)
+		return
+	}
+	if u, ok := n.Update.(protocol.SessionListUpdate); ok {
+		a.applySessionListUpdate(u)
+		return
+	}
+	ch := a.chats[n.SessionID]
+	if ch == nil {
+		return
+	}
+	if ch.loading {
+		ch.pending = append(ch.pending, n)
+		return
+	}
+	if n.Epoch != 0 && ch.epoch != 0 && n.Epoch != ch.epoch {
+		return
+	}
+	if n.Seq != 0 && n.Seq <= ch.historyEnd {
+		return
+	}
+	a.applyUpdate(ch, n.Update)
+	switch u := n.Update.(type) {
+	case protocol.SessionInfoUpdate:
+		a.refreshSessions()
+	case protocol.RunStateUpdate:
+		if !u.Running {
+			a.refreshSessions()
+			a.evictIdleChats()
+		}
+	}
+}
+
+func (a *App) applyAgentStateUpdate(u protocol.AgentStateUpdate) {
+	for i := range a.agents {
+		if a.agents[i].ID == u.AgentID {
+			a.agents[i].Status = u.Status
+			a.agents[i].Error = u.Error
+			a.agents[i].Stderr = u.Stderr
+			a.agents[i].Subscription = u.Subscription
+			a.agents[i].Auth = u.Auth
+		}
+	}
+	syncChat := func(ch *chatSession) {
+		if ch != nil && ch.agentID == u.AgentID {
+			ch.agentStatus = u.Status
+			ch.agentError = u.Error
+			ch.auth = u.Auth
+			bump(ch.rev)
+		}
+	}
+	for _, ch := range a.chats {
+		syncChat(ch)
+	}
+	if a.current != nil && (a.current.id == "" || a.chats[a.current.id] != a.current) {
+		syncChat(a.current)
+	}
+	bump(a.sessionsRev)
+	if u.Status == protocol.AgentReady {
+		a.onAgentReadyForQuota(u.AgentID)
+	}
+}
+
+func (a *App) applySessionListUpdate(u protocol.SessionListUpdate) {
+	if u.Deleted && u.SessionID != "" {
+		delete(a.chats, u.SessionID)
+		if a.renameID == u.SessionID {
+			a.renameOpen.Set(false)
+			a.renameID = ""
+			a.renameGen++
+		}
+		if a.deleteConfirmID == u.SessionID {
+			a.deleteConfirmOpen.Set(false)
+			a.deleteConfirmID = ""
+		}
+		if a.current != nil && a.current.id == u.SessionID {
+			a.optionsOpen.Set(false)
+			a.usageOpen.Set(false)
+			a.startBlankSession(a.preferredWorkspace(), "")
+		}
+	}
+	a.refreshSessions()
+}
+
+func (a *App) applyUpdate(ch *chatSession, u protocol.Update) {
+	ch.stream.External = ch.agentID != ""
+	if res := ch.stream.Apply(u); res.Handled {
+		if res.RetryCleared {
+			ch.retryNote = ""
+		}
+		if res.RetryMessage != "" {
+			ch.retryNote = res.RetryMessage
+		}
+		if res.StructureChanged || res.RetryCleared || res.RetryMessage != "" {
+			bump(ch.rev)
+		}
+		return
+	}
+	switch u := u.(type) {
+	case protocol.SessionInfoUpdate:
+		ch.title = u.Title
+		ch.saved = true
+		if a.current == ch {
+			a.restored.SessionID = ch.id
+		}
+	case protocol.ConfigOptionUpdate:
+		ch.options = slices.Clone(u.ConfigOptions)
+		ch.syncOptionSignals()
+	case protocol.UsageUpdate:
+		ch.usage = u.Usage
+	case protocol.RunStateUpdate:
+		if !kit.AcceptsRunState(ch.run, u) {
+			return
+		}
+		wasRunning := ch.run.Running
+		ch.setRun(u)
+		if !u.Running || u.PreviousRunID != 0 {
+			ch.retryNote = ""
+			ch.stream.Settle("已中断")
+			if u.Error != "" {
+				ch.err = u.Error
+			}
+			if wasRunning && !u.Running {
+				if a.current != ch {
+					ch.unread = true
+				}
+				if ch.agentID != "" {
+					a.markAgentQuotaDirty(ch.agentID)
+				}
+			}
+		}
+		if u.Invalidated {
+			ch.invalidated = true
+			ch.ready = false
+		}
+		if wasRunning != u.Running || u.Error != "" {
+			bump(a.sessionsRev)
+		}
+	case protocol.PromptQueueUpdate:
+		if u.Version > ch.queue.Version || (u.Version == 0 && ch.queue.Version == 0) {
+			ch.queue = u.PromptQueue
+		}
+	case protocol.PlanUpdate:
+		ch.applyPlan(u)
+	}
+	bump(ch.rev)
+}
+
+func (ch *chatSession) applyPlan(u protocol.PlanUpdate) {
+	ch.plans = kit.ApplyPlan(ch.plans, u)
+	if len(ch.plans) == 0 {
+		ch.planOpen.Set(false)
+	}
+}
+
+func (a *App) buildPromptRequest(
+	ch *chatSession, text string, atts []pendingAttachment,
+) (protocol.SendPromptRequest, bool) {
+	blocks := make([]protocol.ContentBlock, 0, len(atts)+1)
+	if text != "" {
+		blocks = append(blocks, protocol.Text(text))
+	}
+	for _, att := range atts {
+		blocks = append(blocks, protocol.Image(att.data, att.mimeType))
+	}
+	req := protocol.SendPromptRequest{SessionID: ch.id, Prompt: blocks}
+	if ch.run.Running {
+		req.RunID = ch.run.RunID
+		switch {
+		case ch.caps.NextTurnQueue:
+			req.Delivery = protocol.PromptNextTurn
+		case ch.caps.InTurnQueue:
+			req.Delivery = protocol.PromptInTurn
+		default:
+			a.showToast("当前会话运行中且不支持排队发送")
+			return protocol.SendPromptRequest{}, false
+		}
+	}
+	return req, true
+}
+
+func (a *App) canSendChat(ch *chatSession) bool {
+	if ch == nil || a.client == nil || ch.sending || ch.loading {
+		return false
+	}
+	if ch.id != "" {
+		return ch.ready
+	}
+	return strings.TrimSpace(ch.cwd) != ""
+}
+
+func (a *App) sendPrompt(ch *chatSession) {
+	cli := a.client
+	if cli == nil {
+		a.showToast("尚未连接到桌面端")
+		return
+	}
+	if !a.canSendChat(ch) {
+		return
+	}
+	text := strings.TrimSpace(ch.inputSig.Peek())
+	atts := slices.Clone(ch.attachments)
+	if text == "" && len(atts) == 0 {
+		return
+	}
+	req, ok := a.buildPromptRequest(ch, text, atts)
+	if !ok {
+		return
+	}
+	ch.inputSig.Set("")
+	ch.attachments = nil
+	bump(ch.attachRev)
+	ch.sending = true
+	ch.err = ""
+	bump(ch.rev)
+
+	cgen := a.connGen
+	needCreate := ch.id == ""
+	if needCreate {
+		// 递增 starts 使任何在途的 startDraftSession 回调作废并关闭草稿，避免双重 NewSession 竞态。
+		ch.starts++
+	}
+	cwd, agentID := ch.cwd, ch.agentID
+	go func() {
+		ctx, cancel := withTimeout()
+		defer cancel()
+		var created *protocol.NewSessionResponse
+		if needCreate {
+			resp, err := cli.NewSession(ctx, protocol.NewSessionRequest{
+				Cwd:     cwd,
+				AgentID: agentID,
+			})
+			if err != nil {
+				a.post(func() { a.finishSendError(cgen, ch, text, atts, "创建会话失败："+err.Error()) })
+				return
+			}
+			created = &resp
+			req.SessionID = resp.SessionID
+			a.post(func() {
+				if a.connGen != cgen {
+					return
+				}
+				ch.id = resp.SessionID
+				a.chats[ch.id] = ch
+				ch.attach(resp.ConfigOptions, resp.State)
+				ch.ready = true
+				bump(ch.rev)
+			})
+		}
+		_, err := cli.SendPrompt(ctx, req)
+		a.post(func() {
+			if a.connGen != cgen || (created == nil && a.chats[req.SessionID] != ch && a.current != ch) {
+				return
+			}
+			ch.sending = false
+			if err != nil {
+				a.restoreDraftOnError(ch, text, atts, "发送失败："+err.Error())
+			} else {
+				mygo.Haptics.Light()
+			}
+			bump(ch.rev)
+		})
+	}()
+}
+
+func (a *App) finishSendError(cgen int, ch *chatSession, text string, atts []pendingAttachment, msg string) {
+	if a.connGen != cgen {
+		return
+	}
+	ch.sending = false
+	a.restoreDraftOnError(ch, text, atts, msg)
+	bump(ch.rev)
+}
+
+func (a *App) restoreDraftOnError(ch *chatSession, text string, atts []pendingAttachment, msg string) {
+	if strings.TrimSpace(ch.inputSig.Peek()) == "" && len(ch.attachments) == 0 {
+		ch.inputSig.Set(text)
+		ch.attachments = atts
+		bump(ch.attachRev)
+	}
+	ch.err = msg
+}
+
+func (a *App) reconnectAgent(ch *chatSession) {
+	cli := a.client
+	if cli == nil || ch == nil || ch.agentID == "" || ch.reconnecting {
+		return
+	}
+	cgen, agentID := a.connGen, ch.agentID
+	ch.reconnecting = true
+	ch.authErr = ""
+	bump(ch.rev)
+
+	go func() {
+		ctx, cancel := withTimeout()
+		err := cli.ReconnectAgent(ctx, protocol.ReconnectAgentRequest{AgentID: agentID})
+		cancel()
+		a.post(func() {
+			if a.connGen != cgen {
+				return
+			}
+			ch.reconnecting = false
+			if err != nil {
+				ch.authErr = "重连外部 Agent 失败：" + err.Error()
+				bump(ch.rev)
+				return
+			}
+			a.markAgentQuotaDirty(agentID)
+			if ch.id != "" {
+				a.openSavedChat(ch)
+			} else if ch.cwd != "" {
+				a.startDraftSession(ch)
+			}
+			bump(ch.rev)
+		})
+	}()
+}
+
+func (a *App) authenticateAgent(ch *chatSession, methodID string) {
+	cli := a.client
+	if cli == nil || ch == nil || ch.agentID == "" || ch.authenticating {
+		return
+	}
+	cgen, agentID := a.connGen, ch.agentID
+	ch.authenticating = true
+	ch.authErr = ""
+	bump(ch.rev)
+
+	go func() {
+		ctx, cancel := withTimeout()
+		err := cli.AuthenticateAgent(ctx, protocol.AuthenticateAgentRequest{
+			AgentID:  agentID,
+			MethodID: methodID,
+		})
+		cancel()
+		a.post(func() {
+			if a.connGen != cgen {
+				return
+			}
+			ch.authenticating = false
+			if err != nil {
+				ch.authErr = "鉴权失败：" + err.Error()
+				bump(ch.rev)
+				return
+			}
+			a.markAgentQuotaDirty(agentID)
+			if ch.id != "" {
+				a.openSavedChat(ch)
+			}
+			bump(ch.rev)
+		})
+	}()
+}
+
+func (a *App) cancelTurn(ch *chatSession) {
+	cli := a.client
+	if cli == nil || !ch.run.Running || ch.id == "" {
+		return
+	}
+	cgen, id, runID := a.connGen, ch.id, ch.run.RunID
+	go func() {
+		ctx, cancel := withTimeout()
+		err := cli.CancelTurn(ctx, protocol.CancelTurnRequest{SessionID: id, RunID: runID})
+		cancel()
+		a.post(func() {
+			if a.connGen != cgen || a.chats[id] != ch {
+				return
+			}
+			if err != nil {
+				a.showToast("停止失败：" + err.Error())
+				return
+			}
+			mygo.Haptics.Medium()
+		})
+	}()
+}
+
+func (a *App) setConfigOption(ch *chatSession, configID, value string, boolVal *bool) {
+	cli := a.client
+	if cli == nil || ch.choosing || ch.id == "" {
+		ch.syncOptionSignals()
+		return
+	}
+	cgen, gen, id := a.connGen, ch.starts, ch.id
+	ch.choosing = true
+	bump(ch.rev)
+
+	go func() {
+		ctx, cancel := withTimeout()
+		resp, err := cli.SetConfigOption(ctx, protocol.SetConfigOptionRequest{
+			SessionID: id,
+			ConfigID:  configID,
+			Value:     value,
+			BoolValue: boolVal,
+		})
+		cancel()
+		a.post(func() {
+			if a.connGen != cgen || ch.starts != gen || a.chats[id] != ch {
+				return
+			}
+			ch.choosing = false
+			if err != nil {
+				ch.syncOptionSignals()
+				a.showToast("切换配置失败：" + err.Error())
+			} else {
+				ch.options = resp.ConfigOptions
+				ch.syncOptionSignals()
+				mygo.Haptics.Selection()
+			}
+			bump(ch.rev)
+		})
+	}()
+}
+
+func (a *App) deleteQueuedPrompt(ch *chatSession, q protocol.QueuedPrompt) {
+	cli := a.client
+	if cli == nil || ch.id == "" {
+		return
+	}
+	cgen, id := a.connGen, ch.id
+	go func() {
+		ctx, cancel := withTimeout()
+		err := cli.DeleteQueuedPrompt(ctx, protocol.DeleteQueuedPromptRequest{
+			SessionID: id,
+			ID:        q.ID,
+			Version:   q.Version,
+		})
+		cancel()
+		a.post(func() {
+			if a.connGen != cgen {
+				return
+			}
+			if err != nil {
+				a.showToast("移除待发消息失败：" + err.Error())
+			}
+		})
+	}()
+}
+
+func (a *App) resumePromptQueue(ch *chatSession) {
+	cli := a.client
+	if cli == nil || ch.id == "" {
+		return
+	}
+	cgen, id := a.connGen, ch.id
+	go func() {
+		ctx, cancel := withTimeout()
+		err := cli.ResumePromptQueue(ctx, protocol.ResumePromptQueueRequest{SessionID: id})
+		cancel()
+		a.post(func() {
+			if a.connGen != cgen {
+				return
+			}
+			if err != nil {
+				a.showToast("恢复待发队列失败：" + err.Error())
+			}
+		})
+	}()
+}
+
+func (a *App) pickImages(ch *chatSession) {
+	cgen := a.connGen
+	go func() {
+		paths, err := imagepicker.Pick(context.Background(), imagepicker.Options{
+			Kind:  imagepicker.Images,
+			Limit: 4,
+		})
+		if err != nil {
+			a.post(func() {
+				if a.connGen != cgen || a.current != ch {
+					return
+				}
+				if errors.Is(err, errors.ErrUnsupported) {
+					a.showToast("当前平台不支持系统相册选择")
+					return
+				}
+				a.showToast("选择图片失败：" + err.Error())
+			})
+			return
+		}
+		if len(paths) == 0 {
+			return
+		}
+		var added []pendingAttachment
+		var firstErr error
+		for _, p := range paths {
+			raw, rerr := os.ReadFile(p)
+			if rerr != nil {
+				firstErr = cmp.Or(firstErr, rerr)
+				continue
+			}
+			img, perr := imaging.PrepareBytes(raw)
+			if perr != nil {
+				firstErr = cmp.Or(firstErr, perr)
+				continue
+			}
+			bmp, _ := kit.DecodePicture(protocol.Image(img.Data, img.MIMEType), 256)
+			added = append(added, pendingAttachment{
+				data:     img.Data,
+				mimeType: img.MIMEType,
+				bmp:      bmp,
+			})
+		}
+		a.post(func() {
+			if a.connGen != cgen || a.current != ch || !ch.acceptsImages() {
+				return
+			}
+			if len(added) > 0 {
+				ch.attachments = append(ch.attachments, added...)
+				bump(ch.attachRev)
+			}
+			if firstErr != nil {
+				a.showToast("部分图片处理失败：" + firstErr.Error())
+			}
+		})
+	}()
+}
+
+func (a *App) removeAttachment(ch *chatSession, idx int) {
+	if idx < 0 || idx >= len(ch.attachments) {
+		return
+	}
+	ch.attachments = slices.Delete(ch.attachments, idx, idx+1)
+	bump(ch.attachRev)
+}
+
+func (a *App) copyText(text string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	mygo.Clipboard.WriteText(text)
+	mygo.Haptics.Light()
+	a.showToast("已复制到剪贴板")
+}
+
+func (a *App) openSelectText(text string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	a.selectTextSig.Set(text)
+	a.selectOpen.Set(true)
+}

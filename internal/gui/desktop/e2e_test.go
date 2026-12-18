@@ -1,0 +1,1646 @@
+package desktop_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"math"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+
+	"github.com/gvenusleo/atlas/internal/core"
+	"github.com/gvenusleo/atlas/internal/gui/desktop"
+	"github.com/gvenusleo/atlas/internal/hub"
+	"github.com/gvenusleo/atlas/internal/protocol"
+	"github.com/gvenusleo/atlas/internal/schedule"
+	"github.com/gvenusleo/atlas/internal/store"
+	"github.com/gvenusleo/atlas/internal/ws"
+)
+
+const composerPlaceholder = "/ 调用技能 · @ 引用文件 · 拖入图片或文件"
+
+type guiSubFunc func(protocol.Notification)
+
+func (f guiSubFunc) Receive(n protocol.Notification) { f(n) }
+
+func setupGUIEnv(t *testing.T, serverURL string) (homeDir, atlasDir, dbPath string) {
+	t.Helper()
+	homeDir = t.TempDir()
+	t.Setenv("HOME", homeDir)
+	atlasDir = filepath.Join(homeDir, ".atlas")
+	if err := os.MkdirAll(atlasDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	settings := fmt.Sprintf(`{
+		"default_model": "p/m",
+		"providers": {
+			"p": {
+				"api": "openai-responses",
+				"base_url": %q,
+				"models": {"m": {"context_window": 64000}}
+			}
+		}
+	}`, serverURL)
+	for name, content := range map[string]string{
+		"settings.json": settings,
+		"auth.json":     `{"p":"test-key"}`,
+	} {
+		if err := os.WriteFile(filepath.Join(atlasDir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return homeDir, atlasDir, filepath.Join(atlasDir, "atlas.db")
+}
+
+func mountHeadlessGUI(t *testing.T, atlasDir, dbPath string) (*desktop.App, *ui.Tester, *hub.Hub) {
+	t.Helper()
+	db, err := store.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := core.New(db, core.Options{})
+	h := hub.New(c.Connect, hub.Options{ConfigDir: atlasDir})
+	app := desktop.New(h.Connect)
+	tt := ui.NewTester(app.View(), 1280, 820)
+	t.Cleanup(func() {
+		app.Close()
+		tt.Close()
+		_ = h.Close(context.Background())
+		_ = c.Close(context.Background())
+	})
+	app.Start()
+	tt.Frame()
+	return app, tt, h
+}
+
+func waitForUI(t *testing.T, tt *ui.Tester, desc string, cond func() bool) {
+	t.Helper()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	timeout := time.After(5 * time.Second)
+	for {
+		tt.Frame()
+		if cond() {
+			return
+		}
+		select {
+		case <-ticker.C:
+		case <-timeout:
+			t.Fatalf("等待界面状态超时（%s），当前可见文本：%q", desc, tt.Texts())
+		}
+	}
+}
+
+func assertUIReactiveHealth(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if bad := tt.Untracked(); len(bad) > 0 {
+		t.Fatalf("检测到未追踪信号读取：%v", bad)
+	}
+	if bad := tt.StaticEffects(); len(bad) > 0 {
+		t.Fatalf("检测到静态 Effect/Watch：%v", bad)
+	}
+}
+
+func sendComposerPrompt(t *testing.T, tt *ui.Tester, text string) {
+	t.Helper()
+	if err := tt.Focus(composerPlaceholder); err != nil {
+		t.Fatalf("聚焦输入框失败：%v", err)
+	}
+	tt.Type(text)
+	tt.Frame()
+	if err := tt.Click("发送"); err != nil {
+		t.Fatalf("点击发送失败：%v", err)
+	}
+}
+
+func writeGUISSEText(w http.ResponseWriter, text string) {
+	writeGUISSEUsageText(w, text, 50)
+}
+
+func writeGUISSEUsageText(w http.ResponseWriter, text string, inputTokens int) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	delta, _ := json.Marshal(map[string]any{"type": "response.output_text.delta", "delta": text})
+	completed, _ := json.Marshal(map[string]any{
+		"type": "response.completed",
+		"response": map[string]any{
+			"status": "completed",
+			"usage": map[string]any{
+				"input_tokens":  inputTokens,
+				"output_tokens": 10,
+				"total_tokens":  inputTokens + 10,
+			},
+			"output": []map[string]any{{
+				"type": "message", "role": "assistant",
+				"content": []map[string]any{{"type": "output_text", "text": text}},
+			}},
+		},
+	})
+	fmt.Fprintf(w, "data: %s\n\ndata: %s\n\n", delta, completed)
+}
+
+func writeGUISSEWriteTool(w http.ResponseWriter, callID, path, content string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	args, _ := json.Marshal(map[string]string{"path": path, "content": content})
+	added, _ := json.Marshal(map[string]any{
+		"type": "response.output_item.added",
+		"item": map[string]any{
+			"type": "function_call", "id": "fc_1", "call_id": callID, "name": "write",
+		},
+	})
+	delta, _ := json.Marshal(map[string]any{
+		"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": string(args),
+	})
+	completed, _ := json.Marshal(map[string]any{
+		"type": "response.completed",
+		"response": map[string]any{
+			"status": "completed",
+			"usage":  map[string]any{"input_tokens": 40, "output_tokens": 10, "total_tokens": 50},
+			"output": []map[string]any{{
+				"type": "function_call", "id": "fc_1", "call_id": callID,
+				"name": "write", "arguments": string(args),
+			}},
+		},
+	})
+	fmt.Fprintf(w, "data: %s\n\ndata: %s\n\ndata: %s\n\n", added, delta, completed)
+}
+
+func runGUIGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	base := []string{
+		"-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+		"-c", "user.name=Atlas Test", "-c", "user.email=test@example.invalid", "-C", dir,
+	}
+	out, err := exec.CommandContext(
+		t.Context(), "git", append(base, args...)...,
+	).CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v 失败：%v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func initGUIGitRepo(t *testing.T, dir string) {
+	t.Helper()
+	runGUIGit(t, dir, "init", "-b", "main")
+	if err := os.WriteFile(
+		filepath.Join(dir, "tracked.go"), []byte("package demo\n"), 0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	runGUIGit(t, dir, "add", "tracked.go")
+	runGUIGit(t, dir, "commit", "-m", "初始提交")
+	runGUIGit(t, dir, "branch", "dev")
+	if err := os.WriteFile(
+		filepath.Join(dir, "tracked.go"), []byte("package demo\n// changed\n"), 0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(dir, "untracked_gui.txt"), []byte("new\n"), 0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 桌面 GUI 黑盒端到端测试：流式对话、真实工具写入、重启新实例回放历史一致性。
+func TestGUIHeadlessChatStreamReplayAndReopenE2E(t *testing.T) {
+	var step atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if step.Add(1) == 1 {
+			writeGUISSEWriteTool(w, "call-gui-w", "gui-e2e.txt", "from-gui-e2e\n")
+			return
+		}
+		writeGUISSEText(w, "桌面端实时回复完成")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	app1, tt1, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt1, "输入框就绪", func() bool { _, ok := tt1.Find(composerPlaceholder); return ok })
+	sendComposerPrompt(t, tt1, "请写入桌面测试文件")
+	waitForUI(t, tt1, "实时流式回复呈现", func() bool {
+		return tt1.HasText("桌面端实时回复完成") && tt1.HasText("请写入桌面测试文件")
+	})
+	if data, err := os.ReadFile(filepath.Join(homeDir, "gui-e2e.txt")); err != nil ||
+		string(data) != "from-gui-e2e\n" {
+		t.Fatalf("GUI 驱动的工具写入文件异常：%q（%v）", data, err)
+	}
+	assertUIReactiveHealth(t, tt1)
+	app1.Close()
+
+	_, tt2, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt2, "侧栏列出已保存会话", func() bool { return tt2.HasText("请写入桌面测试文件") })
+	if err := tt2.Click("请写入桌面测试文件"); err != nil {
+		t.Fatalf("点击侧栏会话失败：%v", err)
+	}
+	waitForUI(t, tt2, "历史回放呈现完整回复", func() bool {
+		return tt2.HasText("桌面端实时回复完成") && tt2.HasText("已创建") && tt2.HasText("+1")
+	})
+	assertUIReactiveHealth(t, tt2)
+}
+
+// 定时任务端到端闭环测试：到点自动创建 scheduled 会话、回写 LastRun 与停用，重启不重复触发。
+func TestGUIHeadlessScheduledTaskTriggerAndNoDuplicateFireE2E(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		writeGUISSEText(w, "巡检结果正常")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	dueAt := time.Now().Add(-time.Minute).Truncate(time.Second)
+	task := schedule.Task{
+		ID: "daily-check", Name: "每日巡检任务", Prompt: "执行每日巡检", Cwd: homeDir,
+		Rule: schedule.Rule{Kind: schedule.Once, Time: dueAt}, Enabled: true,
+		Created: dueAt.Add(-time.Hour),
+	}
+	if err := schedule.Save(atlasDir, []schedule.Task{task}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, tt1, h1 := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt1, "定时任务完成模型请求", func() bool { return hits.Load() == 1 })
+	if err := tt1.Click("定时任务"); err != nil {
+		t.Fatalf("点击侧栏定时任务入口失败：%v", err)
+	}
+	waitForUI(t, tt1, "任务列表展示定时任务", func() bool { return tt1.HasText("每日巡检任务") })
+
+	svc := h1.Connect(guiSubFunc(func(protocol.Notification) {}))
+	waitForUI(t, tt1, "scheduled 会话写入数据库", func() bool {
+		list, err := svc.ListSessions(t.Context(), protocol.ListSessionsRequest{
+			Type: protocol.SessionScheduled, OwnerID: "daily-check",
+		})
+		return err == nil && len(list.Sessions) == 1
+	})
+	saved, err := schedule.Load(atlasDir)
+	if err != nil || len(saved) != 1 || saved[0].Enabled || saved[0].LastRun.IsZero() {
+		t.Fatalf("触发后 schedule.json 未更新 LastRun 或停用一次性任务：%+v（%v）", saved, err)
+	}
+	assertUIReactiveHealth(t, tt1)
+
+	_, tt2, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	tt2.Advance(200 * time.Millisecond)
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("重启后定时任务被重复触发：请求次数 = %d，期望 1", got)
+	}
+}
+
+// 桌面 GUI 黑盒端到端测试：多会话新建/切回隔离、Git 更改检查器（⇧⌘G）与全局启动器（⌘K）。
+func TestGUIHeadlessSessionSwitchLauncherAndGitInspectorE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw map[string]any
+		_ = json.UnmarshalRead(r.Body, &raw)
+		encoded, _ := json.Marshal(raw)
+		if strings.Contains(string(encoded), "第二会话问题") {
+			writeGUISSEText(w, "第二会话回答")
+			return
+		}
+		writeGUISSEText(w, "第一会话回答")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	initGUIGitRepo(t, homeDir)
+
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "输入框与分支就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("main")
+	})
+
+	sendComposerPrompt(t, tt, "第一会话问题")
+	waitForUI(t, tt, "第一会话完成回复", func() bool { return tt.HasText("第一会话回答") })
+	tt.Key(ui.Cmd, ui.KeyN)
+	waitForUI(t, tt, "切换到空白新会话", func() bool { return !tt.HasText("第一会话回答") })
+	sendComposerPrompt(t, tt, "第二会话问题")
+	waitForUI(t, tt, "第二会话完成回复", func() bool { return tt.HasText("第二会话回答") })
+
+	waitForUI(t, tt, "侧栏列出第一会话", func() bool { return tt.HasText("第一会话问题") })
+	if err := tt.Click("第一会话问题"); err != nil {
+		t.Fatalf("切回第一会话失败：%v", err)
+	}
+	waitForUI(t, tt, "切回第一会话显示原回复", func() bool {
+		return tt.HasText("第一会话回答") && !tt.HasText("第二会话回答")
+	})
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
+	waitForUI(t, tt, "Git 更改检查器列出真实改动", func() bool {
+		return tt.HasText("tracked.go") && tt.HasText("untracked_gui.txt")
+	})
+	tt.Key(ui.Cmd, ui.KeyK)
+	waitForUI(t, tt, "启动器列出历史会话", func() bool { return tt.HasText("第二会话问题") })
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	assertUIReactiveHealth(t, tt)
+}
+
+// 桌面 GUI 黑盒端到端测试：同工作树会话运行期间阻止切换分支、结束后允许真实切换，以及文件检查器打开真实文件。
+func TestGUIHeadlessBranchSwitchMutexAndFilePanelE2E(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-entered:
+		default:
+			close(entered)
+		}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
+		writeGUISSEText(w, "运行已完成")
+	}))
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		server.Close()
+	})
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	initGUIGitRepo(t, homeDir)
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "分支选择器就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("main")
+	})
+
+	// 1. 会话运行期间尝试切换分支必须被拦下，Git HEAD 维持 main。
+	sendComposerPrompt(t, tt, "长时间任务")
+	<-entered
+	waitForUI(t, tt, "会话进入运行态", func() bool { return tt.HasText("停止当前轮") })
+	if err := tt.Click("main"); err != nil {
+		t.Fatalf("打开分支选择器失败：%v", err)
+	}
+	waitForUI(t, tt, "分支下拉列出 dev", func() bool { return tt.HasText("dev") })
+	if err := tt.Click("dev"); err != nil {
+		t.Fatalf("点击 dev 分支失败：%v", err)
+	}
+	tt.Advance(100 * time.Millisecond)
+	if head := runGUIGit(t, homeDir, "branch", "--show-current"); head != "main" {
+		t.Fatalf("运行期间不应切换分支，当前分支 = %q", head)
+	}
+
+	// 2. 运行结束后再次切换分支应真实切到 dev，且文件面板可打开工作区文件。
+	close(release)
+	waitForUI(t, tt, "会话回复完成", func() bool { return tt.HasText("运行已完成") })
+	if err := tt.Click("main"); err != nil {
+		t.Fatalf("运行结束后打开分支选择器失败：%v", err)
+	}
+	waitForUI(t, tt, "分支下拉再次列出 dev", func() bool { return tt.HasText("dev") })
+	if err := tt.Click("dev"); err != nil {
+		t.Fatalf("点击切换到 dev 失败：%v", err)
+	}
+	waitForUI(t, tt, "界面分支切换为 dev", func() bool { return tt.HasText("dev") && !tt.HasText("main") })
+	if head := runGUIGit(t, homeDir, "branch", "--show-current"); head != "dev" {
+		t.Fatalf("结束后未切换到 dev，当前分支 = %q", head)
+	}
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "文件检查器列出工作区文件", func() bool {
+		return tt.HasText("tracked.go") && !tt.HasText("关闭文件")
+	})
+	if err := tt.Click("tracked.go"); err != nil {
+		t.Fatalf("点击文件树条目失败：%v", err)
+	}
+	waitForUI(t, tt, "文件标签页打开", func() bool { return tt.HasText("关闭文件") })
+	assertUIReactiveHealth(t, tt)
+}
+
+func initGUIManyChangesRepo(t *testing.T, dir string, count int) []string {
+	t.Helper()
+	runGUIGit(t, dir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte(".atlas/\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, count)
+	for i := range count {
+		name := fmt.Sprintf("file_%02d.txt", i+1)
+		names[i] = name
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("before\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGUIGit(t, dir, "add", ".")
+	runGUIGit(t, dir, "commit", "-m", "初始提交")
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("after\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return names
+}
+
+// 桌面 GUI 黑盒端到端测试：全部文件连续视图默认全展开（含超过 20 个文件）、吸顶头点击折叠与菜单全部折叠/展开。
+func TestGUIHeadlessAllFilesDiffExpandCollapseE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEText(w, "ok")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	names := initGUIManyChangesRepo(t, homeDir, 22)
+
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "输入框就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("main")
+	})
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
+	waitForUI(t, tt, "更改面板列出全部更改", func() bool {
+		return tt.HasText("file_01.txt") && tt.HasText("22")
+	})
+
+	if err := tt.Click("视图选项"); err != nil {
+		t.Fatalf("打开视图选项菜单失败：%v", err)
+	}
+	waitForUI(t, tt, "视图选项菜单出现全部文件连续视图", func() bool {
+		return tt.HasText("全部文件连续视图")
+	})
+	if err := tt.Click("全部文件连续视图"); err != nil {
+		t.Fatalf("切换全部文件连续视图失败：%v", err)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	// 1. 超过 20 个文件时仍应全部默认展开，且全部加载完成后不被淘汰折叠。
+	allWithPrefix := func(prefix string) bool {
+		for _, name := range names {
+			if _, ok := tt.AccessNamed(prefix + name); !ok {
+				return false
+			}
+		}
+		return true
+	}
+	waitForUI(t, tt, "22 个文件全部默认展开且读取完成", func() bool {
+		return allWithPrefix("折叠 ") && !tt.HasText("正在读取对比…")
+	})
+
+	// 2. 点击吸顶文件头中部标题区可折叠与再展开。
+	firstBtn, ok := tt.AccessNamed("折叠 file_01.txt")
+	if !ok {
+		t.Fatal("未找到 file_01.txt 的展开态文件头按钮")
+	}
+	if firstBtn.Bounds.W < 100 {
+		t.Fatalf("吸顶文件头可点击区过窄：%.1f（应覆盖标题区而非仅左侧箭头）", firstBtn.Bounds.W)
+	}
+	mid := ui.Point{
+		X: firstBtn.Bounds.X + firstBtn.Bounds.W*0.5,
+		Y: firstBtn.Bounds.Y + firstBtn.Bounds.H*0.5,
+	}
+	tt.ClickAt(mid)
+	waitForUI(t, tt, "点击文件头标题区折叠 file_01.txt", func() bool {
+		_, ok := tt.AccessNamed("展开 file_01.txt")
+		return ok
+	})
+	tt.ClickAt(mid)
+	waitForUI(t, tt, "再次点击文件头标题区展开 file_01.txt", func() bool {
+		_, ok := tt.AccessNamed("折叠 file_01.txt")
+		return ok
+	})
+
+	// 3. 部分折叠时菜单同时展示「全部展开」与「全部折叠」，点击「全部折叠」后全部收起。
+	tt.ClickAt(mid)
+	waitForUI(t, tt, "再次折叠 file_01.txt", func() bool {
+		_, ok := tt.AccessNamed("展开 file_01.txt")
+		return ok
+	})
+	if err := tt.Click("视图选项"); err != nil {
+		t.Fatalf("打开视图选项菜单失败：%v", err)
+	}
+	waitForUI(t, tt, "部分折叠时同时显示全部展开与全部折叠", func() bool {
+		return tt.HasText("全部展开") && tt.HasText("全部折叠")
+	})
+	if err := tt.Click("全部折叠"); err != nil {
+		t.Fatalf("点击全部折叠失败：%v", err)
+	}
+	waitForUI(t, tt, "22 个文件全部折叠", func() bool {
+		return allWithPrefix("展开 ")
+	})
+
+	// 4. 全折叠时菜单仅显示「全部展开」，点击后恢复全部展开。
+	if err := tt.Click("视图选项"); err != nil {
+		t.Fatalf("打开视图选项菜单失败：%v", err)
+	}
+	waitForUI(t, tt, "全折叠时仅显示全部展开", func() bool {
+		return tt.HasText("全部展开") && !tt.HasText("全部折叠")
+	})
+	if err := tt.Click("全部展开"); err != nil {
+		t.Fatalf("点击全部展开失败：%v", err)
+	}
+	waitForUI(t, tt, "22 个文件重新全部展开", func() bool {
+		return allWithPrefix("折叠 ") && !tt.HasText("正在读取对比…")
+	})
+
+	// 5. 全展开时菜单仅显示「全部折叠」，且改变面板宽度时标题区增删行数徽标应立即跟随而不滞后弹跳。
+	if err := tt.Click("视图选项"); err != nil {
+		t.Fatalf("打开视图选项菜单失败：%v", err)
+	}
+	waitForUI(t, tt, "全展开时仅显示全部折叠", func() bool {
+		return tt.HasText("全部折叠") && !tt.HasText("全部展开")
+	})
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(300 * time.Millisecond)
+
+	if err := tt.Click("文件树"); err != nil {
+		t.Fatalf("收起文件树改变 diff 宽度失败：%v", err)
+	}
+	tt.Frame()
+	if tt.Animating() {
+		t.Fatal("改变 diff 面板宽度后标题区增删行数徽标不应触发位移动画")
+	}
+	assertUIReactiveHealth(t, tt)
+}
+
+// writeSolidPNG 写一张纯色 PNG，供文件面板图片预览测试使用。
+func writeSolidPNG(t *testing.T, path string, w, h int, c color.RGBA) {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// imageRoleBounds 返回当前画面中指定标签的图片元素布局矩形列表。
+func imageRoleBounds(tt *ui.Tester, name string) []ui.Rect {
+	var out []ui.Rect
+	for _, a := range tt.AccessAll() {
+		if a.Role == ui.RoleImage && a.Name == name {
+			out = append(out, a.Bounds)
+		}
+	}
+	return out
+}
+
+func assertRectNear(t *testing.T, label string, got ui.Rect, wantW, wantH float32) {
+	t.Helper()
+	if math.Abs(float64(got.W-wantW)) > 0.5 || math.Abs(float64(got.H-wantH)) > 0.5 {
+		t.Fatalf("%s 尺寸为 %.2f×%.2f，期望 %.2f×%.2f", label, got.W, got.H, wantW, wantH)
+	}
+}
+
+// 桌面 GUI 黑盒端到端测试：文件面板位图/SVG 预览与更改面板图片对比应按自然尺寸准确展开，
+// 不因边框宽度缩水，也不因极窄图或零宽 SVG 塌缩成竖线。
+func TestGUIHeadlessImagePreviewE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEText(w, "完成")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	initGUIGitRepo(t, homeDir)
+	magenta := color.RGBA{R: 255, G: 0, B: 255, A: 255}
+	writeSolidPNG(t, filepath.Join(homeDir, "pic.png"), 60, 40, magenta)
+	writeSolidPNG(t, filepath.Join(homeDir, "strip.png"), 2, 40, magenta)
+	if err := os.WriteFile(filepath.Join(homeDir, "icon.svg"), []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" width="48" height="32" viewBox="0 0 48 32">`+
+			`<rect width="48" height="32" fill="#000"/></svg>`,
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, "zero.svg"), []byte(
+		`<svg xmlns="http://www.w3.org/2000/svg" width="0" height="40" viewBox="0 0 40 40">`+
+			`<rect width="40" height="40" fill="#000"/></svg>`,
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGUIGit(t, homeDir, "add", "pic.png", "strip.png", "icon.svg", "zero.svg")
+	runGUIGit(t, homeDir, "commit", "-m", "图片与 SVG")
+
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "界面就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("main")
+	})
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "文件检查器列出图片", func() bool { return tt.HasText("pic.png") })
+
+	openPreview := func(name string) ui.Rect {
+		if err := tt.Click(name); err != nil {
+			t.Fatalf("点击 %s 失败：%v", name, err)
+		}
+		var got ui.Rect
+		waitForUI(t, tt, name+" 预览渲染完成", func() bool {
+			bs := imageRoleBounds(tt, name)
+			if len(bs) == 0 {
+				return false
+			}
+			got = bs[0]
+			return true
+		})
+		return got
+	}
+
+	assertRectNear(t, "pic.png", openPreview("pic.png"), 60, 40)
+	assertRectNear(t, "strip.png", openPreview("strip.png"), 2, 40)
+	assertRectNear(t, "icon.svg", openPreview("icon.svg"), 48, 32)
+	zeroRect := openPreview("zero.svg")
+	if zeroRect.W < 10 || zeroRect.H < 39 {
+		t.Fatalf("zero.svg 尺寸为 %.2f×%.2f，疑似被 MaxWidth(0) 压扁", zeroRect.W, zeroRect.H)
+	}
+
+	// 修改工作区图片后打开更改面板，验证新旧两张对比图都按自然尺寸展开。
+	writeSolidPNG(t, filepath.Join(homeDir, "pic.png"), 80, 50, color.RGBA{R: 0, G: 200, B: 255, A: 255})
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
+	waitForUI(t, tt, "更改面板列出 pic.png", func() bool {
+		return tt.HasText("审阅范围：未提交") && tt.HasText("pic.png")
+	})
+	if err := tt.Click("pic.png"); err != nil {
+		t.Fatalf("在更改面板点击 pic.png 失败：%v", err)
+	}
+	var diffRects []ui.Rect
+	waitForUI(t, tt, "更改面板图片对比渲染完成", func() bool {
+		diffRects = imageRoleBounds(tt, "pic.png")
+		return len(diffRects) == 2
+	})
+	assertRectNear(t, "更改前 pic.png", diffRects[0], 60, 40)
+	assertRectNear(t, "更改后 pic.png", diffRects[1], 80, 50)
+	assertUIReactiveHealth(t, tt)
+}
+
+func cropRectRGBA(img *image.RGBA, r ui.Rect) []byte {
+	b := img.Bounds()
+	w := max(0, int(math.Round(float64(r.W))))
+	h := max(0, int(math.Round(float64(r.H))))
+	x0 := max(b.Min.X, int(math.Round(float64(r.X))))
+	y0 := max(b.Min.Y, int(math.Round(float64(r.Y))))
+	x1 := min(b.Max.X, x0+w)
+	y1 := min(b.Max.Y, y0+h)
+	out := make([]byte, 0, max(0, (x1-x0)*(y1-y0)*4))
+	for y := y0; y < y1; y++ {
+		off := img.PixOffset(x0, y)
+		out = append(out, img.Pix[off:off+(x1-x0)*4]...)
+	}
+	return out
+}
+
+func findButtonByPrefix(tt *ui.Tester, prefix string) (ui.AccessInfo, bool) {
+	for _, a := range tt.AccessAll() {
+		if a.Role == ui.RoleButton && strings.HasPrefix(a.Name, prefix) {
+			return a, true
+		}
+	}
+	return ui.AccessInfo{}, false
+}
+
+func assertInactiveKeepsPixels(t *testing.T, tt *ui.Tester, name string, bounds ui.Rect) []byte {
+	t.Helper()
+	tt.SetWindowActive(true)
+	active := cropRectRGBA(tt.Image(), bounds)
+	tt.SetWindowActive(false)
+	inactive := cropRectRGBA(tt.Image(), bounds)
+	if len(active) == 0 || !bytes.Equal(inactive, active) {
+		t.Fatalf("窗口失焦后 %s 未保持原强调色，渲染结果与激活态不一致", name)
+	}
+	return active
+}
+
+func findAccessBoundsContaining(tt *ui.Tester, substr string) (ui.Rect, bool) {
+	for _, a := range tt.AccessAll() {
+		if strings.Contains(a.Name, substr) && a.Bounds.W > 0 && a.Bounds.H > 0 {
+			return a.Bounds, true
+		}
+	}
+	return ui.Rect{}, false
+}
+
+// 桌面 GUI 黑盒回归测试：窗口失焦时保持原强调色，亮暗双模式下占用圆环与主按钮均不透明消失。
+func TestGUIHeadlessContextRingInactiveWindowE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEUsageText(w, "已记录高占用回复", 32000)
+	}))
+	t.Cleanup(server.Close)
+	_, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+
+	var initRing, usedRing ui.AccessInfo
+	waitForUI(t, tt, "输入框与占用圆环就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		var ringOK bool
+		initRing, ringOK = findButtonByPrefix(tt, "上下文已用 ")
+		return ok && ringOK
+	})
+	initPixels := cropRectRGBA(tt.Image(), initRing.Bounds)
+
+	sendComposerPrompt(t, tt, "检查上下文占用")
+	waitForUI(t, tt, "上下文占用更新为半满", func() bool {
+		a, ok := findButtonByPrefix(tt, "上下文已用 ")
+		if ok && a.Name != initRing.Name {
+			usedRing = a
+			return true
+		}
+		return false
+	})
+	lightActive := assertInactiveKeepsPixels(t, tt, "亮色圆环("+usedRing.Name+")", usedRing.Bounds)
+	if len(lightActive) != len(initPixels) || bytes.Equal(lightActive, initPixels) {
+		t.Fatalf("占用圆环（%s）未相对初始态（%s）绘制新增弧段", usedRing.Name, initRing.Name)
+	}
+
+	if err := tt.Focus(composerPlaceholder); err != nil {
+		t.Fatalf("聚焦输入框失败：%v", err)
+	}
+	tt.Type("验证主按钮失焦态")
+	tt.Frame()
+	sendBtn, ok := tt.AccessByRole(ui.RoleButton, "发送")
+	if !ok {
+		t.Fatal("未找到发送按钮")
+	}
+	assertInactiveKeepsPixels(t, tt, "亮色发送按钮", sendBtn.Bounds)
+
+	tt.SetDark(true)
+	darkActive := assertInactiveKeepsPixels(t, tt, "暗色圆环("+usedRing.Name+")", usedRing.Bounds)
+	if bytes.Equal(darkActive, lightActive) {
+		t.Fatalf("切换暗色模式后占用圆环（%s）未随主题更新", usedRing.Name)
+	}
+	assertInactiveKeepsPixels(t, tt, "暗色发送按钮", sendBtn.Bounds)
+	assertUIReactiveHealth(t, tt)
+}
+
+// 桌面 GUI 黑盒端到端测试：切换配色热更新已挂载 Markdown 代码块高亮，切换亮暗同步刷新编辑器。
+func TestGUIHeadlessThemeHotSwitchE2E(t *testing.T) {
+	mdReply := "示例代码：\n```go\npackage demo\nfunc answer() string { return \"ok\" }\n```"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEUsageText(w, mdReply, 32000)
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	initGUIGitRepo(t, homeDir)
+	app, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "界面就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("main")
+	})
+
+	// apple 与 raycast 亮色的画布(#FFFFFF)和正文(#000000)完全一致，仅语法 token 色不同，
+	// 确保断言真正校验 Markdown 代码块高亮色热更新而非背景色变化。
+	app.SetPalette("apple")
+	tt.Frame()
+	sendComposerPrompt(t, tt, "展示代码块")
+	var codeRect ui.Rect
+	waitForUI(t, tt, "Markdown 代码块渲染完成", func() bool {
+		var ok bool
+		codeRect, ok = findAccessBoundsContaining(tt, `return "ok"`)
+		return ok && tt.HasText("示例代码：")
+	})
+	appleCodePix := cropRectRGBA(tt.Image(), codeRect)
+
+	app.SetPalette("raycast")
+	tt.Frame()
+	raycastCodePix := cropRectRGBA(tt.Image(), codeRect)
+	if len(raycastCodePix) != len(appleCodePix) || bytes.Equal(raycastCodePix, appleCodePix) {
+		t.Fatal("切换配色后已挂载 Markdown 代码块高亮色未随新配色更新")
+	}
+
+	// 打开文件编辑器，验证亮暗切换即时热更新且无响应式健康告警。
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "文件检查器列出 tracked.go", func() bool { return tt.HasText("tracked.go") })
+	if err := tt.Click("tracked.go"); err != nil {
+		t.Fatalf("点击 tracked.go 失败：%v", err)
+	}
+	waitForUI(t, tt, "源码编辑器就绪", func() bool {
+		return tt.HasText("tracked.go") && !tt.HasText("正在读取")
+	})
+	editorRect := ui.Rect{X: 820, Y: 120, W: 360, H: 400}
+	lightEdPix := cropRectRGBA(tt.Image(), editorRect)
+	tt.SetDark(true)
+	darkEdPix := cropRectRGBA(tt.Image(), editorRect)
+	if bytes.Equal(darkEdPix, lightEdPix) {
+		t.Fatal("切换暗色模式后已打开的源码编辑器未随之更新")
+	}
+	assertUIReactiveHealth(t, tt)
+}
+
+type scrolledAnchor struct {
+	firstItem string
+	firstY    float32
+	item      string
+	itemY     float32
+}
+
+func scrollTreeDown(t *testing.T, tt *ui.Tester, firstItem string, total int) scrolledAnchor {
+	t.Helper()
+	firstRect, ok := tt.Find(firstItem)
+	if !ok {
+		t.Fatalf("未找到首项 %s", firstItem)
+	}
+	pt := ui.Point{X: firstRect.X + firstRect.W/2, Y: firstRect.Y + 40}
+	tt.Scroll(pt, 0, 600)
+	tt.Frame()
+	if afterFirst, ok := tt.Find(firstItem); ok && afterFirst.Y > firstRect.Y-100 {
+		t.Fatalf("向下滚动后首项 %s 仍在原位置附近（%.1f -> %.1f）", firstItem, firstRect.Y, afterFirst.Y)
+	}
+	for i := total - 1; i >= 0; i-- {
+		name := fmt.Sprintf("file-%02d.txt", i)
+		if r, ok := tt.Find(name); ok && r.H > 0 && r.Y >= firstRect.Y && r.Y <= firstRect.Y+400 {
+			return scrolledAnchor{
+				firstItem: firstItem,
+				firstY:    firstRect.Y,
+				item:      name,
+				itemY:     r.Y,
+			}
+		}
+	}
+	t.Fatalf("滚动后未在可视区内找到任何 file-XX.txt 项，当前文本：%q", tt.Texts())
+	return scrolledAnchor{}
+}
+
+func assertItemPreserved(t *testing.T, tt *ui.Tester, scene string, want scrolledAnchor) {
+	t.Helper()
+	if curFirst, ok := tt.Find(want.firstItem); ok && curFirst.Y > want.firstY-100 {
+		t.Fatalf("%s：首项 %s 回到顶部（%.1f，原顶 %.1f），滚动位置未保留",
+			scene, want.firstItem, curFirst.Y, want.firstY)
+	}
+	got, ok := tt.Find(want.item)
+	if !ok {
+		t.Fatalf("%s：原可视项 %s 未恢复显示，当前文本：%q", scene, want.item, tt.Texts())
+	}
+	if math.Abs(float64(got.Y-want.itemY)) > 2 {
+		t.Fatalf("%s：%s 纵坐标为 %.1f，期望接近 %.1f", scene, want.item, got.Y, want.itemY)
+	}
+}
+
+func seedChangedFiles(t *testing.T, dir string, count int) {
+	t.Helper()
+	initGUIGitRepo(t, dir)
+	for i := range count {
+		p := filepath.Join(dir, fmt.Sprintf("file-%02d.txt", i))
+		if err := os.WriteFile(p, []byte("v1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGUIGit(t, dir, "add", ".")
+	runGUIGit(t, dir, "commit", "-m", "add files")
+	for i := range count {
+		p := filepath.Join(dir, fmt.Sprintf("file-%02d.txt", i))
+		if err := os.WriteFile(p, []byte("v2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func toggleFlatChanges(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if err := tt.Click("视图选项"); err != nil {
+		t.Fatalf("打开视图选项失败：%v", err)
+	}
+	waitForUI(t, tt, "视图选项菜单展开", func() bool { return tt.HasText("平铺文件列表") })
+	if err := tt.Click("平铺文件列表"); err != nil {
+		t.Fatalf("切换平铺文件列表失败：%v", err)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+}
+
+// 桌面 GUI 黑盒回归测试：检查器页签切换、收起重开、树形/平铺切换与筛选往返均保留文件树滚动位置。
+func TestGUIHeadlessInspectorTreeScrollPreservedE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEUsageText(w, "ok", 100)
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	const fileCount = 60
+	seedChangedFiles(t, homeDir, fileCount)
+
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "界面与仓库就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("main")
+	})
+
+	// 1. 文件树与更改树分别滚动，验证切页签往返各自保留位置。
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "文件树加载完成", func() bool { return tt.HasText("file-00.txt") })
+	filesAnchor := scrollTreeDown(t, tt, "file-00.txt", fileCount)
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
+	waitForUI(t, tt, "更改树加载完成", func() bool {
+		return tt.HasText("审阅范围：未提交") && tt.HasText("file-00.txt")
+	})
+	changesAnchor := scrollTreeDown(t, tt, "file-00.txt", fileCount)
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "切回文件面板", func() bool { _, ok := tt.Find("筛选文件"); return ok })
+	assertItemPreserved(t, tt, "切回文件面板", filesAnchor)
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
+	waitForUI(t, tt, "切回更改面板", func() bool { return tt.HasText("审阅范围：未提交") })
+	assertItemPreserved(t, tt, "切回更改面板", changesAnchor)
+
+	// 2. 更改平铺列表滚动后切页签往返保留，切回树形仍保留树形位置。
+	toggleFlatChanges(t, tt)
+	waitForUI(t, tt, "更改平铺列表加载", func() bool { return tt.HasText("file-00.txt") })
+	flatAnchor := scrollTreeDown(t, tt, "file-00.txt", fileCount)
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "再次切到文件面板", func() bool { _, ok := tt.Find("筛选文件"); return ok })
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
+	waitForUI(t, tt, "切回更改平铺列表", func() bool { return tt.HasText("审阅范围：未提交") })
+	assertItemPreserved(t, tt, "切回更改平铺列表", flatAnchor)
+
+	toggleFlatChanges(t, tt)
+	assertItemPreserved(t, tt, "平铺切回树形更改列表", changesAnchor)
+
+	// 3. 收起检查器（等待退场动画卸载）再重开文件面板，滚动位置仍保留。
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
+	for range 20 {
+		tt.Advance(20 * time.Millisecond)
+		tt.Frame()
+	}
+	if tt.HasText("审阅范围：未提交") {
+		t.Fatal("收起检查器后更改面板仍未卸载")
+	}
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "重开文件面板", func() bool { _, ok := tt.Find("筛选文件"); return ok })
+	assertItemPreserved(t, tt, "收起后重开文件面板", filesAnchor)
+
+	// 4. 文件筛选结果跨页签保留位置，清空回到文件树保留树位置，再次筛选回到顶部。
+	if err := tt.Focus("筛选文件"); err != nil {
+		t.Fatalf("聚焦筛选文件输入框失败：%v", err)
+	}
+	tt.Type("file-")
+	waitForUI(t, tt, "筛选列表加载完成", func() bool { return tt.HasText("file-00.txt") })
+	filterAnchor := scrollTreeDown(t, tt, "file-00.txt", fileCount)
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
+	waitForUI(t, tt, "筛选期间切到更改面板", func() bool { return tt.HasText("审阅范围：未提交") })
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "切回文件筛选列表", func() bool { _, ok := tt.Find("筛选文件"); return ok })
+	assertItemPreserved(t, tt, "切回文件筛选列表", filterAnchor)
+
+	if err := tt.Focus("筛选文件"); err != nil {
+		t.Fatalf("再次聚焦筛选文件输入框失败：%v", err)
+	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Key(0, ui.KeyBackspace)
+	tt.Frame()
+	assertItemPreserved(t, tt, "清空筛选回到文件树", filesAnchor)
+
+	tt.Type("file-")
+	waitForUI(t, tt, "重新输入筛选词后结果就绪", func() bool { return tt.HasText("file-00.txt") })
+	topRect, ok := tt.Find("file-00.txt")
+	if !ok || math.Abs(float64(topRect.Y-filterAnchor.firstY)) > 2 {
+		t.Fatalf("重新输入筛选词后未回到顶部：got %.1f (%v)，期望接近 %.1f",
+			topRect.Y, ok, filterAnchor.firstY)
+	}
+	assertUIReactiveHealth(t, tt)
+}
+
+// 桌面 GUI 黑盒端到端测试：原生 DiffState.IgnoreWhitespace 忽略空白差异切换、纯空白无差异卡片与一键回切。
+func TestGUIHeadlessDiffIgnoreWhitespaceE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEText(w, "ok")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	runGUIGit(t, homeDir, "init", "-b", "main")
+	if err := os.WriteFile(
+		filepath.Join(homeDir, ".gitignore"), []byte(".atlas/\n"), 0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, "a_ws.txt"),
+		[]byte("alpha = 1\nbeta = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, "b_code.txt"),
+		[]byte("line1\nline2\nline3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, "c_ws_only.txt"),
+		[]byte("foo = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGUIGit(t, homeDir, "add", ".")
+	runGUIGit(t, homeDir, "commit", "-m", "初始提交")
+	if err := os.WriteFile(filepath.Join(homeDir, "a_ws.txt"),
+		[]byte("  alpha  =  1\n\tbeta = 2  \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, "b_code.txt"),
+		[]byte("  line1\n  line2 changed\n  line3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, "c_ws_only.txt"),
+		[]byte("  foo  =  1  \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "输入框就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("main")
+	})
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
+	waitForUI(t, tt, "更改面板载入纯空白改动文件", func() bool {
+		return tt.HasText("a_ws.txt") && tt.HasText("下一处改动 (⌥↓)")
+	})
+	if err := tt.Click("扩展面板"); err != nil {
+		t.Fatalf("扩展更改面板失败：%v", err)
+	}
+	waitForUI(t, tt, "宽视图展示 a_ws.txt 的 2 行空白增删统计", func() bool {
+		return tt.HasText("+2") && tt.HasText("−2") && !tt.HasText("忽略空白后无内容差异")
+	})
+
+	// 1. 开启「忽略空白差异」，纯空白文件立即显示无差异提示卡片。
+	if err := tt.Click("视图选项"); err != nil {
+		t.Fatalf("打开视图选项菜单失败：%v", err)
+	}
+	waitForUI(t, tt, "视图选项菜单出现忽略空白差异", func() bool {
+		return tt.HasText("忽略空白差异")
+	})
+	if err := tt.Click("忽略空白差异"); err != nil {
+		t.Fatalf("开启忽略空白差异失败：%v", err)
+	}
+	tt.Key(0, ui.KeyEscape)
+	waitForUI(t, tt, "纯空白文件展示忽略空白后无内容差异卡片", func() bool {
+		return tt.HasText("忽略空白后无内容差异") && tt.HasText("显示空白差异")
+	})
+
+	// 2. 切到既有缩进又有内容修改的 b_code.txt，忽略空白后仅保留 1 处内容改动。
+	if err := tt.Click("b_code.txt"); err != nil {
+		t.Fatalf("切换到 b_code.txt 失败：%v", err)
+	}
+	waitForUI(t, tt, "b_code.txt 仅显示 1 行内容增删", func() bool {
+		return !tt.HasText("忽略空白后无内容差异") &&
+			tt.HasText("+1") && tt.HasText("−1") && tt.HasText("下一处改动 (⌥↓)")
+	})
+
+	// 3. 首次在开启忽略空白时点开从未加载过的纯空白文件 c_ws_only.txt，不应卡在「正在比较…」。
+	if err := tt.Click("c_ws_only.txt"); err != nil {
+		t.Fatalf("切换到 c_ws_only.txt 失败：%v", err)
+	}
+	waitForUI(t, tt, "首次打开纯空白文件展示无差异卡片且不卡在正在比较", func() bool {
+		return tt.HasText("忽略空白后无内容差异") && tt.HasText("显示空白差异") &&
+			!tt.HasText("正在比较…")
+	})
+
+	// 4. 切回此前已挂载过的 a_ws.txt（无差异卡片态），按 ⌘F 不应激活隐藏查找条，按 ⌘L 不应误触发引用提示。
+	if err := tt.Click("a_ws.txt"); err != nil {
+		t.Fatalf("切回 a_ws.txt 失败：%v", err)
+	}
+	waitForUI(t, tt, "切回 a_ws.txt 展示无差异卡片", func() bool {
+		return tt.HasText("忽略空白后无内容差异") && tt.HasText("显示空白差异")
+	})
+	tt.Key(ui.Cmd, ui.KeyL)
+	tt.Key(ui.Cmd, ui.KeyF)
+	tt.Frame()
+	if tt.HasText("请先点击或拖选代码行号") {
+		t.Fatal("无差异卡片态按 ⌘L 不应触发差异引用")
+	}
+	if err := tt.Click("显示空白差异"); err != nil {
+		t.Fatalf("点击显示空白差异失败：%v", err)
+	}
+	waitForUI(t, tt, "关闭忽略空白后恢复 a_ws.txt 差异统计", func() bool {
+		return !tt.HasText("忽略空白后无内容差异") && tt.HasText("+2") && tt.HasText("−2")
+	})
+	if _, findOpen := tt.Find("查找"); findOpen {
+		t.Fatal("无差异卡片态按 ⌘F 不应激活已卸载 DiffState 的查找条")
+	}
+
+	// 5. 切回 c_ws_only.txt 确认同样恢复差异统计且首个改动块正常定位。
+	if err := tt.Click("c_ws_only.txt"); err != nil {
+		t.Fatalf("切回 c_ws_only.txt 失败：%v", err)
+	}
+	waitForUI(t, tt, "c_ws_only.txt 恢复 1 行空白差异统计", func() bool {
+		return !tt.HasText("忽略空白后无内容差异") && !tt.HasText("正在比较…") &&
+			tt.HasText("+1") && tt.HasText("−1")
+	})
+	assertUIReactiveHealth(t, tt)
+}
+
+// 桌面 GUI 黑盒端到端测试：Markdown 文件预览标题目录浮层（含无标题隐藏与源码切换）及合并冲突展示。
+func TestGUIHeadlessMarkdownTOCAndConflictDiffE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEText(w, "ok")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	runGUIGit(t, homeDir, "init", "-b", "main")
+	if err := os.WriteFile(
+		filepath.Join(homeDir, ".gitignore"), []byte(".atlas/\n"), 0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, "conflict.txt"),
+		[]byte("base line\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGUIGit(t, homeDir, "add", ".")
+	runGUIGit(t, homeDir, "commit", "-m", "初始提交")
+
+	runGUIGit(t, homeDir, "switch", "-c", "other")
+	if err := os.WriteFile(filepath.Join(homeDir, "conflict.txt"),
+		[]byte("other branch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGUIGit(t, homeDir, "add", "conflict.txt")
+	runGUIGit(t, homeDir, "commit", "-m", "分支修改")
+
+	runGUIGit(t, homeDir, "switch", "main")
+	if err := os.WriteFile(filepath.Join(homeDir, "conflict.txt"),
+		[]byte("main branch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGUIGit(t, homeDir, "add", "conflict.txt")
+	runGUIGit(t, homeDir, "commit", "-m", "主分支修改")
+	// 制造真实 Git 合并冲突（git merge 返回非零退出码属预期）。
+	mergeCmd := exec.CommandContext(t.Context(), "git", "-C", homeDir, "merge", "other")
+	mergeCmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Atlas Test", "GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Atlas Test", "GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	_ = mergeCmd.Run()
+
+	if err := os.WriteFile(filepath.Join(homeDir, "plain.md"),
+		[]byte("只有正文段落，没有任何标题。\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var guideBuf strings.Builder
+	guideBuf.WriteString("# 文档总览\n\n导语内容。\n\n## \n\n## 架构说明\n\n")
+	guideBuf.WriteString(strings.Repeat("正文行填充。\n\n", 18))
+	for i := 1; i <= 26; i++ {
+		fmt.Fprintf(&guideBuf, "##### 第 %02d 节超长标题用于验证横向截断与缩进上限不溢出窄面板\n\n小节正文。\n\n", i)
+	}
+	guideBuf.WriteString("### 实现细节\n\n细节说明。\n\n## 结语部分\n\n收尾内容。\n")
+	if err := os.WriteFile(
+		filepath.Join(homeDir, "guide.md"), []byte(guideBuf.String()), 0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "输入框就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("main")
+	})
+
+	// 1. 打开文件面板，先点无标题 Markdown，不应出现左缘目录轨道。
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "文件树列出 Markdown 文件", func() bool {
+		return tt.HasText("plain.md") && tt.HasText("guide.md")
+	})
+	if err := tt.Click("plain.md"); err != nil {
+		t.Fatalf("打开 plain.md 失败：%v", err)
+	}
+	waitForUI(t, tt, "plain.md 渲染预览完成", func() bool {
+		return tt.HasText("只有正文段落，没有任何标题。")
+	})
+	if _, ok := tt.AccessNamed("文档目录"); ok {
+		t.Fatal("无标题 Markdown 预览不应显示文档目录轨道")
+	}
+
+	// 2. 切到有超长目录的 guide.md，验证左缘刻度轨道定位、悬停向右展开、当前章节随滚动更新及超长保护。
+	if err := tt.Click("guide.md"); err != nil {
+		t.Fatalf("打开 guide.md 失败：%v", err)
+	}
+	waitForUI(t, tt, "guide.md 显示文档目录刻度轨道", func() bool {
+		_, ok := tt.AccessNamed("文档目录")
+		return ok
+	})
+	rail, ok := tt.AccessNamed("文档目录")
+	if !ok {
+		t.Fatal("未找到文档目录轨道")
+	}
+	if rail.Bounds.H <= 0 || rail.Bounds.Y+rail.Bounds.H > 780 {
+		t.Fatalf("超长目录刻度轨道高度异常：%+v", rail.Bounds)
+	}
+	if err := tt.Hover("文档目录"); err != nil {
+		t.Fatalf("悬停文档目录轨道失败：%v", err)
+	}
+	waitForUI(t, tt, "悬停刻度轨道在右侧展开目录卡片且首节高亮", func() bool {
+		curRail, ok0 := tt.AccessNamed("文档目录")
+		topItem, ok1 := tt.AccessByRole(ui.RoleButton, "文档总览")
+		_, ok2 := tt.AccessByRole(ui.RoleButton, "架构说明")
+		return ok0 && ok1 && ok2 && topItem.Selected &&
+			topItem.Bounds.X >= curRail.Bounds.X+curRail.Bounds.W
+	})
+	// 点击卡片内可见的「架构说明」跳转，当前高亮章节应随滚动从「文档总览」切换为「架构说明」且卡片保持展开。
+	secItem, ok := tt.AccessByRole(ui.RoleButton, "架构说明")
+	if !ok {
+		t.Fatal("未找到目录卡片中的「架构说明」按钮")
+	}
+	tt.ClickAt(ui.Point{
+		X: secItem.Bounds.X + secItem.Bounds.W/2,
+		Y: secItem.Bounds.Y + secItem.Bounds.H/2,
+	})
+	waitForUI(t, tt, "跳转后当前高亮章节随滚动更新为架构说明", func() bool {
+		curSec, ok1 := tt.AccessByRole(ui.RoleButton, "架构说明")
+		curTop, ok2 := tt.AccessByRole(ui.RoleButton, "文档总览")
+		return ok1 && ok2 && curSec.Selected && !curTop.Selected
+	})
+	// 将目录卡片滚到底部并点击文末倒数第二节「实现细节」，其选中态不应被文末「结语部分」抢占。
+	tt.Scroll(
+		ui.Point{X: secItem.Bounds.X + secItem.Bounds.W/2, Y: secItem.Bounds.Y + 40},
+		0, 2000,
+	)
+	tt.Frame()
+	detailItem, ok := tt.AccessByRole(ui.RoleButton, "实现细节")
+	if !ok {
+		t.Fatal("未找到目录卡片中的「实现细节」按钮")
+	}
+	tt.ClickAt(ui.Point{
+		X: detailItem.Bounds.X + detailItem.Bounds.W/2,
+		Y: detailItem.Bounds.Y + detailItem.Bounds.H/2,
+	})
+	waitForUI(t, tt, "点击文末倒数第二节后保持高亮实现细节而不被结语部分抢占", func() bool {
+		curDetail, ok1 := tt.AccessByRole(ui.RoleButton, "实现细节")
+		curEnd, ok2 := tt.AccessByRole(ui.RoleButton, "结语部分")
+		return ok1 && ok2 && curDetail.Selected && !curEnd.Selected
+	})
+	// 再连续推进数帧确认不会被 AfterFrame 末节兜底覆盖。
+	for range 4 {
+		tt.Frame()
+	}
+	if curDetail, ok := tt.AccessByRole(ui.RoleButton, "实现细节"); !ok || !curDetail.Selected {
+		t.Fatalf("点击文末倒数第二节后选中态被抢占：%+v", curDetail)
+	}
+	// 先移出收起目录卡片，再在正文区向上滚回顶部，应自动解除点击锁定并恢复高亮「文档总览」。
+	tt.MoveTo(ui.Point{X: 10, Y: 10})
+	waitForUI(t, tt, "指针移出目录区域后卡片淡出收起", func() bool {
+		_, open := tt.AccessByRole(ui.RoleButton, "架构说明")
+		return !open
+	})
+	tt.Scroll(ui.Point{X: rail.Bounds.X + 80, Y: rail.Bounds.Y}, 0, -5000)
+	if err := tt.Hover("文档目录"); err != nil {
+		t.Fatalf("再次悬停文档目录轨道失败：%v", err)
+	}
+	waitForUI(t, tt, "滚回顶部后目录高亮自动恢复为文档总览", func() bool {
+		curTop, ok := tt.AccessByRole(ui.RoleButton, "文档总览")
+		return ok && curTop.Selected
+	})
+	tt.MoveTo(ui.Point{X: 10, Y: 10})
+	waitForUI(t, tt, "再次移出后目录卡片收起", func() bool {
+		_, open := tt.AccessByRole(ui.RoleButton, "架构说明")
+		return !open
+	})
+
+	// 3. 切到源码视图后目录轨道隐藏，切回预览后恢复。
+	if err := tt.Click("查看源码"); err != nil {
+		t.Fatalf("切换源码视图失败：%v", err)
+	}
+	waitForUI(t, tt, "源码视图隐藏文档目录轨道", func() bool {
+		_, ok := tt.AccessNamed("文档目录")
+		return !ok
+	})
+	if err := tt.Click("预览"); err != nil {
+		t.Fatalf("切回预览视图失败：%v", err)
+	}
+	waitForUI(t, tt, "切回预览后恢复文档目录轨道", func() bool {
+		_, ok := tt.AccessNamed("文档目录")
+		return ok
+	})
+
+	// 4. 切到更改面板查看真实合并冲突文件，确认正常渲染无告警。
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
+	waitForUI(t, tt, "更改面板载入冲突文件", func() bool {
+		return tt.HasText("conflict.txt") && tt.HasText("!") && tt.HasText("下一处改动 (⌥↓)")
+	})
+	assertUIReactiveHealth(t, tt)
+}
+
+// 桌面 GUI 黑盒端到端测试：空闲终端直接关闭，运行中终端先弹确认框（取消保留、确认关闭）。
+func TestGUIHeadlessTerminalCloseConfirmE2E(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX printf/sleep 终端交互测试仅在 Unix 平台运行")
+	}
+	origCache, origCacheErr := os.UserCacheDir()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEText(w, "ok")
+	}))
+	t.Cleanup(server.Close)
+
+	_, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	// 复用宿主机已缓存的 libghostty 动态库，避免每次测试向临时 HOME 重复下载。
+	if origCacheErr == nil && origCache != "" {
+		src := filepath.Join(origCache, "mygo", "natives")
+		if _, err := os.Stat(src); err == nil {
+			if newCache, err := os.UserCacheDir(); err == nil && newCache != origCache {
+				dstDir := filepath.Join(newCache, "mygo")
+				if err := os.MkdirAll(dstDir, 0o755); err == nil {
+					_ = os.Symlink(src, filepath.Join(dstDir, "natives"))
+				}
+			}
+		}
+	}
+
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "输入框就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok
+	})
+
+	// 1. 打开终端面板，空闲状态下点击「关闭终端」直接关闭，不弹确认框。
+	tt.Key(ui.Ctrl, ui.KeyBackquote)
+	waitForUI(t, tt, "空闲终端标签就绪", func() bool {
+		return tt.HasText("关闭终端") && tt.HasText("Terminal")
+	})
+	if err := tt.Click("关闭终端"); err != nil {
+		t.Fatalf("关闭空闲终端失败：%v", err)
+	}
+	waitForUI(t, tt, "空闲终端直接关闭并收起面板", func() bool {
+		return !tt.HasText("关闭终端") && !tt.HasText("关闭正在运行的终端？")
+	})
+
+	// 2. 重开终端并执行前台阻塞命令（先发 OSC 133 C 再发 OSC 0 标题作为同步点）。
+	tt.Key(ui.Ctrl, ui.KeyBackquote)
+	waitForUI(t, tt, "新终端标签就绪", func() bool {
+		return tt.HasText("关闭终端") && tt.HasText("Terminal")
+	})
+	tt.Type("printf '\\033]133;C\\007\\033]0;RUNNING_CMD\\007' && sleep 30")
+	tt.Key(0, ui.KeyEnter)
+	waitForUI(t, tt, "终端命令开始运行并更新标题", func() bool {
+		return tt.HasText("RUNNING_CMD")
+	})
+
+	// 3. 点击关闭按钮，弹出确认框；点取消后终端保持运行。
+	if err := tt.Click("关闭终端"); err != nil {
+		t.Fatalf("点击运行中终端关闭按钮失败：%v", err)
+	}
+	waitForUI(t, tt, "弹出关闭运行中终端确认框", func() bool {
+		return tt.HasText("关闭正在运行的终端？") &&
+			tt.HasText("该终端仍有命令正在运行，关闭将中断当前进程")
+	})
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("点击取消失败：%v", err)
+	}
+	waitForUI(t, tt, "取消后确认框收起且终端继续运行", func() bool {
+		return !tt.HasText("关闭正在运行的终端？") && tt.HasText("RUNNING_CMD")
+	})
+
+	// 4. 再次点击关闭按钮并确认关闭，终端结束并收起面板。
+	if err := tt.Click("关闭终端"); err != nil {
+		t.Fatalf("再次点击运行中终端关闭按钮失败：%v", err)
+	}
+	waitForUI(t, tt, "再次弹出关闭运行中终端确认框", func() bool {
+		return tt.HasText("关闭正在运行的终端？")
+	})
+	confirmBtn, ok := tt.AccessByRole(ui.RoleButton, "关闭终端")
+	if !ok {
+		t.Fatal("未找到确认对话框中的「关闭终端」按钮")
+	}
+	tt.ClickAt(ui.Point{
+		X: confirmBtn.Bounds.X + confirmBtn.Bounds.W/2,
+		Y: confirmBtn.Bounds.Y + confirmBtn.Bounds.H/2,
+	})
+	waitForUI(t, tt, "确认后关闭运行中终端并收起面板", func() bool {
+		return !tt.HasText("关闭终端") && !tt.HasText("关闭正在运行的终端？")
+	})
+	assertUIReactiveHealth(t, tt)
+}
+
+// TestE2ERemoteAccessSettings 验证桌面设置页开启加密远程访问、展示 TLS 指纹与配对二维码、
+// 接受真实配对与鉴权建连、点击撤销即时踢下线以及关闭服务的全流程。
+func TestE2ERemoteAccessSettings(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	_, atlasDir, dbPath := setupGUIEnv(t, srv.URL)
+
+	// 预先分配一个空闲端口写入 gui.json，避免与本机可能运行的 Atlas 进程冲突。
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	guiPrefs := fmt.Sprintf(`{"remote":{"port":%d}}`, port)
+	if err := os.WriteFile(filepath.Join(atlasDir, "gui.json"), []byte(guiPrefs), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := store.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := core.New(db, core.Options{})
+	h := hub.New(c.Connect, hub.Options{ConfigDir: atlasDir})
+	remoteAuth, err := ws.OpenAuthStore(atlasDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := ws.NewServer(h.Connect, ws.ServerOptions{
+		CertDir: atlasDir,
+		Auth:    remoteAuth,
+	})
+	app := desktop.New(h.Connect)
+	app.AttachRemote(remote)
+
+	tt := ui.NewTester(app.SettingsView(), 820, 760)
+	t.Cleanup(func() {
+		app.Close()
+		tt.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = remote.Close(ctx)
+		_ = h.Close(ctx)
+		_ = c.Close(ctx)
+	})
+	tt.Frame()
+
+	waitForUI(t, tt, "设置侧栏展示独立远程连接分类", func() bool {
+		return tt.HasText("远程连接") && !tt.HasText("开启远程连接")
+	})
+	if err := tt.Click("远程连接"); err != nil {
+		t.Fatalf("切换至远程连接设置分类失败：%v", err)
+	}
+	waitForUI(t, tt, "远程连接设置页未开启时仅显示开关", func() bool {
+		return tt.HasText("开启远程连接") && !tt.HasText("高级设置") &&
+			!tt.HasText("监听范围") && !tt.HasText("TLS 证书指纹（SHA-256）")
+	})
+
+	// 1. 开启远程连接开关，服务端以 TLS 启动监听局域网并展示配对入口与折叠的高级设置。
+	toggle, ok := tt.AccessByRole(ui.RoleSwitch, "开启远程连接")
+	if !ok {
+		t.Fatal("未找到「开启远程连接」开关")
+	}
+	tt.ClickAt(ui.Point{
+		X: toggle.Bounds.X + toggle.Bounds.W/2,
+		Y: toggle.Bounds.Y + toggle.Bounds.H/2,
+	})
+	localURL := "wss://127.0.0.1:" + strconv.Itoa(port) + ws.Path
+	waitForUI(t, tt, "远程服务端以 TLS 启动并展示配对按钮与高级设置", func() bool {
+		st := remote.Status()
+		return st.Running && st.TLS && st.Fingerprint != "" && len(st.URLs) > 0 &&
+			tt.HasText("配对新设备") && tt.HasText("高级设置") &&
+			tt.HasText("已开启，等待手机连接") &&
+			!tt.HasText("TLS 证书指纹（SHA-256）")
+	})
+	primaryURL := remote.Status().URLs[0]
+
+	// 展开高级设置，验证展示端口、连接地址与 TLS 证书指纹。
+	if err := tt.Click("高级设置"); err != nil {
+		t.Fatalf("展开远程连接高级设置失败：%v", err)
+	}
+	waitForUI(t, tt, "高级设置展开展示连接地址与证书指纹", func() bool {
+		return tt.HasText("监听端口") && tt.HasText(primaryURL) &&
+			tt.HasText("TLS 证书指纹（SHA-256）")
+	})
+
+	// 2. 点击「配对新设备」，验证二维码与配对码展示，并用真实客户端经钉扎 TLS 完成配对与建连。
+	if err := tt.Click("配对新设备"); err != nil {
+		t.Fatalf("点击配对新设备失败：%v", err)
+	}
+	waitForUI(t, tt, "展示配对二维码与复制按钮", func() bool {
+		_, hasQR := tt.AccessByRole(ui.RoleImage, "远程配对二维码")
+		return hasQR && tt.HasText("复制配对码")
+	})
+	pairing, active := remoteAuth.ActivePairing()
+	if !active {
+		t.Fatal("期望生成有效配对码")
+	}
+	fp := remote.Status().Fingerprint
+	pairResp, err := ws.Pair(t.Context(), localURL, fp, pairing.Code, "测试手机")
+	if err != nil {
+		t.Fatalf("远端配对失败：%v", err)
+	}
+	waitForUI(t, tt, "已配对设备列表展示测试手机", func() bool {
+		return tt.HasText("测试手机") && tt.HasText("撤销")
+	})
+
+	cli, err := ws.Dial(t.Context(), localURL, nil, ws.ClientOptions{
+		Fingerprint: fp,
+		Token:       pairResp.Token,
+	})
+	if err != nil {
+		t.Fatalf("鉴权客户端连入失败: %v", err)
+	}
+	waitForUI(t, tt, "界面更新在线设备数", func() bool {
+		return tt.HasText("已开启，当前已连接 1 台设备")
+	})
+
+	// 3. 在桌面端点击「撤销」，在线客户端应被即时踢断且设备从列表消失。
+	if err := tt.Click("撤销"); err != nil {
+		t.Fatalf("点击撤销设备失败：%v", err)
+	}
+	select {
+	case <-cli.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("撤销后在线客户端未被即时断开")
+	}
+	if !errors.Is(cli.Err(), ws.ErrUnauthorized) {
+		t.Fatalf("撤销踢线期望 ErrUnauthorized，实际：%v", cli.Err())
+	}
+	waitForUI(t, tt, "撤销后恢复等待连接并清空设备列表", func() bool {
+		return tt.HasText("已开启，等待手机连接") && !tt.HasText("测试手机")
+	})
+
+	// 4. 关闭开关，服务端停止并隐藏高级设置、连接地址与指纹。
+	tt.ClickAt(ui.Point{
+		X: toggle.Bounds.X + toggle.Bounds.W/2,
+		Y: toggle.Bounds.Y + toggle.Bounds.H/2,
+	})
+	waitForUI(t, tt, "关闭开关后停止监听并隐藏高级设置", func() bool {
+		return !remote.Status().Running && !tt.HasText("高级设置") &&
+			!tt.HasText(primaryURL) && !tt.HasText("TLS 证书指纹（SHA-256）")
+	})
+	assertUIReactiveHealth(t, tt)
+}
+
+type guiSubBox struct {
+	fn func(protocol.Notification)
+}
+
+func (b *guiSubBox) Receive(n protocol.Notification) { b.fn(n) }
+
+// 跨连接实时同步测试：同进程内另一连接（模拟移动端）新建会话、发送消息、重命名与删除时，
+// 桌面端侧栏应通过 SessionListUpdate 自动刷新，无需手动触发。
+func TestGUIHeadlessRemoteSessionListLiveSyncE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEText(w, "远端消息已回复")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	_, tt, h := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "桌面端初始空白侧栏就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("没有会话")
+	})
+
+	doneCh := make(chan struct{}, 1)
+	peer := h.Connect(&guiSubBox{fn: func(n protocol.Notification) {
+		if u, ok := n.Update.(protocol.RunStateUpdate); ok && !u.Running {
+			select {
+			case doneCh <- struct{}{}:
+			default:
+			}
+		}
+	}})
+	created, err := peer.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: homeDir})
+	if err != nil {
+		t.Fatalf("远端连接新建会话失败：%v", err)
+	}
+	if _, err := peer.SendPrompt(t.Context(), protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{{Type: protocol.ContentText, Text: "来自移动端的会话"}},
+	}); err != nil {
+		t.Fatalf("远端连接发送消息失败：%v", err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待远端会话完成一轮超时")
+	}
+
+	waitForUI(t, tt, "桌面端侧栏自动出现远端新建的会话", func() bool {
+		return tt.HasText("来自移动端的会话")
+	})
+
+	if err := peer.RenameSession(t.Context(), protocol.RenameSessionRequest{
+		SessionID: created.SessionID,
+		Title:     "移动端改名后的会话",
+	}); err != nil {
+		t.Fatalf("远端连接重命名会话失败：%v", err)
+	}
+	waitForUI(t, tt, "桌面端侧栏自动同步重命名后的标题", func() bool {
+		return tt.HasText("移动端改名后的会话")
+	})
+
+	if err := peer.DeleteSession(t.Context(), protocol.DeleteSessionRequest{
+		SessionID: created.SessionID,
+	}); err != nil {
+		t.Fatalf("远端连接删除会话失败：%v", err)
+	}
+	waitForUI(t, tt, "桌面端侧栏自动移除远端删除的会话", func() bool {
+		return !tt.HasText("移动端改名后的会话") && tt.HasText("没有会话")
+	})
+	assertUIReactiveHealth(t, tt)
+}
