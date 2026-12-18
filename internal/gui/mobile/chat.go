@@ -3,14 +3,10 @@ package mobile
 import (
 	"cmp"
 	"context"
-	"encoding/json/jsontext"
 	"errors"
-	"fmt"
-	"net/url"
 	"os"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/imagepicker"
@@ -21,48 +17,6 @@ import (
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
-type chatItemKind int
-
-const (
-	kindUser chatItemKind = iota
-	kindAssistant
-	kindThinking
-	kindTool
-	kindNotice
-	kindCompaction
-	kindSkill
-)
-
-type chatItem struct {
-	id      int
-	kind    chatItemKind
-	msgID   string
-	text    string
-	textSig *ui.Signal[string]
-	done    bool
-	doneSig *ui.Signal[bool]
-	openSig *ui.Signal[bool]
-	rev     *ui.Signal[int]
-	mermaid kit.MermaidLayouts
-
-	at    time.Time
-	seq   int64
-	skill string
-
-	callID     string
-	tool       string
-	title      string
-	toolKind   protocol.ToolKind
-	status     protocol.ToolStatus
-	args       string
-	argsStream *strings.Builder
-	result     string
-	diffs      []protocol.ToolCallDiff
-	locations  []protocol.ToolLocation
-	pictures   []*ui.Bitmap
-	failed     bool
-}
-
 type pendingAttachment struct {
 	data     string
 	mimeType string
@@ -70,7 +24,8 @@ type pendingAttachment struct {
 }
 
 type chatSession struct {
-	id        string
+	key       string // 本地稳定标识，新会话入库前后不变
+	id        string // 远端会话 ID；空白新建态启动前为空
 	cwd       string
 	title     string
 	agentID   string
@@ -78,37 +33,93 @@ type chatSession struct {
 
 	epoch       uint64
 	historyEnd  int64
-	oldest      int64
 	starts      int
+	saved       bool
 	loading     bool
 	paging      bool
+	pagingErr   string
 	ready       bool
 	invalidated bool
 	sending     bool
 	choosing    bool
+	unread      bool
 	err         string
 	retryNote   string
+	lastRunText string
 
 	caps     protocol.SessionCapabilities
 	options  []protocol.ConfigOption
 	boolOpts map[string]*ui.Signal[bool]
 	usage    protocol.Usage
 	run      protocol.RunStateUpdate
+	runSig   *ui.Signal[protocol.RunStateUpdate]
 	queue    protocol.PromptQueue
 	plans    []protocol.PlanState
 
-	items     []*chatItem
-	pending   []protocol.Notification // 历史加载期间到达的实时通知，待历史落位后按序号去重回放
-	streaming *chatItem
-	loadTools map[string]*chatItem
+	stream  *kit.Stream
+	pending []protocol.Notification // 历史加载期间到达的实时通知
 
-	itemsSig    *ui.Signal[[]*chatItem]
 	rev         *ui.Signal[int]
 	inputSig    *ui.Signal[string]
 	attachments []pendingAttachment
 	attachRev   *ui.Signal[int]
 	planOpen    *ui.Signal[bool]
-	scroll      *ui.ScrollState
+	listEl      *ui.ListElement[*kit.ChatBlock, int]
+	listScroll  *ui.ScrollState
+}
+
+func (a *App) newChatSession(id string, info protocol.SessionInfo) *chatSession {
+	st := kit.NewStream()
+	st.External = info.AgentID != ""
+	return &chatSession{
+		key:        a.nextLocalChatKey(),
+		id:         id,
+		cwd:        info.Cwd,
+		title:      info.Title,
+		agentID:    info.AgentID,
+		agentName:  a.agentDisplayName(info.AgentID, info.AgentName),
+		caps:       info.Capabilities,
+		boolOpts:   make(map[string]*ui.Signal[bool]),
+		runSig:     ui.NewSignal(protocol.RunStateUpdate{}),
+		stream:     st,
+		rev:        ui.NewSignal(0),
+		inputSig:   ui.NewSignal(""),
+		attachRev:  ui.NewSignal(0),
+		planOpen:   ui.NewSignal(false),
+		listScroll: ui.NewScrollState(),
+	}
+}
+
+func (ch *chatSession) resetInFlight() {
+	ch.ready = false
+	ch.loading = false
+	ch.paging = false
+	ch.pagingErr = ""
+	ch.sending = false
+	ch.choosing = false
+	ch.pending = nil
+	bump(ch.rev)
+}
+
+func (ch *chatSession) acceptsImages() bool {
+	return kit.AcceptsImages(ch.agentID, ch.caps, ch.options)
+}
+
+func (ch *chatSession) noImagesHint() string {
+	if ch.agentID != "" {
+		return "当前外部 Agent 不接受图片"
+	}
+	return "当前模型不接受图片"
+}
+
+func (ch *chatSession) fresh() bool {
+	return !ch.saved && !ch.loading && !ch.sending && !ch.run.Running &&
+		len(ch.stream.Items) == 0 && ch.stream.Oldest == 0
+}
+
+func (ch *chatSession) setRun(u protocol.RunStateUpdate) {
+	ch.run = u
+	ch.runSig.Set(u)
 }
 
 func (a *App) ensureChat(id string, info protocol.SessionInfo) *chatSession {
@@ -121,28 +132,177 @@ func (a *App) ensureChat(id string, info protocol.SessionInfo) *chatSession {
 		}
 		return ch
 	}
-	ch := &chatSession{
-		id:        id,
-		cwd:       info.Cwd,
-		title:     info.Title,
-		agentID:   info.AgentID,
-		agentName: a.agentDisplayName(info.AgentID, info.AgentName),
-		caps:      info.Capabilities,
-		boolOpts:  make(map[string]*ui.Signal[bool]),
-		itemsSig:  ui.NewSignalFunc([]*chatItem(nil), slices.Equal),
-		rev:       ui.NewSignal(0),
-		inputSig:  ui.NewSignal(""),
-		attachRev: ui.NewSignal(0),
-		planOpen:  ui.NewSignal(false),
-		scroll:    ui.NewScrollState(),
-	}
+	ch := a.newChatSession(id, info)
+	ch.saved = true
 	a.chats[id] = ch
 	return ch
 }
 
+// startBlankSession 切换到空白新建会话主页（类似桌面端新建工作区），不落库直到发送首条消息。
+func (a *App) startBlankSession(cwd, agentID string) {
+	if a.current != nil && a.current.fresh() && a.current.id != "" {
+		a.closeUnusedDraft(a.current)
+	}
+	ch := a.newChatSession("", protocol.SessionInfo{
+		Cwd:     cwd,
+		AgentID: agentID,
+	})
+	a.current = ch
+	a.restored.SessionID = ""
+	a.currentSig.Set(ch)
+	a.drawerOpen.Set(false)
+	a.optionsOpen.Set(false)
+	if cwd != "" && a.client != nil && agentID == "" {
+		a.startDraftSession(ch)
+	}
+}
+
+func (a *App) closeUnusedDraft(ch *chatSession) {
+	id := ch.id
+	if id == "" || ch.saved || len(ch.stream.Items) > 0 {
+		return
+	}
+	delete(a.chats, id)
+	ch.id = ""
+	if cli := a.client; cli != nil {
+		go func() {
+			ctx, cancel := withTimeout()
+			_ = cli.CloseSession(ctx, protocol.CloseSessionRequest{SessionID: id})
+			cancel()
+		}()
+	}
+}
+
+// fillBlankWorkspace 在拉取到桌面工作目录后自动补全空白主页目录并预建内置草稿会话以加载模型选项。
+func (a *App) fillBlankWorkspace() {
+	ch := a.current
+	if ch == nil || !ch.fresh() || ch.cwd != "" {
+		return
+	}
+	def := a.preferredWorkspace()
+	if def == "" {
+		return
+	}
+	ch.cwd = def
+	bump(ch.rev)
+	if ch.agentID == "" && a.client != nil {
+		a.startDraftSession(ch)
+	}
+}
+
+// startDraftSession 为空白内置主页调用 NewSession（不写 SQLite）以获取实时模型与思考深度配置项。
+func (a *App) startDraftSession(ch *chatSession) {
+	cli := a.client
+	if cli == nil || ch.cwd == "" {
+		return
+	}
+	ch.starts++
+	gen, cgen, cwd, agentID := ch.starts, a.connGen, ch.cwd, ch.agentID
+	ch.ready = false
+	ch.err = ""
+	bump(ch.rev)
+
+	go func() {
+		ctx, cancel := withTimeout()
+		resp, err := cli.NewSession(ctx, protocol.NewSessionRequest{
+			Cwd:     cwd,
+			AgentID: agentID,
+		})
+		cancel()
+		a.post(func() {
+			if a.connGen != cgen || ch.starts != gen || a.current != ch || ch.id != "" || ch.sending {
+				if err == nil && resp.SessionID != "" {
+					go func() {
+						cctx, cc := withTimeout()
+						_ = cli.CloseSession(cctx, protocol.CloseSessionRequest{SessionID: resp.SessionID})
+						cc()
+					}()
+				}
+				return
+			}
+			if err != nil {
+				ch.err = "准备会话失败：" + err.Error()
+				bump(ch.rev)
+				return
+			}
+			ch.id = resp.SessionID
+			a.chats[ch.id] = ch
+			ch.attach(resp.ConfigOptions, resp.State)
+			ch.ready = true
+			bump(ch.rev)
+		})
+	}()
+}
+
+// selectWorkspace 在空白主页切换工作目录，重置草稿会话以按新目录加载配置。
+func (a *App) selectWorkspace(cwd string) {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return
+	}
+	a.workspaceOpen.Set(false)
+	if a.current == nil || !a.current.fresh() {
+		a.startBlankSession(cwd, "")
+		return
+	}
+	ch := a.current
+	if ch.cwd == cwd && ch.id != "" {
+		return
+	}
+	a.closeUnusedDraft(ch)
+	ch.cwd = cwd
+	ch.options = nil
+	clear(ch.boolOpts)
+	ch.choosing = false
+	ch.ready = false
+	ch.err = ""
+	bump(ch.rev)
+	if ch.agentID == "" && a.client != nil {
+		a.startDraftSession(ch)
+	}
+}
+
+// selectAgent 在空白主页切换内置 Atlas 或外部 Agent。
+func (a *App) selectAgent(agentID string) {
+	a.workspaceOpen.Set(false)
+	ch := a.current
+	if ch == nil || !ch.fresh() {
+		a.startBlankSession(a.preferredWorkspace(), agentID)
+		return
+	}
+	if ch.agentID == agentID {
+		return
+	}
+	a.closeUnusedDraft(ch)
+	ch.agentID = agentID
+	ch.agentName = a.agentDisplayName(agentID, "")
+	ch.stream.External = agentID != ""
+	ch.options = nil
+	clear(ch.boolOpts)
+	ch.choosing = false
+	ch.ready = false
+	ch.err = ""
+	bump(ch.rev)
+	if ch.cwd != "" && a.client != nil {
+		a.startDraftSession(ch)
+	}
+}
+
 func (a *App) openSessionInfo(info protocol.SessionInfo) {
+	if a.current != nil && a.current.fresh() && a.current.id != "" && a.current.id != info.SessionID {
+		a.closeUnusedDraft(a.current)
+	}
 	ch := a.ensureChat(info.SessionID, info)
-	a.enterChat(ch)
+	if ch.unread {
+		ch.unread = false
+		bump(a.sessionsRev)
+	}
+	a.current = ch
+	a.restored.SessionID = ch.id
+	a.currentSig.Set(ch)
+	a.drawerOpen.Set(false)
+	a.optionsOpen.Set(false)
+	a.usageOpen.Set(false)
 	a.openSavedChat(ch)
 }
 
@@ -157,33 +317,17 @@ func (a *App) openChatByID(id string) {
 	a.openSessionInfo(info)
 }
 
-func (a *App) enterChat(ch *chatSession) {
-	a.activeChatID = ch.id
-	a.restored.SessionID = ch.id
-	a.activeChatSig.Set(ch)
-	target := "/chat/" + url.PathEscape(ch.id)
-	if a.router.Path() != target {
-		a.router.Push(target)
-	}
-}
-
-func (a *App) leaveChat() {
-	a.activeChatID = ""
-	a.restored.SessionID = ""
-	a.activeChatSig.Set(nil)
-	a.optionsOpen.Set(false)
-	a.router.Back()
-}
-
 // openSavedChat 订阅远端会话并拉取最近一页历史，用于初次打开及断连重连后的状态追平。
 func (a *App) openSavedChat(ch *chatSession) {
 	cli := a.client
-	if cli == nil {
+	if cli == nil || ch.id == "" {
 		return
 	}
 	ch.starts++
 	gen, cgen, id := ch.starts, a.connGen, ch.id
 	ch.loading = true
+	ch.paging = false
+	ch.pagingErr = ""
 	ch.ready = false
 	ch.invalidated = false
 	ch.pending = nil
@@ -214,7 +358,8 @@ func (a *App) openSavedChat(ch *chatSession) {
 				ch.ready = !ch.invalidated
 			}
 			if histErr == nil {
-				a.replaceHistory(ch, histResp)
+				ch.stream.External = ch.agentID != ""
+				ch.stream.Load(histResp.Updates, histResp.Oldest)
 			} else if ch.err == "" {
 				ch.err = "读取历史失败：" + histErr.Error()
 			}
@@ -224,18 +369,33 @@ func (a *App) openSavedChat(ch *chatSession) {
 				a.handleNotification(n)
 			}
 			bump(ch.rev)
-			a.scrollToBottom(ch)
 		})
 	}()
 }
 
-func (a *App) loadOlderHistory(ch *chatSession) {
-	cli := a.client
-	if cli == nil || ch.paging || ch.oldest <= 1 {
+// maybeLoadOlder 在消息列表滚近顶部时自动拉取上一页更早记录；出错后暂停自动重试，改由首行提示手动重试。
+func (a *App) maybeLoadOlder(ch *chatSession) {
+	if ch == nil || ch.listEl == nil {
 		return
 	}
-	cgen, id, before := a.connGen, ch.id, ch.oldest
+	first, last := ch.listEl.Visible()
+	if last < first || first >= olderNear {
+		return
+	}
+	if ch.loading || ch.paging || ch.pagingErr != "" || ch.stream.Oldest <= 1 {
+		return
+	}
+	a.loadOlderHistory(ch)
+}
+
+func (a *App) loadOlderHistory(ch *chatSession) {
+	cli := a.client
+	if cli == nil || ch.paging || ch.stream.Oldest <= 1 || ch.id == "" {
+		return
+	}
+	cgen, gen, id, before := a.connGen, ch.starts, ch.id, ch.stream.Oldest
 	ch.paging = true
+	ch.pagingErr = ""
 	bump(ch.rev)
 
 	go func() {
@@ -247,206 +407,46 @@ func (a *App) loadOlderHistory(ch *chatSession) {
 		})
 		cancel()
 		a.post(func() {
-			if a.connGen != cgen || a.chats[id] != ch {
+			if a.connGen != cgen || ch.starts != gen || a.chats[id] != ch {
 				return
 			}
 			ch.paging = false
 			if err != nil {
-				a.showToast("加载更早历史失败：" + err.Error())
+				ch.pagingErr = err.Error()
 				bump(ch.rev)
 				return
 			}
+			ch.pagingErr = ""
 			if len(resp.Updates) > 0 {
-				a.prependHistory(ch, resp)
+				ch.stream.Prepend(resp.Updates, resp.Oldest)
 			} else {
-				ch.oldest = 0
+				ch.stream.Oldest = resp.Oldest
 			}
 			bump(ch.rev)
 		})
 	}()
 }
 
-func (ch *chatSession) attach(options []protocol.ConfigOption, st protocol.SessionState) {
-	if st.Epoch != 0 && ch.epoch != 0 && st.Epoch != ch.epoch {
-		ch.run = protocol.RunStateUpdate{}
-		ch.queue = protocol.PromptQueue{}
-	}
-	ch.options = options
+func (ch *chatSession) attach(options []protocol.ConfigOption, state protocol.SessionState) {
+	ch.options = slices.Clone(options)
 	ch.syncOptionSignals()
-	ch.epoch = st.Epoch
-	ch.agentID = st.AgentID
-	if st.AgentName != "" {
-		ch.agentName = st.AgentName
+	ch.epoch = state.Epoch
+	ch.agentID = state.AgentID
+	ch.stream.External = ch.agentID != ""
+	if state.AgentName != "" {
+		ch.agentName = state.AgentName
 	}
-	ch.caps = st.Capabilities
-	if st.Cwd != "" {
-		ch.cwd = st.Cwd
+	ch.caps = state.Capabilities
+	if state.Cwd != "" {
+		ch.cwd = state.Cwd
 	}
-	if st.Title != "" {
-		ch.title = st.Title
+	if state.Title != "" {
+		ch.title = state.Title
 	}
-	ch.usage = st.Usage
-	ch.plans = slices.Clone(st.Plans)
-	if st.Run.Version >= ch.run.Version {
-		ch.run = st.Run
-		if st.Run.Error != "" {
-			ch.err = st.Run.Error
-		}
-	}
-	if st.Queue.Version >= ch.queue.Version {
-		ch.queue = st.Queue
-	}
-}
-
-func (a *App) replaceHistory(ch *chatSession, resp protocol.ListHistoryResponse) {
-	ch.items = nil
-	ch.streaming = nil
-	ch.oldest = resp.Oldest
-	ch.loadTools = make(map[string]*chatItem)
-	for _, u := range resp.Updates {
-		a.applyUpdate(ch, u, true)
-	}
-	ch.loadTools = nil
-	ch.finishStreaming()
-	ch.syncItems()
-}
-
-func (a *App) prependHistory(ch *chatSession, resp protocol.ListHistoryResponse) {
-	tmp := &chatSession{
-		agentID:   ch.agentID,
-		loadTools: make(map[string]*chatItem),
-	}
-	for _, u := range resp.Updates {
-		a.applyUpdate(tmp, u, true)
-	}
-	tmp.finishStreaming()
-	ch.items = append(tmp.items, ch.items...)
-	ch.oldest = resp.Oldest
-	ch.syncItems()
-}
-
-func (a *App) handleNotification(n protocol.Notification) {
-	if u, ok := n.Update.(protocol.AgentStateUpdate); ok {
-		for i := range a.agents {
-			if a.agents[i].ID == u.AgentID {
-				a.agents[i].Status = u.Status
-				a.agents[i].Error = u.Error
-				a.agents[i].Subscription = u.Subscription
-			}
-		}
-		bump(a.sessionsRev)
-		return
-	}
-	if u, ok := n.Update.(protocol.SessionListUpdate); ok {
-		if u.Deleted && u.SessionID != "" {
-			delete(a.chats, u.SessionID)
-			if a.activeChatID == u.SessionID {
-				a.leaveChat()
-			}
-		}
-		a.refreshSessions()
-		return
-	}
-	ch := a.chats[n.SessionID]
-	if ch == nil {
-		return
-	}
-	if ch.loading {
-		ch.pending = append(ch.pending, n)
-		return
-	}
-	if n.Epoch != 0 && ch.epoch != 0 && n.Epoch != ch.epoch {
-		return
-	}
-	if n.Seq != 0 && n.Seq <= ch.historyEnd {
-		return
-	}
-	a.applyUpdate(ch, n.Update, false)
-	if n.Seq > ch.historyEnd {
-		ch.historyEnd = n.Seq
-	}
-	switch u := n.Update.(type) {
-	case protocol.SessionInfoUpdate:
-		a.refreshSessions()
-	case protocol.RunStateUpdate:
-		if !u.Running {
-			a.refreshSessions()
-		}
-	}
-}
-
-func (a *App) applyUpdate(ch *chatSession, u protocol.Update, loading bool) {
-	switch u := u.(type) {
-	case protocol.UserMessageChunk:
-		a.applyUserChunk(ch, u)
-	case protocol.AgentMessageChunk:
-		a.applyTextStream(ch, kindAssistant, u.MessageID, u.Content.Text, u.At, loading)
-	case protocol.AgentThoughtChunk:
-		a.applyTextStream(ch, kindThinking, u.MessageID, u.Content.Text, time.Time{}, loading)
-	case protocol.AssistantMessageSaved:
-		ch.dropMessageItems(u.MessageID)
-		for _, sub := range u.Updates {
-			a.applyUpdate(ch, sub, true)
-		}
-		ch.finishStreaming()
-		ch.syncItems()
-	case protocol.ToolCall:
-		a.applyToolCall(ch, u)
-	case protocol.ToolCallUpdate:
-		a.applyToolCallUpdate(ch, u)
-	case protocol.CompactionUpdate:
-		a.applyCompaction(ch, u)
-	case protocol.Notice:
-		ch.finishStreaming()
-		a.addItem(ch, kindNotice, u.Title)
-		ch.syncItems()
-	case protocol.SessionInfoUpdate:
-		ch.title = u.Title
-		bump(ch.rev)
-	case protocol.ConfigOptionUpdate:
-		ch.options = u.ConfigOptions
-		ch.syncOptionSignals()
-		bump(ch.rev)
-	case protocol.UsageUpdate:
-		ch.usage = u.Usage
-		bump(ch.rev)
-	case protocol.RunStateUpdate:
-		ch.applyRunState(u)
-	case protocol.PromptQueueUpdate:
-		if u.Version >= ch.queue.Version {
-			ch.queue = u.PromptQueue
-			bump(ch.rev)
-		}
-	case protocol.RequestRetryUpdate:
-		ch.dropMessageItems(u.MessageID)
-		ch.retryNote = fmt.Sprintf("请求重试中（%d/%d）：%s", u.Attempt, u.Max, u.Error)
-		ch.syncItems()
-		bump(ch.rev)
-	case protocol.PlanUpdate:
-		ch.applyPlan(u)
-		bump(ch.rev)
-	}
-}
-
-func (ch *chatSession) applyRunState(u protocol.RunStateUpdate) {
-	if u.Version < ch.run.Version {
-		return
-	}
-	ch.run = u
-	ch.retryNote = ""
-	if u.Invalidated {
-		ch.invalidated = true
-		ch.ready = false
-	}
-	if u.Error != "" {
-		ch.err = u.Error
-	} else if u.Running {
-		ch.err = ""
-	}
-	if !u.Running {
-		ch.finishStreaming()
-	}
-	bump(ch.rev)
+	ch.usage = state.Usage
+	ch.setRun(state.Run)
+	ch.queue = state.Queue
+	ch.plans = slices.Clone(state.Plans)
 }
 
 func (ch *chatSession) syncOptionSignals() {
@@ -467,250 +467,138 @@ func (ch *chatSession) syncOptionSignals() {
 	}
 }
 
-func (ch *chatSession) boolOptSignal(id string, initial bool) *ui.Signal[bool] {
+func (ch *chatSession) boolOptionSignal(id string, initial bool) *ui.Signal[bool] {
 	if ch.boolOpts == nil {
 		ch.boolOpts = make(map[string]*ui.Signal[bool])
 	}
-	sig := ch.boolOpts[id]
-	if sig == nil {
-		sig = ui.NewSignal(initial)
-		ch.boolOpts[id] = sig
+	if sig := ch.boolOpts[id]; sig != nil {
+		return sig
 	}
+	sig := ui.NewSignal(initial)
+	ch.boolOpts[id] = sig
 	return sig
 }
 
-func (ch *chatSession) boolOptValue(id string) bool {
-	for _, opt := range ch.options {
-		if opt.ID == id {
-			return opt.BoolValue
-		}
-	}
-	return false
-}
-
-func (a *App) scrollToBottom(ch *chatSession) {
-	if ch == nil || ch.scroll == nil {
-		return
-	}
-	a.post(func() {
-		if ch.scroll != nil {
-			ch.scroll.ScrollTo(0, ch.scroll.MaxY())
-		}
-	})
-}
-
-func (a *App) applyUserChunk(ch *chatSession, u protocol.UserMessageChunk) {
-	ch.finishStreaming()
-	if u.Skill != "" {
-		it := a.addItem(ch, kindSkill, u.Content.Text)
-		it.msgID, it.skill, it.seq, it.at = u.MessageID, u.Skill, u.Seq, u.At
-		ch.syncItems()
-		return
-	}
-	var it *chatItem
-	if n := len(ch.items); n > 0 && ch.items[n-1].kind == kindUser &&
-		ch.items[n-1].msgID == u.MessageID && u.MessageID != "" {
-		it = ch.items[n-1]
-	} else {
-		it = a.addItem(ch, kindUser, "")
-		it.msgID, it.seq, it.at = u.MessageID, u.Seq, u.At
-	}
-	switch u.Content.Type {
-	case protocol.ContentImage:
-		if bmp, err := kit.DecodePicture(u.Content, 512); err == nil && bmp != nil {
-			it.pictures = append(it.pictures, bmp)
-			bump(it.rev)
-		}
-	default:
-		if it.text != "" && u.Content.Text != "" {
-			it.setText(it.text + "\n" + u.Content.Text)
-		} else if u.Content.Text != "" {
-			it.setText(u.Content.Text)
-		}
-	}
-	ch.syncItems()
-}
-
-func (a *App) applyTextStream(
-	ch *chatSession, kind chatItemKind, msgID, delta string, at time.Time, loading bool,
-) {
-	if delta == "" {
-		return
-	}
-	it := ch.streaming
-	if it == nil || it.kind != kind || it.msgID != msgID {
-		ch.finishStreaming()
-		it = a.addItem(ch, kind, "")
-		it.msgID = msgID
-		it.at = at
-		it.setDone(loading)
-		ch.streaming = it
-		ch.syncItems()
-	}
-	it.setText(it.text + delta)
-}
-
-func (a *App) applyToolCall(ch *chatSession, u protocol.ToolCall) {
-	it, added := a.findOrAddTool(ch, u.ToolCallID)
-	it.msgID = cmp.Or(u.MessageID, it.msgID)
-	it.tool = cmp.Or(u.Name, it.tool)
-	it.title = cmp.Or(u.Title, u.Name, it.title)
-	if u.Kind != "" {
-		it.toolKind = u.Kind
-	}
-	if u.Status != "" {
-		it.status = u.Status
-		it.failed = u.Status == protocol.ToolFailed
-		it.setDone(u.Status == protocol.ToolCompleted || u.Status == protocol.ToolFailed)
-	}
-	if len(u.RawInput) > 0 {
-		it.args = formatRawJSON(u.RawInput)
-	}
-	if len(u.Locations) > 0 {
-		it.locations = u.Locations
-	}
-	appendToolContents(it, u.Content)
-	bump(it.rev)
-	if added {
-		ch.syncItems()
-	}
-}
-
-func (a *App) applyToolCallUpdate(ch *chatSession, u protocol.ToolCallUpdate) {
-	it, added := a.findOrAddTool(ch, u.ToolCallID)
-	if u.Title != "" {
-		it.title = u.Title
-	}
-	if u.Kind != "" {
-		it.toolKind = u.Kind
-	}
-	if u.InputDelta != "" {
-		if it.argsStream == nil {
-			it.argsStream = &strings.Builder{}
-		}
-		it.argsStream.WriteString(u.InputDelta)
-		it.args = it.argsStream.String()
-	}
-	if len(u.RawInput) > 0 {
-		it.args = formatRawJSON(u.RawInput)
-	}
-	if len(u.Locations) > 0 {
-		it.locations = u.Locations
-	}
-	appendToolContents(it, u.Content)
-	if u.Status != "" {
-		it.status = u.Status
-		it.failed = u.Status == protocol.ToolFailed
-		it.setDone(u.Status == protocol.ToolCompleted || u.Status == protocol.ToolFailed)
-	}
-	bump(it.rev)
-	if added {
-		ch.syncItems()
-	}
-}
-
-func appendToolContents(it *chatItem, contents []protocol.ToolCallContent) {
-	for _, c := range contents {
-		switch c.Type {
-		case protocol.ToolContentDiff:
-			if c.Diff != nil {
-				it.diffs = append(it.diffs, *c.Diff)
-			}
-		case protocol.ToolContentBlock:
-			if c.Content.Type == protocol.ContentImage {
-				if bmp, err := kit.DecodePicture(c.Content, 512); err == nil && bmp != nil {
-					it.pictures = append(it.pictures, bmp)
-				}
-			} else if c.Content.Text != "" {
-				if it.result != "" {
-					it.result += "\n"
-				}
-				it.result += c.Content.Text
+func (a *App) handleNotification(n protocol.Notification) {
+	if u, ok := n.Update.(protocol.AgentStateUpdate); ok {
+		for i := range a.agents {
+			if a.agents[i].ID == u.AgentID {
+				a.agents[i].Status = u.Status
+				a.agents[i].Error = u.Error
+				a.agents[i].Subscription = u.Subscription
 			}
 		}
-	}
-}
-
-func (a *App) applyCompaction(ch *chatSession, u protocol.CompactionUpdate) {
-	var it *chatItem
-	for _, existing := range slices.Backward(ch.items) {
-		if existing.kind == kindCompaction && existing.callID == u.CompactionID {
-			it = existing
-			break
-		}
-	}
-	if it == nil {
-		ch.finishStreaming()
-		it = a.addItem(ch, kindCompaction, "")
-		it.callID = u.CompactionID
-		ch.syncItems()
-	}
-	switch u.Status {
-	case protocol.CompactionInProgress:
-		it.setDone(false)
-	case protocol.CompactionCompleted:
-		it.setText(u.Summary)
-		it.setDone(true)
-	case protocol.CompactionFailed, protocol.CompactionCancelled:
-		it.failed = u.Status == protocol.CompactionFailed
-		it.setText(cmp.Or(u.Error, "压缩已取消"))
-		it.setDone(true)
-	}
-}
-
-func (a *App) findOrAddTool(ch *chatSession, callID string) (*chatItem, bool) {
-	if ch.loadTools != nil {
-		if it := ch.loadTools[callID]; it != nil {
-			return it, false
-		}
-	}
-	for _, it := range slices.Backward(ch.items) {
-		if it.kind == kindTool && it.callID == callID {
-			return it, false
-		}
-	}
-	ch.finishStreaming()
-	it := a.addItem(ch, kindTool, "")
-	it.callID = callID
-	it.status = protocol.ToolPending
-	it.setDone(false)
-	if ch.loadTools != nil {
-		ch.loadTools[callID] = it
-	}
-	return it, true
-}
-
-func (a *App) addItem(ch *chatSession, kind chatItemKind, text string) *chatItem {
-	a.nextItemID++
-	it := &chatItem{
-		id:      a.nextItemID,
-		kind:    kind,
-		text:    text,
-		textSig: ui.NewSignal(text),
-		done:    true,
-		doneSig: ui.NewSignal(true),
-		openSig: ui.NewSignal(false),
-		rev:     ui.NewSignal(0),
-	}
-	ch.items = append(ch.items, it)
-	return it
-}
-
-func (ch *chatSession) finishStreaming() {
-	if ch.streaming != nil {
-		ch.streaming.setDone(true)
-		ch.streaming = nil
-	}
-}
-
-func (ch *chatSession) dropMessageItems(msgID string) {
-	if msgID == "" {
+		bump(a.sessionsRev)
 		return
 	}
-	ch.finishStreaming()
-	ch.items = slices.DeleteFunc(ch.items, func(it *chatItem) bool {
-		return it.msgID == msgID && it.kind != kindUser
-	})
+	if u, ok := n.Update.(protocol.SessionListUpdate); ok {
+		if u.Deleted && u.SessionID != "" {
+			delete(a.chats, u.SessionID)
+			if a.renameID == u.SessionID {
+				a.renameOpen.Set(false)
+				a.renameID = ""
+				a.renameGen++
+			}
+			if a.deleteConfirmID == u.SessionID {
+				a.deleteConfirmOpen.Set(false)
+				a.deleteConfirmID = ""
+			}
+			if a.current != nil && a.current.id == u.SessionID {
+				a.optionsOpen.Set(false)
+				a.usageOpen.Set(false)
+				a.startBlankSession(a.preferredWorkspace(), "")
+			}
+		}
+		a.refreshSessions()
+		return
+	}
+	ch := a.chats[n.SessionID]
+	if ch == nil {
+		return
+	}
+	if ch.loading {
+		ch.pending = append(ch.pending, n)
+		return
+	}
+	if n.Epoch != 0 && ch.epoch != 0 && n.Epoch != ch.epoch {
+		return
+	}
+	if n.Seq != 0 && n.Seq <= ch.historyEnd {
+		return
+	}
+	a.applyUpdate(ch, n.Update)
+	switch u := n.Update.(type) {
+	case protocol.SessionInfoUpdate:
+		a.refreshSessions()
+	case protocol.RunStateUpdate:
+		if !u.Running {
+			a.refreshSessions()
+		}
+	}
+}
+
+func (a *App) applyUpdate(ch *chatSession, u protocol.Update) {
+	ch.stream.External = ch.agentID != ""
+	if res := ch.stream.Apply(u); res.Handled {
+		if res.RetryCleared {
+			ch.retryNote = ""
+		}
+		if res.RetryMessage != "" {
+			ch.retryNote = res.RetryMessage
+		}
+		if res.StructureChanged || res.RetryCleared || res.RetryMessage != "" {
+			bump(ch.rev)
+		}
+		return
+	}
+	switch u := u.(type) {
+	case protocol.SessionInfoUpdate:
+		ch.title = u.Title
+		ch.saved = true
+		if a.current == ch {
+			a.restored.SessionID = ch.id
+		}
+	case protocol.ConfigOptionUpdate:
+		ch.options = slices.Clone(u.ConfigOptions)
+		ch.syncOptionSignals()
+	case protocol.UsageUpdate:
+		ch.usage = u.Usage
+	case protocol.RunStateUpdate:
+		if u.Version < ch.run.Version && ch.run.Version != 0 {
+			return
+		}
+		wasRunning := ch.run.Running
+		ch.setRun(u)
+		if !u.Running || u.PreviousRunID != 0 {
+			ch.retryNote = ""
+			ch.stream.Settle("已中断")
+			if u.Error != "" {
+				ch.err = u.Error
+			}
+			if wasRunning && !u.Running {
+				if a.current != ch {
+					ch.unread = true
+				}
+				if ch.agentID != "" {
+					a.markAgentQuotaDirty(ch.agentID)
+				}
+			}
+		}
+		if u.Invalidated {
+			ch.invalidated = true
+			ch.ready = false
+		}
+		if wasRunning != u.Running || u.Error != "" {
+			bump(a.sessionsRev)
+		}
+	case protocol.PromptQueueUpdate:
+		if u.Version >= ch.queue.Version {
+			ch.queue = u.PromptQueue
+		}
+	case protocol.PlanUpdate:
+		ch.applyPlan(u)
+	}
+	bump(ch.rev)
 }
 
 func (ch *chatSession) applyPlan(u protocol.PlanUpdate) {
@@ -721,6 +609,9 @@ func (ch *chatSession) applyPlan(u protocol.PlanUpdate) {
 		if idx >= 0 {
 			ch.plans = slices.Delete(ch.plans, idx, idx+1)
 		}
+		if len(ch.plans) == 0 {
+			ch.planOpen.Set(false)
+		}
 		return
 	}
 	if idx >= 0 {
@@ -728,27 +619,6 @@ func (ch *chatSession) applyPlan(u protocol.PlanUpdate) {
 	} else {
 		ch.plans = append(ch.plans, u.Plan)
 	}
-}
-
-func (ch *chatSession) syncItems() {
-	if ch.itemsSig != nil {
-		ch.itemsSig.Set(slices.Clone(ch.items))
-	}
-}
-
-func (it *chatItem) setText(v string) {
-	it.text = v
-	if it.textSig != nil {
-		it.textSig.Set(v)
-	}
-}
-
-func (it *chatItem) setDone(v bool) {
-	it.done = v
-	if it.doneSig != nil {
-		it.doneSig.Set(v)
-	}
-	bump(it.rev)
 }
 
 func (a *App) buildPromptRequest(
@@ -777,13 +647,23 @@ func (a *App) buildPromptRequest(
 	return req, true
 }
 
+func (a *App) canSendChat(ch *chatSession) bool {
+	if ch == nil || a.client == nil || ch.sending || ch.loading {
+		return false
+	}
+	if ch.id != "" {
+		return ch.ready
+	}
+	return strings.TrimSpace(ch.cwd) != ""
+}
+
 func (a *App) sendPrompt(ch *chatSession) {
 	cli := a.client
 	if cli == nil {
 		a.showToast("尚未连接到桌面端")
 		return
 	}
-	if !ch.ready || ch.sending {
+	if !a.canSendChat(ch) {
 		return
 	}
 	text := strings.TrimSpace(ch.inputSig.Peek())
@@ -802,35 +682,76 @@ func (a *App) sendPrompt(ch *chatSession) {
 	ch.err = ""
 	bump(ch.rev)
 
-	cgen, id := a.connGen, ch.id
+	cgen := a.connGen
+	needCreate := ch.id == ""
+	if needCreate {
+		// 递增 starts 使任何在途的 startDraftSession 回调作废并关闭草稿，避免双重 NewSession 竞态。
+		ch.starts++
+	}
+	cwd, agentID := ch.cwd, ch.agentID
 	go func() {
 		ctx, cancel := withTimeout()
+		defer cancel()
+		var created *protocol.NewSessionResponse
+		if needCreate {
+			resp, err := cli.NewSession(ctx, protocol.NewSessionRequest{
+				Cwd:     cwd,
+				AgentID: agentID,
+			})
+			if err != nil {
+				a.post(func() { a.finishSendError(cgen, ch, text, atts, "创建会话失败："+err.Error()) })
+				return
+			}
+			created = &resp
+			req.SessionID = resp.SessionID
+			a.post(func() {
+				if a.connGen != cgen {
+					return
+				}
+				ch.id = resp.SessionID
+				a.chats[ch.id] = ch
+				ch.attach(resp.ConfigOptions, resp.State)
+				ch.ready = true
+				bump(ch.rev)
+			})
+		}
 		_, err := cli.SendPrompt(ctx, req)
-		cancel()
 		a.post(func() {
-			if a.connGen != cgen || a.chats[id] != ch {
+			if a.connGen != cgen || (created == nil && a.chats[req.SessionID] != ch && a.current != ch) {
 				return
 			}
 			ch.sending = false
 			if err != nil {
-				if strings.TrimSpace(ch.inputSig.Peek()) == "" && len(ch.attachments) == 0 {
-					ch.inputSig.Set(text)
-					ch.attachments = atts
-					bump(ch.attachRev)
-				}
-				ch.err = "发送失败：" + err.Error()
+				a.restoreDraftOnError(ch, text, atts, "发送失败："+err.Error())
 			} else {
 				mygo.Haptics.Light()
-				a.scrollToBottom(ch)
 			}
 			bump(ch.rev)
 		})
 	}()
 }
 
+func (a *App) finishSendError(cgen int, ch *chatSession, text string, atts []pendingAttachment, msg string) {
+	if a.connGen != cgen {
+		return
+	}
+	ch.sending = false
+	a.restoreDraftOnError(ch, text, atts, msg)
+	bump(ch.rev)
+}
+
+func (a *App) restoreDraftOnError(ch *chatSession, text string, atts []pendingAttachment, msg string) {
+	if strings.TrimSpace(ch.inputSig.Peek()) == "" && len(ch.attachments) == 0 {
+		ch.inputSig.Set(text)
+		ch.attachments = atts
+		bump(ch.attachRev)
+	}
+	ch.err = msg
+}
+
 func (a *App) cancelTurn(ch *chatSession) {
 	cli := a.client
-	if cli == nil || !ch.run.Running {
+	if cli == nil || !ch.run.Running || ch.id == "" {
 		return
 	}
 	cgen, id, runID := a.connGen, ch.id, ch.run.RunID
@@ -853,10 +774,11 @@ func (a *App) cancelTurn(ch *chatSession) {
 
 func (a *App) setConfigOption(ch *chatSession, configID, value string, boolVal *bool) {
 	cli := a.client
-	if cli == nil || ch.choosing {
+	if cli == nil || ch.choosing || ch.id == "" {
+		ch.syncOptionSignals()
 		return
 	}
-	cgen, id := a.connGen, ch.id
+	cgen, gen, id := a.connGen, ch.starts, ch.id
 	ch.choosing = true
 	bump(ch.rev)
 
@@ -870,7 +792,7 @@ func (a *App) setConfigOption(ch *chatSession, configID, value string, boolVal *
 		})
 		cancel()
 		a.post(func() {
-			if a.connGen != cgen || a.chats[id] != ch {
+			if a.connGen != cgen || ch.starts != gen || a.chats[id] != ch {
 				return
 			}
 			ch.choosing = false
@@ -889,7 +811,7 @@ func (a *App) setConfigOption(ch *chatSession, configID, value string, boolVal *
 
 func (a *App) deleteQueuedPrompt(ch *chatSession, q protocol.QueuedPrompt) {
 	cli := a.client
-	if cli == nil {
+	if cli == nil || ch.id == "" {
 		return
 	}
 	cgen, id := a.connGen, ch.id
@@ -914,7 +836,7 @@ func (a *App) deleteQueuedPrompt(ch *chatSession, q protocol.QueuedPrompt) {
 
 func (a *App) resumePromptQueue(ch *chatSession) {
 	cli := a.client
-	if cli == nil {
+	if cli == nil || ch.id == "" {
 		return
 	}
 	cgen, id := a.connGen, ch.id
@@ -934,7 +856,7 @@ func (a *App) resumePromptQueue(ch *chatSession) {
 }
 
 func (a *App) pickImages(ch *chatSession) {
-	cgen, id := a.connGen, ch.id
+	cgen := a.connGen
 	go func() {
 		paths, err := imagepicker.Pick(context.Background(), imagepicker.Options{
 			Kind:  imagepicker.Images,
@@ -942,6 +864,9 @@ func (a *App) pickImages(ch *chatSession) {
 		})
 		if err != nil {
 			a.post(func() {
+				if a.connGen != cgen || a.current != ch {
+					return
+				}
 				if errors.Is(err, errors.ErrUnsupported) {
 					a.showToast("当前平台不支持系统相册选择")
 					return
@@ -974,7 +899,7 @@ func (a *App) pickImages(ch *chatSession) {
 			})
 		}
 		a.post(func() {
-			if a.connGen != cgen || a.chats[id] != ch {
+			if a.connGen != cgen || a.current != ch || !ch.acceptsImages() {
 				return
 			}
 			if len(added) > 0 {
@@ -1011,33 +936,4 @@ func (a *App) openSelectText(text string) {
 	}
 	a.selectTextSig.Set(text)
 	a.selectOpen.Set(true)
-}
-
-func formatRawJSON(raw jsontext.Value) string {
-	s := strings.TrimSpace(string(raw))
-	if len(s) > 4000 {
-		return s[:4000] + "\n…"
-	}
-	return s
-}
-
-func queuedSummary(q protocol.QueuedPrompt) string {
-	var parts []string
-	imgCount := 0
-	for _, b := range q.Prompt {
-		if b.Type == protocol.ContentImage {
-			imgCount++
-		} else if t := strings.TrimSpace(b.Text); t != "" {
-			parts = append(parts, t)
-		}
-	}
-	out := strings.Join(parts, " ")
-	if imgCount > 0 {
-		tag := fmt.Sprintf("[%d 张图片]", imgCount)
-		if out == "" {
-			return tag
-		}
-		return out + " " + tag
-	}
-	return cmp.Or(out, "待发消息")
 }

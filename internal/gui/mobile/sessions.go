@@ -1,17 +1,18 @@
 package mobile
 
 import (
-	"cmp"
 	"slices"
 	"strings"
 
 	"github.com/egoist/mygo"
 
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
 type workspaceGroup struct {
 	cwd      string
+	title    string
 	sessions []protocol.SessionInfo
 }
 
@@ -50,11 +51,7 @@ func (a *App) refreshSessions() {
 			if wsErr == nil {
 				a.workspaces = wsResp.Workspaces
 				a.defaultCwd = wsResp.Default
-				if a.newSheetOpen.Peek() && strings.TrimSpace(a.newCwdInput.Peek()) == "" {
-					if def := a.preferredWorkspace(); def != "" {
-						a.newCwdInput.Set(def)
-					}
-				}
+				a.fillBlankWorkspace()
 			}
 			if agErr == nil {
 				a.agents = agResp.Agents
@@ -77,9 +74,10 @@ func (a *App) filteredGroups(query string) []workspaceGroup {
 		}
 		byCwd[info.Cwd] = append(byCwd[info.Cwd], info)
 	}
+	titles := kit.DisambiguateDirTitles(order)
 	out := make([]workspaceGroup, 0, len(order))
 	for _, cwd := range order {
-		out = append(out, workspaceGroup{cwd: cwd, sessions: byCwd[cwd]})
+		out = append(out, workspaceGroup{cwd: cwd, title: titles[cwd], sessions: byCwd[cwd]})
 	}
 	return out
 }
@@ -103,73 +101,30 @@ func (a *App) preferredWorkspace() string {
 	return ""
 }
 
-func (a *App) openNewSessionSheet() {
+func (a *App) hasExternalAgents() bool {
+	for _, ag := range a.agents {
+		if ag.Kind == protocol.AgentACP {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) openWorkspaceSheet() {
 	if a.client == nil {
 		a.connectOpen.Set(true)
 		return
 	}
-	a.newCwdInput.Set(a.preferredWorkspace())
-	a.newAgentID.Set("")
-	a.newErr.Set("")
-	a.newCreating.Set(false)
-	a.newSheetOpen.Set(true)
-}
-
-func (a *App) createSession() {
-	if a.newCreating.Peek() {
-		return
+	cwd := a.preferredWorkspace()
+	if a.current != nil && a.current.cwd != "" {
+		cwd = a.current.cwd
 	}
-	cli := a.client
-	if cli == nil {
-		a.newErr.Set("尚未连接到桌面端")
-		return
-	}
-	cwd := strings.TrimSpace(a.newCwdInput.Peek())
-	if cwd == "" {
-		a.newErr.Set("请填写或选择工作目录")
-		return
-	}
-	agentID := a.newAgentID.Peek()
-	cgen := a.connGen
-	a.newCreating.Set(true)
-	a.newErr.Set("")
-
-	go func() {
-		ctx, cancel := withTimeout()
-		resp, err := cli.NewSession(ctx, protocol.NewSessionRequest{
-			Cwd:     cwd,
-			AgentID: agentID,
-		})
-		cancel()
-		a.post(func() {
-			if a.connGen != cgen {
-				return
-			}
-			a.newCreating.Set(false)
-			if err != nil {
-				a.newErr.Set("创建会话失败：" + err.Error())
-				return
-			}
-			a.newSheetOpen.Set(false)
-			ch := a.ensureChat(resp.SessionID, protocol.SessionInfo{
-				SessionID:    resp.SessionID,
-				AgentID:      resp.State.AgentID,
-				AgentName:    resp.State.AgentName,
-				Capabilities: resp.State.Capabilities,
-				Cwd:          cmp.Or(resp.State.Cwd, cwd),
-				Title:        resp.State.Title,
-			})
-			ch.attach(resp.ConfigOptions, resp.State)
-			ch.loading = false
-			ch.ready = true
-			bump(ch.rev)
-			a.enterChat(ch)
-			mygo.Haptics.Light()
-		})
-	}()
+	a.workspaceInput.Set(cwd)
+	a.workspaceOpen.Set(true)
 }
 
 func (a *App) openRenameSheet(id, currentTitle string) {
+	a.renameGen++
 	a.renameID = id
 	a.renameInput.Set(currentTitle)
 	a.renameErr.Set("")
@@ -188,7 +143,7 @@ func (a *App) submitRename() {
 	}
 	id := a.renameID
 	title := strings.TrimSpace(a.renameInput.Peek())
-	cgen := a.connGen
+	cgen, rgen := a.connGen, a.renameGen
 	a.renameBusy.Set(true)
 	a.renameErr.Set("")
 
@@ -203,12 +158,21 @@ func (a *App) submitRename() {
 			if a.connGen != cgen {
 				return
 			}
-			a.renameBusy.Set(false)
+			sameSheet := a.renameGen == rgen && a.renameID == id
+			if sameSheet {
+				a.renameBusy.Set(false)
+			}
 			if err != nil {
-				a.renameErr.Set("重命名失败：" + err.Error())
+				if sameSheet {
+					a.renameErr.Set("重命名失败：" + err.Error())
+				} else {
+					a.showToast("重命名失败：" + err.Error())
+				}
 				return
 			}
-			a.renameOpen.Set(false)
+			if sameSheet {
+				a.renameOpen.Set(false)
+			}
 			if ch := a.chats[id]; ch != nil {
 				ch.title = title
 				bump(ch.rev)
@@ -219,7 +183,14 @@ func (a *App) submitRename() {
 	}()
 }
 
-func (a *App) deleteSession(id string) {
+func (a *App) askDeleteSession(id string, removeOnly bool) {
+	a.deleteConfirmID = id
+	a.deleteConfirmRemoveOnly = removeOnly
+	bump(a.deleteConfirmRev)
+	a.deleteConfirmOpen.Set(true)
+}
+
+func (a *App) deleteSession(id string, removeOnly bool) {
 	cli := a.client
 	if cli == nil {
 		return
@@ -242,10 +213,16 @@ func (a *App) deleteSession(id string) {
 				return s.SessionID == id
 			})
 			bump(a.sessionsRev)
-			if a.activeChatID == id {
-				a.leaveChat()
+			if a.current != nil && a.current.id == id {
+				a.optionsOpen.Set(false)
+				a.usageOpen.Set(false)
+				a.startBlankSession(a.preferredWorkspace(), "")
 			}
 			mygo.Haptics.Medium()
+			if removeOnly {
+				a.showToast("已从列表移除")
+				return
+			}
 			a.showToast("已删除会话")
 		})
 	}()

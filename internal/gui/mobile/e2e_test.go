@@ -20,18 +20,20 @@ import (
 	"github.com/gvenusleo/atlas/internal/core"
 	"github.com/gvenusleo/atlas/internal/gui/mobile"
 	"github.com/gvenusleo/atlas/internal/hub"
+	"github.com/gvenusleo/atlas/internal/protocol"
 	"github.com/gvenusleo/atlas/internal/store"
 	"github.com/gvenusleo/atlas/internal/ws"
 )
 
 const (
-	mobilePairPlaceholder   = "粘贴桌面端配对码 atlas-pair://v1?…"
+	mobilePairPlaceholder   = "粘贴配对码"
 	mobilePromptPlaceholder = "输入消息…"
 )
 
 type remoteStack struct {
 	homeDir  string
 	atlasDir string
+	hub      *hub.Hub
 	wsServer *ws.Server
 	auth     *ws.AuthStore
 	addr     string
@@ -105,6 +107,7 @@ func setupRemoteStack(t *testing.T, llmURL string) *remoteStack {
 	return &remoteStack{
 		homeDir:  homeDir,
 		atlasDir: atlasDir,
+		hub:      h,
 		wsServer: srv,
 		auth:     auth,
 		addr:     st.Addr,
@@ -156,42 +159,34 @@ func assertReactiveHealth(t *testing.T, tt *ui.Tester) {
 
 func pairFromLanding(t *testing.T, tt *ui.Tester, pairingURI string) {
 	t.Helper()
-	waitForUI(t, tt, "配对引导页就绪", func() bool {
+	waitForUI(t, tt, "配对引导页仅保留扫码与配对码入口", func() bool {
 		_, ok := tt.Find(mobilePairPlaceholder)
-		return ok
+		return ok && tt.HasText("扫码配对") && !tt.HasText("手动填写连接参数")
 	})
 	if err := tt.Focus(mobilePairPlaceholder); err != nil {
 		t.Fatalf("聚焦配对码输入框失败：%v", err)
 	}
 	tt.Type(pairingURI)
 	tt.Frame()
-	if err := tt.Click("配对并连接"); err != nil {
-		t.Fatalf("点击配对并连接失败：%v", err)
+	if err := tt.Click("配对"); err != nil {
+		t.Fatalf("点击配对失败：%v", err)
 	}
-	waitForUI(t, tt, "TLS 配对建连成功并完成初始同步", func() bool {
-		return tt.HasText("已连接") && tt.HasText("暂无会话")
+	waitForUI(t, tt, "TLS 配对建连成功并直达底部输入栏的空白主页", func() bool {
+		inputRect, hasInput := tt.Find(mobilePromptPlaceholder)
+		_, hasTopMore := tt.Find("会话设置")
+		return tt.HasText("今天想做点什么？") && hasInput && inputRect.Y > 600 &&
+			tt.HasText("Model One") && !hasTopMore && !tt.HasText("上下文 0%")
 	})
 }
 
-func createFirstSession(t *testing.T, tt *ui.Tester) {
+func openDrawer(t *testing.T, tt *ui.Tester) {
 	t.Helper()
-	waitForUI(t, tt, "新建会话按钮就绪", func() bool {
-		_, ok := tt.Find("新建会话")
-		return ok
-	})
-	if err := tt.Click("新建会话"); err != nil {
-		t.Fatalf("点击新建会话失败：%v", err)
+	if err := tt.Click("会话列表"); err != nil {
+		t.Fatalf("打开左侧会话抽屉失败：%v", err)
 	}
-	waitForUI(t, tt, "新建会话面板打开", func() bool {
-		_, ok := tt.Find("创建会话")
-		return ok
-	})
-	if err := tt.Click("创建会话"); err != nil {
-		t.Fatalf("点击创建会话失败：%v", err)
-	}
-	waitForUI(t, tt, "进入对话页且新建面板收起", func() bool {
-		_, ok := tt.Find(mobilePromptPlaceholder)
-		return ok && !tt.HasText("创建会话")
+	tt.Advance(250 * time.Millisecond)
+	waitForUI(t, tt, "左侧会话抽屉展开", func() bool {
+		return tt.HasText("设置") && tt.HasText("新建会话") && tt.HasText("搜索")
 	})
 }
 
@@ -267,11 +262,12 @@ func TestMobileRemoteConnectCreateStreamAndToolE2E(t *testing.T) {
 	_, tt := mountMobileApp(t)
 
 	pairFromLanding(t, tt, stack.newPairingURI(t))
-	createFirstSession(t, tt)
 	sendMobilePrompt(t, tt, "请在桌面工作目录创建文件")
 
-	waitForUI(t, tt, "流式回复完成", func() bool {
-		return tt.HasText("请在桌面工作目录创建文件") && tt.HasText("移动端远程回复完成")
+	waitForUI(t, tt, "流式回复与桌面同源工具步骤完成", func() bool {
+		return tt.HasText("请在桌面工作目录创建文件") &&
+			tt.HasText("移动端远程回复完成") &&
+			tt.HasText("已创建") && tt.HasText("+1")
 	})
 
 	data, err := os.ReadFile(filepath.Join(stack.homeDir, "mobile-remote.txt"))
@@ -283,37 +279,32 @@ func TestMobileRemoteConnectCreateStreamAndToolE2E(t *testing.T) {
 	if err := tt.Click("选择文本"); err != nil {
 		t.Fatalf("点击选择文本失败：%v", err)
 	}
-	waitForUI(t, tt, "自由选择文本面板显示", func() bool {
-		return tt.HasText("自由选择文本") && tt.HasText("复制全部")
+	waitForUI(t, tt, "选择文本面板显示", func() bool {
+		return tt.HasText("复制全部")
 	})
-	// 点击遮罩关闭面板并等待收起动画结束。
-	tt.FingerDown(ui.Point{X: 195, Y: 40})
-	tt.FingerUp(ui.Point{X: 195, Y: 40})
-	waitForUI(t, tt, "自由选择文本面板收起", func() bool {
-		return !tt.HasText("自由选择文本")
+	if err := tt.Click("完成"); err != nil {
+		t.Fatalf("关闭选择文本面板失败：%v", err)
+	}
+	waitForUI(t, tt, "选择文本面板收起", func() bool {
+		return !tt.HasText("复制全部")
 	})
 
-	// 返回会话列表并模拟一次触控下滑手势，确认新会话已出现在桌面端列表中。
-	if err := tt.Click("返回"); err != nil {
-		t.Fatalf("返回会话列表失败：%v", err)
-	}
-	waitForUI(t, tt, "返回后列出新建会话", func() bool {
+	// 打开左侧会话抽屉，确认新会话已出现在桌面端列表中，并支持回到空白主页。
+	openDrawer(t, tt)
+	waitForUI(t, tt, "抽屉列出新建会话", func() bool {
 		return tt.HasText("请在桌面工作目录创建文件")
 	})
-	tt.FingerDown(ui.Point{X: 195, Y: 260})
-	tt.FingerMove(ui.Point{X: 195, Y: 380})
-	tt.FingerUp(ui.Point{X: 195, Y: 380})
-	tt.Frame()
 
-	// 在已连接桌面端 A 时提交无效配对码，应仅提示配对码无效且不破坏桌面端 A 的活跃连接；
-	// 随后改用桌面端 B 的有效配对码，验证旧主机会话缓存被清空且不会串会话。
+	// 在已连接桌面端 A 时进入独立全屏设置页并提交无效配对码，应仅提示配对码无效且不破坏桌面端 A；
+	// 随后改用桌面端 B 的有效配对码，验证旧主机会话缓存被清空且回到新主机空白主页。
 	stack2 := setupRemoteStack(t, llmSrv.URL)
-	if err := tt.Click("远程连接"); err != nil {
-		t.Fatalf("打开远程连接面板失败：%v", err)
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("打开独立设置页失败：%v", err)
 	}
-	waitForUI(t, tt, "远程连接面板打开", func() bool {
+	waitForUI(t, tt, "独立全屏设置页打开", func() bool {
 		_, ok := tt.Find(mobilePairPlaceholder)
-		return ok && tt.HasText("配对并连接")
+		_, hasBack := tt.Find("返回")
+		return ok && hasBack && tt.HasText("远程连接") && tt.HasText("外观")
 	})
 	badURI := ws.BuildPairingURI(stack2.wsURL, stack2.fp, "00000000000000000000000000000000")
 	if err := tt.Focus(mobilePairPlaceholder); err != nil {
@@ -321,8 +312,8 @@ func TestMobileRemoteConnectCreateStreamAndToolE2E(t *testing.T) {
 	}
 	tt.Type(badURI)
 	tt.Frame()
-	if err := tt.Click("配对并连接"); err != nil {
-		t.Fatalf("点击配对并连接失败：%v", err)
+	if err := tt.Click("配对"); err != nil {
+		t.Fatalf("点击配对失败：%v", err)
 	}
 	waitForUI(t, tt, "无效配对码提示且原连接保持已连接", func() bool {
 		return tt.HasText("配对码无效或已过期，请在桌面端重新生成") &&
@@ -336,10 +327,15 @@ func TestMobileRemoteConnectCreateStreamAndToolE2E(t *testing.T) {
 	tt.Key(0, ui.KeyBackspace)
 	tt.Type(stack2.newPairingURI(t))
 	tt.Frame()
-	if err := tt.Click("配对并连接"); err != nil {
-		t.Fatalf("点击配对并连接失败：%v", err)
+	if err := tt.Click("配对"); err != nil {
+		t.Fatalf("点击配对失败：%v", err)
 	}
-	waitForUI(t, tt, "切换桌面端后旧会话已清空", func() bool {
+	waitForUI(t, tt, "切换桌面端后回到新主机空白主页", func() bool {
+		return tt.HasText("今天想做点什么？") && !tt.HasText("请在桌面工作目录创建文件")
+	})
+	tt.Advance(time.Second)
+	openDrawer(t, tt)
+	waitForUI(t, tt, "新主机抽屉中无旧会话", func() bool {
 		return tt.HasText("暂无会话") && !tt.HasText("请在桌面工作目录创建文件")
 	})
 
@@ -388,11 +384,10 @@ func TestMobileRemoteConfigCancelAndReconnectCatchupE2E(t *testing.T) {
 	app, tt := mountMobileApp(t)
 
 	pairFromLanding(t, tt, stack.newPairingURI(t))
-	createFirstSession(t, tt)
 
-	// 1. 打开会话设置面板并将模型从 m1 切换为 m2。
-	if err := tt.Click("会话设置"); err != nil {
-		t.Fatalf("打开会话设置失败：%v", err)
+	// 1. 点击底部模型配置胶囊打开选项面板并将模型从 m1 切换为 m2。
+	if err := tt.Click("模型配置"); err != nil {
+		t.Fatalf("打开模型配置失败：%v", err)
 	}
 	waitForUI(t, tt, "模型列表呈现", func() bool { return tt.HasText("Model Two") })
 	if err := tt.Click("Model Two"); err != nil {
@@ -401,7 +396,7 @@ func TestMobileRemoteConfigCancelAndReconnectCatchupE2E(t *testing.T) {
 	tt.FingerDown(ui.Point{X: 195, Y: 30})
 	tt.FingerUp(ui.Point{X: 195, Y: 30})
 	waitForUI(t, tt, "会话设置面板收起", func() bool {
-		return !tt.HasText("Model Two")
+		return !tt.HasText("目录：") && tt.HasText("Model Two")
 	})
 
 	sendMobilePrompt(t, tt, "验证远程模型切换")
@@ -427,12 +422,12 @@ func TestMobileRemoteConfigCancelAndReconnectCatchupE2E(t *testing.T) {
 	}
 	waitForUI(t, tt, "显示运行中与停止按钮", func() bool {
 		_, ok := tt.Find("停止")
-		return ok && tt.HasText("正在运行…")
+		return ok && tt.HasText("运行中")
 	})
 	if err := tt.Click("停止"); err != nil {
 		t.Fatalf("点击停止失败：%v", err)
 	}
-	waitForUI(t, tt, "运行已停止", func() bool { return !tt.HasText("正在运行…") })
+	waitForUI(t, tt, "运行已停止", func() bool { return !tt.HasText("运行中") })
 
 	// 3. 发送第三条消息，在运行中断开桌面端 WS 服务并让桌面端核心在后台完成该轮，
 	// 再重启同端口 WS 服务并触发移动端回前台自动重连，验证自动追平离线回复。
@@ -446,7 +441,8 @@ func TestMobileRemoteConfigCancelAndReconnectCatchupE2E(t *testing.T) {
 		t.Fatalf("停止 ws.Server 失败：%v", err)
 	}
 	waitForUI(t, tt, "移动端感知断连横幅", func() bool {
-		return tt.HasText("重新连接")
+		_, ok := tt.Find("重新连接")
+		return ok
 	})
 
 	// 放行桌面端后台轮次并重新在原端口启动 ws.Server。
@@ -457,7 +453,8 @@ func TestMobileRemoteConfigCancelAndReconnectCatchupE2E(t *testing.T) {
 	app.SimulateForeground()
 
 	waitForUI(t, tt, "重连后自动追平后台完成回复", func() bool {
-		return tt.HasText("断连期间桌面端后台完成的回复") && !tt.HasText("重新连接")
+		_, hasRetry := tt.Find("重新连接")
+		return tt.HasText("断连期间桌面端后台完成的回复") && !hasRetry
 	})
 	if !strings.Contains(strings.Join(tt.Texts(), "\n"), "断连期间桌面端后台完成的回复") {
 		t.Fatal("重连追平后未找到离线回复")
@@ -493,28 +490,50 @@ func TestMobileSafeAreaNoDoubleInsetE2E(t *testing.T) {
 	stack := setupRemoteStack(t, llmSrv.URL)
 	_, tt := mountMobileApp(t)
 
-	// 会话页 TopBar 顶部应紧贴状态栏安全区（59），不得重复叠加到 118+。
-	connBtn, ok := tt.Find("远程连接")
+	// 未连接引导页顶栏按钮应紧贴状态栏安全区（59），不得重复叠加到 118+。
+	settingsBtn, ok := tt.Find("设置")
 	if !ok {
-		t.Fatal("未找到会话页顶部远程连接按钮")
+		t.Fatal("未找到引导页顶部设置按钮")
 	}
-	if connBtn.Y >= 95 {
-		t.Fatalf("会话页 TopBar 顶部位置 = %.1f，存在 SafeArea.Top 重复留白", connBtn.Y)
+	if settingsBtn.Y >= 95 {
+		t.Fatalf("引导页 TopBar 顶部位置 = %.1f，存在 SafeArea.Top 重复留白", settingsBtn.Y)
 	}
+	// 验证独立全屏设置页（Overlay）正确避让顶部安全区并可返回。
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("打开独立设置页失败：%v", err)
+	}
+	waitForUI(t, tt, "独立设置页就绪", func() bool {
+		_, hasBack := tt.Find("返回")
+		return hasBack && tt.HasText("外观")
+	})
+	backBtn, _ := tt.Find("返回")
+	if backBtn.Y < 59 || backBtn.Y >= 95 {
+		t.Fatalf("独立设置页返回按钮顶部位置 = %.1f，期望位于安全区 [59, 95)", backBtn.Y)
+	}
+	if err := tt.Click("返回"); err != nil {
+		t.Fatalf("从独立设置页返回失败：%v", err)
+	}
+	waitForUI(t, tt, "返回引导页", func() bool {
+		_, hasBack := tt.Find("返回")
+		return !hasBack
+	})
 
 	pairFromLanding(t, tt, stack.newPairingURI(t))
-	createFirstSession(t, tt)
+	sendMobilePrompt(t, tt, "验证安全区布局")
+	waitForUI(t, tt, "进入对话流并收到回复", func() bool {
+		return tt.HasText("ok")
+	})
 
 	// 模拟系统弹出 320 DIP 高的软键盘：窗口高 844，键盘顶边位于 Y = 524。
 	tt.SetInsets(59, 0, 320, 0)
 	tt.Frame()
 
-	backBtn, ok := tt.Find("返回")
+	drawerBtn, ok := tt.Find("会话列表")
 	if !ok {
-		t.Fatal("未找到对话页顶部返回按钮")
+		t.Fatal("未找到对话页顶部会话列表按钮")
 	}
-	if backBtn.Y >= 95 {
-		t.Fatalf("对话页 TopBar 顶部位置 = %.1f，存在 SafeArea.Top 重复留白", backBtn.Y)
+	if drawerBtn.Y >= 95 {
+		t.Fatalf("对话页 TopBar 顶部位置 = %.1f，存在 SafeArea.Top 重复留白", drawerBtn.Y)
 	}
 
 	sendBtn, ok := tt.Find("发送")
@@ -523,9 +542,266 @@ func TestMobileSafeAreaNoDoubleInsetE2E(t *testing.T) {
 	}
 	const keyboardTop = 844 - 320
 	gap := keyboardTop - (sendBtn.Y + sendBtn.H)
-	if gap < 0 || gap > 32 {
+	if gap < 0 || gap > 64 {
 		t.Fatalf("软键盘弹出后发送按钮底边 = %.1f，距键盘顶边(%d) 间隙 %.1f 超出预期，疑似重复叠加 SafeArea.Bottom",
 			sendBtn.Y+sendBtn.H, keyboardTop, gap)
 	}
+	assertReactiveHealth(t, tt)
+}
+
+type turnDoneSubscriber struct {
+	done chan struct{}
+}
+
+func (s *turnDoneSubscriber) Receive(n protocol.Notification) {
+	if u, ok := n.Update.(protocol.RunStateUpdate); ok && !u.Running {
+		select {
+		case s.done <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func findButtonByPrefix(tt *ui.Tester, prefix string) (ui.AccessInfo, bool) {
+	for _, a := range tt.AccessAll() {
+		if a.Role == ui.RoleButton && strings.HasPrefix(a.Name, prefix) {
+			return a, true
+		}
+	}
+	return ui.AccessInfo{}, false
+}
+
+func seedSessionTurns(
+	t *testing.T, h *hub.Hub, cwd, prefix string, turns int,
+) string {
+	t.Helper()
+	sub := &turnDoneSubscriber{done: make(chan struct{}, 1)}
+	svc := h.Connect(sub)
+
+	resp, err := svc.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: cwd})
+	if err != nil {
+		t.Fatalf("预置会话失败：%v", err)
+	}
+	defer func() {
+		_ = svc.CloseSession(context.Background(), protocol.CloseSessionRequest{SessionID: resp.SessionID})
+	}()
+	for i := 1; i <= turns; i++ {
+		_, err := svc.SendPrompt(t.Context(), protocol.SendPromptRequest{
+			SessionID: resp.SessionID,
+			Prompt:    []protocol.ContentBlock{protocol.Text(fmt.Sprintf("%s-%d", prefix, i))},
+		})
+		if err != nil {
+			t.Fatalf("预置第 %d 轮消息失败：%v", i, err)
+		}
+		select {
+		case <-sub.done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("等待第 %d 轮预置消息完成超时", i)
+		}
+	}
+	return resp.SessionID
+}
+
+// 移动端与桌面端对齐黑盒端到端测试：
+// 1. 同名目录分组自动补上一级目录消歧；
+// 2. 去掉常驻「加载更早消息」按钮，滚动近顶自动无感加载更早历史；
+// 3. 底栏展示合并后的「模型 + 思考深度」与上下文圆环，点击圆环打开含分段图例的用量 Sheet；
+// 4. 运行中输入时同时保留「下一轮发送」与「停止」按钮；
+// 5. 删除会话需经二次确认，取消保留会话、确认删除；
+// 6. 独立设置页原生分段控件与带同心色标的配色卡片可切换。
+func TestMobileDesktopParityAndAutoHistoryE2E(t *testing.T) {
+	var (
+		blockNext atomic.Bool
+		blocked   = make(chan struct{})
+		done      = make(chan struct{})
+	)
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if blockNext.Load() {
+			select {
+			case <-blocked:
+			default:
+				close(blocked)
+			}
+			select {
+			case <-r.Context().Done():
+			case <-done:
+			}
+			return
+		}
+		writeSSEText(w, "ok")
+	}))
+	t.Cleanup(func() {
+		close(done)
+		llmSrv.Close()
+	})
+
+	stack := setupRemoteStack(t, llmSrv.URL)
+	// 为默认模型开启思考深度配置，验证底栏合并显示「Model One High」。
+	settings := fmt.Sprintf(`{
+		"default_model": "p/m1",
+		"default_thinking": "high",
+		"providers": {
+			"p": {
+				"api": "openai-responses",
+				"base_url": %q,
+				"models": {
+					"m1": {
+						"name": "Model One",
+						"context_window": 64000,
+						"reasoning_options": [{"type": "effort", "values": ["low", "high"]}]
+					},
+					"m2": {"name": "Model Two", "context_window": 128000}
+				}
+			}
+		}
+	}`, llmSrv.URL)
+	if err := os.WriteFile(filepath.Join(stack.atlasDir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dirA := filepath.Join(stack.homeDir, "alpha", "proj")
+	dirB := filepath.Join(stack.homeDir, "beta", "proj")
+	for _, d := range []string{dirA, dirB} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 预置 105 轮历史（>200 条记录，确保首屏加载后 Oldest > 1）以及第二个同名末段目录的会话。
+	seedSessionTurns(t, stack.hub, dirA, "历史消息", 105)
+	seedSessionTurns(t, stack.hub, dirB, "短会话", 1)
+
+	_, tt := mountMobileApp(t)
+	pairFromLanding(t, tt, stack.newPairingURI(t))
+
+	// 1. 验证空白主页底栏合并展示模型与思考深度。
+	waitForUI(t, tt, "底栏合并显示模型与思考深度", func() bool {
+		return tt.HasText("Model One High")
+	})
+
+	// 2. 验证独立设置页原生分段控件与带色标配色卡片。
+	openDrawer(t, tt)
+	waitForUI(t, tt, "同名目录自动补父目录消歧", func() bool {
+		return tt.HasText("alpha/proj") && tt.HasText("beta/proj")
+	})
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("打开独立设置页失败：%v", err)
+	}
+	waitForUI(t, tt, "设置页展示外观分段与配色卡片", func() bool {
+		return tt.HasText("深色") && tt.HasText("Flexoki")
+	})
+	if err := tt.Click("深色"); err != nil {
+		t.Fatalf("切换深色外观失败：%v", err)
+	}
+	if err := tt.Click("Flexoki"); err != nil {
+		t.Fatalf("切换配色方案失败：%v", err)
+	}
+	if err := tt.Click("返回"); err != nil {
+		t.Fatalf("返回主页失败：%v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	waitForUI(t, tt, "设置页关闭回到主页", func() bool {
+		_, hasBack := tt.Find("返回")
+		return !hasBack
+	})
+
+	// 3. 打开 105 轮长会话，验证无常驻「加载更早消息」按钮，上滑至顶自动加载第 1 轮。
+	openDrawer(t, tt)
+	if err := tt.Click("历史消息-1"); err != nil {
+		t.Fatalf("打开长会话失败：%v", err)
+	}
+	waitForUI(t, tt, "长会话加载最近一页且无常驻加载更早按钮", func() bool {
+		return tt.HasText("历史消息-105") && !tt.HasText("加载更早消息")
+	})
+	// 向上滚动至顶部触发自动分页加载更早记录。
+	for range 30 {
+		tt.Scroll(ui.Point{X: 195, Y: 400}, 0, -2400)
+		tt.Frame()
+		if tt.HasText("历史消息-1") {
+			break
+		}
+	}
+	waitForUI(t, tt, "滚近顶部自动加载最早消息", func() bool {
+		return tt.HasText("历史消息-1") && !tt.HasText("加载更早消息")
+	})
+
+	// 4. 验证上下文圆环按钮可点击打开含分类明细的用量 Sheet。
+	var usageBtn ui.AccessInfo
+	waitForUI(t, tt, "上下文圆环按钮出现", func() bool {
+		var ok bool
+		usageBtn, ok = findButtonByPrefix(tt, "上下文已用 ")
+		return ok
+	})
+	if err := tt.Click(usageBtn.Name); err != nil {
+		t.Fatalf("点击上下文圆环失败：%v", err)
+	}
+	waitForUI(t, tt, "上下文与用量 Sheet 展示明细", func() bool {
+		return tt.HasText("上下文与用量") && tt.HasText("系统") && tt.HasText("消息")
+	})
+	// 点击 Sheet 顶部空白遮罩关闭用量 Sheet。
+	tt.FingerDown(ui.Point{X: 195, Y: 30})
+	tt.FingerUp(ui.Point{X: 195, Y: 30})
+	waitForUI(t, tt, "用量 Sheet 收起", func() bool {
+		return !tt.HasText("上下文与用量")
+	})
+
+	// 5. 运行中输入文字时，验证「下一轮发送」与「停止」按钮同时存在。
+	blockNext.Store(true)
+	sendMobilePrompt(t, tt, "阻塞轮次")
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待阻塞请求超时")
+	}
+	if err := tt.Focus(mobilePromptPlaceholder); err != nil {
+		t.Fatalf("聚焦输入框失败：%v", err)
+	}
+	tt.Type("排队下一轮")
+	waitForUI(t, tt, "运行中打字时同时保留下一轮发送与停止按钮", func() bool {
+		_, hasQueueSend := tt.Find("下一轮发送")
+		_, hasStop := tt.Find("停止")
+		return hasQueueSend && hasStop
+	})
+	if err := tt.Click("停止"); err != nil {
+		t.Fatalf("点击停止失败：%v", err)
+	}
+	waitForUI(t, tt, "停止完成", func() bool {
+		_, hasStop := tt.Find("停止")
+		return !hasStop
+	})
+
+	// 6. 验证删除会话走二次确认：点取消保留会话，再点确认删除并回到空白主页。
+	if err := tt.Click("会话设置"); err != nil {
+		t.Fatalf("打开会话设置失败：%v", err)
+	}
+	waitForUI(t, tt, "会话设置展示删除会话入口", func() bool {
+		return tt.HasText("删除会话")
+	})
+	if err := tt.Click("删除会话"); err != nil {
+		t.Fatalf("点击删除会话失败：%v", err)
+	}
+	waitForUI(t, tt, "弹出删除二次确认 Sheet", func() bool {
+		return tt.HasText("删除这个会话？") && tt.HasText("删除后无法恢复")
+	})
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("点击取消删除失败：%v", err)
+	}
+	waitForUI(t, tt, "取消后保留原会话", func() bool {
+		return !tt.HasText("删除这个会话？") && !tt.HasText("今天想做点什么？")
+	})
+	if err := tt.Click("会话设置"); err != nil {
+		t.Fatalf("再次打开会话设置失败：%v", err)
+	}
+	waitForUI(t, tt, "会话设置就绪", func() bool { return tt.HasText("删除会话") })
+	if err := tt.Click("删除会话"); err != nil {
+		t.Fatalf("点击删除会话失败：%v", err)
+	}
+	waitForUI(t, tt, "确认弹窗再次出现", func() bool { return tt.HasText("删除这个会话？") })
+	if err := tt.Click("删除会话"); err != nil {
+		t.Fatalf("确认删除失败：%v", err)
+	}
+	waitForUI(t, tt, "确认删除后回到空白主页", func() bool {
+		return tt.HasText("今天想做点什么？")
+	})
+
 	assertReactiveHealth(t, tt)
 }

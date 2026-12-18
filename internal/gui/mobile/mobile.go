@@ -9,8 +9,6 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
-	"fmt"
-	"net/url"
 	"runtime"
 	"strconv"
 	"strings"
@@ -34,7 +32,8 @@ import (
 const (
 	prefsKey       = "atlas.mobile.prefs"
 	secretCredsKey = "atlas.mobile.remote.v1"
-	historyPage    = 100
+	historyPage    = 200
+	olderNear      = 5
 	connectTimeout = 10 * time.Second
 	requestTimeout = 15 * time.Second
 	toastDuration  = 2200 * time.Millisecond
@@ -65,7 +64,8 @@ type savedRoute struct {
 	SessionID string `json:"sessionId,omitempty"`
 }
 
-// App 持有移动端远程控制界面的全部状态。
+// App 持有移动端远程控制界面的全部状态：连接后主区默认展示新建会话空白主页，
+// 左侧抽屉栏镜像桌面端侧边栏用于切换、搜索与管理会话。
 type App struct {
 	win          *mygo.Window
 	mainCtx      *ui.Context
@@ -73,12 +73,12 @@ type App struct {
 	prefs        mobilePrefs
 	restored     savedRoute
 
-	router   *ui.Router
-	themeCfg *ui.Signal[kit.ThemeConfig]
-	themeSrc *ui.Signal[mygo.ThemeSource]
-	md       markdown.Options
-	mdNote   markdown.Options
-	mermaid  *kit.MermaidRenderer
+	themeCfg  *ui.Signal[kit.ThemeConfig]
+	themeSrc  *ui.Signal[mygo.ThemeSource]
+	clockTick *ui.Signal[int]
+	md        markdown.Options
+	mdNote    markdown.Options
+	mermaid   *kit.MermaidRenderer
 
 	// 远程连接与配对鉴权状态。
 	client           *ws.Client
@@ -92,11 +92,7 @@ type App struct {
 	fingerprint      string
 	token            string
 	deviceID         string
-	urlInput         *ui.Signal[string]
-	fpInput          *ui.Signal[string]
-	tokenInput       *ui.Signal[string]
 	pairInput        *ui.Signal[string]
-	manualOpen       *ui.Signal[bool]
 	connState        connState
 	connErr          string
 	connRev          *ui.Signal[int]
@@ -106,7 +102,10 @@ type App struct {
 	secretsMu        sync.Mutex
 	secretsGen       atomic.Uint64
 
-	// 会话列表、工作目录与 Agent 状态。
+	// 左侧会话抽屉、工作目录与 Agent 状态。
+	drawerOpen         *ui.Signal[bool]
+	collapsedGroups    *ui.Set[string]
+	expandedGroups     *ui.Set[string]
 	sessions           []protocol.SessionInfo
 	workspaces         []string
 	defaultCwd         string
@@ -115,35 +114,43 @@ type App struct {
 	sessionsErr        string
 	sessionsRefreshing *ui.Signal[bool]
 	sessionsRev        *ui.Signal[int]
+	searchOpen         *ui.Signal[bool]
 	searchQuery        *ui.Signal[string]
 
-	// 新建与重命名弹窗状态。
-	newSheetOpen *ui.Signal[bool]
-	newCwdInput  *ui.Signal[string]
-	newAgentID   *ui.Signal[string]
-	newCreating  *ui.Signal[bool]
-	newErr       *ui.Signal[string]
+	// 工作目录、重命名与删除确认弹窗状态。
+	workspaceOpen           *ui.Signal[bool]
+	workspaceInput          *ui.Signal[string]
+	renameOpen              *ui.Signal[bool]
+	renameGen               int
+	renameID                string
+	renameInput             *ui.Signal[string]
+	renameBusy              *ui.Signal[bool]
+	renameErr               *ui.Signal[string]
+	deleteConfirmOpen       *ui.Signal[bool]
+	deleteConfirmID         string
+	deleteConfirmRemoveOnly bool
+	deleteConfirmRev        *ui.Signal[int]
+	prefsMu                 sync.Mutex
+	prefsGen                atomic.Uint64
 
-	renameOpen  *ui.Signal[bool]
-	renameID    string
-	renameInput *ui.Signal[string]
-	renameBusy  *ui.Signal[bool]
-	renameErr   *ui.Signal[string]
-
-	// 会话详情与弹窗。
+	// 当前会话工作区、用量与浮层。
 	chats          map[string]*chatSession
-	activeChatID   string
-	activeChatSig  *ui.Signal[*chatSession]
+	current        *chatSession
+	currentSig     *ui.Signal[*chatSession]
+	nextChatKey    int
 	optionsOpen    *ui.Signal[bool]
+	usageOpen      *ui.Signal[bool]
+	quotas         map[string]*mobileQuotaState
+	quotaRev       *ui.Signal[int]
 	selectOpen     *ui.Signal[bool]
 	selectTextSig  *ui.Signal[string]
+	lightboxSig    *ui.Signal[*ui.Bitmap]
 	mermaidOpen    *ui.Signal[bool]
 	mermaidJob     *ui.Signal[*kit.MermaidLayout]
 	mermaidZoom    *ui.Signal[uimobile.Zoom]
 	toastSig       *ui.Signal[string]
 	cancelToast    func()
 	lifecycleOff   []func()
-	nextItemID     int
 	sessionsReqGen int
 }
 
@@ -191,35 +198,38 @@ func newApp(persist bool) *App {
 	a := &App{
 		persistPrefs:       persist,
 		prefs:              p,
-		router:             ui.NewRouter("/"),
 		themeCfg:           ui.NewSignal(kit.ThemeConfig{Palette: p.Palette}),
 		themeSrc:           ui.NewSignal(p.Theme),
-		urlInput:           ui.NewSignal(""),
-		fpInput:            ui.NewSignal(""),
-		tokenInput:         ui.NewSignal(""),
+		clockTick:          ui.NewSignal(0),
 		pairInput:          ui.NewSignal(""),
-		manualOpen:         ui.NewSignal(false),
 		connRev:            ui.NewSignal(0),
 		connectOpen:        ui.NewSignal(false),
 		scannerCam:         ui.NewSignal[*camera.Camera](nil),
 		scannerOpen:        ui.NewSignal(false),
+		drawerOpen:         ui.NewSignal(false),
+		collapsedGroups:    ui.NewSet[string](),
+		expandedGroups:     ui.NewSet[string](),
 		sessionsRefreshing: ui.NewSignal(false),
 		sessionsRev:        ui.NewSignal(0),
+		searchOpen:         ui.NewSignal(false),
 		searchQuery:        ui.NewSignal(""),
-		newSheetOpen:       ui.NewSignal(false),
-		newCwdInput:        ui.NewSignal(""),
-		newAgentID:         ui.NewSignal(""),
-		newCreating:        ui.NewSignal(false),
-		newErr:             ui.NewSignal(""),
+		workspaceOpen:      ui.NewSignal(false),
+		workspaceInput:     ui.NewSignal(""),
 		renameOpen:         ui.NewSignal(false),
 		renameInput:        ui.NewSignal(""),
 		renameBusy:         ui.NewSignal(false),
 		renameErr:          ui.NewSignal(""),
+		deleteConfirmOpen:  ui.NewSignal(false),
+		deleteConfirmRev:   ui.NewSignal(0),
 		chats:              make(map[string]*chatSession),
-		activeChatSig:      ui.NewSignal[*chatSession](nil),
+		currentSig:         ui.NewSignal[*chatSession](nil),
 		optionsOpen:        ui.NewSignal(false),
+		usageOpen:          ui.NewSignal(false),
+		quotas:             make(map[string]*mobileQuotaState),
+		quotaRev:           ui.NewSignal(0),
 		selectOpen:         ui.NewSignal(false),
 		selectTextSig:      ui.NewSignal(""),
+		lightboxSig:        ui.NewSignal[*ui.Bitmap](nil),
 		mermaidOpen:        ui.NewSignal(false),
 		mermaidJob:         ui.NewSignal[*kit.MermaidLayout](nil),
 		mermaidZoom:        ui.NewSignal(uimobile.Zoom{Scale: 1}),
@@ -231,33 +241,13 @@ func newApp(persist bool) *App {
 
 func (a *App) initRenderers() {
 	math := kit.NewMathRenderer()
-	kit.InitMarkdownOptions(&a.md, kit.BodySize, kit.CodeSize, math)
-	kit.InitMarkdownOptions(&a.mdNote, kit.UISize, kit.CodeSize, math)
+	kit.InitMarkdownOptions(&a.md, mBodySize, mCodeSize, math)
+	kit.InitMarkdownOptions(&a.mdNote, mBodySize-1, mCodeSize, math)
 	a.mermaid = kit.NewMermaidRenderer(a.themeCfg, func(job *kit.MermaidLayout) {
 		a.mermaidJob.Set(job)
 		a.mermaidZoom.Set(uimobile.Zoom{Scale: 1})
 		a.mermaidOpen.Set(true)
 	})
-	a.router.BeforeNavigate = a.onBeforeNavigate
-}
-
-// onBeforeNavigate 同步路由器目标与当前会话状态，确保 iOS 边缘右滑返回与 Android
-// 系统返回手势都能正确清理活跃会话与设置面板，而不仅限于点击顶部返回按钮。
-func (a *App) onBeforeNavigate(ev ui.NavigationEvent) bool {
-	if rawID, ok := strings.CutPrefix(ev.To, "/chat/"); ok && rawID != "" {
-		if id, err := url.PathUnescape(rawID); err == nil {
-			rawID = id
-		}
-		a.activeChatID = rawID
-		a.restored.SessionID = rawID
-		a.activeChatSig.Set(a.chats[rawID])
-		return true
-	}
-	a.activeChatID = ""
-	a.restored.SessionID = ""
-	a.activeChatSig.Set(nil)
-	a.optionsOpen.Set(false)
-	return true
 }
 
 func (a *App) bindLifecycle() {
@@ -306,17 +296,20 @@ func (a *App) post(fn func()) {
 	}
 }
 
-// Receive 实现 protocol.Subscriber，由 ws.Client 读循环调用，快速投递到主线程处理。
-func (a *App) Receive(n protocol.Notification) {
-	a.post(func() { a.handleNotification(n) })
-}
-
 func (a *App) savePrefs() {
 	if !a.persistPrefs {
 		return
 	}
 	p := a.prefs
-	go func() { _ = preferences.Set(prefsKey, p) }()
+	gen := a.prefsGen.Add(1)
+	go func() {
+		a.prefsMu.Lock()
+		defer a.prefsMu.Unlock()
+		if a.prefsGen.Load() != gen {
+			return
+		}
+		_ = preferences.Set(prefsKey, p)
+	}()
 }
 
 func (a *App) loadCredentialsAndConnect() {
@@ -338,7 +331,7 @@ func (a *App) loadCredentialsAndConnect() {
 			return
 		}
 		a.post(func() {
-			if a.serverURL != "" || a.connState == connConnected || a.connState == connConnecting {
+			if a.pairing || a.serverURL != "" || a.connState == connConnected || a.connState == connConnecting {
 				return
 			}
 			a.applyCredentials(creds, false)
@@ -358,7 +351,11 @@ func (a *App) saveCredentials() {
 		Token:       a.token,
 		DeviceID:    a.deviceID,
 	}
-	data, err := json.Marshal(creds)
+	if creds.ServerURL == "" {
+		a.deleteSavedCredentials()
+		return
+	}
+	raw, err := json.Marshal(creds)
 	if err != nil {
 		return
 	}
@@ -369,7 +366,7 @@ func (a *App) saveCredentials() {
 		if a.secretsGen.Load() != gen {
 			return
 		}
-		if err := mygo.Secrets.Set(secretCredsKey, data); err != nil &&
+		if err := mygo.Secrets.Set(secretCredsKey, raw); err != nil &&
 			!errors.Is(err, errors.ErrUnsupported) {
 			a.post(func() { a.showToast("保存配对凭据失败：" + err.Error()) })
 		}
@@ -387,11 +384,82 @@ func (a *App) deleteSavedCredentials() {
 		if a.secretsGen.Load() != gen {
 			return
 		}
-		if err := mygo.Secrets.Delete(secretCredsKey); err != nil &&
-			!errors.Is(err, errors.ErrUnsupported) {
-			a.post(func() { a.showToast("清除已保存凭据失败：" + err.Error()) })
-		}
+		_ = mygo.Secrets.Delete(secretCredsKey)
 	}()
+}
+
+func (a *App) setThemeSource(src mygo.ThemeSource) {
+	a.prefs.Theme = src
+	a.themeSrc.Set(src)
+	if a.win != nil {
+		a.post(func() { mygo.Theme.SetSource(src) })
+	}
+	a.savePrefs()
+}
+
+func (a *App) setPalette(id string) {
+	a.prefs.Palette = id
+	cfg := a.themeCfg.Peek()
+	cfg.Palette = id
+	a.themeCfg.Set(cfg)
+	a.refreshOpenToolThemes(kit.SchemeByID(id))
+	a.savePrefs()
+}
+
+func (a *App) refreshOpenToolThemes(sc kit.Scheme) {
+	theme := kit.CodeTheme(sc)
+	updateChat := func(ch *chatSession) {
+		if ch == nil || ch.stream == nil {
+			return
+		}
+		for _, it := range ch.stream.Items {
+			if it.Call == nil {
+				continue
+			}
+			if it.Call.Code != nil {
+				it.Call.Code.Theme = theme
+				it.Call.Code.Refresh()
+			}
+			for _, d := range it.Call.Diffs {
+				d.Theme = theme
+				d.Refresh()
+			}
+		}
+	}
+	for _, ch := range a.chats {
+		updateChat(ch)
+	}
+	if a.current != nil && (a.current.id == "" || a.chats[a.current.id] != a.current) {
+		updateChat(a.current)
+	}
+}
+
+func (a *App) showToast(msg string) {
+	if a.cancelToast != nil {
+		a.cancelToast()
+		a.cancelToast = nil
+	}
+	a.toastSig.Set(msg)
+	if a.mainCtx != nil {
+		a.cancelToast = a.mainCtx.After(toastDuration, func() {
+			a.toastSig.Set("")
+			a.cancelToast = nil
+		})
+	}
+}
+
+func (a *App) peekScheme() kit.Scheme {
+	return kit.SchemeByID(a.themeCfg.Peek().Palette)
+}
+
+func bump(sig *ui.Signal[int]) {
+	if sig != nil {
+		sig.Set(sig.Peek() + 1)
+	}
+}
+
+func withTimeout() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), requestTimeout)
 }
 
 func mobileDeviceName() string {
@@ -401,78 +469,11 @@ func mobileDeviceName() string {
 	case "android":
 		return "Android 设备"
 	default:
-		return "Atlas 移动端"
+		return "移动设备"
 	}
 }
 
-func (a *App) setThemeSource(src mygo.ThemeSource) {
-	a.prefs.Theme = src
-	a.themeSrc.Set(src)
-	if a.win != nil {
-		mygo.Theme.SetSource(src)
-	}
-	a.savePrefs()
-}
-
-func (a *App) setPalette(id string) {
-	a.prefs.Palette = kit.SchemeChoices[kit.SchemeIndex(id)].ID
-	a.themeCfg.Set(kit.ThemeConfig{Palette: a.prefs.Palette})
-	a.savePrefs()
-}
-
-func (a *App) showToast(msg string) {
-	if msg == "" {
-		return
-	}
-	a.toastSig.Set(msg)
-	if a.cancelToast != nil {
-		a.cancelToast()
-		a.cancelToast = nil
-	}
-	if a.mainCtx != nil {
-		a.cancelToast = a.mainCtx.After(toastDuration, func() {
-			a.toastSig.Set("")
-		})
-	}
-}
-
-func bump(sig *ui.Signal[int]) {
-	if sig != nil {
-		sig.Set(sig.Peek() + 1)
-	}
-}
-
-func formatSessionTitle(info protocol.SessionInfo) string {
-	if t := strings.TrimSpace(info.Title); t != "" {
-		return t
-	}
-	return "未命名会话"
-}
-
-func shortPath(path string) string {
-	p := strings.TrimRight(path, "/\\")
-	if p == "" {
-		return "默认目录"
-	}
-	if i := strings.LastIndexAny(p, "/\\"); i >= 0 && i+1 < len(p) {
-		return p[i+1:]
-	}
-	return p
-}
-
-func formatTokens(n int64) string {
-	switch {
-	case n >= 1_000_000:
-		s := strings.TrimRight(fmt.Sprintf("%.1f", float64(n)/1_000_000), "0")
-		return strings.TrimRight(s, ".") + "M"
-	case n >= 1_000:
-		s := strings.TrimRight(fmt.Sprintf("%.1f", float64(n)/1_000), "0")
-		return strings.TrimRight(s, ".") + "k"
-	default:
-		return strconv.FormatInt(n, 10)
-	}
-}
-
-func withTimeout() (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.Background(), requestTimeout)
+func (a *App) nextLocalChatKey() string {
+	a.nextChatKey++
+	return "m-" + strconv.Itoa(a.nextChatKey)
 }

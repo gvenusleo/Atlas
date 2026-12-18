@@ -1,6 +1,8 @@
 package mobile
 
 import (
+	"time"
+
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
@@ -17,27 +19,42 @@ func (a *App) view() {
 		c.SetThemes(kit.BuildTheme(sc, false, cfg.UIFont), kit.BuildTheme(sc, true, cfg.UIFont))
 	})
 
+	// 每分钟刷新相对时间（抽屉会话与消息操作栏）。
+	var cancelTick func()
+	var tick func()
+	tick = func() {
+		a.clockTick.Set(a.clockTick.Peek() + 1)
+		cancelTick = c.After(time.Minute, tick)
+	}
+	cancelTick = c.After(time.Minute, tick)
+	ui.OnCleanup(func() {
+		if cancelTick != nil {
+			cancelTick()
+		}
+	})
+
 	ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background)).
 		Children(func() {
-			a.router.View(func(r *ui.Route) {
-				switch {
-				case r.Match("/"):
-					r.Title("Atlas")
-					a.sessionsView()
-				case r.Match("/chat/{id}"):
-					r.Title("会话")
-					a.chatView(r.Param("id"))
-				default:
-					a.sessionsView()
+			ui.Dynamic(func() {
+				a.connRev.Get()
+				ch := a.currentSig.Get()
+				if ch == nil && a.connState != connConnected {
+					a.disconnectedLanding()
+					return
 				}
-			}).Style(s.Width(s.Fill), s.Height(s.Fill))
+				a.workspaceView(ch)
+			})
 
-			a.connectSheet()
-			a.newSessionSheet()
-			a.renameSheet()
+			a.drawerOverlay()
+			a.workspaceSheet()
 			a.chatOptionsSheet()
+			a.usageSheet()
+			a.renameSheet()
+			a.deleteConfirmSheet()
 			a.selectTextSheet()
+			a.imagePreviewOverlay()
 			a.mermaidSheet()
+			a.settingsPageOverlay()
 			a.scannerOverlay()
 			a.toastOverlay()
 		})
@@ -47,14 +64,14 @@ func (a *App) toastOverlay() {
 	ui.Show(func() bool { return a.toastSig.Get() != "" }, func() {
 		ui.Box().Style(
 			s.Position(s.Absolute), s.Left(kit.Space4), s.Right(kit.Space4),
-			s.Top(52), s.Align(s.Center),
+			s.Top(mTopBarHeight+kit.Space2), s.Align(s.Center),
 		).Children(func() {
 			ui.Box().Style(
-				s.Padding(kit.Space2, kit.Space4), s.Radius(kit.RadiusLG),
+				s.Padding(kit.Space2+2, kit.Space4), s.Radius(kit.RadiusLG),
 				s.Background(s.Palette.Inverse), kit.PopoverShadowAttr,
 			).Children(func() {
 				ui.Text(a.toastSig).Style(
-					s.FontSize(kit.UISize), s.TextColor(s.Palette.InverseText),
+					s.FontSize(mCaptionSize), s.TextColor(s.Palette.InverseText),
 				)
 			})
 		})

@@ -8,34 +8,33 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/camera"
 
+	"github.com/gvenusleo/atlas/internal/protocol"
 	"github.com/gvenusleo/atlas/internal/ws"
 )
+
+// connSubscriber 绑定单次连接代次，避免异步关闭中的旧连接通知污染新连接状态。
+type connSubscriber struct {
+	app *App
+	gen int
+}
+
+func (s connSubscriber) Receive(n protocol.Notification) {
+	s.app.post(func() {
+		if s.app.connGen != s.gen {
+			return
+		}
+		s.app.handleNotification(n)
+	})
+}
 
 func (a *App) applyCredentials(creds remoteCredentials, persist bool) {
 	a.serverURL = strings.TrimSpace(creds.ServerURL)
 	a.fingerprint = strings.TrimSpace(creds.Fingerprint)
 	a.token = strings.TrimSpace(creds.Token)
 	a.deviceID = strings.TrimSpace(creds.DeviceID)
-	a.urlInput.Set(a.serverURL)
-	a.fpInput.Set(a.fingerprint)
-	// 不把长期配对令牌明文回填到手动输入框，避免界面展开或录屏泄露凭据。
-	a.tokenInput.Set("")
 	if persist {
 		a.saveCredentials()
 	}
-}
-
-// connectManual 从手动输入框读取地址、可选证书指纹与令牌并建立连接。
-// 令牌框留空且连接同一主机时沿用已保存令牌，否则使用用户输入的新令牌。
-func (a *App) connectManual() {
-	rawURL := a.urlInput.Peek()
-	tok := strings.TrimSpace(a.tokenInput.Peek())
-	devID := ""
-	if norm, err := ws.NormalizeURL(rawURL); err == nil && norm == a.serverURL && tok == "" {
-		tok = a.token
-		devID = a.deviceID
-	}
-	a.connectWith(rawURL, a.fpInput.Peek(), tok, devID)
 }
 
 func (a *App) connectCurrent() {
@@ -90,9 +89,10 @@ func (a *App) connectWith(rawURL, rawFP, rawToken, deviceID string) {
 	bump(a.connRev)
 
 	tok := a.token
+	sub := connSubscriber{app: a, gen: gen}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
-		cli, err := ws.Dial(ctx, target, a, ws.ClientOptions{
+		cli, err := ws.Dial(ctx, target, sub, ws.ClientOptions{
 			Fingerprint: fp,
 			Token:       tok,
 		})
@@ -280,39 +280,54 @@ func (a *App) disconnect() {
 	bump(a.connRev)
 }
 
-// resetInFlightState 清理断连或切服时被中断的在途状态标记，避免按钮永久处于禁用态。
+// resetInFlightState 清理断连或切服时被中断的在途状态标记，避免按钮与额度视图永久卡在加载态。
 func (a *App) resetInFlightState() {
 	a.sessionsLoading = false
 	a.sessionsRefreshing.Set(false)
-	a.newCreating.Set(false)
 	a.renameBusy.Set(false)
-	for _, ch := range a.chats {
-		ch.ready = false
-		ch.loading = false
-		ch.paging = false
-		ch.sending = false
-		ch.choosing = false
-		ch.pending = nil
-		bump(ch.rev)
+	for _, st := range a.quotas {
+		st.loading = false
+		st.seq++
 	}
+	for _, ch := range a.chats {
+		ch.resetInFlight()
+	}
+	if a.current != nil {
+		a.current.resetInFlight()
+	}
+	bump(a.quotaRev)
 	bump(a.sessionsRev)
 }
 
-// clearServerState 切换目标桌面端地址时清空旧主机的会话与目录缓存。
+// clearServerState 切换目标桌面端地址或清除配对时清空旧主机的会话、额度缓存与关联弹层。
 func (a *App) clearServerState() {
 	clear(a.chats)
+	clear(a.quotas)
 	a.sessions = nil
 	a.workspaces = nil
 	a.defaultCwd = ""
 	a.agents = nil
 	a.sessionsErr = ""
-	a.activeChatID = ""
+	a.current = nil
 	a.restored.SessionID = ""
-	a.activeChatSig.Set(nil)
+	a.currentSig.Set(nil)
+	a.drawerOpen.Set(false)
+	a.searchOpen.Set(false)
+	a.searchQuery.Set("")
+	a.collapsedGroups.Clear()
+	a.expandedGroups.Clear()
+	a.workspaceOpen.Set(false)
 	a.optionsOpen.Set(false)
-	if a.router.Path() != "/" {
-		a.router.Replace("/")
-	}
+	a.usageOpen.Set(false)
+	a.renameOpen.Set(false)
+	a.renameID = ""
+	a.renameGen++
+	a.deleteConfirmOpen.Set(false)
+	a.deleteConfirmID = ""
+	a.selectOpen.Set(false)
+	a.lightboxSig.Set(nil)
+	a.mermaidOpen.Set(false)
+	bump(a.quotaRev)
 	bump(a.sessionsRev)
 }
 
@@ -329,9 +344,13 @@ func (a *App) ensureConnected() {
 
 func (a *App) onConnected() {
 	a.refreshSessions()
-	if a.activeChatID != "" {
-		if ch := a.chats[a.activeChatID]; ch != nil {
-			a.openSavedChat(ch)
+	if a.current != nil {
+		if a.current.id != "" {
+			a.openSavedChat(a.current)
+			return
+		}
+		if a.current.cwd != "" {
+			a.startDraftSession(a.current)
 		}
 		return
 	}
@@ -339,7 +358,9 @@ func (a *App) onConnected() {
 		id := a.restored.SessionID
 		a.restored.SessionID = ""
 		a.openChatByID(id)
+		return
 	}
+	a.startBlankSession(a.preferredWorkspace(), "")
 }
 
 func (a *App) connStatusText() string {
