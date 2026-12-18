@@ -3,7 +3,6 @@ package mobile
 import (
 	"cmp"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -17,10 +16,7 @@ import (
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
-const (
-	drawerMaxW       = 312
-	drawerGroupLimit = 8 // 与桌面端侧栏一致，每组默认展示最近 8 条会话，其余收在「显示更多」后
-)
+const drawerMaxW = 312
 
 // disconnectedLanding 在未配对或尚未连上桌面端时呈现精简配对引导页，右上角可进入独立设置页。
 func (a *App) disconnectedLanding() {
@@ -147,12 +143,12 @@ func (a *App) drawerEntries() {
 			).Children(func() {
 				ui.TextInput(a.searchQuery).
 					Placeholder("搜索会话…").
-					Style(s.Grow(1), s.MinWidth(0), s.Height(38), s.FontSize(mUISize))
+					Style(s.Grow(1), s.MinWidth(0), s.Height(mInputHeight), s.FontSize(mUISize))
 				ui.ButtonBase().Label("取消搜索").OnClick(func() {
 					a.searchQuery.Set("")
 					a.searchOpen.Set(false)
 				}).Style(
-					s.Height(38), s.Padding(0, kit.Space2), s.Radius(kit.RadiusSM),
+					s.Height(mInputHeight), s.Padding(0, kit.Space2), s.Radius(kit.RadiusSM),
 					s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
 					s.Hover(s.Background(kit.TokenFillHover)),
 					s.Pressed(s.Background(kit.TokenFillPressed)),
@@ -177,8 +173,8 @@ func drawerEntryButton(icon *ui.SVG, label string, primary bool, onClick func())
 		s.Pressed(s.Background(kit.TokenFillPressed)),
 	).Children(func() {
 		slotStyle := s.Of(
-			s.Width(26), s.Height(26), s.NoShrink(true),
-			s.Radius(13), s.Justify(s.Center), s.Align(s.Center),
+			s.Width(mSlotIconBox), s.Height(mSlotIconBox), s.NoShrink(true),
+			s.Radius(mSlotIconBox/2), s.Justify(s.Center), s.Align(s.Center),
 		)
 		iconSize := float32(mIconMD)
 		iconColor := s.Palette.TextMuted
@@ -226,7 +222,7 @@ func (a *App) drawerFooter(safe ui.Reader[ui.Insets]) {
 			s.Pressed(s.Background(kit.TokenFillPressed)),
 		).Children(func() {
 			ui.Row().Style(
-				s.Width(26), s.Height(26), s.NoShrink(true),
+				s.Width(mSlotIconBox), s.Height(mSlotIconBox), s.NoShrink(true),
 				s.Justify(s.Center), s.Align(s.Center),
 			).Children(func() {
 				ui.Icon(kit.SettingsIcon).Style(
@@ -274,7 +270,7 @@ func (a *App) sessionsListContent() {
 					s.FontSize(mCaptionSize), s.TextColor(s.Palette.Danger),
 				)
 				ui.Button("重试").OnClick(a.refreshSessions).
-					Style(s.Height(38), s.Padding(0, kit.Space4), s.FontSize(mUISize))
+					Style(s.Height(mInputHeight), s.Padding(0, kit.Space4), s.FontSize(mUISize))
 			})
 			return
 		}
@@ -315,21 +311,6 @@ func hasExternalSession(list []protocol.SessionInfo) bool {
 	return false
 }
 
-func visibleGroupSessions(g workspaceGroup, selectedID string, showAll bool) []protocol.SessionInfo {
-	if len(g.sessions) <= drawerGroupLimit || showAll {
-		return g.sessions
-	}
-	if selectedID == "" {
-		return g.sessions[:drawerGroupLimit]
-	}
-	for _, info := range g.sessions[drawerGroupLimit:] {
-		if info.SessionID == selectedID {
-			return append(slices.Clone(g.sessions[:drawerGroupLimit]), info)
-		}
-	}
-	return g.sessions[:drawerGroupLimit]
-}
-
 func (a *App) drawerWorkspaceGroup(
 	g workspaceGroup, showAgents, searching, collapsed, expanded bool, selectedID string,
 ) {
@@ -343,7 +324,7 @@ func (a *App) drawerWorkspaceGroup(
 		ui.ButtonBase().Label("切换分组 "+groupTitle).
 			OnClick(func() { a.collapsedGroups.Toggle(cwd) }).
 			Style(
-				s.Width(s.Fill), s.MinHeight(34), s.Padding(kit.Space1, kit.Space3),
+				s.Width(s.Fill), s.MinHeight(mGroupHeaderH), s.Padding(kit.Space1, kit.Space3),
 				s.Radius(kit.RadiusSM), s.Direction(s.Horizontal),
 				s.Align(s.Center), s.Gap(kit.Space2),
 				s.Hover(s.Background(kit.TokenFillHover)),
@@ -367,11 +348,11 @@ func (a *App) drawerWorkspaceGroup(
 		if collapsed {
 			return
 		}
-		list := visibleGroupSessions(g, selectedID, expanded)
+		list := kit.VisibleGroupSessions(g.sessions, selectedID, expanded)
 		for _, info := range list {
 			a.sessionRow(info, showAgents)
 		}
-		if !searching && len(g.sessions) > drawerGroupLimit {
+		if !searching && len(g.sessions) > kit.GroupSessionLimit {
 			hidden := len(g.sessions) - len(list)
 			label := "收起"
 			if !expanded && hidden > 0 {
@@ -380,7 +361,7 @@ func (a *App) drawerWorkspaceGroup(
 			ui.ButtonBase().Label(label).OnClick(func() {
 				a.expandedGroups.Toggle(cwd)
 			}).Style(
-				s.Width(s.Fill), s.MinHeight(36), s.Padding(kit.Space1, kit.Space3),
+				s.Width(s.Fill), s.MinHeight(mCompactBtnH), s.Padding(kit.Space1, kit.Space3),
 				s.Radius(kit.RadiusMD), s.Justify(s.Start), s.Align(s.Center),
 				s.Hover(s.Background(kit.TokenFillHover)),
 				s.Pressed(s.Background(kit.TokenFillPressed)),
@@ -512,14 +493,16 @@ func (a *App) reconnectBanner() {
 			s.Grow(1), s.MinWidth(0), s.FontSize(mCaptionSize), s.TextColor(s.Palette.Text),
 		)
 		ui.Button(actionLabel).OnClick(action).
-			Style(s.Height(34), s.Padding(0, kit.Space3), s.FontSize(mCaptionSize))
+			Style(s.Height(mCompactBtnH), s.Padding(0, kit.Space3), s.FontSize(mCaptionSize))
 	})
 }
 
 func (a *App) renameSheet() {
+	c := ui.Current()
 	uimobile.Sheet(a.renameOpen, uimobile.SheetOptions{
 		Detents: []float32{0.38},
 	}, func() {
+		var inputEl ui.Element
 		ui.Column().Style(
 			s.Width(s.Fill), s.Padding(kit.Space4, kit.Space4, kit.Space6, kit.Space4),
 			s.Gap(kit.Space3),
@@ -528,7 +511,8 @@ func (a *App) renameSheet() {
 			ui.TextInput(a.renameInput).
 				Placeholder("输入新标题").
 				OnSubmit(a.submitRename).
-				Style(s.Width(s.Fill), s.Height(mButtonHeight), s.FontSize(mUISize))
+				Style(s.Width(s.Fill), s.Height(mButtonHeight), s.FontSize(mUISize)).
+				Ref(&inputEl)
 			ui.Show(func() bool { return a.renameErr.Get() != "" }, func() {
 				ui.Text(a.renameErr).Style(
 					s.FontSize(mCaptionSize), s.TextColor(s.Palette.Danger),
@@ -538,6 +522,15 @@ func (a *App) renameSheet() {
 				Disabled(a.renameBusy).
 				OnClick(a.submitRename).
 				Style(s.Width(s.Fill), s.Height(mButtonHeight), s.FontSize(mUISize))
+		})
+		ui.Effect(func() {
+			if a.renameOpen.Get() {
+				c.Post(func() {
+					if a.renameOpen.Peek() && inputEl.Valid() {
+						inputEl.Focus()
+					}
+				})
+			}
 		})
 	})
 }

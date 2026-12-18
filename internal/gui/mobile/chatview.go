@@ -192,9 +192,9 @@ func (a *App) welcomeCenter() {
 func (a *App) chatMessagesArea(
 	ch *chatSession, showRun *ui.Memo[bool], runAlpha *ui.Animated,
 ) {
-	showOlder := ui.NewMemo(func() bool {
+	showOlderErr := ui.NewMemo(func() bool {
 		ch.rev.Get()
-		return ch.paging || ch.pagingErr != ""
+		return !ch.paging && ch.pagingErr != ""
 	})
 	attachedRun := ui.NewMemo(func() bool {
 		if !showRun.Get() {
@@ -203,9 +203,30 @@ func (a *App) chatMessagesArea(
 		blocks := ch.stream.BlocksSig.Get()
 		return len(blocks) > 0 && blocks[len(blocks)-1].Kind == kit.BlockReplyActions
 	})
-	rows := ui.NewMemoFunc(func() []*kit.ChatBlock {
+	rows := buildChatRowsMemo(ch, showOlderErr, showRun, attachedRun)
+
+	ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0), s.Overflow(s.ClipY)).Children(func() {
+		ui.Show(func() bool {
+			ch.rev.Get()
+			return ch.loading
+		}, func() {
+			kit.PanelLoadingSpinner("正在载入会话", loading.Gather)
+		})
+		ui.Show(func() bool {
+			ch.rev.Get()
+			return !ch.loading
+		}, func() {
+			a.chatMessagesList(ch, rows, attachedRun, runAlpha)
+		})
+	})
+}
+
+func buildChatRowsMemo(
+	ch *chatSession, showOlderErr, showRun, attachedRun *ui.Memo[bool],
+) *ui.Memo[[]*kit.ChatBlock] {
+	return ui.NewMemoFunc(func() []*kit.ChatBlock {
 		blocks := ch.stream.BlocksSig.Get()
-		hasOlder := showOlder.Get()
+		hasOlder := showOlderErr.Get()
 		hasRun := showRun.Get()
 		if !hasOlder && !hasRun {
 			return blocks
@@ -232,41 +253,46 @@ func (a *App) chatMessagesArea(
 		}
 		return out
 	}, nil)
+}
 
-	ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0), s.Overflow(s.ClipY)).Children(func() {
+func (a *App) chatMessagesList(
+	ch *chatSession,
+	rows *ui.Memo[[]*kit.ChatBlock],
+	attachedRun *ui.Memo[bool],
+	runAlpha *ui.Animated,
+) {
+	ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		list := ui.List(rows, func(cb *kit.ChatBlock) int { return cb.ID },
+			func(cb *kit.ChatBlock, r ui.ListRow) {
+				a.chatMessageRow(ch, cb, r, rows, attachedRun, runAlpha)
+			}).FollowEnd().FollowAnimation(ui.Smooth).Style(s.Width(s.Fill), s.Height(s.Fill))
+		ch.listEl = list
+		ui.OnCleanup(func() {
+			if ch.listEl == list {
+				ch.listEl = nil
+			}
+		})
+		list.TrackScroll(ch.listScroll)
+		ui.Watch(func() [3]int {
+			ch.rev.Get()
+			_ = ch.listScroll.Y()
+			first, last := list.Visible()
+			return [3]int{first, last, len(ch.stream.BlocksSig.Get())}
+		}, func(_, _ [3]int) {
+			a.maybeLoadOlder(ch)
+		})
+		kit.ListFadeEdges(mListFadeH)
 		ui.Show(func() bool {
 			ch.rev.Get()
-			return ch.loading
+			return ch.paging
 		}, func() {
-			kit.PanelLoadingSpinner("正在载入会话", loading.Gather)
+			kit.PagingToastCapsule("正在加载更早记录…", mCaptionSize)
 		})
 		ui.Show(func() bool {
-			ch.rev.Get()
-			return !ch.loading
+			return len(rows.Get()) > 0 && !list.AtEnd()
 		}, func() {
-			ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-				list := ui.List(rows, func(cb *kit.ChatBlock) int { return cb.ID },
-					func(cb *kit.ChatBlock, r ui.ListRow) {
-						a.chatMessageRow(ch, cb, r, rows, attachedRun, runAlpha)
-					}).FollowEnd().FollowAnimation(ui.Smooth).Style(s.Width(s.Fill), s.Height(s.Fill))
-				ch.listEl = list
-				list.TrackScroll(ch.listScroll)
-				ui.Watch(func() [3]int {
-					ch.rev.Get()
-					_ = ch.listScroll.Y()
-					first, last := list.Visible()
-					return [3]int{first, last, len(ch.stream.BlocksSig.Get())}
-				}, func(_, _ [3]int) {
-					a.maybeLoadOlder(ch)
-				})
-				kit.ListFadeEdges(mListFadeH)
-				ui.Show(func() bool {
-					return len(rows.Get()) > 0 && !list.AtEnd()
-				}, func() {
-					kit.JumpToLatestButton(38, kit.Space2+2, func() {
-						list.ScrollToEnd()
-					})
-				})
+			kit.JumpToLatestButton(mJumpBtnSize, kit.Space2+2, func() {
+				list.ScrollToEnd()
 			})
 		})
 	})
@@ -366,6 +392,15 @@ func (a *App) composerInner(ch *chatSession) {
 func (a *App) contextBanners(ch *chatSession) {
 	ui.Dynamic(func() {
 		ch.rev.Get()
+		if ch.agentID != "" && ch.auth != nil {
+			a.mobileAuthBanner(ch)
+			return
+		}
+		if ch.agentID != "" && (ch.reconnecting ||
+			ch.agentStatus == protocol.AgentDisconnected || ch.agentStatus == protocol.AgentError) {
+			a.mobileAgentDisconnectedBanner(ch)
+			return
+		}
 		if ch.invalidated {
 			ui.Row().Style(
 				s.Width(s.Fill), s.Padding(kit.Space2, kit.Space3),
@@ -377,7 +412,9 @@ func (a *App) contextBanners(ch *chatSession) {
 				ui.Text("会话已被其他端修改并失效").Style(
 					s.Grow(1), s.FontSize(kit.CaptionSize),
 				)
-				ui.Button("重新加载").OnClick(func() { a.openSavedChat(ch) })
+				ui.Button("重新加载").OnClick(func() { a.openSavedChat(ch) }).Style(
+					s.Height(mCompactBtnH), s.Padding(0, kit.Space3), s.FontSize(mCaptionSize),
+				)
 			})
 		}
 		if ch.err != "" && !ch.invalidated {
@@ -394,8 +431,13 @@ func (a *App) contextBanners(ch *chatSession) {
 				ui.ButtonBase().Label("关闭错误").OnClick(func() {
 					ch.err = ""
 					bump(ch.rev)
-				}).Style(s.Width(28), s.Height(28), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-					ui.Icon(kit.CloseIcon).Style(s.FontSize(kit.IconSM), s.TextColor(s.Palette.Danger))
+				}).Style(
+					s.Width(mBannerCloseSize), s.Height(mBannerCloseSize),
+					s.Align(s.Center), s.Justify(s.Center),
+				).Children(func() {
+					ui.Icon(kit.CloseIcon).Style(
+						s.FontSize(kit.IconSM), s.TextColor(s.Palette.Danger),
+					)
 				})
 			})
 		}
@@ -407,9 +449,78 @@ func (a *App) contextBanners(ch *chatSession) {
 				s.BorderWidth(1), s.BorderColor(s.Palette.Warning),
 				s.Align(s.Center), s.Gap(kit.Space2),
 			).Children(func() {
-				loading.Ring(loading.Options{Size: kit.IconSM, Color: s.Palette.Warning}).Style(s.NoShrink(true))
+				loading.Ring(loading.Options{
+					Size: kit.IconSM, Color: s.Palette.Warning,
+				}).Style(s.NoShrink(true))
 				ui.Text(ch.retryNote).Style(s.Grow(1), s.FontSize(kit.CaptionSize))
 			})
+		}
+	})
+}
+
+func (a *App) mobileAuthBanner(ch *chatSession) {
+	msg := cmp.Or(ch.auth.Message, "该外部 Agent 需要完成登录后才能继续")
+	busy := ch.authenticating || ch.reconnecting
+	ui.Column().Key("m-auth-banner").Style(
+		s.Width(s.Fill), s.Padding(kit.Space2, kit.Space3),
+		s.Margin(0, 0, kit.Space1, 0), s.Radius(kit.RadiusMD),
+		s.Background(kit.BannerBg(s.Palette.Warning)),
+		s.BorderWidth(1), s.BorderColor(s.Palette.Warning), s.Gap(kit.Space2),
+	).Children(func() {
+		ui.Text(msg).Style(s.FontSize(kit.CaptionSize), s.TextColor(s.Palette.Text))
+		if ch.authErr != "" {
+			ui.Text(ch.authErr).Style(s.FontSize(kit.CaptionSize), s.TextColor(s.Palette.Danger))
+		}
+		hasTerminalOnly := true
+		ui.Row().Style(s.Wrap(true), s.Align(s.Center), s.Gap(kit.Space2)).Children(func() {
+			for _, m := range ch.auth.Methods {
+				if m.Kind == protocol.AuthMethodTerminal {
+					continue
+				}
+				hasTerminalOnly = false
+				methodID := m.ID
+				ui.Button(cmp.Or(m.Name, "登录鉴权")).Disabled(busy).
+					OnClick(func() { a.authenticateAgent(ch, methodID) }).
+					Style(s.Height(mCompactBtnH), s.Padding(0, kit.Space3), s.FontSize(mCaptionSize))
+			}
+			ui.Button("重试").Disabled(busy).
+				OnClick(func() { a.reconnectAgent(ch) }).
+				Style(
+					s.Height(mCompactBtnH), s.Padding(0, kit.Space3), s.FontSize(mCaptionSize),
+				)
+		})
+		if hasTerminalOnly && len(ch.auth.Methods) > 0 {
+			ui.Text("请在桌面端完成终端登录后点击「重试」").Style(
+				s.FontSize(kit.CaptionSize), s.TextColor(s.Palette.TextMuted),
+			)
+		}
+	})
+}
+
+func (a *App) mobileAgentDisconnectedBanner(ch *chatSession) {
+	msg := cmp.Or(ch.agentError, "外部 Agent 进程已断开连接")
+	if ch.reconnecting {
+		msg = "正在重新连接外部 Agent…"
+	}
+	ui.Column().Key("m-agent-disconnect-banner").Style(
+		s.Width(s.Fill), s.Padding(kit.Space2, kit.Space3),
+		s.Margin(0, 0, kit.Space1, 0), s.Radius(kit.RadiusMD),
+		s.Background(kit.BannerBg(s.Palette.Danger)),
+		s.BorderWidth(1), s.BorderColor(s.Palette.Danger), s.Gap(kit.Space1),
+	).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(kit.Space2)).Children(func() {
+			ui.Text(msg).Style(
+				s.Grow(1), s.MinWidth(0), s.FontSize(kit.CaptionSize),
+				s.TextColor(s.Palette.Danger),
+			)
+			ui.Button("重新连接").Disabled(ch.reconnecting).
+				OnClick(func() { a.reconnectAgent(ch) }).
+				Style(
+					s.Height(mCompactBtnH), s.Padding(0, kit.Space3), s.FontSize(mCaptionSize),
+				)
+		})
+		if ch.authErr != "" {
+			ui.Text(ch.authErr).Style(s.FontSize(kit.CaptionSize), s.TextColor(s.Palette.Danger))
 		}
 	})
 }
@@ -447,10 +558,10 @@ func (a *App) queuedPromptsStrip(ch *chatSession) {
 					ui.Button("继续发送").
 						Disabled(func() bool { return ch.runSig.Get().Running }).
 						OnClick(func() { a.resumePromptQueue(ch) }).
-						Style(s.Height(32), s.Padding(0, kit.Space3), s.FontSize(mCaptionSize))
+						Style(s.Height(mPillHeight), s.Padding(0, kit.Space3), s.FontSize(mCaptionSize))
 				})
 			})
-			ui.ScrollView().Style(s.MaxHeight(180)).Children(func() {
+			ui.ScrollView().Style(s.MaxHeight(mQueueMaxH)).Children(func() {
 				ui.Column().Style(s.Gap(kit.Space1)).Children(func() {
 					ui.Dynamic(func() {
 						ch.rev.Get()
@@ -474,7 +585,7 @@ func (a *App) queuedPromptsStrip(ch *chatSession) {
 
 func (a *App) queuedPromptRow(ch *chatSession, q protocol.QueuedPrompt) {
 	ui.Row().Key(q.ID).Style(
-		s.MinHeight(36), s.Align(s.Center), s.Gap(kit.Space2),
+		s.MinHeight(mCompactBtnH), s.Align(s.Center), s.Gap(kit.Space2),
 		s.Padding(kit.Space1, kit.Space2),
 		s.Radius(kit.RadiusSM), s.Background(kit.TokenFillSubtle),
 	).Children(func() {
@@ -490,7 +601,7 @@ func (a *App) queuedPromptRow(ch *chatSession, q protocol.QueuedPrompt) {
 		ui.ButtonBase().OnClick(func() { a.deleteQueuedPrompt(ch, q) }).
 			Label("移除待发消息").
 			Style(
-				s.Width(32), s.Height(32), s.Radius(kit.RadiusSM),
+				s.Width(mBannerCloseSize), s.Height(mBannerCloseSize), s.Radius(kit.RadiusSM),
 				s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
 				s.Hover(s.Background(kit.TokenFillHover)),
 				s.Pressed(s.Background(kit.TokenFillPressed)),
@@ -738,109 +849,116 @@ func (a *App) workspaceSheet() {
 				s.Gap(kit.Space4),
 			).Children(func() {
 				ui.Text("工作目录").Style(s.FontSize(mHeadingSize), s.FontWeight(s.Semibold))
-				ui.Dynamic(func() {
-					a.sessionsRev.Get()
-					ch := a.currentSig.Get()
-					curCwd := ""
-					if ch != nil {
-						ch.rev.Get()
-						curCwd = ch.cwd
-					}
-					if len(a.workspaces) > 0 {
-						ui.Column().Style(
-							s.Width(s.Fill), s.Radius(kit.RadiusLG), s.Background(s.Palette.Surface),
-							s.BorderWidth(1), s.BorderColor(kit.TokenBorderSubtle), s.Overflow(s.Clip),
-						).Children(func() {
-							for i, wsPath := range a.workspaces {
-								if i > 0 {
-									ui.Divider()
-								}
-								selected := wsPath == curCwd
-								ui.ButtonBase().Key(wsPath).OnClick(func() {
-									a.selectWorkspace(wsPath)
-								}).Label(wsPath).Style(
-									s.Width(s.Fill), s.MinHeight(mRowHeight+4),
-									s.Padding(kit.Space2+2, kit.Space3+2),
-									s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(kit.Space3),
-									s.Hover(s.Background(kit.TokenFillHover)),
-									s.Pressed(s.Background(kit.TokenFillPressed)),
-								).Children(func() {
-									ui.Icon(kit.FolderIcon).Style(
-										s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
-									)
-									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
-										ui.Text(kit.DirShortName(wsPath)).Style(
-											s.FontSize(mUISize), s.FontWeight(s.Medium), s.SingleLine(true),
-										)
-										ui.Text(wsPath).Style(
-											s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-											s.SingleLine(true),
-										)
-									})
-									if selected {
-										ui.Icon(kit.CheckIcon).Style(
-											s.FontSize(mIconMD), s.TextColor(s.Palette.Accent), s.NoShrink(true),
-										)
-									}
-								})
-							}
-						})
-					}
-					if a.hasExternalAgents() {
-						curAgent := ""
-						if ch != nil {
-							curAgent = ch.agentID
-						}
-						ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
-							ui.Text("Agent").Style(
-								s.FontSize(mCaptionSize), s.FontWeight(s.Semibold),
-								s.TextColor(s.Palette.TextMuted),
-							)
-							ui.Row().Style(s.Wrap(true), s.Gap(kit.Space2)).Children(func() {
-								for _, ag := range a.agents {
-									id, name := ag.ID, ag.Name
-									if ag.Kind == protocol.AgentBuiltin {
-										name = "Atlas"
-									}
-									active := curAgent == id
-									st := s.Of(
-										s.Height(40), s.Padding(0, kit.Space3+2), s.Radius(kit.RadiusMD),
-										s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(kit.Space2),
-										s.BorderWidth(1), s.BorderColor(kit.TokenBorderSubtle),
-										s.Background(kit.TokenFillSubtle),
-									)
-									if active {
-										st = s.Of(st, s.Background(kit.TokenFillActive),
-											s.BorderColor(s.Palette.Accent))
-									}
-									ui.ButtonBase().Key("ag-" + cmp.Or(id, "builtin")).
-										OnClick(func() { a.selectAgent(id) }).
-										Label(name).Style(st).Children(func() {
-										ui.Icon(kit.AgentIcon(id, ag.Name)).Style(
-											s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted),
-										)
-										ui.Text(name).Style(s.FontSize(mUISize))
-									})
-								}
-							})
-						})
-					}
-				})
-				ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
-					ui.Text("自定义路径").Style(
-						s.FontSize(mCaptionSize), s.FontWeight(s.Semibold),
-						s.TextColor(s.Palette.TextMuted),
-					)
-					ui.Row().Style(s.Gap(kit.Space2), s.Align(s.Center)).Children(func() {
-						ui.TextInput(a.workspaceInput).
-							Placeholder("输入绝对路径").
-							Style(s.Grow(1), s.MinWidth(0), s.Height(mButtonHeight), s.FontSize(mUISize))
-						ui.Button("应用").OnClick(func() {
-							a.selectWorkspace(a.workspaceInput.Peek())
-						}).Style(s.Height(mButtonHeight), s.Padding(0, kit.Space4), s.FontSize(mUISize))
-					})
-				})
+				ui.Dynamic(a.workspaceSheetOptions)
+				a.workspaceCustomPathBlock()
 			})
+		})
+	})
+}
+
+func (a *App) workspaceSheetOptions() {
+	a.sessionsRev.Get()
+	ch := a.currentSig.Get()
+	curCwd := ""
+	curAgent := ""
+	if ch != nil {
+		ch.rev.Get()
+		curCwd = ch.cwd
+		curAgent = ch.agentID
+	}
+	if len(a.workspaces) > 0 {
+		a.workspaceListCard(curCwd)
+	}
+	if a.hasExternalAgents() {
+		a.workspaceAgentChips(curAgent)
+	}
+}
+
+func (a *App) workspaceListCard(curCwd string) {
+	ui.Column().Style(
+		s.Width(s.Fill), s.Radius(kit.RadiusLG), s.Background(s.Palette.Surface),
+		s.BorderWidth(1), s.BorderColor(kit.TokenBorderSubtle), s.Overflow(s.Clip),
+	).Children(func() {
+		for i, wsPath := range a.workspaces {
+			if i > 0 {
+				ui.Divider()
+			}
+			selected := wsPath == curCwd
+			ui.ButtonBase().Key(wsPath).OnClick(func() {
+				a.selectWorkspace(wsPath)
+			}).Label(wsPath).Style(
+				s.Width(s.Fill), s.MinHeight(mRowHeight+kit.Space1),
+				s.Padding(kit.Space2+2, kit.Space3+2),
+				s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(kit.Space3),
+				s.Hover(s.Background(kit.TokenFillHover)),
+				s.Pressed(s.Background(kit.TokenFillPressed)),
+			).Children(func() {
+				ui.Icon(kit.FolderIcon).Style(
+					s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+				)
+				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(kit.Space1/2)).Children(func() {
+					ui.Text(kit.DirShortName(wsPath)).Style(
+						s.FontSize(mUISize), s.FontWeight(s.Medium), s.SingleLine(true),
+					)
+					ui.Text(wsPath).Style(
+						s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+					)
+				})
+				if selected {
+					ui.Icon(kit.CheckIcon).Style(
+						s.FontSize(mIconMD), s.TextColor(s.Palette.Accent), s.NoShrink(true),
+					)
+				}
+			})
+		}
+	})
+}
+
+func (a *App) workspaceAgentChips(curAgent string) {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
+		ui.Text("Agent").Style(
+			s.FontSize(mCaptionSize), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted),
+		)
+		ui.Row().Style(s.Wrap(true), s.Gap(kit.Space2)).Children(func() {
+			for _, ag := range a.agents {
+				id, name := ag.ID, ag.Name
+				if ag.Kind == protocol.AgentBuiltin {
+					name = "Atlas"
+				}
+				st := s.Of(
+					s.Height(mChipHeight), s.Padding(0, kit.Space3+2), s.Radius(kit.RadiusMD),
+					s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(kit.Space2),
+					s.BorderWidth(1), s.BorderColor(kit.TokenBorderSubtle),
+					s.Background(kit.TokenFillSubtle),
+				)
+				if curAgent == id {
+					st = s.Of(st, s.Background(kit.TokenFillActive), s.BorderColor(s.Palette.Accent))
+				}
+				ui.ButtonBase().Key("ag-" + cmp.Or(id, "builtin")).
+					OnClick(func() { a.selectAgent(id) }).
+					Label(name).Style(st).Children(func() {
+					ui.Icon(kit.AgentIcon(id, ag.Name)).Style(
+						s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted),
+					)
+					ui.Text(name).Style(s.FontSize(mUISize))
+				})
+			}
+		})
+	})
+}
+
+func (a *App) workspaceCustomPathBlock() {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
+		ui.Text("自定义路径").Style(
+			s.FontSize(mCaptionSize), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted),
+		)
+		ui.Row().Style(s.Gap(kit.Space2), s.Align(s.Center)).Children(func() {
+			ui.TextInput(a.workspaceInput).
+				Placeholder("输入绝对路径").
+				Style(s.Grow(1), s.MinWidth(0), s.Height(mButtonHeight), s.FontSize(mUISize))
+			ui.Button("应用").OnClick(func() {
+				a.selectWorkspace(a.workspaceInput.Peek())
+			}).Style(s.Height(mButtonHeight), s.Padding(0, kit.Space4), s.FontSize(mUISize))
 		})
 	})
 }
@@ -939,7 +1057,8 @@ func (a *App) renderConfigOption(ch *chatSession, opt protocol.ConfigOption) {
 						val, label := v.Value, cmp.Or(v.Name, v.Value)
 						active := opt.CurrentValue == val
 						st := s.Of(
-							s.MinHeight(40), s.Padding(kit.Space2, kit.Space3+2), s.Radius(kit.RadiusMD),
+							s.MinHeight(mChipHeight), s.Padding(kit.Space2, kit.Space3+2),
+							s.Radius(kit.RadiusMD),
 							s.Align(s.Center), s.Justify(s.Center),
 							s.BorderWidth(1), s.BorderColor(kit.TokenBorderSubtle),
 							s.Background(kit.TokenFillSubtle),
@@ -949,7 +1068,7 @@ func (a *App) renderConfigOption(ch *chatSession, opt protocol.ConfigOption) {
 								s.BorderColor(s.Palette.Accent))
 						}
 						ui.ButtonBase().Key(opt.ID + "-" + val).
-							Disabled(ch.choosing).
+							Disabled(ch.choosing || !ch.ready).
 							OnClick(func() { a.setConfigOption(ch, opt.ID, val, nil) }).
 							Label(label).Style(st).Children(func() {
 							ui.Text(label).Style(s.FontSize(mUISize))

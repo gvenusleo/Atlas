@@ -33,16 +33,15 @@ func (a *App) view() {
 		}
 	})
 
+	showLanding := ui.NewMemo(func() bool {
+		a.connRev.Get()
+		return a.currentSig.Get() == nil && a.connState != connConnected
+	})
+
 	ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background)).
 		Children(func() {
-			ui.Dynamic(func() {
-				a.connRev.Get()
-				ch := a.currentSig.Get()
-				if ch == nil && a.connState != connConnected {
-					a.disconnectedLanding()
-					return
-				}
-				a.workspaceView(ch)
+			ui.Show(showLanding, a.disconnectedLanding, func() {
+				ui.DynamicOn(a.currentSig.Get, a.workspaceView)
 			})
 
 			a.drawerOverlay()
@@ -55,6 +54,7 @@ func (a *App) view() {
 			a.imagePreviewOverlay()
 			a.mermaidSheet()
 			a.settingsPageOverlay()
+			a.clearPairingConfirmSheet()
 			a.scannerOverlay()
 			a.toastOverlay()
 		})
@@ -62,7 +62,7 @@ func (a *App) view() {
 
 func (a *App) toastOverlay() {
 	ui.Show(func() bool { return a.toastSig.Get() != "" }, func() {
-		ui.Box().Style(
+		ui.Box().PassThrough(true).Style(
 			s.Position(s.Absolute), s.Left(kit.Space4), s.Right(kit.Space4),
 			s.Top(mTopBarHeight+kit.Space2), s.Align(s.Center),
 		).Children(func() {

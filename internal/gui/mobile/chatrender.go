@@ -63,23 +63,7 @@ func (a *App) renderItemMarkdown(it *kit.Item) {
 func (a *App) makeMarkdownOptions(
 	base *markdown.Options, palette string, layouts *kit.MermaidLayouts,
 ) *markdown.Options {
-	var mdTheme *markdown.Theme
-	if base.Theme != nil {
-		th := *base.Theme
-		th.Link = s.Palette.Accent
-		th.CodeColors = kit.MarkdownCodeColors(kit.SchemeByID(palette))
-		mdTheme = &th
-	}
-	o := &markdown.Options{
-		Theme:              mdTheme,
-		Extensions:         base.Extensions,
-		PreserveLineBreaks: base.PreserveLineBreaks,
-		Math:               base.Math,
-		InlineMath:         base.InlineMath,
-		Reveal:             base.Reveal,
-		ShareSelection:     base.ShareSelection,
-	}
-	o.EnableFrontmatter()
+	o := kit.CloneMarkdownOptions(base, palette, "")
 	o.Block = func(d *parser.Document, i int) bool {
 		b := d.Block(i)
 		if b.Kind == parser.MathBlock && b.Open && base.Math != nil {
@@ -89,10 +73,7 @@ func (a *App) makeMarkdownOptions(
 		return false
 	}
 	o.OnLink = func(dest string) {
-		lower := strings.ToLower(strings.TrimSpace(dest))
-		if strings.HasPrefix(lower, "http://") ||
-			strings.HasPrefix(lower, "https://") ||
-			strings.HasPrefix(lower, "mailto:") {
+		if kit.IsSafeExternalURL(dest) {
 			_ = mygo.Shell.OpenExternal(dest)
 		}
 	}
@@ -115,7 +96,8 @@ func (a *App) renderStreamPictures(pics []*kit.Picture, user bool) {
 					p.Rev.Get()
 					if p.Bitmap == nil {
 						ui.Column().Style(
-							s.Width(100), s.Height(76), s.Padding(kit.Space2),
+							s.Width(mThumbPlaceholderW), s.Height(mThumbPlaceholderH),
+							s.Padding(kit.Space2),
 							s.Radius(kit.RadiusMD), s.Background(kit.TokenFillSubtle),
 							s.Justify(s.Center), s.Align(s.Center),
 						).Children(func() {
@@ -124,7 +106,9 @@ func (a *App) renderStreamPictures(pics []*kit.Picture, user bool) {
 									s.FontSize(kit.CaptionSize), s.TextColor(s.Palette.Danger),
 								)
 							} else {
-								loading.Ring(loading.Options{Size: kit.IconMD, Color: s.Palette.TextMuted})
+								loading.Ring(loading.Options{
+									Size: kit.IconMD, Color: s.Palette.TextMuted,
+								})
 							}
 						})
 						return
@@ -133,6 +117,7 @@ func (a *App) renderStreamPictures(pics []*kit.Picture, user bool) {
 					scale := min(1, maxEdge/float32(max(pw, 1)), maxEdge/float32(max(ph, 1)))
 					w, h := float32(pw)*scale, float32(ph)*scale
 					ui.ButtonBase().Label("查看大图").OnClick(func() {
+						a.lightboxZoom.Set(uimobile.Zoom{Scale: 1})
 						a.lightboxSig.Set(p.Bitmap)
 					}).Style(s.Radius(kit.RadiusMD)).Children(func() {
 						ui.Image(p.Bitmap).Style(s.Width(w), s.Height(h), s.Radius(kit.RadiusMD))
@@ -146,28 +131,41 @@ func (a *App) renderStreamPictures(pics []*kit.Picture, user bool) {
 func (a *App) imagePreviewOverlay() {
 	c := ui.Current()
 	safe := c.SafeArea()
+	closePreview := func() { a.lightboxSig.Set(nil) }
 	ui.Show(func() bool { return a.lightboxSig.Get() != nil }, func() {
 		ui.Overlay(func() {
 			ui.Box().Style(
 				s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
 				s.Background(kit.MaskOpaqueColor()), s.Align(s.Center), s.Justify(s.Center),
 			).Children(func() {
-				ui.Dynamic(func() {
-					bmp := a.lightboxSig.Get()
-					if bmp == nil {
-						return
-					}
-					sz := c.Size().Get()
-					in := safe.Get()
-					maxW := max(120, sz.Width-kit.Space6)
-					maxH := max(120, sz.Height-in.Top-in.Bottom-88)
-					pw, ph := bmp.Size()
-					scale := min(1, maxW/float32(max(pw, 1)), maxH/float32(max(ph, 1)))
-					ui.Image(bmp).Style(
-						s.Width(float32(pw)*scale), s.Height(float32(ph)*scale),
-						s.Radius(kit.RadiusMD),
-					)
-				})
+				ui.ButtonBase().Label("关闭大图预览").OnClick(closePreview).Style(
+					s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
+				)
+				uimobile.Zoomable(a.lightboxZoom, uimobile.ZoomOptions{
+					Min: 1, Max: 4, DoubleTap: 2.2,
+				}, func() {
+					ui.Box().Style(
+						s.Width(s.Fill), s.Height(s.Fill),
+						s.Align(s.Center), s.Justify(s.Center),
+					).Children(func() {
+						ui.Dynamic(func() {
+							bmp := a.lightboxSig.Get()
+							if bmp == nil {
+								return
+							}
+							sz := c.Size().Get()
+							in := safe.Get()
+							maxW := max(120, sz.Width-kit.Space6)
+							maxH := max(120, sz.Height-in.Top-in.Bottom-mTopBarHeight-kit.Space6)
+							pw, ph := bmp.Size()
+							scale := min(1, maxW/float32(max(pw, 1)), maxH/float32(max(ph, 1)))
+							ui.Image(bmp).Style(
+								s.Width(float32(pw)*scale), s.Height(float32(ph)*scale),
+								s.Radius(kit.RadiusMD),
+							)
+						})
+					})
+				}).Style(s.Width(s.Fill), s.Height(s.Fill))
 				ui.Row().Style(s.Dynamic(func() s.Attr {
 					return s.Of(
 						s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(0),
@@ -175,7 +173,8 @@ func (a *App) imagePreviewOverlay() {
 						s.Justify(s.End),
 					)
 				})).Children(func() {
-					ui.Button("关闭").OnClick(func() { a.lightboxSig.Set(nil) })
+					ui.Button("关闭").OnClick(closePreview).
+						Style(s.Height(mCompactBtnH), s.FontSize(mCaptionSize))
 				})
 			})
 		})
@@ -194,15 +193,15 @@ func (a *App) selectTextSheet() {
 				ui.Row().Style(s.Gap(kit.Space2)).Children(func() {
 					ui.Button("复制全部").OnClick(func() {
 						a.copyText(a.selectTextSig.Peek())
-					}).Style(s.Height(36), s.FontSize(mCaptionSize))
+					}).Style(s.Height(mCompactBtnH), s.FontSize(mCaptionSize))
 					ui.Button("完成").OnClick(func() { a.selectOpen.Set(false) }).
-						Style(s.Height(36), s.FontSize(mCaptionSize))
+						Style(s.Height(mCompactBtnH), s.FontSize(mCaptionSize))
 				})
 			})
 			ui.TextAreaBase(a.selectTextSig).
 				ReadOnly(true).
 				Style(
-					s.Width(s.Fill), s.Grow(1), s.MinHeight(180),
+					s.Width(s.Fill), s.Grow(1), s.MinHeight(mSelectAreaMinH),
 					s.Padding(kit.Space3), s.Radius(kit.RadiusMD),
 					s.Background(kit.TokenFillSubtle),
 					s.BorderWidth(1), s.BorderColor(kit.TokenBorderSubtle),
@@ -231,7 +230,7 @@ func (a *App) mermaidSheet() {
 						s.FontSize(mHeadingSize), s.FontWeight(s.Semibold),
 					)
 					ui.Button("复制源码").OnClick(func() { a.copyText(job.Source) }).
-						Style(s.Height(36), s.FontSize(mCaptionSize))
+						Style(s.Height(mCompactBtnH), s.FontSize(mCaptionSize))
 				})
 				uimobile.Zoomable(a.mermaidZoom, uimobile.ZoomOptions{
 					Min: 1, Max: 5, DoubleTap: 2.5,

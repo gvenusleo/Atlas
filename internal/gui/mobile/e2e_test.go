@@ -805,3 +805,222 @@ func TestMobileDesktopParityAndAutoHistoryE2E(t *testing.T) {
 
 	assertReactiveHealth(t, tt)
 }
+
+type localOnlySpyService struct {
+	protocol.Service
+	mu         sync.Mutex
+	deleteReqs []protocol.DeleteSessionRequest
+}
+
+func (s *localOnlySpyService) ListSessions(
+	_ context.Context, _ protocol.ListSessionsRequest,
+) (protocol.ListSessionsResponse, error) {
+	return protocol.ListSessionsResponse{
+		Sessions: []protocol.SessionInfo{{
+			SessionID:    "acp:ext:remote-1",
+			AgentID:      "ext",
+			AgentName:    "ExtAgent",
+			Cwd:          "/tmp/ext",
+			Title:        "外部只读会话",
+			Capabilities: protocol.SessionCapabilities{Delete: false, Rename: false},
+		}},
+	}, nil
+}
+
+func (s *localOnlySpyService) NewSession(
+	_ context.Context, req protocol.NewSessionRequest,
+) (protocol.NewSessionResponse, error) {
+	return protocol.NewSessionResponse{
+		SessionID: "draft-1",
+		State: protocol.SessionState{
+			Cwd: req.Cwd,
+		},
+	}, nil
+}
+
+func (s *localOnlySpyService) CloseSession(
+	_ context.Context, _ protocol.CloseSessionRequest,
+) error {
+	return nil
+}
+
+func (s *localOnlySpyService) OpenSession(
+	_ context.Context, _ protocol.OpenSessionRequest,
+) (protocol.OpenSessionResponse, error) {
+	return protocol.OpenSessionResponse{
+		State: protocol.SessionState{
+			AgentID:      "ext",
+			AgentName:    "ExtAgent",
+			Cwd:          "/tmp/ext",
+			Title:        "外部只读会话",
+			Capabilities: protocol.SessionCapabilities{Delete: false, Rename: false},
+		},
+	}, nil
+}
+
+func (s *localOnlySpyService) ListHistory(
+	_ context.Context, _ protocol.ListHistoryRequest,
+) (protocol.ListHistoryResponse, error) {
+	return protocol.ListHistoryResponse{
+		Updates: []protocol.Update{
+			protocol.UserMessageChunk{
+				MessageID: "u1", Seq: 1, Content: protocol.Text("外部提问"),
+			},
+		},
+		Oldest: 1,
+	}, nil
+}
+
+func (s *localOnlySpyService) ListAgents(
+	_ context.Context, _ protocol.ListAgentsRequest,
+) (protocol.ListAgentsResponse, error) {
+	return protocol.ListAgentsResponse{
+		Agents: []protocol.AgentInfo{{
+			ID: "ext", Name: "ExtAgent", Kind: protocol.AgentACP, Status: protocol.AgentReady,
+		}},
+	}, nil
+}
+
+func (s *localOnlySpyService) DeleteSession(
+	_ context.Context, req protocol.DeleteSessionRequest,
+) error {
+	s.mu.Lock()
+	s.deleteReqs = append(s.deleteReqs, req)
+	s.mu.Unlock()
+	return nil
+}
+
+func TestMobileConnRevPreservesFocusClearPairingConfirmAndLocalOnlyE2E(t *testing.T) {
+	// 1. 构造带只读外部会话的 ws.Server，同时覆盖断连保活、清除配对确认与 LocalOnly 透传。
+	dir := t.TempDir()
+	auth, err := ws.OpenAuthStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spy := &localOnlySpyService{}
+	srv := ws.NewServer(func(protocol.Subscriber) protocol.Service { return spy }, ws.ServerOptions{
+		CertDir:    dir,
+		Auth:       auth,
+		DefaultCwd: func() string { return "/tmp/ext" },
+	})
+	st, err := srv.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Close(ctx)
+	})
+
+	p, err := auth.CreatePairing(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uri := ws.BuildPairingURI(st.URLs[0], st.Fingerprint, p.Code)
+
+	_, tt := mountMobileApp(t)
+	waitForUI(t, tt, "配对引导页就绪", func() bool {
+		_, ok := tt.Find(mobilePairPlaceholder)
+		return ok
+	})
+	if err := tt.Focus(mobilePairPlaceholder); err != nil {
+		t.Fatalf("聚焦配对码输入框失败：%v", err)
+	}
+	tt.Type(uri)
+	tt.Frame()
+	if err := tt.Click("配对"); err != nil {
+		t.Fatalf("点击配对失败：%v", err)
+	}
+	waitForUI(t, tt, "进入空白主页", func() bool {
+		return tt.HasText("今天想做点什么？")
+	})
+
+	// 打开外部会话并点击从列表移除，验证透传 LocalOnly: true。
+	openDrawer(t, tt)
+	waitForUI(t, tt, "抽屉展示外部只读会话", func() bool {
+		return tt.HasText("外部只读会话")
+	})
+	if err := tt.Click("外部只读会话"); err != nil {
+		t.Fatalf("点击外部只读会话失败：%v", err)
+	}
+	waitForUI(t, tt, "进入外部只读会话", func() bool {
+		return tt.HasText("外部提问")
+	})
+	if err := tt.Click("会话设置"); err != nil {
+		t.Fatalf("打开会话设置失败：%v", err)
+	}
+	waitForUI(t, tt, "展示从列表移除入口", func() bool {
+		return tt.HasText("从列表移除")
+	})
+	if err := tt.Click("从列表移除"); err != nil {
+		t.Fatalf("点击从列表移除失败：%v", err)
+	}
+	waitForUI(t, tt, "弹出移除确认框", func() bool {
+		return tt.HasText("从列表移除这个会话？")
+	})
+	if err := tt.Click("从列表移除"); err != nil {
+		t.Fatalf("确认从列表移除失败：%v", err)
+	}
+	waitForUI(t, tt, "移除后返回空白主页", func() bool {
+		return tt.HasText("今天想做点什么？")
+	})
+	tt.Advance(300 * time.Millisecond)
+	spy.mu.Lock()
+	reqs := append([]protocol.DeleteSessionRequest(nil), spy.deleteReqs...)
+	spy.mu.Unlock()
+	if len(reqs) != 1 || !reqs[0].LocalOnly {
+		t.Fatalf("外部只读会话移除必须携带 LocalOnly=true，实际请求：%+v", reqs)
+	}
+
+	// 2. 聚焦输入框并输入草稿，随后关闭服务端触发 connRev 变化，验证工作区未重建（输入框仍保持焦点）。
+	if err := tt.Focus(mobilePromptPlaceholder); err != nil {
+		t.Fatalf("聚焦输入框失败：%v", err)
+	}
+	tt.Type("断连不丢焦点")
+	tt.Frame()
+	if !tt.Focused(mobilePromptPlaceholder) {
+		t.Fatal("断连前输入框应处于聚焦状态")
+	}
+	stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = srv.Stop(stopCtx)
+	cancel()
+	waitForUI(t, tt, "顶部出现重连横幅", func() bool {
+		return tt.HasText("重新连接")
+	})
+	if !tt.Focused(mobilePromptPlaceholder) {
+		t.Fatal("连接状态变化不应重建 workspaceView 导致输入框丢失焦点")
+	}
+
+	// 3. 进入设置页点击「清除配对」应先弹出二次确认 Sheet，取消不清除，确认后才清空。
+	openDrawer(t, tt)
+	waitForUI(t, tt, "抽屉设置入口可见", func() bool { return tt.HasText("设置") })
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("打开设置页失败：%v", err)
+	}
+	waitForUI(t, tt, "设置页展示清除配对", func() bool { return tt.HasText("清除配对") })
+	if err := tt.Click("清除配对"); err != nil {
+		t.Fatalf("点击清除配对失败：%v", err)
+	}
+	waitForUI(t, tt, "弹出清除配对二次确认", func() bool {
+		return tt.HasText("清除配对信息？")
+	})
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("点击取消清除配对失败：%v", err)
+	}
+	waitForUI(t, tt, "取消后保留配对状态", func() bool {
+		return !tt.HasText("清除配对信息？") && tt.HasText("清除配对")
+	})
+	if err := tt.Click("清除配对"); err != nil {
+		t.Fatalf("再次点击清除配对失败：%v", err)
+	}
+	waitForUI(t, tt, "二次确认再次出现", func() bool { return tt.HasText("清除配对信息？") })
+	if err := tt.Click("确认清除"); err != nil {
+		t.Fatalf("确认清除配对失败：%v", err)
+	}
+	waitForUI(t, tt, "清除后回到连接桌面端引导页", func() bool {
+		return tt.HasText("连接桌面端")
+	})
+
+	assertReactiveHealth(t, tt)
+}

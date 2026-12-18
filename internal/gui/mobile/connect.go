@@ -196,6 +196,8 @@ func (a *App) pairWithURI(raw string) {
 
 // clearPairing 断开连接并清除系统安全存储中的配对令牌与证书指纹。
 func (a *App) clearPairing() {
+	a.clearPairOpen.Set(false)
+	a.connectOpen.Set(false)
 	a.disconnect()
 	a.authRevoked = false
 	a.applyCredentials(remoteCredentials{}, false)
@@ -285,24 +287,20 @@ func (a *App) resetInFlightState() {
 	a.sessionsLoading = false
 	a.sessionsRefreshing.Set(false)
 	a.renameBusy.Set(false)
-	for _, st := range a.quotas {
-		st.loading = false
-		st.seq++
-	}
+	a.quotas.ResetInFlight()
 	for _, ch := range a.chats {
 		ch.resetInFlight()
 	}
 	if a.current != nil {
 		a.current.resetInFlight()
 	}
-	bump(a.quotaRev)
 	bump(a.sessionsRev)
 }
 
 // clearServerState 切换目标桌面端地址或清除配对时清空旧主机的会话、额度缓存与关联弹层。
 func (a *App) clearServerState() {
 	clear(a.chats)
-	clear(a.quotas)
+	a.quotas.Clear()
 	a.sessions = nil
 	a.workspaces = nil
 	a.defaultCwd = ""
@@ -324,10 +322,10 @@ func (a *App) clearServerState() {
 	a.renameGen++
 	a.deleteConfirmOpen.Set(false)
 	a.deleteConfirmID = ""
+	a.clearPairOpen.Set(false)
 	a.selectOpen.Set(false)
 	a.lightboxSig.Set(nil)
 	a.mermaidOpen.Set(false)
-	bump(a.quotaRev)
 	bump(a.sessionsRev)
 }
 

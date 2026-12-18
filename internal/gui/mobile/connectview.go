@@ -1,11 +1,10 @@
 package mobile
 
 import (
-	"slices"
-
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	uimobile "github.com/egoist/mygo/ui/mobile"
 
 	"github.com/gvenusleo/atlas/internal/gui/kit"
 )
@@ -38,9 +37,10 @@ func (a *App) settingsPageOverlay() {
 				ui.Divider()
 				ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
 					ui.Column().Style(s.Dynamic(func() s.Attr {
+						bottom := max(float32(kit.Space6), safe.Get().Bottom+kit.Space4)
 						return s.Of(
 							s.Width(s.Fill), s.Gap(kit.Space5),
-							s.Padding(kit.Space4, kit.Space4, max(kit.Space6, safe.Get().Bottom+kit.Space4), kit.Space4),
+							s.Padding(kit.Space4, kit.Space4, bottom, kit.Space4),
 						)
 					})).Children(func() {
 						a.settingsRemoteGroup()
@@ -77,7 +77,8 @@ func (a *App) settingsRemoteGroup() {
 			s.Align(s.Center), s.Justify(s.SpaceBetween),
 		).Children(func() {
 			ui.Text("远程连接").Style(
-				s.FontSize(mCaptionSize), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted),
+				s.FontSize(mCaptionSize), s.FontWeight(s.Semibold),
+				s.TextColor(s.Palette.TextMuted),
 			)
 			a.connStatusPill()
 		})
@@ -93,40 +94,43 @@ func (a *App) settingsRemoteGroup() {
 }
 
 func (a *App) pairingControls() {
+	busyFn := func() bool {
+		a.connRev.Get()
+		return a.pairing || a.connState == connConnecting
+	}
+	pairLabel := func() string {
+		a.connRev.Get()
+		if a.pairing {
+			return "配对中…"
+		}
+		return "配对"
+	}
 	ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space3)).Children(func() {
-		ui.Dynamic(func() {
-			a.connRev.Get()
-			busy := a.pairing || a.connState == connConnecting
-			ui.PrimaryButton("扫码配对").
-				Disabled(busy).
-				OnClick(a.openScanner).
-				Style(s.Width(s.Fill), s.Height(mButtonHeight), s.FontSize(mUISize))
-		})
+		ui.PrimaryButton("扫码配对").
+			Disabled(busyFn).
+			OnClick(a.openScanner).
+			Style(s.Width(s.Fill), s.Height(mButtonHeight), s.FontSize(mUISize))
 		ui.Row().Style(s.Width(s.Fill), s.Gap(kit.Space2), s.Align(s.Center)).Children(func() {
 			ui.TextInput(a.pairInput).
 				Placeholder(pairCodePlaceholder).
 				OnSubmit(func() { a.pairWithURI(a.pairInput.Peek()) }).
 				Style(s.Grow(1), s.MinWidth(0), s.Height(mButtonHeight), s.FontSize(mUISize))
-			ui.Dynamic(func() {
-				a.connRev.Get()
-				busy := a.pairing || a.connState == connConnecting
-				label := "配对"
-				if a.pairing {
-					label = "配对中…"
-				}
-				ui.Button(label).
-					Disabled(busy).
-					OnClick(func() { a.pairWithURI(a.pairInput.Peek()) }).
-					Style(s.Height(mButtonHeight), s.Padding(0, kit.Space4), s.FontSize(mUISize), s.NoShrink(true))
-			})
-		})
-		ui.Dynamic(func() {
-			a.connRev.Get()
-			if a.pairErr != "" {
-				ui.Text(a.pairErr).Style(
-					s.FontSize(mCaptionSize), s.TextColor(s.Palette.Danger),
+			ui.Button(pairLabel).
+				Disabled(busyFn).
+				OnClick(func() { a.pairWithURI(a.pairInput.Peek()) }).
+				Style(
+					s.Height(mButtonHeight), s.Padding(0, kit.Space4),
+					s.FontSize(mUISize), s.NoShrink(true),
 				)
-			}
+		})
+		ui.Show(func() bool {
+			a.connRev.Get()
+			return a.pairErr != ""
+		}, func() {
+			ui.Text(func() string {
+				a.connRev.Get()
+				return a.pairErr
+			}).Style(s.FontSize(mCaptionSize), s.TextColor(s.Palette.Danger))
 		})
 	})
 }
@@ -149,18 +153,48 @@ func (a *App) connectionStatusActions() {
 			)
 			ui.Row().Style(s.Gap(kit.Space2), s.Wrap(true)).Children(func() {
 				if a.connState == connConnected || a.connState == connConnecting {
-					ui.Button("断开").OnClick(a.disconnect).
-						Style(s.Height(mSegmentHeight), s.Padding(0, kit.Space4), s.FontSize(mUISize))
+					ui.Button("断开").OnClick(a.disconnect).Style(
+						s.Height(mSegmentHeight), s.Padding(0, kit.Space4), s.FontSize(mUISize),
+					)
 				} else if !a.authRevoked {
-					ui.Button("重新连接").OnClick(a.connectCurrent).
-						Style(s.Height(mSegmentHeight), s.Padding(0, kit.Space4), s.FontSize(mUISize))
+					ui.Button("重新连接").OnClick(a.connectCurrent).Style(
+						s.Height(mSegmentHeight), s.Padding(0, kit.Space4), s.FontSize(mUISize),
+					)
 				}
-				ui.Button("清除配对").OnClick(a.clearPairing).Style(
+				ui.Button("清除配对").OnClick(func() { a.clearPairOpen.Set(true) }).Style(
 					s.Height(mSegmentHeight), s.Padding(0, kit.Space4),
 					s.FontSize(mUISize), s.TextColor(s.Palette.Danger),
 				)
 			})
 			ui.Divider()
+		})
+	})
+}
+
+func (a *App) clearPairingConfirmSheet() {
+	uimobile.Sheet(a.clearPairOpen, uimobile.SheetOptions{
+		Detents: []float32{0.34},
+		Label:   "确认清除配对",
+	}, func() {
+		ui.Column().Style(
+			s.Width(s.Fill), s.Padding(kit.Space4, kit.Space4, kit.Space6, kit.Space4),
+			s.Gap(kit.Space3),
+		).Children(func() {
+			ui.Text("清除配对信息？").Style(s.FontSize(mHeadingSize), s.FontWeight(s.Semibold))
+			ui.Text("将断开当前连接并删除本机保存的令牌与证书指纹，之后需重新扫码或粘贴配对码").Style(
+				s.FontSize(mBodySize), s.TextColor(s.Palette.TextMuted),
+			)
+			ui.Row().Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
+				ui.Button("取消").OnClick(func() { a.clearPairOpen.Set(false) }).Style(
+					s.Grow(1), s.NoShrink(false), s.Shrink(1),
+					s.Height(mButtonHeight), s.FontSize(mUISize),
+				)
+				ui.Button("确认清除").OnClick(a.clearPairing).Style(
+					s.Grow(1), s.NoShrink(false), s.Shrink(1),
+					s.Height(mButtonHeight), s.FontSize(mUISize),
+					s.Background(kit.TokenFillDangerSubtle), s.TextColor(s.Palette.Danger),
+				)
+			})
 		})
 	})
 }
@@ -192,7 +226,7 @@ func (a *App) scannerOverlay() {
 						s.TextColor(kit.OnMediaOverlayFg()),
 					)
 					ui.Button("取消").OnClick(a.closeScanner).
-						Style(s.Height(38), s.FontSize(mUISize))
+						Style(s.Height(mInputHeight), s.FontSize(mUISize))
 				})
 			})
 		})
@@ -208,45 +242,22 @@ func themeOptionIndex(src mygo.ThemeSource) int {
 	return 0
 }
 
-var mPaletteCardBaseStyle = s.Of(
-	s.Grow(1), s.MinWidth(0), s.Height(mButtonHeight),
-	s.Padding(0, kit.Space3), s.Radius(kit.RadiusMD),
-	s.BorderWidth(1), s.BorderColor(kit.TokenBorderSubtle),
-	s.Background(s.Palette.Surface), s.TextColor(s.Palette.TextMuted),
-	s.Hover(s.Background(kit.TokenFillHover), s.TextColor(s.Palette.Text)),
-	s.Pressed(s.Background(kit.TokenFillPressed), s.TextColor(s.Palette.Text)),
-	s.Checked(
-		s.Background(kit.TokenSurfaceElevated),
-		s.BorderColor(s.Palette.Focus), s.TextColor(s.Palette.Text),
-	),
+var mPaletteCardExtraStyle = s.Of(
+	s.BorderColor(kit.TokenBorderSubtle),
+	s.Background(s.Palette.Surface),
 )
 
 func (a *App) settingsAppearanceGroup() {
-	themeIdx := ui.NewSignal(themeOptionIndex(a.themeSrc.Peek()))
-	ui.Watch(a.themeSrc.Get, func(src, _ mygo.ThemeSource) {
-		idx := themeOptionIndex(src)
-		if themeIdx.Peek() != idx {
-			themeIdx.Set(idx)
-		}
-	})
-	paletteSig := ui.NewSignal(a.themeCfg.Peek().Palette)
-	ui.Watch(func() string { return a.themeCfg.Get().Palette }, func(id, _ string) {
-		if paletteSig.Peek() != id {
-			paletteSig.Set(id)
-		}
-	})
-	isPicked := ui.NewSelector(paletteSig)
-
 	ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space3)).Children(func() {
 		ui.Text("外观").Style(
 			s.Padding(0, kit.Space1), s.FontSize(mCaptionSize),
 			s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted),
 		)
 		kit.Segmented(
-			"m-settings-theme", "外观", themeIdx, len(themeOptions),
+			"m-settings-theme", "外观", a.themeIdx, len(themeOptions),
 			kit.SegmentedFill, mSegmentHeight,
 			func() {
-				if idx := themeIdx.Peek(); idx >= 0 && idx < len(themeOptions) {
+				if idx := a.themeIdx.Peek(); idx >= 0 && idx < len(themeOptions) {
 					a.setThemeSource(themeOptions[idx].source)
 				}
 			},
@@ -259,41 +270,19 @@ func (a *App) settingsAppearanceGroup() {
 			s.Padding(kit.Space1, kit.Space1, 0, kit.Space1),
 			s.FontSize(mCaptionSize), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted),
 		)
-		ui.RadioGroup(func() {
-			for row := range slices.Chunk(kit.SchemeChoices, 2) {
-				ui.Row().Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
-					for _, sc := range row {
-						a.mobilePaletteCard(sc, paletteSig, isPicked)
-					}
-					for range 2 - len(row) {
-						ui.Row().Style(s.Grow(1), s.MinWidth(0))
-					}
-				})
-			}
-		}).Key("m-settings-palette").Style(s.Width(s.Fill), s.Gap(kit.Space2)).Label("配色方案")
-	})
-}
-
-func (a *App) mobilePaletteCard(
-	sc kit.SchemeChoice, paletteSig *ui.Signal[string], isPicked *ui.Selector[string],
-) {
-	card := ui.RadioBase(paletteSig, sc.ID).Key("m-palette-" + sc.ID).
-		Style(mPaletteCardBaseStyle).Label(sc.Name)
-	card.OnChange(func() { a.setPalette(paletteSig.Peek()) })
-	card.Children(func() {
-		ui.Row().Style(
-			s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(kit.Space2+2),
-		).Children(func() {
-			kit.PaletteRingSwatch(sc.Scheme)
-			ui.Text(sc.Name).Style(
-				s.FontSize(mUISize), s.SingleLine(true), s.Grow(1), s.MinWidth(0),
-			)
-			ui.Show(func() bool { return isPicked.Is(sc.ID) }, func() {
-				ui.Icon(kit.CheckIcon).Style(
-					s.FontSize(mIconSM), s.TextColor(s.Palette.Accent), s.NoShrink(true),
-				)
+		kit.PaletteGrid("m-settings-palette", "配色方案", a.paletteSig, a.setPalette,
+			kit.PaletteGridOptions{
+				Columns:    2,
+				ItemHeight: mButtonHeight,
+				FontSize:   mUISize,
+				IconSize:   mIconSM,
+				Radius:     kit.RadiusMD,
+				Gap:        kit.Space2,
+				CardPadX:   kit.Space3,
+				InnerGap:   kit.Space2 + 2,
+				CardStyle:  mPaletteCardExtraStyle,
+				KeyPrefix:  "m-palette-",
 			})
-		})
 	})
 }
 

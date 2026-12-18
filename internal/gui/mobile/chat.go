@@ -17,6 +17,8 @@ import (
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
+const maxIdleChats = 5
+
 type pendingAttachment struct {
 	data     string
 	mimeType string
@@ -31,6 +33,14 @@ type chatSession struct {
 	agentID   string
 	agentName string
 
+	agentStatus    protocol.AgentStatus
+	agentError     string
+	auth           *protocol.AuthChallenge
+	authErr        string
+	reconnecting   bool
+	authenticating bool
+
+	used        uint64
 	epoch       uint64
 	historyEnd  int64
 	starts      int
@@ -97,6 +107,8 @@ func (ch *chatSession) resetInFlight() {
 	ch.pagingErr = ""
 	ch.sending = false
 	ch.choosing = false
+	ch.reconnecting = false
+	ch.authenticating = false
 	ch.pending = nil
 	bump(ch.rev)
 }
@@ -138,6 +150,45 @@ func (a *App) ensureChat(id string, info protocol.SessionInfo) *chatSession {
 	return ch
 }
 
+func (a *App) touchChat(ch *chatSession) {
+	if ch == nil {
+		return
+	}
+	a.chatUse++
+	ch.used = a.chatUse
+}
+
+// evictIdleChats 按最近查看时间淘汰超出上限的后台空闲会话并通知服务端退订，
+// 避免长期浏览历史在移动端累积内存并在桌面端钉死过多会话订阅。
+func (a *App) evictIdleChats() {
+	var idle []*chatSession
+	for _, ch := range a.chats {
+		if ch == a.current || ch.id == "" || ch.run.Running ||
+			ch.sending || ch.loading || len(ch.queue.Items) > 0 {
+			continue
+		}
+		idle = append(idle, ch)
+	}
+	if len(idle) <= maxIdleChats {
+		return
+	}
+	slices.SortFunc(idle, func(x, y *chatSession) int {
+		return cmp.Compare(x.used, y.used)
+	})
+	cli := a.client
+	for _, ch := range idle[:len(idle)-maxIdleChats] {
+		id := ch.id
+		delete(a.chats, id)
+		if cli != nil {
+			go func(sessionID string) {
+				ctx, cancel := withTimeout()
+				_ = cli.CloseSession(ctx, protocol.CloseSessionRequest{SessionID: sessionID})
+				cancel()
+			}(id)
+		}
+	}
+}
+
 // startBlankSession 切换到空白新建会话主页（类似桌面端新建工作区），不落库直到发送首条消息。
 func (a *App) startBlankSession(cwd, agentID string) {
 	if a.current != nil && a.current.fresh() && a.current.id != "" {
@@ -148,10 +199,12 @@ func (a *App) startBlankSession(cwd, agentID string) {
 		AgentID: agentID,
 	})
 	a.current = ch
+	a.touchChat(ch)
 	a.restored.SessionID = ""
 	a.currentSig.Set(ch)
 	a.drawerOpen.Set(false)
 	a.optionsOpen.Set(false)
+	a.evictIdleChats()
 	if cwd != "" && a.client != nil && agentID == "" {
 		a.startDraftSession(ch)
 	}
@@ -289,7 +342,8 @@ func (a *App) selectAgent(agentID string) {
 }
 
 func (a *App) openSessionInfo(info protocol.SessionInfo) {
-	if a.current != nil && a.current.fresh() && a.current.id != "" && a.current.id != info.SessionID {
+	if a.current != nil && a.current.fresh() && a.current.id != "" &&
+		a.current.id != info.SessionID {
 		a.closeUnusedDraft(a.current)
 	}
 	ch := a.ensureChat(info.SessionID, info)
@@ -298,11 +352,13 @@ func (a *App) openSessionInfo(info protocol.SessionInfo) {
 		bump(a.sessionsRev)
 	}
 	a.current = ch
+	a.touchChat(ch)
 	a.restored.SessionID = ch.id
 	a.currentSig.Set(ch)
 	a.drawerOpen.Set(false)
 	a.optionsOpen.Set(false)
 	a.usageOpen.Set(false)
+	a.evictIdleChats()
 	a.openSavedChat(ch)
 }
 
@@ -436,6 +492,9 @@ func (ch *chatSession) attach(options []protocol.ConfigOption, state protocol.Se
 	if state.AgentName != "" {
 		ch.agentName = state.AgentName
 	}
+	ch.agentStatus = state.AgentStatus
+	ch.agentError = state.AgentError
+	ch.auth = state.Auth
 	ch.caps = state.Capabilities
 	if state.Cwd != "" {
 		ch.cwd = state.Cwd
@@ -481,35 +540,11 @@ func (ch *chatSession) boolOptionSignal(id string, initial bool) *ui.Signal[bool
 
 func (a *App) handleNotification(n protocol.Notification) {
 	if u, ok := n.Update.(protocol.AgentStateUpdate); ok {
-		for i := range a.agents {
-			if a.agents[i].ID == u.AgentID {
-				a.agents[i].Status = u.Status
-				a.agents[i].Error = u.Error
-				a.agents[i].Subscription = u.Subscription
-			}
-		}
-		bump(a.sessionsRev)
+		a.applyAgentStateUpdate(u)
 		return
 	}
 	if u, ok := n.Update.(protocol.SessionListUpdate); ok {
-		if u.Deleted && u.SessionID != "" {
-			delete(a.chats, u.SessionID)
-			if a.renameID == u.SessionID {
-				a.renameOpen.Set(false)
-				a.renameID = ""
-				a.renameGen++
-			}
-			if a.deleteConfirmID == u.SessionID {
-				a.deleteConfirmOpen.Set(false)
-				a.deleteConfirmID = ""
-			}
-			if a.current != nil && a.current.id == u.SessionID {
-				a.optionsOpen.Set(false)
-				a.usageOpen.Set(false)
-				a.startBlankSession(a.preferredWorkspace(), "")
-			}
-		}
-		a.refreshSessions()
+		a.applySessionListUpdate(u)
 		return
 	}
 	ch := a.chats[n.SessionID]
@@ -533,8 +568,60 @@ func (a *App) handleNotification(n protocol.Notification) {
 	case protocol.RunStateUpdate:
 		if !u.Running {
 			a.refreshSessions()
+			a.evictIdleChats()
 		}
 	}
+}
+
+func (a *App) applyAgentStateUpdate(u protocol.AgentStateUpdate) {
+	for i := range a.agents {
+		if a.agents[i].ID == u.AgentID {
+			a.agents[i].Status = u.Status
+			a.agents[i].Error = u.Error
+			a.agents[i].Stderr = u.Stderr
+			a.agents[i].Subscription = u.Subscription
+			a.agents[i].Auth = u.Auth
+		}
+	}
+	syncChat := func(ch *chatSession) {
+		if ch != nil && ch.agentID == u.AgentID {
+			ch.agentStatus = u.Status
+			ch.agentError = u.Error
+			ch.auth = u.Auth
+			bump(ch.rev)
+		}
+	}
+	for _, ch := range a.chats {
+		syncChat(ch)
+	}
+	if a.current != nil && (a.current.id == "" || a.chats[a.current.id] != a.current) {
+		syncChat(a.current)
+	}
+	bump(a.sessionsRev)
+	if u.Status == protocol.AgentReady {
+		a.onAgentReadyForQuota(u.AgentID)
+	}
+}
+
+func (a *App) applySessionListUpdate(u protocol.SessionListUpdate) {
+	if u.Deleted && u.SessionID != "" {
+		delete(a.chats, u.SessionID)
+		if a.renameID == u.SessionID {
+			a.renameOpen.Set(false)
+			a.renameID = ""
+			a.renameGen++
+		}
+		if a.deleteConfirmID == u.SessionID {
+			a.deleteConfirmOpen.Set(false)
+			a.deleteConfirmID = ""
+		}
+		if a.current != nil && a.current.id == u.SessionID {
+			a.optionsOpen.Set(false)
+			a.usageOpen.Set(false)
+			a.startBlankSession(a.preferredWorkspace(), "")
+		}
+	}
+	a.refreshSessions()
 }
 
 func (a *App) applyUpdate(ch *chatSession, u protocol.Update) {
@@ -564,7 +651,7 @@ func (a *App) applyUpdate(ch *chatSession, u protocol.Update) {
 	case protocol.UsageUpdate:
 		ch.usage = u.Usage
 	case protocol.RunStateUpdate:
-		if u.Version < ch.run.Version && ch.run.Version != 0 {
+		if !kit.AcceptsRunState(ch.run, u) {
 			return
 		}
 		wasRunning := ch.run.Running
@@ -592,7 +679,7 @@ func (a *App) applyUpdate(ch *chatSession, u protocol.Update) {
 			bump(a.sessionsRev)
 		}
 	case protocol.PromptQueueUpdate:
-		if u.Version >= ch.queue.Version {
+		if u.Version > ch.queue.Version || (u.Version == 0 && ch.queue.Version == 0) {
 			ch.queue = u.PromptQueue
 		}
 	case protocol.PlanUpdate:
@@ -602,22 +689,9 @@ func (a *App) applyUpdate(ch *chatSession, u protocol.Update) {
 }
 
 func (ch *chatSession) applyPlan(u protocol.PlanUpdate) {
-	idx := slices.IndexFunc(ch.plans, func(p protocol.PlanState) bool {
-		return p.ID == u.Plan.ID
-	})
-	if u.Removed {
-		if idx >= 0 {
-			ch.plans = slices.Delete(ch.plans, idx, idx+1)
-		}
-		if len(ch.plans) == 0 {
-			ch.planOpen.Set(false)
-		}
-		return
-	}
-	if idx >= 0 {
-		ch.plans[idx] = u.Plan
-	} else {
-		ch.plans = append(ch.plans, u.Plan)
+	ch.plans = kit.ApplyPlan(ch.plans, u)
+	if len(ch.plans) == 0 {
+		ch.planOpen.Set(false)
 	}
 }
 
@@ -747,6 +821,77 @@ func (a *App) restoreDraftOnError(ch *chatSession, text string, atts []pendingAt
 		bump(ch.attachRev)
 	}
 	ch.err = msg
+}
+
+func (a *App) reconnectAgent(ch *chatSession) {
+	cli := a.client
+	if cli == nil || ch == nil || ch.agentID == "" || ch.reconnecting {
+		return
+	}
+	cgen, agentID := a.connGen, ch.agentID
+	ch.reconnecting = true
+	ch.authErr = ""
+	bump(ch.rev)
+
+	go func() {
+		ctx, cancel := withTimeout()
+		err := cli.ReconnectAgent(ctx, protocol.ReconnectAgentRequest{AgentID: agentID})
+		cancel()
+		a.post(func() {
+			if a.connGen != cgen {
+				return
+			}
+			ch.reconnecting = false
+			if err != nil {
+				ch.authErr = "重连外部 Agent 失败：" + err.Error()
+				bump(ch.rev)
+				return
+			}
+			a.markAgentQuotaDirty(agentID)
+			if ch.id != "" {
+				a.openSavedChat(ch)
+			} else if ch.cwd != "" {
+				a.startDraftSession(ch)
+			}
+			bump(ch.rev)
+		})
+	}()
+}
+
+func (a *App) authenticateAgent(ch *chatSession, methodID string) {
+	cli := a.client
+	if cli == nil || ch == nil || ch.agentID == "" || ch.authenticating {
+		return
+	}
+	cgen, agentID := a.connGen, ch.agentID
+	ch.authenticating = true
+	ch.authErr = ""
+	bump(ch.rev)
+
+	go func() {
+		ctx, cancel := withTimeout()
+		err := cli.AuthenticateAgent(ctx, protocol.AuthenticateAgentRequest{
+			AgentID:  agentID,
+			MethodID: methodID,
+		})
+		cancel()
+		a.post(func() {
+			if a.connGen != cgen {
+				return
+			}
+			ch.authenticating = false
+			if err != nil {
+				ch.authErr = "鉴权失败：" + err.Error()
+				bump(ch.rev)
+				return
+			}
+			a.markAgentQuotaDirty(agentID)
+			if ch.id != "" {
+				a.openSavedChat(ch)
+			}
+			bump(ch.rev)
+		})
+	}()
 }
 
 func (a *App) cancelTurn(ch *chatSession) {

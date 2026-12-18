@@ -73,12 +73,14 @@ type App struct {
 	prefs        mobilePrefs
 	restored     savedRoute
 
-	themeCfg  *ui.Signal[kit.ThemeConfig]
-	themeSrc  *ui.Signal[mygo.ThemeSource]
-	clockTick *ui.Signal[int]
-	md        markdown.Options
-	mdNote    markdown.Options
-	mermaid   *kit.MermaidRenderer
+	themeCfg   *ui.Signal[kit.ThemeConfig]
+	themeSrc   *ui.Signal[mygo.ThemeSource]
+	themeIdx   *ui.Signal[int]
+	paletteSig *ui.Signal[string]
+	clockTick  *ui.Signal[int]
+	md         markdown.Options
+	mdNote     markdown.Options
+	mermaid    *kit.MermaidRenderer
 
 	// 远程连接与配对鉴权状态。
 	client           *ws.Client
@@ -97,6 +99,7 @@ type App struct {
 	connErr          string
 	connRev          *ui.Signal[int]
 	connectOpen      *ui.Signal[bool]
+	clearPairOpen    *ui.Signal[bool]
 	scannerCam       *ui.Signal[*camera.Camera]
 	scannerOpen      *ui.Signal[bool]
 	secretsMu        sync.Mutex
@@ -135,16 +138,17 @@ type App struct {
 
 	// 当前会话工作区、用量与浮层。
 	chats          map[string]*chatSession
+	chatUse        uint64
 	current        *chatSession
 	currentSig     *ui.Signal[*chatSession]
 	nextChatKey    int
 	optionsOpen    *ui.Signal[bool]
 	usageOpen      *ui.Signal[bool]
-	quotas         map[string]*mobileQuotaState
-	quotaRev       *ui.Signal[int]
+	quotas         *kit.QuotaStore
 	selectOpen     *ui.Signal[bool]
 	selectTextSig  *ui.Signal[string]
 	lightboxSig    *ui.Signal[*ui.Bitmap]
+	lightboxZoom   *ui.Signal[uimobile.Zoom]
 	mermaidOpen    *ui.Signal[bool]
 	mermaidJob     *ui.Signal[*kit.MermaidLayout]
 	mermaidZoom    *ui.Signal[uimobile.Zoom]
@@ -200,10 +204,13 @@ func newApp(persist bool) *App {
 		prefs:              p,
 		themeCfg:           ui.NewSignal(kit.ThemeConfig{Palette: p.Palette}),
 		themeSrc:           ui.NewSignal(p.Theme),
+		themeIdx:           ui.NewSignal(themeOptionIndex(p.Theme)),
+		paletteSig:         ui.NewSignal(p.Palette),
 		clockTick:          ui.NewSignal(0),
 		pairInput:          ui.NewSignal(""),
 		connRev:            ui.NewSignal(0),
 		connectOpen:        ui.NewSignal(false),
+		clearPairOpen:      ui.NewSignal(false),
 		scannerCam:         ui.NewSignal[*camera.Camera](nil),
 		scannerOpen:        ui.NewSignal(false),
 		drawerOpen:         ui.NewSignal(false),
@@ -225,11 +232,11 @@ func newApp(persist bool) *App {
 		currentSig:         ui.NewSignal[*chatSession](nil),
 		optionsOpen:        ui.NewSignal(false),
 		usageOpen:          ui.NewSignal(false),
-		quotas:             make(map[string]*mobileQuotaState),
-		quotaRev:           ui.NewSignal(0),
+		quotas:             kit.NewQuotaStore(),
 		selectOpen:         ui.NewSignal(false),
 		selectTextSig:      ui.NewSignal(""),
 		lightboxSig:        ui.NewSignal[*ui.Bitmap](nil),
+		lightboxZoom:       ui.NewSignal(uimobile.Zoom{Scale: 1}),
 		mermaidOpen:        ui.NewSignal(false),
 		mermaidJob:         ui.NewSignal[*kit.MermaidLayout](nil),
 		mermaidZoom:        ui.NewSignal(uimobile.Zoom{Scale: 1}),
@@ -391,6 +398,9 @@ func (a *App) deleteSavedCredentials() {
 func (a *App) setThemeSource(src mygo.ThemeSource) {
 	a.prefs.Theme = src
 	a.themeSrc.Set(src)
+	if idx := themeOptionIndex(src); a.themeIdx.Peek() != idx {
+		a.themeIdx.Set(idx)
+	}
 	if a.win != nil {
 		a.post(func() { mygo.Theme.SetSource(src) })
 	}
@@ -402,35 +412,20 @@ func (a *App) setPalette(id string) {
 	cfg := a.themeCfg.Peek()
 	cfg.Palette = id
 	a.themeCfg.Set(cfg)
+	if a.paletteSig.Peek() != id {
+		a.paletteSig.Set(id)
+	}
 	a.refreshOpenToolThemes(kit.SchemeByID(id))
 	a.savePrefs()
 }
 
 func (a *App) refreshOpenToolThemes(sc kit.Scheme) {
 	theme := kit.CodeTheme(sc)
-	updateChat := func(ch *chatSession) {
-		if ch == nil || ch.stream == nil {
-			return
-		}
-		for _, it := range ch.stream.Items {
-			if it.Call == nil {
-				continue
-			}
-			if it.Call.Code != nil {
-				it.Call.Code.Theme = theme
-				it.Call.Code.Refresh()
-			}
-			for _, d := range it.Call.Diffs {
-				d.Theme = theme
-				d.Refresh()
-			}
-		}
-	}
 	for _, ch := range a.chats {
-		updateChat(ch)
+		kit.RefreshToolThemes(ch.stream, theme, nil)
 	}
 	if a.current != nil && (a.current.id == "" || a.chats[a.current.id] != a.current) {
-		updateChat(a.current)
+		kit.RefreshToolThemes(a.current.stream, theme, nil)
 	}
 }
 

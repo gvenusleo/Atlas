@@ -3,11 +3,13 @@ package mobile
 import (
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/egoist/mygo"
 
 	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/protocol"
+	"github.com/gvenusleo/atlas/internal/ws"
 )
 
 type workspaceGroup struct {
@@ -16,7 +18,8 @@ type workspaceGroup struct {
 	sessions []protocol.SessionInfo
 }
 
-// refreshSessions 拉取桌面端会话列表、已知工作目录与可用 Agent。
+// refreshSessions 并行拉取桌面端会话列表与可用 Agent；仅在默认目录未知时请求 ListWorkspaces，
+// 其余时刻从会话列表与默认目录本地去重派生工作目录列表，避免重复全量查询 ListSessions。
 func (a *App) refreshSessions() {
 	cli := a.client
 	if cli == nil {
@@ -25,6 +28,7 @@ func (a *App) refreshSessions() {
 	}
 	a.sessionsReqGen++
 	reqGen, cgen := a.sessionsReqGen, a.connGen
+	needDefault := a.defaultCwd == ""
 	a.sessionsLoading = true
 	a.sessionsErr = ""
 	bump(a.sessionsRev)
@@ -32,9 +36,28 @@ func (a *App) refreshSessions() {
 	go func() {
 		ctx, cancel := withTimeout()
 		defer cancel()
-		sessResp, sessErr := cli.ListSessions(ctx, protocol.ListSessionsRequest{All: true})
-		wsResp, wsErr := cli.ListWorkspaces(ctx)
-		agResp, agErr := cli.ListAgents(ctx, protocol.ListAgentsRequest{})
+
+		var (
+			wg       sync.WaitGroup
+			sessResp protocol.ListSessionsResponse
+			sessErr  error
+			wsResp   ws.ListWorkspacesResponse
+			wsErr    error
+			agResp   protocol.ListAgentsResponse
+			agErr    error
+		)
+		wg.Go(func() {
+			sessResp, sessErr = cli.ListSessions(ctx, protocol.ListSessionsRequest{All: true})
+		})
+		wg.Go(func() {
+			agResp, agErr = cli.ListAgents(ctx, protocol.ListAgentsRequest{})
+		})
+		if needDefault {
+			wg.Go(func() {
+				wsResp, wsErr = cli.ListWorkspaces(ctx)
+			})
+		}
+		wg.Wait()
 
 		a.post(func() {
 			if a.connGen != cgen || a.sessionsReqGen != reqGen {
@@ -48,17 +71,32 @@ func (a *App) refreshSessions() {
 				a.sessions = sessResp.Sessions
 				a.sessionsErr = ""
 			}
-			if wsErr == nil {
-				a.workspaces = wsResp.Workspaces
+			if needDefault && wsErr == nil && wsResp.Default != "" {
 				a.defaultCwd = wsResp.Default
-				a.fillBlankWorkspace()
 			}
+			a.workspaces = deriveWorkspaces(a.sessions, a.defaultCwd)
+			a.fillBlankWorkspace()
 			if agErr == nil {
 				a.agents = agResp.Agents
 			}
 			bump(a.sessionsRev)
 		})
 	}()
+}
+
+func deriveWorkspaces(sessions []protocol.SessionInfo, def string) []string {
+	seen := make(map[string]bool, len(sessions)+1)
+	var out []string
+	for _, info := range sessions {
+		if info.Cwd != "" && !seen[info.Cwd] {
+			seen[info.Cwd] = true
+			out = append(out, info.Cwd)
+		}
+	}
+	if def != "" && !seen[def] {
+		out = append(out, def)
+	}
+	return out
 }
 
 func (a *App) filteredGroups(query string) []workspaceGroup {
@@ -198,7 +236,10 @@ func (a *App) deleteSession(id string, removeOnly bool) {
 	cgen := a.connGen
 	go func() {
 		ctx, cancel := withTimeout()
-		err := cli.DeleteSession(ctx, protocol.DeleteSessionRequest{SessionID: id})
+		err := cli.DeleteSession(ctx, protocol.DeleteSessionRequest{
+			SessionID: id,
+			LocalOnly: removeOnly,
+		})
 		cancel()
 		a.post(func() {
 			if a.connGen != cgen {
