@@ -82,9 +82,9 @@ cmd/icon ────── 生成应用图标与托盘图标的独立开发工�
 | `imaging`、`shellenv` | 图片校验缩放与 EXIF 转正；从登录 shell 读取子进程环境；供 `tools`、`acpclient` 与 `gui` 复用 |
 | `schedule` | 定时任务类型、`schedule.json` 存取与触发判定；仅依赖标准库，由 `gui` 驱动，当前仅面向内置 Agent |
 | `limuui` | 将 `limu` Mermaid 图表场景（线条、描边、文字、字体度量）与 `limuui/mermaid` 源码高亮适配到 MyGo 1.0 绘制接口的本地薄适配层；仅依赖 `limu` 与 `mygo`，供 `gui/kit` 与 `gui/desktop` 复用 |
-| `gui/kit` | 桌面端与移动端共享的界面基础层：视觉 Token、配色方案、嵌入图标、Markdown/公式（`untie`）/Mermaid（`limuui`）渲染与图片解码；仅依赖 `protocol`、`imaging`、`limuui` 与 `mygo` |
+| `gui/kit` | 桌面端与移动端共享的界面基础层：视觉 Token、配色方案、嵌入图标、Markdown/公式（`untie`）/Mermaid（`limuui`）渲染、图片解码、对话流状态机、工具步骤/Diff/计划/输入卡/待发队列/上下文圆环与分段用量/配色色标/分段控件/渐隐边缘等共享组件与配置摘要逻辑；仅依赖 `protocol`、`imaging`、`limuui` 与 `mygo` |
 | `gui/desktop` | 桌面客户端；会话功能只经 `protocol` 使用后端，禁止 import `core`、`agent`、`store`、`hub`、`acpclient`；复用 `gui/kit`，本地实现检查器（更改、文件、终端）、工作树隔离、定时任务驱动与设置窗口 |
-| `gui/mobile` | 移动端远程控制客户端；仅经 `ws` 客户端与 `protocol.Service` 连接桌面端实例，禁止 import `core`、`agent`、`store`、`hub`、`acpclient` 及桌面终端插件；复用 `gui/kit` 与 `imaging`，实现扫码/配对码配对、证书指纹钉扎 `wss://`、系统钥匙串凭据存储、会话列表、实时流式对话、配置切换、图片附加、自由文本选择与断连重连恢复 |
+| `gui/mobile` | 移动端远程控制客户端；仅经 `ws` 客户端与 `protocol.Service` 连接桌面端实例，禁止 import `core`、`agent`、`store`、`hub`、`acpclient` 及桌面终端插件；复用 `gui/kit` 对话流、工具步骤、计划卡片、附着式待发队列、上下文圆环与用量详情、静默输入卡、原生分段控件与同心色标配色卡并适配移动端字号与触控热区，提供底部固定输入栏的新建会话空白主页、滚动近顶自动加载更早历史、左侧会话抽屉栏（含目录重名消歧、运行态/未读/错误状态与二次删除确认）、独立全屏设置页（扫码/粘贴配对码接入与外观设置）、证书指纹钉扎 `wss://`、系统钥匙串凭据存储、自由文本选择与断连重连恢复 |
 | `acp` | 预留服务端远程/协议适配包，负责在 `protocol` 与 ACP 线上格式之间转换 |
 | `ws` | 远程 WebSocket 服务端与客户端适配包，负责在 `protocol` 与 JSON/WebSocket 线上格式之间转换，提供自签名 ECDSA TLS 证书与 SHA-256 指纹钉扎、一次性配对码换取单设备 Bearer 令牌（`/pair`）及设备撤销踢线；仅依赖 `protocol`、标准库与 WebSocket 库，客户端实现 `protocol.Service` |
 
@@ -206,7 +206,7 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 
 - **`cmd/atlas-cli`**：独立只读二进制（编译产物 `atlas`），按平台置于 `resources/<os>-<arch>/bin/` 随桌面应用打包签名。通过 `store.OpenReadOnly` 提供 `history list/search/show/tool`，输出受 10 KiB 上限保护并支持超长单行 `--byte-offset` 续读。
 - **`schedule`**：只负责任务规则存取与触发点计算（本机时区、5 分钟容忍窗口、不重复触发）；由桌面进程定时轮询驱动，到点创建内置 `scheduled` 会话并发出内容。
-- **`gui`**：桌面端（`gui/desktop`）与移动端（`gui/mobile`）共享 `gui/kit`，均只在主线程读写界面状态，后台请求结果经 `Window.Update` 回到主线程并在界面切换后丢弃过期结果。桌面端除经 `protocol` 驱动内置与外部会话外，本地实现检查器（只读 Git 更改对比、文件编辑器/预览、工作目录终端）、Git 分支与工作树隔离（分支切换与同工作树运行互斥）、后台空闲会话回收（仅回收支持重载的会话，LRU 释放监视器与订阅）、独立设置窗口（含 CLI 手动安装/卸载、远程访问与外部 Agent 管理）与内置更新；详细桌面交互与视觉标准见 [gui.md](gui.md)。移动端不运行本地 Agent 与 SQLite，仅通过 `ws.Client` 控制远端桌面实例，使用 `plugins/preferences` 持久化连接地址与外观偏好，并在应用回前台或网络恢复时自动重连并经 `OpenSession` 与 `ListHistory` 追平会话状态。
+- **`gui`**：桌面端（`gui/desktop`）与移动端（`gui/mobile`）共享 `gui/kit`，均只在主线程读写界面状态，后台请求结果经 `Window.Update` 回到主线程并在界面切换后丢弃过期结果。桌面端除经 `protocol` 驱动内置与外部会话外，本地实现检查器（只读 Git 更改对比、文件编辑器/预览、工作目录终端）、Git 分支与工作树隔离（分支切换与同工作树运行互斥）、后台空闲会话回收（仅回收支持重载的会话，LRU 释放监视器与订阅）、独立设置窗口（含 CLI 手动安装/卸载、远程访问与外部 Agent 管理）与内置更新；详细桌面交互与视觉标准见 [gui.md](gui.md)。移动端不运行本地 Agent 与 SQLite，仅通过 `ws.Client` 控制远端桌面实例，使用 `mygo.Secrets` 持久化配对凭据（地址、指纹与令牌）、`plugins/preferences` 持久化外观偏好，并在应用回前台或网络恢复时自动重连并经 `OpenSession` 与 `ListHistory` 追平会话状态。
 - **系统终端中的 CLI**：由用户在设置中安装或卸载。macOS 和 Linux 使用指向随包 CLI 的符号链接。Windows 将随包 CLI 所在目录加入用户 `PATH`，排在旧版副本目录之前。卸载命令行工具时只移除 Atlas 添加的条目，Windows 安装包的卸载程序复用同一清理逻辑。各平台的 CLI 均随桌面应用原地更新。
 
 ## 测试策略与自动测试范围
@@ -232,4 +232,4 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 
 - **会话列表与跨进程同步**：同进程内由 `hub` 经 `SessionListUpdate` 实时同步各连接（含桌面端与远程移动端）的会话列表；跨进程间无实时通道，仅在写入时通过序号发现冲突；多个 App 进程并发运行可能重复触发定时任务。
 - **运行与资源限制**：单轮仅限制模型请求次数（200 次），没有时长或费用上限；任何订阅者均可取消当前轮；`ListHistory` 仍内联返回历史图片数据；高频定时任务产生的历史会话目前仅随删除任务清理。
-- **远程协议扩展（`acp`、`ws`）**：适配包负责向外部协议映射，不反过来污染 `protocol`。桌面端「设置 → 通用 → 远程访问」默认关闭，开启后默认启用自签名 ECDSA TLS（`wss://`，证书持久化于 `~/.atlas/remote-tls.pem`）与单设备 Bearer 令牌鉴权（设备哈希表持久化于 `~/.atlas/remote-devices.json`）；通过 5 分钟有效的一次性配对码（二维码或 `atlas-pair://v1` 文本串）经钉扎 TLS 的 `POST /pair` 换取设备令牌，移动端将令牌与证书指纹存入系统安全存储（`mygo.Secrets`），桌面端撤销设备时立即以关闭码 `4003` 断开该设备在线连接。服务端维护有界推送队列（溢出以关闭码 `4001` 断开慢客户端）与断连会话订阅清理。
+- **远程协议扩展（`acp`、`ws`）**：适配包负责向外部协议映射，不反过来污染 `protocol`。桌面端「设置 → 远程连接」默认关闭，开启后在局域网启用自签名 ECDSA TLS（`wss://`，证书持久化于 `~/.atlas/remote-tls.pem`）与单设备 Bearer 令牌鉴权（设备哈希表持久化于 `~/.atlas/remote-devices.json`）；移动端仅通过扫码或粘贴 5 分钟有效的一次性配对码（二维码或 `atlas-pair://v1` 文本串），经钉扎 TLS 的 `POST /pair` 换取设备令牌，并将令牌与证书指纹存入系统安全存储（`mygo.Secrets`），桌面端撤销设备时立即以关闭码 `4003` 断开该设备在线连接。服务端维护有界推送队列（溢出以关闭码 `4001` 断开慢客户端）与断连会话订阅清理。
