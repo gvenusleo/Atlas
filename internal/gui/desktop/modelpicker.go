@@ -3,12 +3,12 @@ package desktop
 import (
 	"cmp"
 	"slices"
-	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/config"
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
@@ -29,17 +29,8 @@ type modelChoice struct {
 	thinking []thinkingChoice
 }
 
-// thinkingDisplayName 统一将思考深度枚举值格式化为规范大小写文案。
-func thinkingDisplayName(v string) string {
-	switch v {
-	case "":
-		return ""
-	case "xhigh":
-		return "XHigh"
-	default:
-		return strings.ToUpper(v[:1]) + v[1:]
-	}
-}
+// thinkingDisplayName 复用 kit.ThinkingDisplayName 统一格式化思考深度文案。
+func thinkingDisplayName(v string) string { return kit.ThinkingDisplayName(v) }
 
 func configModelThinking(m config.Model) []thinkingChoice {
 	var out []thinkingChoice
@@ -78,13 +69,7 @@ func protocolModelThinking(values []protocol.ConfigValue) []thinkingChoice {
 	return out
 }
 
-func modelProvider(ref string) string {
-	provider, id, ok := strings.Cut(ref, "/")
-	if !ok || provider == "" || id == "" {
-		return ""
-	}
-	return provider
-}
+func modelProvider(ref string) string { return kit.ModelProvider(ref) }
 
 func summarizeModelChoice(
 	choices []modelChoice, modelRef, fallbackLabel, thinking string,

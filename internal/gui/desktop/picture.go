@@ -18,7 +18,6 @@ const (
 	userPictureWidth  = 240
 	userPictureHeight = 180
 
-	pictureEdge     = 2 * pictureWidth
 	userPictureEdge = 2 * userPictureWidth
 )
 
@@ -27,51 +26,24 @@ type imageLightbox struct {
 	title string
 }
 
-type picture struct {
-	data    protocol.ContentBlock
-	edge    int
-	started bool
-	bitmap  *ui.Bitmap
-	raw     []byte // 压缩字节显著小于解码像素时保留，供显示后按需恢复像素
-	err     string
-	rev     *ui.Signal[int]
-}
+// picture 复用 kit.Picture，并在桌面端扩展显示后自动回收像素缓冲的能力。
+type picture = kit.Picture
 
 func decodePicture(img protocol.ContentBlock, edge int) (*ui.Bitmap, error) {
 	return kit.DecodePicture(img, edge)
 }
 
-func decodePictureWithRaw(img protocol.ContentBlock, edge int) (*ui.Bitmap, []byte, error) {
-	return kit.DecodePictureWithRaw(img, edge)
-}
-
-func (p *picture) releaseAfterShow(c *ui.Context) {
-	if p.bitmap == nil || len(p.raw) == 0 {
+func releasePictureAfterShow(c *ui.Context, p *picture) {
+	if p.Bitmap == nil || len(p.Raw) == 0 {
 		return
 	}
-	raw, edge := p.raw, p.edge
-	releaseBitmapAfterShow(c, p.bitmap, func() (image.Image, error) {
+	raw, edge := p.Raw, p.Edge
+	releaseBitmapAfterShow(c, p.Bitmap, func() (image.Image, error) {
 		return imaging.Decode(raw, edge)
 	})
 }
 
-func (a *App) startDecode(p *picture) {
-	if p.started {
-		return
-	}
-	p.started = true
-	data, edge := p.data, p.edge
-	go func() {
-		bitmap, raw, err := decodePictureWithRaw(data, edge)
-		a.post(func() {
-			p.bitmap, p.raw, p.data = bitmap, raw, protocol.ContentBlock{}
-			if err != nil {
-				p.err = err.Error()
-			}
-			bump(p.rev)
-		})
-	}()
-}
+func (a *App) startDecode(p *picture) { p.StartDecode(a.post) }
 
 func (a *App) openLightbox(src ui.ImageSource, title string) {
 	if src == nil {
@@ -87,45 +59,45 @@ func (a *App) userPicture(p *picture) {
 	c := ui.Current()
 	a.startDecode(p)
 	ui.Dynamic(func() {
-		p.rev.Get()
-		if p.bitmap == nil {
+		p.Rev.Get()
+		if p.Bitmap == nil {
 			ui.Column().Style(
 				s.Width(userPictureWidth/2), s.Height(userPictureHeight/2), s.Padding(space2),
 				s.Radius(radiusMD), s.Background(tokenFillSubtle),
 				s.Justify(s.Center), s.Align(s.Center),
 			).Children(func() {
-				if p.err != "" {
-					note("无法预览："+p.err, captionSize, s.Palette.Danger)
+				if p.Err != "" {
+					ui.Text("无法预览："+p.Err).Selectable().
+						Style(s.FontSize(captionSize), s.TextColor(s.Palette.Danger))
 				} else {
 					loading.Ring(loading.Options{Size: iconMD, Color: s.Palette.TextMuted})
 				}
 			})
 			return
 		}
-		p.releaseAfterShow(c)
-		pixelsW, pixelsH := p.bitmap.Size()
+		releasePictureAfterShow(c, p)
+		pixelsW, pixelsH := p.Bitmap.Size()
 		scale := min(1, userPictureWidth/float32(pixelsW), userPictureHeight/float32(pixelsH))
 		w, h := float32(pixelsW)*scale, float32(pixelsH)*scale
 		ui.ButtonBase().Style(s.Radius(radiusMD)).Label("查看大图").Tooltip("点击查看大图").
-			OnClick(func() { a.openLightbox(p.bitmap, "消息图片") }).
+			OnClick(func() { a.openLightbox(p.Bitmap, "消息图片") }).
 			Children(func() {
-				ui.Image(p.bitmap).Style(s.Width(w), s.Height(h), s.Radius(radiusMD))
+				ui.Image(p.Bitmap).Style(s.Width(w), s.Height(h), s.Radius(radiusMD))
 			})
 	})
 }
 
-func (a *App) picturePreview(it *item) {
+func (a *App) picturePreview(p *picture) {
 	c := ui.Current()
-	p := it.pictures[0]
 	a.startDecode(p)
 
 	box := ui.Column().Style(s.Overflow(s.ClipX))
 	sizeFn := func() (float32, float32) {
-		p.rev.Get()
-		if p.bitmap == nil {
+		p.Rev.Get()
+		if p.Bitmap == nil {
 			return 0, 0
 		}
-		pixelsW, pixelsH := p.bitmap.Size()
+		pixelsW, pixelsH := p.Bitmap.Size()
 		maxW := float32(pictureWidth)
 		if boxW := box.Size().Get().Width; boxW > 0 {
 			maxW = min(maxW, boxW)
@@ -142,26 +114,27 @@ func (a *App) picturePreview(it *item) {
 	}))
 	box.Children(func() {
 		ui.Dynamic(func() {
-			p.rev.Get()
+			p.Rev.Get()
 			switch {
-			case p.bitmap != nil:
-				p.releaseAfterShow(c)
+			case p.Bitmap != nil:
+				releasePictureAfterShow(c, p)
 				wFn := func() float32 { w, _ := sizeFn(); return w }
 				hFn := func() float32 { _, h := sizeFn(); return h }
 				ui.ButtonBase().Style(
 					s.Position(s.Absolute), s.Top(0), s.Left(0),
 					s.Width(wFn), s.Height(hFn), s.Radius(radiusMD),
 				).Label("查看大图").Tooltip("点击查看大图").
-					OnClick(func() { a.openLightbox(p.bitmap, "图片预览") }).
+					OnClick(func() { a.openLightbox(p.Bitmap, "图片预览") }).
 					Children(func() {
-						ui.Image(p.bitmap).Style(s.Width(wFn), s.Height(hFn), s.Radius(radiusMD))
+						ui.Image(p.Bitmap).Style(s.Width(wFn), s.Height(hFn), s.Radius(radiusMD))
 					})
-			case p.err != "":
-				note("无法预览："+p.err, captionSize, s.Palette.Danger)
+			case p.Err != "":
+				ui.Text("无法预览："+p.Err).Selectable().
+					Style(s.FontSize(captionSize), s.TextColor(s.Palette.Danger))
 			default:
 				ui.Row().Style(s.Align(s.Center), s.Gap(space2)).Children(func() {
 					loading.Ring(loading.Options{Size: iconSM, Color: s.Palette.TextMuted})
-					note(it.result, captionSize, s.Palette.TextMuted)
+					ui.Text("正在载入图片…").Style(s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted))
 				})
 			}
 		})

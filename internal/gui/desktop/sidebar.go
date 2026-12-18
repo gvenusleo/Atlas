@@ -13,6 +13,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
@@ -276,15 +277,8 @@ func entry(e entrySpec) ui.Element {
 	return btn
 }
 
-// statusDot 画一个小圆点，放在与运行中指示器同大的方框里居中，两者的中心对齐。
-func statusDot(color s.Color) {
-	ui.Row().Style(
-		s.Width(runningSize), s.Height(runningSize), s.NoShrink(true),
-		s.Justify(s.Center), s.Align(s.Center),
-	).Children(func() {
-		ui.Row().Style(s.Width(space1), s.Height(space1), s.Radius(radiusXS), s.Background(color))
-	})
-}
+// statusDot 复用 kit.StatusDot 在与运行中指示器同大的方框里居中画小圆点。
+func statusDot(color s.Color) { kit.StatusDot(runningSize, color) }
 
 func statusDotAccent() {
 	statusDot(s.Palette.Accent)
@@ -715,24 +709,7 @@ func (a *App) trail(id string, updatedFn func() time.Time, menu func(*ui.Menu)) 
 }
 
 // ago 把过去的时刻格式化为紧凑的相对时间。
-func ago(at time.Time) string {
-	d := time.Since(at)
-	switch {
-	case d < time.Minute:
-		return "<1m"
-	case d < time.Hour:
-		return fmt.Sprintf("%dm", int(d.Minutes()))
-	case d < 24*time.Hour:
-		return fmt.Sprintf("%dh", int(d.Hours()))
-	case d < 7*24*time.Hour:
-		return fmt.Sprintf("%dd", int(d.Hours()/24))
-	case d < 30*24*time.Hour:
-		return fmt.Sprintf("%dw", int(d.Hours()/(7*24)))
-	case d < 365*24*time.Hour:
-		return fmt.Sprintf("%dmo", int(d.Hours()/(30*24)))
-	}
-	return fmt.Sprintf("%dy", int(d.Hours()/(365*24)))
-}
+func ago(at time.Time) string { return kit.Ago(at) }
 
 // sessionMenu 是会话的菜单，右键与行尾的 ⋯ 共用。
 func (a *App) sessionMenu(info protocol.SessionInfo, groupCwd string) func(*ui.Menu) {

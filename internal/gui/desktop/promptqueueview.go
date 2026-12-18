@@ -1,13 +1,11 @@
 package desktop
 
 import (
-	"fmt"
-	"strings"
-
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
@@ -23,11 +21,7 @@ func (a *App) promptQueuePanel(ch *chat) {
 		return len(items) > 0 || len(ch.failedDrafts) > 0
 	}
 	ui.Show(hasQueue, func() {
-		ui.Column().Key("prompt-queue").Style(
-			s.Margin(0, queueInset, 0, queueInset), s.Padding(composerPad), s.Gap(space1),
-			s.Background(s.Palette.Background), s.BorderColor(s.Palette.Border),
-			s.BorderWidth(1, 1, 0, 1), s.Radius(radiusMD, radiusMD, 0, 0),
-		).Children(func() {
+		ui.Column().Key("prompt-queue").Style(kit.QueuePanelStyle(queueInset, composerPad)).Children(func() {
 			ui.Show(func() bool {
 				ch.stateRev.Get()
 				return ch.queue.Paused && !ch.needsReopen && len(ch.queue.Items) != 0
@@ -77,11 +71,7 @@ func (a *App) promptQueuePanel(ch *chat) {
 }
 
 func queueGroup(group protocol.PromptDelivery) {
-	label := "下一轮起依次发送"
-	if group == protocol.PromptInTurn {
-		label = "插入本轮"
-	}
-	ui.Text(label).Style(
+	ui.Text(kit.QueueGroupLabel(group)).Style(
 		s.Padding(space1, space1+2), s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
 	)
 }
@@ -218,24 +208,7 @@ func (a *App) unsentPromptRows(ch *chat) {
 }
 
 func previewPrompt(prompt []protocol.ContentBlock) {
-	var text string
-	var images int
-	for _, block := range prompt {
-		switch block.Type {
-		case protocol.ContentText:
-			if text == "" {
-				text, _, _ = strings.Cut(strings.TrimSpace(block.Text), "\n")
-			}
-		case protocol.ContentImage:
-			images++
-		}
-	}
-	if images > 0 {
-		if text != "" {
-			text += " · "
-		}
-		text += fmt.Sprintf("%d 张图片", images)
-	}
+	text := kit.PromptPreviewText(prompt)
 	ui.Text(text).Style(
 		s.Grow(1), s.MinWidth(0), s.FontSize(uiSize), s.SingleLine(true),
 	).Tooltip(text)

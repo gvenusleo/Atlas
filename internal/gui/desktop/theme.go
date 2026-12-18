@@ -11,7 +11,6 @@ import (
 // 桌面端复用 kit 的基础视觉常量，并补充桌面窗口与检查器专属尺寸约定，单位为 DIP。
 const (
 	contentWidth = 720 // 阅读栏的最大宽度
-	bubbleWidth  = 680 // 用户消息的最大宽度
 
 	radiusXS = kit.RadiusXS
 	radiusSM = kit.RadiusSM
@@ -69,13 +68,6 @@ const (
 	agentPopoverW      = 280                 // 外部 Agent 状态浮层宽度
 	usagePopoverW      = 240                 // 上下文与订阅用量浮层宽度
 	quotaListMaxHeight = 240                 // 订阅额度多分组列表最大高度
-	usageBarHeight     = kit.UsageBarHeight
-	usageBarRadius     = kit.UsageBarRadius
-	quotaBarHeight     = kit.QuotaBarHeight
-	usageSwatchSize    = kit.UsageSwatchSize
-	usageSwatchRadius  = kit.UsageSwatchRadius
-	usageSegmentGap    = kit.UsageSegmentGap
-	usageSegmentMinW   = kit.UsageSegmentMinW
 
 	titleSize   = kit.TitleSize
 	headingSize = kit.HeadingSize
@@ -107,27 +99,20 @@ var (
 	schemeChoices          = kit.SchemeChoices
 	tokenSurfaceElevated   = kit.TokenSurfaceElevated
 	tokenSurfaceCode       = kit.TokenSurfaceCode
-	tokenSegmentedThumb    = kit.TokenSegmentedThumb
 	tokenFillSubtle        = kit.TokenFillSubtle
 	tokenFillHover         = kit.TokenFillHover
 	tokenFillPressed       = kit.TokenFillPressed
 	tokenFillSelected      = kit.TokenFillSelected
 	tokenFillActive        = kit.TokenFillActive
-	tokenFillActiveHover   = kit.TokenFillActiveHover
 	tokenFillDangerSubtle  = kit.TokenFillDangerSubtle
 	tokenFillDangerHover   = kit.TokenFillDangerHover
 	tokenFillDangerPressed = kit.TokenFillDangerPressed
 	tokenBorderSubtle      = kit.TokenBorderSubtle
 	tokenOutlineDot        = kit.TokenOutlineDot
-	tokenUsageReserved     = kit.TokenUsageReserved
 
 	tokenOverlayBackdrop = kit.TokenOverlayBackdrop
-	tokenCardShadowColor = kit.TokenCardShadowColor
-	tokenPopShadowColor  = kit.TokenPopShadowColor
-	tokenSegShadowColor  = kit.TokenSegShadowColor
 
 	cardShadowAttr       = kit.CardShadowAttr
-	segmentedShadowAttr  = kit.SegmentedShadowAttr
 	popoverShadowAttr    = kit.PopoverShadowAttr
 	chevronAnimAttr      = kit.ChevronAnimAttr
 	collapsiblePanelAttr = kit.CollapsiblePanelAttr
@@ -136,30 +121,19 @@ var (
 	selectedFillStyle    = kit.SelectedFillStyle
 	topSubtleBorderStyle = kit.TopSubtleBorderStyle
 
-	schemeByID              = kit.SchemeByID
-	schemeIndex             = kit.SchemeIndex
-	schemePalette           = kit.SchemePalette
-	schemeTokens            = kit.SchemeTokens
-	onMediaOverlayBg        = kit.OnMediaOverlayBg
-	onMediaOverlayFg        = kit.OnMediaOverlayFg
-	maskOpaqueColor         = kit.MaskOpaqueColor
-	bannerBg                = kit.BannerBg
-	pillBg                  = kit.PillBg
-	usageColor              = kit.UsageColor
-	quotaColor              = kit.QuotaColor
-	contextSegmentColor     = kit.ContextSegmentColor
-	contextSegmentDrawColor = kit.ContextSegmentDrawColor
-	checkerLight            = kit.CheckerLight
-	checkerDark             = kit.CheckerDark
-	buildTheme              = kit.BuildTheme
-	codeTheme               = kit.CodeTheme
-	canvasCodeTheme         = kit.CanvasCodeTheme
-	markdownCodeColors      = kit.MarkdownCodeColors
+	schemeByID         = kit.SchemeByID
+	schemeIndex        = kit.SchemeIndex
+	onMediaOverlayBg   = kit.OnMediaOverlayBg
+	onMediaOverlayFg   = kit.OnMediaOverlayFg
+	maskOpaqueColor    = kit.MaskOpaqueColor
+	bannerBg           = kit.BannerBg
+	checkerLight       = kit.CheckerLight
+	checkerDark        = kit.CheckerDark
+	buildTheme         = kit.BuildTheme
+	codeTheme          = kit.CodeTheme
+	canvasCodeTheme    = kit.CanvasCodeTheme
+	markdownCodeColors = kit.MarkdownCodeColors
 )
-
-func (a *App) currentScheme() scheme {
-	return schemeByID(a.themeCfg.Get().Palette)
-}
 
 func (a *App) peekScheme() scheme {
 	return schemeByID(a.themeCfg.Peek().Palette)

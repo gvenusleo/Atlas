@@ -12,6 +12,8 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -137,6 +139,8 @@ type App struct {
 	tray *mygo.Tray // 托盘图标；偏好为不显示、或建不起来时为空
 
 	remote      *ws.Server // 桌面端内置 WebSocket 远程服务，测试时可为空
+	remoteMu    sync.Mutex
+	remoteOpGen atomic.Uint64
 	remoteGen   int
 	remoteErr   string
 	remoteRev   *ui.Signal[int]
@@ -394,15 +398,15 @@ func (a *App) refreshOpenEditorsAndTerminals(sc scheme) {
 				sh.term.SetFont(termFont)
 			}
 		}
-		for _, it := range ch.items {
-			if it.call == nil {
+		for _, it := range ch.stream.Items {
+			if it.Call == nil {
 				continue
 			}
-			if it.call.code != nil {
-				it.call.code.Theme, it.call.code.Font = ct, codeFont
-				it.call.code.Refresh()
+			if it.Call.Code != nil {
+				it.Call.Code.Theme, it.Call.Code.Font = ct, codeFont
+				it.Call.Code.Refresh()
 			}
-			for _, d := range it.call.diffs {
+			for _, d := range it.Call.Diffs {
 				d.Theme, d.Font = ct, codeFont
 				d.Refresh()
 			}
@@ -426,9 +430,9 @@ func (a *App) refreshOpenEditorScrollbars() {
 				}
 			}
 		}
-		for _, it := range ch.items {
-			if it.call != nil && it.call.code != nil {
-				it.call.code.Refresh()
+		for _, it := range ch.stream.Items {
+			if it.Call != nil && it.Call.Code != nil {
+				it.Call.Code.Refresh()
 			}
 		}
 	}

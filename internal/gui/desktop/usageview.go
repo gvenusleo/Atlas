@@ -6,20 +6,17 @@ import (
 	"fmt"
 	"math"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/egoist/mygo/plugins/loading"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
-const (
-	quotaFreshTTL    = 60 * time.Second
-	quotaTickPadding = 50 * time.Millisecond
-)
+const quotaFreshTTL = 60 * time.Second
 
 var usageBtnStyle = s.Of(
 	s.Width(controlHeightSM), s.Height(controlHeightSM),
@@ -37,11 +34,6 @@ type agentQuotaState struct {
 	inFlightGen uint64
 	err         string
 	seq         int
-}
-
-type barSegment struct {
-	tokens int64
-	color  s.Color
 }
 
 // contextUsageButton 绘制底栏右端的上下文占用圆环按钮，点击向上弹出上下文与订阅用量浮层。
@@ -86,24 +78,9 @@ func (a *App) contextUsageButton(ch *chat) {
 				}
 			})
 		btn.Children(func() {
-			ring := ui.Box().Style(s.Width(iconMD), s.Height(iconMD), s.Rotate(-90))
-			ring.Draw(func(p *ui.Painter, r ui.Rect) {
-				var used float32
-				if ch.usage.ContextWindow > 0 {
-					used = min(max(float32(ch.usage.Used)/float32(ch.usage.ContextWindow), 0), 1)
-				}
-				cx, cy, radius := r.X+r.W/2, r.Y+r.H/2, r.W/2-1.5
-				p.StrokePath((&ui.Path{}).Circle(cx, cy, radius), 2, tokenFillHover)
-				if used > 0 {
-					arc := (&ui.Path{}).Circle(cx, cy, radius).Trim(0, used)
-					p.StrokePath(arc, 2, usageColor(used))
-				}
-			})
-			ui.Effect(func() {
-				usedRatio()
-				a.themeCfg.Get()
-				ring.Repaint()
-			})
+			kit.UsageRing(iconMD, func() { ch.stateRev.Get() }, func() protocol.Usage {
+				return ch.usage
+			}, a.themeCfg)
 		})
 		ui.PopoverBase(btn, ch.usageOpen, func(panel ui.Element) {
 			upwardPopupPanel(panel).Style(
@@ -152,224 +129,14 @@ func (a *App) drawUsagePopover(ch *chat, hasContext, hasQuota func() bool) {
 }
 
 func drawContextSection(a *App, ch *chat) {
-	usageFn := func() protocol.Usage {
-		ch.stateRev.Get()
-		return ch.usage
-	}
-	ui.Column().Key("usage-context").Style(s.Gap(space2)).Children(func() {
-		ui.Row().Style(s.Align(s.Center), s.Gap(space2)).Children(func() {
-			ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(space2)).Children(func() {
-				ui.Text("上下文").Style(
-					s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
-				)
-				ui.Text(func() string {
-					u := usageFn()
-					if u.ContextWindow <= 0 {
-						return "0%"
-					}
-					used := min(max(float32(u.Used)/float32(u.ContextWindow), 0), 1)
-					return fmt.Sprintf("%.0f%%", used*100)
-				}).ContentTransition(ui.ContentTransition{Numeric: true}).Style(
-					s.FontSize(uiSize), s.SingleLine(true),
-				)
-			})
-			ui.Text(func() string {
-				u := usageFn()
-				return fmt.Sprintf("%s / %s", formatTokens(u.Used), formatTokens(u.ContextWindow))
-			}).ContentTransition(ui.ContentTransition{Numeric: true}).Style(
-				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
-			)
-		})
-		drawContextBar(a, ch)
-		ui.Dynamic(func() {
-			if u := usageFn(); len(u.Segments) > 0 {
-				drawContextLegend(a.currentScheme(), u)
-			}
-		})
-	})
-}
-
-func drawContextBar(a *App, ch *chat) {
-	bar := ui.Box().Key("usage-context-bar").Style(s.Height(usageBarHeight))
-	bar.Draw(func(p *ui.Painter, r ui.Rect) {
-		u := ch.usage
-		var usedRatio float32
-		if u.ContextWindow > 0 {
-			usedRatio = min(max(float32(u.Used)/float32(u.ContextWindow), 0), 1)
-		}
-		segs, total := buildContextBarSegments(p.Theme(), a.peekScheme(), u, usedRatio)
-		if r.W <= 0 || len(segs) == 0 || total <= 0 {
-			p.Fill(r, tokenFillHover, usageBarRadius)
-			return
-		}
-		widths := allocateBarWidths(r.W, segs, total)
-		x := r.X
-		for i, seg := range segs {
-			if widths[i] <= 0 {
-				continue
-			}
-			p.Fill(ui.Rect{X: x, Y: r.Y, W: widths[i], H: r.H}, seg.color, usageBarRadius)
-			x += widths[i] + usageSegmentGap
-		}
-	})
-	ui.Effect(func() {
-		ch.stateRev.Get()
-		a.themeCfg.Get()
-		bar.Repaint()
-	})
-}
-
-func buildContextBarSegments(
-	t *ui.Theme, sc scheme, u protocol.Usage, usedRatio float32,
-) ([]barSegment, int64) {
-	var segs []barSegment
-	if len(u.Segments) > 0 {
-		for _, kind := range [...]protocol.ContextSegmentKind{
-			protocol.ContextSegmentSystem,
-			protocol.ContextSegmentSkills,
-			protocol.ContextSegmentTools,
-			protocol.ContextSegmentMessages,
-		} {
-			if tok := segmentTokens(u.Segments, kind); tok > 0 {
-				c := contextSegmentDrawColor(t, sc, kind)
-				segs = append(segs, barSegment{tokens: tok, color: c})
-			}
-		}
-		if free := max(0, u.ContextWindow-u.Used-u.Reserved); free > 0 {
-			segs = append(segs, barSegment{tokens: free, color: tokenFillHover})
-		}
-		if u.Reserved > 0 {
-			segs = append(segs, barSegment{tokens: u.Reserved, color: tokenUsageReserved})
-		}
-	} else {
-		if u.Used > 0 {
-			segs = append(segs, barSegment{tokens: u.Used, color: usageColor(usedRatio)})
-		}
-		if free := max(0, u.ContextWindow-u.Used); free > 0 {
-			segs = append(segs, barSegment{tokens: free, color: tokenFillHover})
-		}
-	}
-	var total int64
-	for _, seg := range segs {
-		total += seg.tokens
-	}
-	return segs, total
-}
-
-// allocateBarWidths 按占比分配各段宽度，为极小非零段保留最小可见宽度且保证总和不超出容器宽度。
-func allocateBarWidths(totalW float32, segs []barSegment, total int64) []float32 {
-	n := len(segs)
-	widths := make([]float32, n)
-	avail := totalW - float32(n-1)*usageSegmentGap
-	if avail <= 0 {
-		return widths
-	}
-	minW := min(float32(usageSegmentMinW), avail/float32(n))
-	var deficit, flex float32
-	for i, seg := range segs {
-		w := avail * float32(seg.tokens) / float32(total)
-		if w < minW {
-			deficit += minW - w
-			widths[i] = minW
-		} else {
-			widths[i] = w
-			flex += w - minW
-		}
-	}
-	if deficit > 0 && flex > 0 {
-		scale := max(0, (flex-deficit)/flex)
-		for i, w := range widths {
-			if w > minW {
-				widths[i] = minW + (w-minW)*scale
-			}
-		}
-	}
-	return widths
-}
-
-func drawContextLegend(sc scheme, u protocol.Usage) {
-	free := max(0, u.ContextWindow-u.Used-u.Reserved)
-	type legendEntry struct {
-		label    string
-		tokens   int64
-		color    s.Color
-		outlined bool
-	}
-	rows := [3][2]legendEntry{
-		{
-			{
-				label:  "系统",
-				tokens: segmentTokens(u.Segments, protocol.ContextSegmentSystem),
-				color:  contextSegmentColor(sc, protocol.ContextSegmentSystem),
-			},
-			{
-				label:  "工具",
-				tokens: segmentTokens(u.Segments, protocol.ContextSegmentTools),
-				color:  contextSegmentColor(sc, protocol.ContextSegmentTools),
-			},
-		},
-		{
-			{
-				label:  "技能",
-				tokens: segmentTokens(u.Segments, protocol.ContextSegmentSkills),
-				color:  contextSegmentColor(sc, protocol.ContextSegmentSkills),
-			},
-			{
-				label:  "消息",
-				tokens: segmentTokens(u.Segments, protocol.ContextSegmentMessages),
-				color:  contextSegmentColor(sc, protocol.ContextSegmentMessages),
-			},
-		},
-		{
-			{
-				label:    "剩余",
-				tokens:   free,
-				color:    s.Palette.Surface,
-				outlined: true,
-			},
-			{
-				label:  "预留",
-				tokens: u.Reserved,
-				color:  tokenUsageReserved,
-			},
-		},
-	}
-	ui.Column().Key("usage-legend").Style(s.Gap(space2), s.Padding(space1, 0, 0, 0)).Children(func() {
-		for _, pair := range rows {
-			ui.Row().Style(s.Gap(space5), s.Align(s.Center)).Children(func() {
-				for _, item := range pair {
-					ui.Row().Style(
-						s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(space2),
-					).Children(func() {
-						dot := ui.Box().Style(
-							s.Width(usageSwatchSize), s.Height(usageSwatchSize),
-							s.Radius(usageSwatchRadius), s.NoShrink(true),
-							s.Background(item.color),
-						)
-						if item.outlined {
-							dot.Style(s.BorderWidth(1), s.BorderColor(s.Palette.Border))
-						}
-						ui.Text(item.label).Style(
-							s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
-							s.SingleLine(true), s.Grow(1), s.MinWidth(0),
-						)
-						ui.Text(formatTokens(item.tokens)).Style(
-							s.FontSize(captionSize), s.SingleLine(true),
-						)
-					})
-				}
-			})
-		}
-	})
-}
-
-func segmentTokens(segments []protocol.ContextSegment, kind protocol.ContextSegmentKind) int64 {
-	for _, seg := range segments {
-		if seg.Kind == kind {
-			return seg.Tokens
-		}
-	}
-	return 0
+	kit.ContextUsageSection(
+		func() { ch.stateRev.Get() },
+		func() protocol.Usage { return ch.usage },
+		a.peekScheme,
+		a.themeCfg,
+		uiSize,
+		captionSize,
+	)
 }
 
 func (a *App) drawQuotaSection(agentID string) {
@@ -584,26 +351,13 @@ func (a *App) drawQuotaBucket(agentID string, groupIdx, bucketIdx int, tick *ui.
 				)
 			})
 		})
-		bar := ui.Box().Style(s.Height(quotaBarHeight))
-		bar.Draw(func(p *ui.Painter, r ui.Rect) {
-			var remaining float32
+		kit.QuotaProgressBar(func() { a.quotaRev.Get() }, func() float32 {
 			if st := a.quotas[agentID]; st != nil && groupIdx < len(st.groups) &&
 				bucketIdx < len(st.groups[groupIdx].Buckets) {
-				remaining = float32(min(max(st.groups[groupIdx].Buckets[bucketIdx].RemainingFraction, 0), 1))
+				return float32(st.groups[groupIdx].Buckets[bucketIdx].RemainingFraction)
 			}
-			radius := r.H / 2
-			p.Fill(r, tokenFillHover, radius)
-			if remaining <= 0 || r.W <= 0 {
-				return
-			}
-			fillW := max(min(r.W*remaining, r.W), min(r.W, quotaBarHeight))
-			p.Fill(ui.Rect{X: r.X, Y: r.Y, W: fillW, H: r.H}, quotaColor(remaining), radius)
-		})
-		ui.Effect(func() {
-			a.quotaRev.Get()
-			a.themeCfg.Get()
-			bar.Repaint()
-		})
+			return 0
+		}, a.themeCfg)
 	})
 }
 
@@ -699,65 +453,10 @@ func (a *App) loadAgentQuota(agentID string, refresh bool) {
 	}()
 }
 
-// nextQuotaResetTick 返回全部额度桶下一次倒计时文本变化的最短等待时间。
 func nextQuotaResetTick(groups []protocol.QuotaGroup, now time.Time) time.Duration {
-	var minWait time.Duration
-	for _, g := range groups {
-		for _, b := range g.Buckets {
-			if b.ResetAt.IsZero() {
-				continue
-			}
-			diff := b.ResetAt.Sub(now)
-			if diff <= 0 {
-				continue
-			}
-			wait := diff % time.Minute
-			if wait == 0 {
-				wait = time.Minute
-			}
-			wait += quotaTickPadding
-			if minWait == 0 || wait < minWait {
-				minWait = wait
-			}
-		}
-	}
-	return minWait
-}
-
-func formatTokens(n int64) string {
-	switch {
-	case n >= 1_000_000:
-		return strings.TrimSuffix(fmt.Sprintf("%.1f", float64(n)/1e6), ".0") + "M"
-	case n >= 1000:
-		return strings.TrimSuffix(fmt.Sprintf("%.1f", float64(n)/1e3), ".0") + "k"
-	}
-	return strconv.FormatInt(n, 10)
+	return kit.NextQuotaResetTick(groups, now)
 }
 
 func formatQuotaReset(resetAt time.Time, remaining float32, now time.Time) string {
-	if resetAt.IsZero() {
-		if remaining >= 0.999 {
-			return "未开始计窗"
-		}
-		return ""
-	}
-	diff := resetAt.Sub(now)
-	if diff <= 0 {
-		return "即将重置"
-	}
-	totalMins := max(int(math.Ceil(diff.Minutes())), 1)
-	days := totalMins / (24 * 60)
-	hours := (totalMins % (24 * 60)) / 60
-	mins := totalMins % 60
-	var parts []string
-	if days > 0 {
-		parts = append(parts, fmt.Sprintf("%dd", days))
-	}
-	if hours > 0 {
-		parts = append(parts, fmt.Sprintf("%dh", hours))
-	}
-	if mins > 0 {
-		parts = append(parts, fmt.Sprintf("%dm", mins))
-	}
-	return strings.Join(parts, " ")
+	return kit.FormatQuotaReset(resetAt, remaining, now)
 }

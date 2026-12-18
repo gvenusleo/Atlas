@@ -11,6 +11,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
@@ -33,11 +34,6 @@ var (
 		s.Align(s.Center), s.Gap(space1),
 		s.Hover(s.Background(tokenFillHover)),
 		s.Pressed(s.Background(tokenFillPressed)),
-	)
-	jumpLatestBtnStyle = s.Of(
-		s.Radius((controlHeightMD+space1)/2),
-		s.BorderWidth(1), s.BorderColor(s.Palette.Border),
-		popoverShadowAttr,
 	)
 )
 
@@ -67,7 +63,7 @@ func (a *App) view() {
 		a.showTasksSig.Get()
 		if ch != nil {
 			ch.stateRev.Get()
-			ch.blocksSig.Get()
+			ch.stream.BlocksSig.Get()
 			a.syncMenuState(ch)
 		}
 	})
@@ -582,7 +578,7 @@ func (a *App) chatMain(ch *chat, navShown *ui.Animated) {
 func (a *App) conversation(ch *chat, navShown *ui.Animated) {
 	runTarget := func() float32 {
 		r := ch.runSig.Get()
-		ch.blocksSig.Get()
+		ch.stream.BlocksSig.Get()
 		if r.Running && r.Kind != protocol.RunCompaction && !ch.isCompacting() {
 			return 1
 		}
@@ -594,7 +590,7 @@ func (a *App) conversation(ch *chat, navShown *ui.Animated) {
 	})
 	isWelcome := ui.NewMemo(func() bool {
 		ch.stateRev.Get()
-		return len(ch.blocksSig.Get()) == 0 && !ch.loading && !ch.runSig.Get().Running && !showRun.Get()
+		return len(ch.stream.BlocksSig.Get()) == 0 && !ch.loading && !ch.runSig.Get().Running && !showRun.Get()
 	})
 
 	ui.Column().Key(ch.key).Style(
@@ -617,16 +613,11 @@ func (a *App) conversation(ch *chat, navShown *ui.Animated) {
 func (a *App) welcome(ch *chat) {
 	ui.Column().Style(s.Grow(1), s.Justify(s.Center)).Children(func() {
 		column(0, func() {
-			ui.Text("今天想做点什么？").Style(
-				s.FontSize(titleSize), s.TextAlign(s.Center),
-				s.Padding(0, 0, space6+space1, 0),
-			)
+			ui.Text("今天想做点什么？").Style(kit.WelcomeTitleStyle)
 			a.composer(ch)
 		})
 	})
 }
-
-var runStatusRow = &chatBlock{id: 0}
 
 // messages 构建消息列表，跟随末尾直到用户上滚。
 func (a *App) messages(ch *chat, showRun *ui.Memo[bool], runAlpha *ui.Animated) {
@@ -634,11 +625,11 @@ func (a *App) messages(ch *chat, showRun *ui.Memo[bool], runAlpha *ui.Animated) 
 		if !showRun.Get() {
 			return false
 		}
-		blocks := ch.blocksSig.Get()
-		return len(blocks) > 0 && blocks[len(blocks)-1].kind == blockReplyActions
+		blocks := ch.stream.BlocksSig.Get()
+		return len(blocks) > 0 && blocks[len(blocks)-1].Kind == kit.BlockReplyActions
 	})
 	rows := ui.NewMemoFunc(func() []*chatBlock {
-		blocks := ch.blocksSig.Get()
+		blocks := ch.stream.BlocksSig.Get()
 		if !showRun.Get() {
 			return blocks
 		}
@@ -667,20 +658,10 @@ func (a *App) messages(ch *chat, showRun *ui.Memo[bool], runAlpha *ui.Animated) 
 			ch.stateRev.Get()
 			return !ch.loading
 		}, func() {
-			ui.Show(func() bool {
-				ch.stateRev.Get()
-				return ch.paging
-			}, func() {
-				ui.Row().Style(s.Justify(s.Center), s.Padding(space2, 0)).Children(func() {
-					ui.Text("正在加载更早记录…").Style(
-						s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
-					)
-				})
-			})
 			if ch.listScroll == nil {
 				ch.listScroll = ui.NewScrollState()
 			}
-			list := ui.List(rows, func(cb *chatBlock) int { return cb.id },
+			list := ui.List(rows, func(cb *chatBlock) int { return cb.ID },
 				func(cb *chatBlock, r ui.ListRow) {
 					a.messageRow(ch, cb, r, rows, attachedRun, runAlpha)
 				}).FollowEnd().FollowAnimation(ui.Smooth).Style(s.Grow(1))
@@ -691,12 +672,33 @@ func (a *App) messages(ch *chat, showRun *ui.Memo[bool], runAlpha *ui.Animated) 
 				ch.stateRev.Get()
 				_ = ch.listScroll.Y()
 				first, last := list.Visible()
-				return [4]int{first, last, int(ch.seekSeq), len(ch.blocksSig.Get())}
+				return [4]int{first, last, int(ch.seekSeq), len(ch.stream.BlocksSig.Get())}
 			}, func(_, _ [4]int) {
-				ch.seek(ch.blocksSig.Peek())
+				ch.seek(ch.stream.BlocksSig.Peek())
 				a.loadOlder(ch)
 			})
 			edges()
+			ui.Show(func() bool {
+				ch.stateRev.Get()
+				return ch.paging
+			}, func() {
+				ui.Row().Style(
+					s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(space2),
+					s.Justify(s.Center),
+				).PassThrough(true).Children(func() {
+					ui.Row().Style(
+						s.Align(s.Center), s.Gap(space1+2), s.Padding(space1, space3),
+						s.Radius(radiusLG), s.Background(tokenSurfaceElevated),
+						s.BorderWidth(1), s.BorderColor(tokenBorderSubtle), cardShadowAttr,
+					).Children(func() {
+						loading.Ring(loading.Options{Size: iconXS, Color: s.Palette.TextMuted}).
+							Style(s.NoShrink(true))
+						ui.Text("正在加载更早记录…").Style(
+							s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+						)
+					})
+				})
+			})
 			ui.Show(func() bool {
 				return len(rows.Get()) > 0 && !list.AtEnd()
 			}, func() {
@@ -742,26 +744,26 @@ func (a *App) messageRow(
 	}
 	// 垂直间距放在挂载悬停监听的内容列上，避免同一回复相邻段落间的空隙导致底栏闪烁。
 	var colPad s.Attr
-	switch cb.kind {
-	case blockReplyPart:
+	switch cb.Kind {
+	case kit.BlockReplyPart:
 		colPad = s.Padding(func() s.Edges {
 			padTop := float32(space1 + 1)
 			if i := r.Index(); i > 0 {
-				if all := rows.Get(); i < len(all) && all[i-1].reply == cb.reply {
+				if all := rows.Get(); i < len(all) && all[i-1].Reply == cb.Reply {
 					padTop = space2 + 2
 				}
 			}
 			return s.Pad(padTop, 0, 0, 0)
 		})
-	case blockReplyActions:
+	case kit.BlockReplyActions:
 		colPad = s.Padding(0, 0, space1+1, 0)
 	default:
 		colPad = s.Padding(space1+1, 0)
 	}
 	ui.Row().Style(s.Justify(s.Center), marginAttr, s.Padding(0, gutter)).Children(func() {
 		col := ui.Column().Style(s.Grow(1), s.MinWidth(0), s.MaxWidth(contentWidth), colPad)
-		if cb.reply != nil {
-			bindReplyRow(col, cb.reply, cb.id)
+		if cb.Reply != nil {
+			bindReplyRow(col, cb.Reply, cb.ID)
 		}
 		col.Children(func() { a.blockView(ch, cb) })
 	})
@@ -769,11 +771,11 @@ func (a *App) messageRow(
 
 func bindReplyRow(col ui.Element, rg *replyGroup, rowID int) {
 	c := ui.Current()
-	col.OnHover(func(in bool) { rg.setHover(rowID, in) })
-	ui.Watch(col.FocusWithin, func(in, _ bool) { rg.setFocus(rowID, in) })
+	col.OnHover(func(in bool) { rg.SetHover(rowID, in) })
+	ui.Watch(col.FocusWithin, func(in, _ bool) { rg.SetFocus(rowID, in) })
 	ui.OnCleanup(func() {
-		if rg.dropRow(rowID) {
-			c.Post(rg.syncActive)
+		if rg.DropRow(rowID) {
+			c.Post(rg.SyncActive)
 		}
 	})
 }
@@ -799,56 +801,11 @@ func (ch *chat) handleMessageScroll(ev ui.ScrollEvent) bool {
 	return false
 }
 
-func edges() {
-	c := ui.Current()
-	for _, bottom := range []bool{false, true} {
-		angle := float32(180)
-		posAttr := s.Top(0)
-		if bottom {
-			angle = 0
-			posAttr = s.Bottom(0)
-		}
-		ui.Box().Style(
-			s.Position(s.Absolute), s.Left(0), s.Right(0), posAttr, s.Height(edgeHeight),
-			s.Dynamic(func() s.Attr {
-				t := c.Theme()
-				const steps = 8
-				fade := make([]ui.GradientStop, steps+1)
-				for i := range fade {
-					u := float32(i) / steps
-					fade[i] = ui.GradientStop{Color: t.Background.Alpha((1 - u) * (1 - u)), At: u}
-				}
-				return ui.GradientFill(ui.LinearGradient{Angle: angle, Stops: fade})
-			}),
-		).PassThrough(true)
-	}
-}
+func edges() { kit.ListFadeEdges(edgeHeight) }
 
 func (a *App) jumpToLatest(ch *chat, list *ui.ListElement[*chatBlock, int]) {
-	c := ui.Current()
-	const gap = space2 + 2
-	size := float32(controlHeightMD + space1)
-	ui.Column().Key("jump-to-latest").Style(
-		s.Position(s.Absolute), s.Left(0), s.Right(0), s.Bottom(0),
-		s.Height(size+gap), s.MaxHeight(s.Percent(100)), s.Align(s.Center),
-	).Children(func() {
-		ui.ButtonBase().Style(
-			jumpLatestBtnStyle,
-			s.Dynamic(func() s.Attr {
-				t := c.Theme()
-				base := t.Resolve(tokenSurfaceElevated)
-				return s.Of(
-					s.Background(base),
-					s.Hover(s.Background(t.SurfaceHover.Over(base))),
-					s.Pressed(s.Background(t.SurfacePressed.Over(base))),
-				)
-			}),
-			s.Width(size), s.Height(size), s.MaxHeight(s.Percent(100)),
-		).Label("回到最新").Tooltip("回到最新").OnClick(func() {
-			ch.ignoreScrollMomentum = true
-			list.ScrollToEnd()
-		}).Children(func() {
-			ui.Icon(arrowDownIcon).Style(s.FontSize(iconMD), s.TextColor(s.Palette.TextMuted))
-		})
+	kit.JumpToLatestButton(controlHeightMD+space1, space2+2, func() {
+		ch.ignoreScrollMomentum = true
+		list.ScrollToEnd()
 	})
 }

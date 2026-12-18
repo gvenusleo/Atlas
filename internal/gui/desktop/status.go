@@ -4,13 +4,13 @@ import (
 	"cmp"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/egoist/mygo/plugins/loading"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
@@ -241,33 +241,7 @@ func findConfigOption(ch *chat, id string) (protocol.ConfigOption, bool) {
 }
 
 func orderedConfigOptions(opts []protocol.ConfigOption) []protocol.ConfigOption {
-	var out []protocol.ConfigOption
-	for _, opt := range opts {
-		if opt.Type == protocol.ConfigTypeBoolean || len(opt.Options) > 0 {
-			out = append(out, opt)
-		}
-	}
-	slices.SortStableFunc(out, func(a, b protocol.ConfigOption) int {
-		return cmp.Compare(configCategoryRank(a.Category), configCategoryRank(b.Category))
-	})
-	return out
-}
-
-func configCategoryRank(cat string) int {
-	switch cat {
-	case protocol.ConfigCategoryMode:
-		return 0
-	case protocol.ConfigCategoryModel:
-		return 1
-	case protocol.ConfigCategoryThoughtLevel:
-		return 2
-	case protocol.ConfigCategorySpeed:
-		return 3
-	case protocol.ConfigCategoryModelConfig:
-		return 4
-	default:
-		return 5
-	}
+	return kit.OrderedConfigOptions(opts)
 }
 
 func (a *App) drawDynamicConfigOption(ch *chat, id, typ string) {
@@ -350,14 +324,7 @@ func (a *App) drawBooleanConfigOption(ch *chat, id string, disabled func() bool)
 	})
 }
 
-func currentOptionLabel(opt protocol.ConfigOption) string {
-	for _, v := range opt.Options {
-		if v.Value == opt.CurrentValue {
-			return cmp.Or(v.Name, v.Value)
-		}
-	}
-	return cmp.Or(opt.CurrentValue, opt.Name)
-}
+func currentOptionLabel(opt protocol.ConfigOption) string { return kit.CurrentOptionLabel(opt) }
 
 func (a *App) renderSelectConfigItems(
 	m *ui.MenuParts, open *ui.Signal[bool], ch *chat, opt protocol.ConfigOption,

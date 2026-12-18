@@ -5,14 +5,13 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 )
 
 // 配色选择器的版式尺寸，单位为 DIP。
 const (
-	paletteColumns     = 4
-	paletteItemHeight  = 32
-	paletteSwatchOuter = 14
-	paletteSwatchInner = 8
+	paletteColumns    = 4
+	paletteItemHeight = 32
 )
 
 var paletteCardBaseStyle = s.Of(
@@ -28,21 +27,8 @@ var paletteCardBaseStyle = s.Of(
 	),
 )
 
-// paletteRingSwatch 画同心圆形色标：外圈为画布底色，内圆为强调色。
-func paletteRingSwatch(sc scheme) {
-	ui.Row().Style(
-		s.Width(paletteSwatchOuter), s.Height(paletteSwatchOuter), s.NoShrink(true),
-		s.Radius(paletteSwatchOuter/2), s.Justify(s.Center), s.Align(s.Center),
-		s.Background(s.LightDark(sc.Light.Canvas, sc.Dark.Canvas)),
-		s.BorderWidth(1), s.BorderColor(s.Palette.Border),
-	).Children(func() {
-		ui.Box().Style(
-			s.Width(paletteSwatchInner), s.Height(paletteSwatchInner),
-			s.Radius(paletteSwatchInner/2),
-			s.Background(s.LightDark(sc.Light.Accent, sc.Dark.Accent)),
-		)
-	})
-}
+// paletteRingSwatch 复用 kit.PaletteRingSwatch 画同心圆形色标。
+func paletteRingSwatch(sc scheme) { kit.PaletteRingSwatch(sc) }
 
 // paletteCards 画 4×2 无边框配色网格，点选或用方向键立即生效。
 func (a *App) paletteCards() {

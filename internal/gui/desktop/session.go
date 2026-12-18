@@ -406,16 +406,16 @@ func (a *App) loadOlder(ch *chat) {
 	if (last < first || first >= olderNear) && ch.seekSeq == 0 {
 		return
 	}
-	if ch.loading || ch.paging || ch.oldest <= 1 {
+	if ch.loading || ch.paging || ch.stream.Oldest <= 1 {
 		return
 	}
 	limit := historyPage
 	if ch.seekSeq > 0 {
-		limit = min(limit, int(ch.oldest-ch.seekSeq))
+		limit = min(limit, int(ch.stream.Oldest-ch.seekSeq))
 	}
 	ch.paging = true
 	ch.bump()
-	id, before, gen := ch.id, ch.oldest, ch.starts
+	id, before, gen := ch.id, ch.stream.Oldest, ch.starts
 	go func() {
 		history, err := a.service.ListHistory(context.Background(),
 			protocol.ListHistoryRequest{SessionID: id, Before: before, Limit: limit})
@@ -425,7 +425,7 @@ func (a *App) loadOlder(ch *chat) {
 				return
 			}
 			if err != nil {
-				ch.err, ch.oldest, ch.seekSeq = err.Error(), 0, 0 // 不再重试
+				ch.err, ch.stream.Oldest, ch.seekSeq = err.Error(), 0, 0 // 不再重试
 				ch.bump()
 				return
 			}

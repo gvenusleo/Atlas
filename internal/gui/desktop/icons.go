@@ -42,7 +42,6 @@ var (
 	scrollIcon           = kit.ScrollIcon
 	packageIcon          = kit.PackageIcon
 	plugIcon             = kit.PlugIcon
-	circleIcon           = kit.CircleIcon
 	openFileIcon         = kit.OpenFileIcon
 	atlasAgentIcon       = kit.AtlasAgentIcon
 	claudeAgentIcon      = kit.ClaudeAgentIcon

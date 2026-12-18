@@ -2,6 +2,7 @@ package kit
 
 import (
 	"embed"
+	"strings"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -77,3 +78,31 @@ var (
 	GrokAgentIcon        = Icon("agents/grok")
 	ACPAgentIcon         = Icon("agents/acp")
 )
+
+// AgentIcon 按标识或名称返回单色 Agent 图标，内置会话返回 Atlas，未知外部 Agent 回退 ACP 图标。
+func AgentIcon(id, name string) *ui.SVG {
+	if id == "" {
+		return AtlasAgentIcon
+	}
+	hay := strings.ToLower(id + " " + name)
+	switch {
+	case strings.Contains(hay, "claude"):
+		return ClaudeAgentIcon
+	case strings.Contains(hay, "codex"):
+		return CodexAgentIcon
+	case strings.Contains(hay, "antigravity"):
+		return AntigravityAgentIcon
+	case strings.Contains(hay, "opencode"):
+		return OpenCodeAgentIcon
+	case strings.Contains(hay, "cursor"):
+		return CursorAgentIcon
+	case strings.Contains(hay, "copilot"):
+		return CopilotAgentIcon
+	case strings.Contains(hay, "grok"):
+		return GrokAgentIcon
+	case strings.Contains(hay, "pi"):
+		return PiAgentIcon
+	default:
+		return ACPAgentIcon
+	}
+}

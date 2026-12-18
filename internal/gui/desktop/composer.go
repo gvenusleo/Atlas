@@ -9,47 +9,26 @@ import (
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
 const (
-	composerPad    = space1 + 2
-	composerButton = controlHeightMD + 2
-	thumbSize      = 56
-	removeSize     = space5
+	composerPad    = kit.ComposerPad
+	composerButton = kit.ComposerButton
+	thumbSize      = kit.ThumbSize
+	removeSize     = kit.RemoveSize
 	composerInset  = composerPad + (composerButton-iconMD)/2
 )
 
 var (
-	composerActionBaseStyle = s.Of(
-		s.Width(composerButton), s.Height(composerButton), s.Padding(0),
-		s.Radius(composerButton/2), s.AlignSelf(s.End),
-		s.Justify(s.Center), s.Align(s.Center),
-	)
-	composerSendStyle = s.Of(
-		composerActionBaseStyle,
-		s.Background(s.Palette.Accent),
-		s.Hover(s.Background(s.Palette.AccentHover)),
-		s.Pressed(s.Background(s.Palette.AccentPressed)),
-	)
-	composerSendDisabledStyle = s.Of(
-		composerActionBaseStyle,
-		s.Background(tokenFillSubtle),
-	)
-	composerStopStyle = s.Of(
-		composerActionBaseStyle,
-		s.Background(tokenFillDangerSubtle),
-		s.Hover(s.Background(tokenFillDangerHover)),
-		s.Pressed(s.Background(tokenFillDangerPressed)),
-	)
-	composerImageBtnStyle = s.Of(
-		composerActionBaseStyle,
-	)
-	composerImageBtnEnabledStyle = s.Of(
-		s.Hover(s.Background(tokenFillHover)),
-		s.Pressed(s.Background(tokenFillPressed)),
-	)
-	thumbRemoveBtnStyle = s.Of(
+	composerActions              = kit.NewComposerActionStyles(composerButton)
+	composerSendStyle            = composerActions.Send
+	composerSendDisabledStyle    = composerActions.SendDisabled
+	composerStopStyle            = composerActions.Stop
+	composerImageBtnStyle        = composerActions.Image
+	composerImageBtnEnabledStyle = composerActions.ImageEnabled
+	thumbRemoveBtnStyle          = s.Of(
 		s.Position(s.Absolute), s.Top(space1), s.Right(space1),
 		s.Width(removeSize), s.Height(removeSize), s.Padding(0), s.HitSlop(4),
 		s.Radius(radiusMD), s.Justify(s.Center), s.Align(s.Center),

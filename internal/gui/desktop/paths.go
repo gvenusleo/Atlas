@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 )
 
 // 路径列表的参数：walkLimit 是遍历时最多列出的文件数，免得在巨大的目录里
@@ -106,15 +108,7 @@ func buildPathEntries(paths []string) []pathEntry {
 }
 
 // relOrAbs 返回 p 相对工作目录 cwd 的路径；不在 cwd 下的返回绝对路径。相对的 p 按 cwd 解析。
-func relOrAbs(cwd, p string) string {
-	if !filepath.IsAbs(p) {
-		p = filepath.Join(cwd, p)
-	}
-	if rel, err := filepath.Rel(cwd, p); err == nil && filepath.IsLocal(rel) {
-		return rel
-	}
-	return p
-}
+func relOrAbs(cwd, p string) string { return kit.RelOrAbs(cwd, p) }
 
 // skipped 报告文件树不显示的名字：.git 目录与 macOS 自动生成的 .DS_Store。
 // 文件树与路径列表共用，两处的口径一致。

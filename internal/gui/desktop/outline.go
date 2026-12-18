@@ -12,6 +12,7 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
@@ -65,12 +66,12 @@ type prompt struct {
 // hasOutline 报告会话是否值得有大纲：至少两条提问，或前面还有没加载的记录。
 func (ch *chat) hasOutline() bool {
 	users := 0
-	for _, it := range ch.items {
-		if it.kind == itemUser {
+	for _, it := range ch.stream.Items {
+		if it.Kind == kit.ItemUser {
 			users++
 		}
 	}
-	return users >= 2 || ch.oldest > 1
+	return users >= 2 || ch.stream.Oldest > 1
 }
 
 // toggleOutline 切换大纲的键盘浏览模式，打开时请求把焦点与滚动切到当前轮次。
@@ -100,24 +101,24 @@ func (ch *chat) toggleOutline() {
 func (ch *chat) outlinePrompts(blocks []*chatBlock) []prompt {
 	var out []prompt
 	for _, p := range ch.outline.older {
-		if p.seq < ch.oldest {
+		if p.seq < ch.stream.Oldest {
 			out = append(out, p)
 		}
 	}
 	for i, cb := range blocks {
-		if cb.kind != blockUser || cb.itemsSig == nil {
+		if cb.Kind != kit.BlockUser || cb.ItemsSig == nil {
 			continue
 		}
-		items := cb.itemsSig.Peek()
+		items := cb.ItemsSig.Peek()
 		if len(items) == 0 {
 			continue
 		}
-		if it := items[0]; it.kind == itemUser {
+		if it := items[0]; it.Kind == kit.ItemUser {
 			out = append(out, prompt{
-				id:   it.id,
-				seq:  it.seq,
-				text: promptLine(it.textSig.Peek(), len(it.pictures) > 0),
-				at:   it.at,
+				id:   it.ID,
+				seq:  it.Seq,
+				text: promptLine(it.TextSig.Peek(), len(it.Pictures) > 0),
+				at:   it.At,
 				row:  i,
 			})
 		}
@@ -137,17 +138,17 @@ func (ch *chat) promptReplyPreview(p prompt) string {
 	if p.row < 0 {
 		return p.reply
 	}
-	blocks := ch.blocksSig.Get()
+	blocks := ch.stream.BlocksSig.Get()
 	var reply string
 	for i := p.row + 1; i < len(blocks); i++ {
 		cb := blocks[i]
-		if cb.kind == blockUser {
+		if cb.Kind == kit.BlockUser {
 			break
 		}
-		if cb.itemsSig == nil {
+		if cb.ItemsSig == nil {
 			continue
 		}
-		items := cb.itemsSig.Get()
+		items := cb.ItemsSig.Get()
 		if len(items) == 0 {
 			continue
 		}
@@ -161,8 +162,8 @@ func (ch *chat) promptReplyPreview(p prompt) string {
 func blockReplyPreview(items []*item) string {
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
-		if it.kind == itemAssistant {
-			if txt := strings.TrimSpace(it.textSig.Get()); txt != "" {
+		if it.Kind == kit.ItemAssistant {
+			if txt := strings.TrimSpace(it.TextSig.Get()); txt != "" {
 				return replyPreview(txt)
 			}
 		}
@@ -289,11 +290,11 @@ func currentPrompt(prompts []prompt, first int) int {
 // 向上翻页时由 outlinePrompts 滤掉已加载的部分。
 func (a *App) fetchOlder(ch *chat) {
 	o := &ch.outline
-	if o.fetched || ch.id == "" || ch.oldest <= 1 {
+	if o.fetched || ch.id == "" || ch.stream.Oldest <= 1 {
 		return
 	}
 	o.fetched = true
-	id, before, gen := ch.id, ch.oldest, o.gen
+	id, before, gen := ch.id, ch.stream.Oldest, o.gen
 	go func() {
 		resp, err := a.service.ListUserMessages(context.Background(),
 			protocol.ListUserMessagesRequest{SessionID: id, Before: before})
@@ -318,7 +319,7 @@ func (a *App) outlineRail(ch *chat) {
 
 	hasOutline := ui.NewMemo(func() bool {
 		ch.stateRev.Get()
-		ch.blocksSig.Get()
+		ch.stream.BlocksSig.Get()
 		return ch.hasOutline()
 	})
 	ui.Watch(hasOutline.Get, func(has, _ bool) {
@@ -348,7 +349,7 @@ func (a *App) outlineRail(ch *chat) {
 
 		prompts := ui.NewMemoFunc(func() []prompt {
 			o.rev.Get()
-			return ch.outlinePrompts(ch.blocksSig.Get())
+			return ch.outlinePrompts(ch.stream.BlocksSig.Get())
 		}, slices.Equal)
 		current := ui.NewMemo(func() int {
 			ps := prompts.Get()
@@ -673,7 +674,7 @@ func bindOutlineKeys(ch *chat, panel ui.Element, prompts *ui.Memo[[]prompt]) {
 // 由 loadOlder 一路加载过来，到了再由 seek 滚过去。
 func (ch *chat) jump(p prompt) {
 	if ch.listEl != nil {
-		if row := rowOf(ch.blocksSig.Peek(), p); row >= 0 {
+		if row := rowOf(ch.stream.BlocksSig.Peek(), p); row >= 0 {
 			ch.listEl.ScrollTo(row, s.Start)
 			return
 		}
@@ -696,14 +697,14 @@ func (ch *chat) seek(blocks []*chatBlock) {
 // rowOf 返回大纲里的提问所在的行；还没加载进对话时为 -1。
 func rowOf(blocks []*chatBlock, p prompt) int {
 	return slices.IndexFunc(blocks, func(cb *chatBlock) bool {
-		if cb.kind != blockUser || cb.itemsSig == nil {
+		if cb.Kind != kit.BlockUser || cb.ItemsSig == nil {
 			return false
 		}
-		items := cb.itemsSig.Peek()
+		items := cb.ItemsSig.Peek()
 		if len(items) == 0 {
 			return false
 		}
 		it := items[0]
-		return it.kind == itemUser && (it.id == p.id || p.seq != 0 && it.seq == p.seq)
+		return it.Kind == kit.ItemUser && (it.ID == p.id || p.seq != 0 && it.Seq == p.seq)
 	})
 }
