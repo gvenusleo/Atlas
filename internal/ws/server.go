@@ -25,11 +25,12 @@ import (
 )
 
 const (
-	defaultQueueSize    = 512
-	defaultPingInterval = 20 * time.Second
-	defaultReadLimit    = 32 << 20 // 32 MiB，容纳含图片附件的发送请求与历史页
-	writeTimeout        = 10 * time.Second
-	cleanupTimeout      = 3 * time.Second
+	defaultQueueSize      = 512
+	defaultPingInterval   = 20 * time.Second
+	defaultReadLimit      = 32 << 20 // 32 MiB，容纳含图片附件的发送请求与历史页
+	maxConcurrentRequests = 32       // 单连接最大并发 RPC 数量，防止异常客户端无界拉起 goroutine
+	writeTimeout          = 10 * time.Second
+	cleanupTimeout        = 3 * time.Second
 )
 
 // ServerOptions 配置 WebSocket 远程服务端的队列上限、心跳、TLS 与鉴权选项。
@@ -364,6 +365,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		notifyCh:     make(chan protocol.Notification, s.opts.QueueSize),
 		respCh:       make(chan frame, 64),
 		slowCh:       make(chan struct{}, 1),
+		reqSem:       make(chan struct{}, maxConcurrentRequests),
 		openSessions: make(map[string]bool),
 	}
 	sc.svc = s.connect(sc)
@@ -371,6 +373,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	if s.stopping {
 		s.mu.Unlock()
+		cancel()
 		_ = raw.Close(websocket.StatusGoingAway, "server stopping")
 		if closer, ok := sc.svc.(io.Closer); ok {
 			_ = closer.Close()
@@ -409,6 +412,7 @@ type serverConn struct {
 	notifyCh chan protocol.Notification
 	respCh   chan frame
 	slowCh   chan struct{}
+	reqSem   chan struct{}
 	closed   atomic.Bool
 
 	sessMu       sync.Mutex
@@ -442,8 +446,9 @@ func (c *serverConn) serve() {
 	var writerWG sync.WaitGroup
 	writerWG.Go(c.writeLoop)
 	c.readLoop()
-	c.reqWG.Wait()
+	// 读循环退出（客户端断连或协议错误）后立即取消上下文，让在途 RPC 尽快返回并释放订阅。
 	c.cancel()
+	c.reqWG.Wait()
 	writerWG.Wait()
 	c.cleanup()
 }
@@ -480,7 +485,13 @@ func (c *serverConn) readLoop() {
 		if req.ID == 0 || req.Method == "" {
 			continue
 		}
+		select {
+		case c.reqSem <- struct{}{}:
+		case <-c.ctx.Done():
+			return
+		}
 		c.reqWG.Go(func() {
+			defer func() { <-c.reqSem }()
 			c.handleRequest(req)
 		})
 	}

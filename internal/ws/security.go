@@ -55,7 +55,8 @@ func NormalizeFingerprint(raw string) (string, error) {
 	if s == "" {
 		return "", nil
 	}
-	s = strings.TrimPrefix(strings.ToLower(s), "sha256:")
+	s = strings.ToLower(s)
+	s, _ = strings.CutPrefix(s, "sha256:")
 	s = strings.ReplaceAll(s, ":", "")
 	s = strings.ReplaceAll(s, " ", "")
 	s = strings.ReplaceAll(s, "-", "")

@@ -70,9 +70,10 @@ func New(builtin func(protocol.Subscriber) protocol.Service, opts Options) *Hub 
 // Connect 创建一个绑定 sub 的统一 protocol.Service 连接。
 func (h *Hub) Connect(sub protocol.Subscriber) protocol.Service {
 	c := &conn{
-		hub:        h,
-		sub:        sub,
-		subscribed: make(map[string]bool),
+		hub:         h,
+		sub:         sub,
+		subscribed:  make(map[string]bool),
+		builtinSubs: make(map[string]bool),
 	}
 	c.builtin = h.builtin(&builtinSub{conn: c})
 	h.mu.Lock()
@@ -81,7 +82,7 @@ func (h *Hub) Connect(sub protocol.Subscriber) protocol.Service {
 	return c
 }
 
-// builtinSub 代理内置核心推送，向当前连接转发通知并在会话列表变化时通知同进程其他连接。
+// builtinSub 代理内置核心推送，向当前连接转发通知并在会话列表变化时通知未订阅该会话的其他连接。
 type builtinSub struct {
 	conn *conn
 }
@@ -92,10 +93,10 @@ func (b *builtinSub) Receive(n protocol.Notification) {
 	}
 	switch u := n.Update.(type) {
 	case protocol.SessionInfoUpdate:
-		b.conn.hub.broadcastSessionList(b.conn, n.SessionID, false)
+		b.conn.hub.broadcastBuiltinSessionList(b.conn, n.SessionID)
 	case protocol.RunStateUpdate:
 		if !u.Running {
-			b.conn.hub.broadcastSessionList(b.conn, n.SessionID, false)
+			b.conn.hub.broadcastBuiltinSessionList(b.conn, n.SessionID)
 		}
 	}
 }
@@ -204,6 +205,33 @@ func (h *Hub) newClient(a config.AgentConfig) *acpclient.Client {
 	})
 }
 
+// broadcastBuiltinSessionList 在内置会话发生列表级变化时，仅由首个订阅该会话的连接触发一次广播，
+// 且只推送给未订阅该会话的连接，避免多订阅者互相回声和 N*(N-1) 广播放大。
+func (h *Hub) broadcastBuiltinSessionList(sender *conn, sessionID string) {
+	h.mu.RLock()
+	conns := slices.Clone(h.conns)
+	h.mu.RUnlock()
+	var leader *conn
+	for _, c := range conns {
+		if c.isBuiltinSubscribed(sessionID) {
+			leader = c
+			break
+		}
+	}
+	if leader != nil && leader != sender {
+		return
+	}
+	n := protocol.Notification{
+		Update: protocol.SessionListUpdate{SessionID: sessionID},
+	}
+	for _, c := range conns {
+		if c == sender || c.sub == nil || c.isBuiltinSubscribed(sessionID) {
+			continue
+		}
+		c.sub.Receive(n)
+	}
+}
+
 func (h *Hub) broadcastSessionList(exclude *conn, sessionID string, deleted bool) {
 	n := protocol.Notification{
 		Update: protocol.SessionListUpdate{
@@ -267,8 +295,28 @@ type conn struct {
 	builtin protocol.Service
 	sub     protocol.Subscriber
 
-	subMu      sync.RWMutex
-	subscribed map[string]bool
+	subMu       sync.RWMutex
+	subscribed  map[string]bool
+	builtinSubs map[string]bool
+}
+
+func (c *conn) markBuiltinSubscribed(id string, ok bool) {
+	if id == "" {
+		return
+	}
+	c.subMu.Lock()
+	if ok {
+		c.builtinSubs[id] = true
+	} else {
+		delete(c.builtinSubs, id)
+	}
+	c.subMu.Unlock()
+}
+
+func (c *conn) isBuiltinSubscribed(id string) bool {
+	c.subMu.RLock()
+	defer c.subMu.RUnlock()
+	return c.builtinSubs[id]
 }
 
 func (c *conn) markSubscribed(fullID string, ok bool) {
@@ -296,6 +344,7 @@ func (c *conn) Close() error {
 	c.subMu.Lock()
 	ids := slices.Collect(maps.Keys(c.subscribed))
 	clear(c.subscribed)
+	clear(c.builtinSubs)
 	c.subMu.Unlock()
 
 	var errs []error
@@ -325,7 +374,11 @@ func (c *conn) NewSession(
 	ctx context.Context, req protocol.NewSessionRequest,
 ) (protocol.NewSessionResponse, error) {
 	if req.AgentID == "" {
-		return c.builtin.NewSession(ctx, req)
+		resp, err := c.builtin.NewSession(ctx, req)
+		if err == nil {
+			c.markBuiltinSubscribed(resp.SessionID, true)
+		}
+		return resp, err
 	}
 	if req.Type == protocol.SessionScheduled || req.OwnerID != "" {
 		return protocol.NewSessionResponse{}, fmt.Errorf(
@@ -350,7 +403,11 @@ func (c *conn) OpenSession(
 ) (protocol.OpenSessionResponse, error) {
 	agentID, remoteID, isACP := parseSessionID(req.SessionID)
 	if !isACP {
-		return c.builtin.OpenSession(ctx, req)
+		resp, err := c.builtin.OpenSession(ctx, req)
+		if err == nil {
+			c.markBuiltinSubscribed(req.SessionID, true)
+		}
+		return resp, err
 	}
 	cli, err := c.hub.client(agentID)
 	if err != nil {
@@ -508,6 +565,7 @@ func (c *conn) DeleteSession(ctx context.Context, req protocol.DeleteSessionRequ
 		if err := c.builtin.DeleteSession(ctx, req); err != nil {
 			return err
 		}
+		c.markBuiltinSubscribed(req.SessionID, false)
 		c.hub.broadcastSessionList(c, req.SessionID, true)
 		return nil
 	}
@@ -558,6 +616,7 @@ func (c *conn) hideACPSession(
 func (c *conn) CloseSession(ctx context.Context, req protocol.CloseSessionRequest) error {
 	agentID, remoteID, isACP := parseSessionID(req.SessionID)
 	if !isACP {
+		c.markBuiltinSubscribed(req.SessionID, false)
 		return c.builtin.CloseSession(ctx, req)
 	}
 	c.markSubscribed(req.SessionID, false)

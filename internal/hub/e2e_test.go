@@ -486,3 +486,60 @@ func TestE2ECrossProcessWriteConflict(t *testing.T) {
 	}
 	sendE2ETurn(t, svcA, recA, created.SessionID, "重开后写入")
 }
+
+// 端到端验证：同进程多连接同时订阅同一内置会话时，轮次完成不会向已订阅连接回声
+// SessionListUpdate，未订阅该会话的其他连接也只收到单次增量广播（不随订阅者数量翻倍）。
+func TestE2ESessionListSyncNoEchoToSubscribers(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "回复完成", 40, 10)
+	}))
+	t.Cleanup(server.Close)
+
+	atlasDir, dbPath := setupE2EEnv(t, server.URL, 64000, 1800)
+	h, _ := openE2EHub(t, atlasDir, dbPath)
+	recA, recB, recC := newE2ERecorder(), newE2ERecorder(), newE2ERecorder()
+	svcA, svcB, _ := h.Connect(recA), h.Connect(recB), h.Connect(recC)
+	ctx, cwd := t.Context(), t.TempDir()
+
+	created, err := svcA.NewSession(ctx, protocol.NewSessionRequest{Cwd: cwd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendE2ETurn(t, svcA, recA, created.SessionID, "第一轮入库")
+
+	if _, err := svcB.OpenSession(ctx, protocol.OpenSessionRequest{
+		SessionID: created.SessionID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// 清空第一轮前的记录，仅统计双订阅者在第二轮结束时的列表广播次数。
+	for _, r := range []*e2eRecorder{recA, recB, recC} {
+		r.mu.Lock()
+		r.updates = nil
+		r.mu.Unlock()
+	}
+
+	sendE2ETurn(t, svcA, recA, created.SessionID, "第二轮双订阅")
+	recB.waitEnd(t)
+
+	countList := func(r *e2eRecorder) int {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		n := 0
+		for _, u := range r.updates {
+			if _, ok := u.(protocol.SessionListUpdate); ok {
+				n++
+			}
+		}
+		return n
+	}
+	if n := countList(recA); n != 0 {
+		t.Fatalf("已订阅连接 A 不应收到 SessionListUpdate 回声，实际收到 %d 次", n)
+	}
+	if n := countList(recB); n != 0 {
+		t.Fatalf("已订阅连接 B 不应收到 SessionListUpdate 回声，实际收到 %d 次", n)
+	}
+	if n := countList(recC); n != 1 {
+		t.Fatalf("未订阅连接 C 应恰好收到 1 次 SessionListUpdate，实际收到 %d 次", n)
+	}
+}

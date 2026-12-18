@@ -382,8 +382,11 @@ func ParsePairingURI(raw string) (PairingPayload, error) {
 	if code == "" {
 		return PairingPayload{}, errors.New("配对码缺少一次性验证码")
 	}
-	if fp != "" && strings.HasPrefix(normURL, "ws://") {
-		return PairingPayload{}, errors.New("包含证书指纹的配对码必须使用 wss:// 地址")
+	if !strings.HasPrefix(normURL, "wss://") {
+		return PairingPayload{}, errors.New("配对码必须使用 wss:// 加密连接地址")
+	}
+	if fp == "" {
+		return PairingPayload{}, errors.New("配对码缺少 TLS 证书指纹")
 	}
 	return PairingPayload{URL: normURL, Fingerprint: fp, Code: code}, nil
 }

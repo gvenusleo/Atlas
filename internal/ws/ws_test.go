@@ -696,6 +696,12 @@ func TestTLSPinningPairingAuthAndImmediateRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := ws.ParsePairingURI(ws.BuildPairingURI(plainURL, "", pairing.Code)); err == nil {
+		t.Fatal("明文 ws:// 配对码应被 ParsePairingURI 拒绝")
+	}
+	if _, err := ws.ParsePairingURI(ws.BuildPairingURI(wsURL, "", pairing.Code)); err == nil {
+		t.Fatal("缺少证书指纹的 wss:// 配对码应被 ParsePairingURI 拒绝")
+	}
 	uri := ws.BuildPairingURI(wsURL, st2.Fingerprint, pairing.Code)
 	payload, err := ws.ParsePairingURI(uri)
 	if err != nil {
@@ -885,6 +891,61 @@ func TestServerReachableURLsPreferPhysicalLAN(t *testing.T) {
 	}
 	if resp.Token == "" {
 		t.Fatal("配对响应缺少令牌")
+	}
+}
+
+type blockingListService struct {
+	protocol.Service
+	started  chan struct{}
+	canceled chan struct{}
+}
+
+func (b *blockingListService) ListSessions(
+	ctx context.Context, _ protocol.ListSessionsRequest,
+) (protocol.ListSessionsResponse, error) {
+	close(b.started)
+	<-ctx.Done()
+	close(b.canceled)
+	return protocol.ListSessionsResponse{}, ctx.Err()
+}
+
+func TestDisconnectCancelsInFlightRPC(t *testing.T) {
+	t.Parallel()
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	srv := ws.NewServer(func(protocol.Subscriber) protocol.Service {
+		return &blockingListService{started: started, canceled: canceled}
+	}, ws.ServerOptions{})
+	st, err := srv.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Close(ctx)
+	})
+
+	cli, err := ws.Dial(t.Context(), st.URLs[0], nil, ws.ClientOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_, _ = cli.ListSessions(context.Background(), protocol.ListSessionsRequest{})
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待阻塞 RPC 进入服务端超时")
+	}
+
+	// 客户端断开连接后，服务端应立即取消在途 RPC 的 context，而非卡死在 reqWG.Wait()。
+	_ = cli.Close()
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("客户端断连后服务端未取消在途 RPC 的 context")
 	}
 }
 
