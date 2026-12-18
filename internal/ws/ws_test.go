@@ -6,8 +6,10 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -822,4 +824,120 @@ func TestTLSPinningPairingAuthAndImmediateRevocation(t *testing.T) {
 	if err != nil || len(backups) != 1 {
 		t.Fatalf("期望生成 1 份损坏备份文件，实际 %v（%v）", backups, err)
 	}
+}
+
+func TestServerReachableURLsPreferPhysicalLAN(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	auth, err := ws.OpenAuthStore(dir)
+	if err != nil {
+		t.Fatalf("初始化授权存储失败：%v", err)
+	}
+	srv := ws.NewServer(func(protocol.Subscriber) protocol.Service { return nil }, ws.ServerOptions{
+		CertDir: dir,
+		Auth:    auth,
+	})
+	st, err := srv.Start("0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("启动局域网 TLS 服务失败：%v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Close(ctx)
+	})
+	if len(st.URLs) == 0 {
+		t.Fatal("启动后应至少返回一个可达连接地址")
+	}
+
+	// 1. 可达地址列表中不得混入代理 Fake-IP（198.18.0.0/15）。
+	for _, raw := range st.URLs {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("非法连接地址 %q：%v", raw, err)
+		}
+		ip := net.ParseIP(u.Hostname()).To4()
+		if ip != nil && ip[0] == 198 && (ip[1]&0xfe) == 18 {
+			t.Fatalf("可达地址列表混入了代理 Fake-IP：%v", st.URLs)
+		}
+	}
+
+	// 2. 若本机存在非虚拟物理默认路由 IPv4，主地址 URLs[0] 必须优先选择该地址而非虚拟网桥。
+	if wantIP := probePhysicalDefaultIPv4(); wantIP != "" {
+		u0, err := url.Parse(st.URLs[0])
+		if err != nil {
+			t.Fatalf("解析主地址失败：%v", err)
+		}
+		if u0.Hostname() != wantIP {
+			t.Fatalf("主地址期望优先选择物理默认路由 %s，实际为 %s（全部候选：%v）",
+				wantIP, u0.Hostname(), st.URLs)
+		}
+	}
+
+	// 3. 主地址 URLs[0] 应能通过钉扎 TLS 完成真实配对。
+	pairing, err := auth.CreatePairing(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := ws.Pair(t.Context(), st.URLs[0], st.Fingerprint, pairing.Code, "局域网测试机")
+	if err != nil {
+		t.Fatalf("经主地址 %s 配对失败：%v", st.URLs[0], err)
+	}
+	if resp.Token == "" {
+		t.Fatal("配对响应缺少令牌")
+	}
+}
+
+func probePhysicalDefaultIPv4() string {
+	conn, err := net.Dial("udp4", "1.1.1.1:80")
+	if err != nil {
+		return ""
+	}
+	defer conn.Close()
+	addr, ok := conn.LocalAddr().(*net.UDPAddr)
+	if !ok {
+		return ""
+	}
+	ip := addr.IP.To4()
+	if ip == nil || !ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() ||
+		(ip[0] == 198 && (ip[1]&0xfe) == 18) {
+		return ""
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	virtualPrefixes := []string{
+		"bridge", "br-", "docker", "podman", "cni", "flannel", "cali", "weave",
+		"veth", "virbr", "vmnet", "vmenet", "vboxnet", "vethernet",
+		"utun", "tun", "tap", "wg", "tailscale", "zt", "nordlynx",
+		"awdl", "llw", "anpi", "ap", "gif", "stf",
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 ||
+			iface.Flags&net.FlagPointToPoint != 0 {
+			continue
+		}
+		name := strings.ToLower(iface.Name)
+		isVirtual := false
+		for _, prefix := range virtualPrefixes {
+			if strings.HasPrefix(name, prefix) {
+				isVirtual = true
+				break
+			}
+		}
+		if isVirtual {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if ipNet, ok := a.(*net.IPNet); ok && ip.Equal(ipNet.IP) {
+				return ip.String()
+			}
+		}
+	}
+	return ""
 }

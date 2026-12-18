@@ -752,24 +752,11 @@ func reachableURLs(boundAddr string, tlsOn bool) []string {
 	if ip == nil || !ip.IsUnspecified() {
 		return []string{scheme + net.JoinHostPort(host, port) + Path}
 	}
-	var urls []string
-	if addrs, err := net.InterfaceAddrs(); err == nil {
-		for _, a := range addrs {
-			ipNet, ok := a.(*net.IPNet)
-			if !ok || ipNet.IP == nil || ipNet.IP.IsLoopback() || ipNet.IP.IsLinkLocalUnicast() {
-				continue
-			}
-			v4 := ipNet.IP.To4()
-			if v4 == nil {
-				continue
-			}
-			u := scheme + net.JoinHostPort(v4.String(), port) + Path
-			if !slices.Contains(urls, u) {
-				urls = append(urls, u)
-			}
-		}
+	candidates := lanIPv4Candidates()
+	urls := make([]string, 0, max(1, len(candidates)))
+	for _, v4 := range candidates {
+		urls = append(urls, scheme+net.JoinHostPort(v4.String(), port)+Path)
 	}
-	slices.Sort(urls)
 	if len(urls) == 0 {
 		urls = append(urls, scheme+net.JoinHostPort("127.0.0.1", port)+Path)
 	}

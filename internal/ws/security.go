@@ -1,6 +1,8 @@
 package ws
 
 import (
+	"bytes"
+	"cmp"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -18,6 +20,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -190,22 +193,119 @@ func generateSelfSignedCert() (tls.Certificate, string, []byte, error) {
 	return cert, CertFingerprint(der), combined, nil
 }
 
-func localSANIPs() []net.IP {
-	ips := []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")}
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return ips
+type lanIPv4Candidate struct {
+	ip   net.IP
+	rank int
+}
+
+var virtualInterfacePrefixes = []string{
+	"bridge", "vmenet", "vmnet", "docker", "br-", "veth", "virbr", "vboxnet",
+	"utun", "tun", "tap", "wg", "tailscale", "zt", "awdl", "llw", "anpi",
+	"gif", "stf", "podman", "cni", "flannel", "calico", "kube", "lxc", "lxd",
+	"incus", "vethernet", "wsl", "hyper-v", "vmware", "virtualbox", "zerotier", "wintun",
+}
+
+func isFakeOrBenchmarkIPv4(ip net.IP) bool {
+	return len(ip) == net.IPv4len && ip[0] == 198 && (ip[1]&0xfe) == 18
+}
+
+func isVirtualInterface(iface net.Interface) bool {
+	if iface.Flags&net.FlagPointToPoint != 0 {
+		return true
 	}
-	for _, a := range addrs {
-		ipNet, ok := a.(*net.IPNet)
-		if !ok || ipNet.IP == nil || ipNet.IP.IsLoopback() || ipNet.IP.IsLinkLocalUnicast() {
+	name := strings.ToLower(iface.Name)
+	for _, p := range virtualInterfacePrefixes {
+		if strings.HasPrefix(name, p) {
+			return true
+		}
+	}
+	// macOS 热点接口形如 ap0/ap1。
+	return len(name) > 2 && name[:2] == "ap" && name[2] >= '0' && name[2] <= '9'
+}
+
+// defaultOutboundIPv4 通过本地 UDP 路由表探测默认出口 IPv4，不产生实际网络发包。
+func defaultOutboundIPv4() net.IP {
+	conn, err := net.Dial("udp4", "1.1.1.1:80")
+	if err != nil {
+		return nil
+	}
+	defer conn.Close()
+	addr, ok := conn.LocalAddr().(*net.UDPAddr)
+	if !ok {
+		return nil
+	}
+	v4 := addr.IP.To4()
+	if v4 == nil || !v4.IsGlobalUnicast() || v4.IsLinkLocalUnicast() || isFakeOrBenchmarkIPv4(v4) {
+		return nil
+	}
+	return v4
+}
+
+// lanIPv4Candidates 枚举并按局域网可达优先级排序本机 IPv4 地址：
+// 排除代理 Fake-IP（198.18.0.0/15），优先默认路由物理网卡，再排其余物理网卡，虚拟桥接/隧道置后。
+func lanIPv4Candidates() []net.IP {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	defIP := defaultOutboundIPv4()
+	var list []lanIPv4Candidate
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-		if v4 := ipNet.IP.To4(); v4 != nil {
-			ips = append(ips, v4)
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		virtual := isVirtualInterface(iface)
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok || ipNet.IP == nil {
+				continue
+			}
+			v4 := ipNet.IP.To4()
+			if v4 == nil || !v4.IsGlobalUnicast() || v4.IsLinkLocalUnicast() ||
+				isFakeOrBenchmarkIPv4(v4) {
+				continue
+			}
+			list = append(list, lanIPv4Candidate{
+				ip:   v4,
+				rank: lanIPv4Rank(v4, virtual, defIP != nil && v4.Equal(defIP)),
+			})
 		}
 	}
-	return ips
+	slices.SortFunc(list, func(a, b lanIPv4Candidate) int {
+		return cmp.Or(cmp.Compare(a.rank, b.rank), bytes.Compare(a.ip, b.ip))
+	})
+	out := make([]net.IP, 0, len(list))
+	for _, item := range list {
+		if !slices.ContainsFunc(out, item.ip.Equal) {
+			out = append(out, item.ip)
+		}
+	}
+	return out
+}
+
+func lanIPv4Rank(ip net.IP, virtual, isDefault bool) int {
+	if virtual {
+		return 4
+	}
+	switch {
+	case isDefault && ip.IsPrivate():
+		return 0
+	case ip.IsPrivate():
+		return 1
+	case isDefault:
+		return 2
+	default:
+		return 3
+	}
+}
+
+func localSANIPs() []net.IP {
+	ips := []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")}
+	return append(ips, lanIPv4Candidates()...)
 }
 
 func atomicWriteFile(path string, data []byte, perm fs.FileMode) error {
