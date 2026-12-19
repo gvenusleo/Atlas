@@ -36,8 +36,15 @@ const (
 	olderNear      = 5
 	connectTimeout = 10 * time.Second
 	requestTimeout = 15 * time.Second
+	probeTimeout   = 2 * time.Second
 	toastDuration  = 2200 * time.Millisecond
 )
+
+var autoReconnectDelays = [...]time.Duration{
+	time.Second,
+	2 * time.Second,
+	4 * time.Second,
+}
 
 type connState int
 
@@ -84,31 +91,36 @@ type App struct {
 	mermaid    *kit.MermaidRenderer
 
 	// 远程连接与配对鉴权状态。
-	booting          bool
-	bootCancel       func()
-	client           *ws.Client
-	connGen          int
-	pairGen          int
-	manualDisconnect bool
-	authRevoked      bool
-	pairing          bool
-	pairErr          string
-	serverURL        string
-	fingerprint      string
-	token            string
-	deviceID         string
-	pairInput        *ui.Signal[string]
-	connState        connState
-	connErr          string
-	connRev          *ui.Signal[int]
-	connectGoHome    bool
-	clearPairOpen    *ui.Signal[bool]
-	connDetailsOpen  *ui.Signal[bool]
-	repairOpen       *ui.Signal[bool]
-	scannerCam       *ui.Signal[*camera.Camera]
-	scannerOpen      *ui.Signal[bool]
-	secretsMu        sync.Mutex
-	secretsGen       atomic.Uint64
+	booting            bool
+	bootCancel         func()
+	inForeground       bool
+	silentReconnecting bool
+	probing            bool
+	autoRetryAttempt   int
+	reconnectCancel    func()
+	client             *ws.Client
+	connGen            int
+	pairGen            int
+	manualDisconnect   bool
+	authRevoked        bool
+	pairing            bool
+	pairErr            string
+	serverURL          string
+	fingerprint        string
+	token              string
+	deviceID           string
+	pairInput          *ui.Signal[string]
+	connState          connState
+	connErr            string
+	connRev            *ui.Signal[int]
+	connectGoHome      bool
+	clearPairOpen      *ui.Signal[bool]
+	connDetailsOpen    *ui.Signal[bool]
+	repairOpen         *ui.Signal[bool]
+	scannerCam         *ui.Signal[*camera.Camera]
+	scannerOpen        *ui.Signal[bool]
+	secretsMu          sync.Mutex
+	secretsGen         atomic.Uint64
 
 	// 左侧会话抽屉、搜索、工作目录与 Agent 状态。
 	drawerOpen         *ui.Signal[bool]
@@ -220,6 +232,7 @@ func newApp(persist bool) *App {
 		persistPrefs: persist,
 		prefs:        p,
 		booting:      persist,
+		inForeground: true,
 		themeCfg: ui.NewSignal(kit.ThemeConfig{
 			Palette:  p.Palette,
 			CodeFont: mCodeFontFamily,
@@ -373,14 +386,24 @@ func (a *App) bindLifecycle() {
 	a.lifecycleOff = append(a.lifecycleOff,
 		mygo.App.OnActivate(func(visible bool) {
 			if visible {
-				a.ensureConnected()
+				a.onEnterForeground()
 			}
 		}),
+		mygo.App.OnDidBecomeActive(func() {
+			a.onEnterForeground()
+		}),
+		mygo.App.OnDidResignActive(func() {
+			a.onEnterBackground()
+		}),
 		mygo.Power.OnResume(func() {
-			a.ensureConnected()
+			a.onEnterForeground()
+		}),
+		mygo.Power.OnSuspend(func() {
+			a.onEnterBackground()
 		}),
 		mygo.Network.OnChanged(func(st mygo.NetworkStatus) {
-			if st.Online {
+			if st.Online && a.inForeground {
+				a.autoRetryAttempt = 0
 				a.ensureConnected()
 			}
 		}),
@@ -389,6 +412,7 @@ func (a *App) bindLifecycle() {
 
 func (a *App) closeAll() {
 	a.stopBootTimer()
+	a.stopReconnectTimer()
 	a.closeScanner()
 	for _, off := range a.lifecycleOff {
 		off()

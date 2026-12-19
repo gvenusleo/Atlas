@@ -16,8 +16,11 @@ func NewBooting() *App {
 	return a
 }
 
-// SimulateForeground 在测试中触发与系统回前台/网络恢复一致的自动重连入口。
-func (a *App) SimulateForeground() { a.ensureConnected() }
+// SimulateForeground 在测试中触发与系统回前台/网络恢复一致的自动重连与探活入口。
+func (a *App) SimulateForeground() { a.onEnterForeground() }
+
+// SimulateBackground 在测试中模拟应用退到后台，停止退避重连定时器。
+func (a *App) SimulateBackground() { a.onEnterBackground() }
 
 // SimulateBootCredentials 在测试中模拟钥匙串凭据读取完成后的冷启动流转（空地址表示无已保存凭据）。
 func (a *App) SimulateBootCredentials(serverURL, fingerprint, token string) {

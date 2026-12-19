@@ -61,7 +61,7 @@ func (a *App) workspaceView(ch *chatSession) {
 func (a *App) connStatusBannerSlot() {
 	disconnected := func() bool {
 		a.connRev.Get()
-		return a.connState != connConnected
+		return a.connState != connConnected && !a.silentReconnecting
 	}
 	ui.Show(disconnected, func() {
 		ui.Box().Style(
@@ -69,7 +69,7 @@ func (a *App) connStatusBannerSlot() {
 		).Children(func() {
 			ui.Dynamic(func() {
 				a.connRev.Get()
-				if a.connState != connConnected {
+				if a.connState != connConnected && !a.silentReconnecting {
 					a.reconnectBanner()
 				}
 			})
@@ -128,7 +128,7 @@ func (a *App) workspaceDrawerButton() {
 		)
 		ui.Show(func() bool {
 			a.connRev.Get()
-			return a.connState != connConnected
+			return a.connState != connConnected && !a.silentReconnecting
 		}, func() {
 			ui.Box().Style(
 				s.Position(s.Absolute), s.Top(kit.Space2), s.Right(kit.Space2),

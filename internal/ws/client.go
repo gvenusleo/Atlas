@@ -170,6 +170,14 @@ func (c *Client) Close() error {
 	return nil
 }
 
+// Ping 主动向服务端发送一次 WebSocket Ping 并等待 Pong，用于移动端回前台时快速探活半开连接。
+func (c *Client) Ping(ctx context.Context) error {
+	if c.closed.Load() {
+		return cmp.Or(c.Err(), errors.New("连接已关闭"))
+	}
+	return c.ws.Ping(ctx)
+}
+
 func (c *Client) run() {
 	var wg sync.WaitGroup
 	wg.Go(c.writeLoop)

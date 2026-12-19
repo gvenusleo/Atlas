@@ -3,7 +3,11 @@ package mobile
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/camera"
@@ -38,11 +42,15 @@ func (a *App) applyCredentials(creds remoteCredentials, persist bool) {
 }
 
 func (a *App) connectCurrent() {
+	a.stopReconnectTimer()
+	a.silentReconnecting = false
+	a.autoRetryAttempt = 0
 	a.connectGoHome = true
 	a.connectWith(a.serverURL, a.fingerprint, a.token, a.deviceID)
 }
 
 func (a *App) connectBackground() {
+	a.stopReconnectTimer()
 	a.connectGoHome = false
 	a.connectWith(a.serverURL, a.fingerprint, a.token, a.deviceID)
 }
@@ -88,6 +96,8 @@ func (a *App) connectWith(rawURL, rawFP, rawToken, deviceID string) {
 
 	a.connGen++
 	gen := a.connGen
+	a.probing = false
+	a.stopReconnectTimer()
 	a.closeActiveClient()
 	a.resetInFlightState()
 	a.connState = connConnecting
@@ -129,6 +139,10 @@ func (a *App) finishDial(gen int, cli *ws.Client, err error) {
 	a.client = cli
 	a.connState = connConnected
 	a.connErr = ""
+	a.silentReconnecting = false
+	a.probing = false
+	a.autoRetryAttempt = 0
+	a.stopReconnectTimer()
 	a.repairOpen.Set(false)
 	a.connDetailsOpen.Set(false)
 	goHome := a.connectGoHome
@@ -145,17 +159,25 @@ func (a *App) finishDial(gen int, cli *ws.Client, err error) {
 
 func (a *App) handleDialError(err error) {
 	a.connState = connError
+	a.silentReconnecting = false
+	a.probing = false
+	fatal := false
 	switch {
 	case errors.Is(err, ws.ErrUnauthorized):
 		a.authRevoked = true
+		fatal = true
 		a.connErr = "设备授权已失效或已被桌面端撤销，请重新配对"
 	case errors.Is(err, ws.ErrFingerprintMismatch):
+		fatal = true
 		a.connErr = "服务端 TLS 证书指纹不匹配，请核对桌面端指纹或重新配对"
 	default:
-		a.connErr = "连接失败：" + err.Error()
+		a.connErr = friendlyConnError(err, true)
 	}
 	a.finishBoot()
 	bump(a.connRev)
+	if !fatal && a.canAutoReconnect() {
+		a.scheduleAutoReconnect()
+	}
 }
 
 func (a *App) handlePairError(err error) {
@@ -271,16 +293,23 @@ func (a *App) watchDisconnect(gen int, cli *ws.Client) {
 				return
 			}
 			a.client = nil
-			a.connState = connError
-			switch {
-			case errors.Is(err, ws.ErrUnauthorized):
+			a.probing = false
+			if errors.Is(err, ws.ErrUnauthorized) {
 				a.authRevoked = true
+				a.connState = connError
+				a.silentReconnecting = false
 				a.connErr = "设备授权已被桌面端撤销，请重新配对"
-			case err != nil:
-				a.connErr = "连接已断开：" + err.Error()
-			default:
-				a.connErr = "连接已断开"
+				a.resetInFlightState()
+				bump(a.connRev)
+				return
 			}
+			if a.canAutoReconnect() {
+				a.startSilentReconnect()
+				return
+			}
+			a.connState = connError
+			a.silentReconnecting = false
+			a.connErr = friendlyConnError(err, false)
 			a.resetInFlightState()
 			bump(a.connRev)
 		})
@@ -290,6 +319,10 @@ func (a *App) watchDisconnect(gen int, cli *ws.Client) {
 // disconnect 主动断开当前桌面端连接，并标记 manualDisconnect 以防回前台立即重连。
 func (a *App) disconnect() {
 	a.finishBoot()
+	a.stopReconnectTimer()
+	a.silentReconnecting = false
+	a.probing = false
+	a.autoRetryAttempt = 0
 	a.manualDisconnect = true
 	a.pairing = false
 	a.pairErr = ""
@@ -346,15 +379,149 @@ func (a *App) clearServerState() {
 	bump(a.sessionsRev)
 }
 
+// onEnterForeground 在应用回到前台时恢复连接，并对看似存活的旧连接做一次短超时探活，
+// 防止 Android 后台冻结导致半开僵尸连接或 ECONNABORTED 晚于 onResume 到达而漏重连。
+func (a *App) onEnterForeground() {
+	a.inForeground = true
+	a.autoRetryAttempt = 0
+	a.ensureConnected()
+}
+
+// onEnterBackground 在应用退到后台时停止退避重连定时器，避免后台无意义耗电。
+func (a *App) onEnterBackground() {
+	a.inForeground = false
+	a.stopReconnectTimer()
+}
+
+func (a *App) canAutoReconnect() bool {
+	return a.inForeground && !a.manualDisconnect && !a.authRevoked &&
+		!a.pairing && a.serverURL != ""
+}
+
+func (a *App) stopReconnectTimer() {
+	if a.reconnectCancel != nil {
+		a.reconnectCancel()
+		a.reconnectCancel = nil
+	}
+}
+
+func (a *App) startSilentReconnect() {
+	a.silentReconnecting = true
+	a.autoRetryAttempt = 1
+	a.connectBackground()
+}
+
+func (a *App) scheduleAutoReconnect() {
+	if a.autoRetryAttempt > len(autoReconnectDelays) {
+		return
+	}
+	idx := max(a.autoRetryAttempt-1, 0)
+	if idx >= len(autoReconnectDelays) {
+		return
+	}
+	delay := autoReconnectDelays[idx]
+	a.autoRetryAttempt++
+	a.stopReconnectTimer()
+	gen := a.connGen
+	fire := func() {
+		a.reconnectCancel = nil
+		if a.connGen != gen || !a.canAutoReconnect() ||
+			a.connState == connConnected || a.connState == connConnecting {
+			return
+		}
+		a.connectBackground()
+	}
+	if a.mainCtx != nil {
+		a.reconnectCancel = a.mainCtx.After(delay, fire)
+		return
+	}
+	t := time.AfterFunc(delay, func() { a.post(fire) })
+	a.reconnectCancel = func() { t.Stop() }
+}
+
+func (a *App) probeActiveConnection() {
+	cli := a.client
+	if cli == nil || a.probing || a.connState != connConnected {
+		return
+	}
+	gen := a.connGen
+	a.probing = true
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+		err := cli.Ping(ctx)
+		cancel()
+		a.post(func() {
+			if a.connGen != gen || a.client != cli {
+				return
+			}
+			a.probing = false
+			if err == nil {
+				return
+			}
+			if a.canAutoReconnect() {
+				a.startSilentReconnect()
+				return
+			}
+			a.closeActiveClient()
+			a.connState = connError
+			a.connErr = friendlyConnError(err, false)
+			a.resetInFlightState()
+			bump(a.connRev)
+		})
+	}()
+}
+
 // ensureConnected 在应用回到前台或网络恢复时自动重连；授权撤销或主动断开时跳过。
 func (a *App) ensureConnected() {
 	if a.manualDisconnect || a.authRevoked || a.pairing || a.serverURL == "" {
 		return
 	}
-	if a.connState == connConnected || a.connState == connConnecting {
+	if a.connState == connConnecting {
 		return
 	}
+	if a.connState == connConnected {
+		a.probeActiveConnection()
+		return
+	}
+	a.silentReconnecting = false
 	a.connectBackground()
+}
+
+// friendlyConnError 将底层 TCP/WebSocket 英文网络错误收敛为简明中文提示，避免裸露底层错误栈。
+func friendlyConnError(err error, dialing bool) string {
+	if err == nil {
+		return "连接已断开"
+	}
+	if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+		return "连接桌面端超时，请检查网络"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "连接桌面端超时，请检查网络"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case errors.Is(err, syscall.ECONNREFUSED) || strings.Contains(msg, "connection refused"):
+		return "无法连接到桌面端，请确认桌面端已开启远程连接"
+	case errors.Is(err, syscall.ENETUNREACH),
+		errors.Is(err, syscall.EHOSTUNREACH),
+		strings.Contains(msg, "network is unreachable"),
+		strings.Contains(msg, "no route to host"):
+		return "网络不可达，请检查局域网连接"
+	case errors.Is(err, syscall.ECONNABORTED),
+		errors.Is(err, syscall.ECONNRESET),
+		errors.Is(err, syscall.EPIPE),
+		errors.Is(err, io.EOF),
+		errors.Is(err, io.ErrUnexpectedEOF),
+		errors.Is(err, net.ErrClosed),
+		strings.Contains(msg, "software caused connection abort"),
+		strings.Contains(msg, "connection reset by peer"),
+		strings.Contains(msg, "broken pipe"):
+		return "与桌面端的连接已中断"
+	}
+	if dialing {
+		return "连接失败：" + err.Error()
+	}
+	return "连接已断开：" + err.Error()
 }
 
 func (a *App) onConnected() {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -2680,4 +2681,256 @@ func TestMobileBootGraceAndLoadingDelayE2E(t *testing.T) {
 		return tt3.HasText("扫码配对")
 	})
 	assertReactiveHealth(t, tt3)
+}
+
+type proxyPair struct {
+	a, b   net.Conn
+	mu     sync.Mutex
+	freeze chan struct{}
+}
+
+func (pp *proxyPair) waitUnfrozen() {
+	pp.mu.Lock()
+	ch := pp.freeze
+	pp.mu.Unlock()
+	if ch != nil {
+		<-ch
+	}
+}
+
+func (pp *proxyPair) close() {
+	pp.mu.Lock()
+	if pp.freeze != nil {
+		close(pp.freeze)
+		pp.freeze = nil
+	}
+	pp.mu.Unlock()
+	_ = pp.a.Close()
+	_ = pp.b.Close()
+}
+
+// faultyTCPProxy 在真实 wss:// 服务端前提供透明 TCP 代理，用于确定性复现
+// Android 后台掐断 TCP（ECONNABORTED）与半开僵尸连接，不依赖 mock 内部组件。
+type faultyTCPProxy struct {
+	ln     net.Listener
+	target string
+
+	mu        sync.Mutex
+	pairs     []*proxyPair
+	closed    bool
+	connCount atomic.Int32
+}
+
+func newFaultyTCPProxy(t *testing.T, target string) *faultyTCPProxy {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("启动本地 TCP 代理失败：%v", err)
+	}
+	p := &faultyTCPProxy{ln: ln, target: target}
+	t.Cleanup(func() { p.close() })
+	go p.acceptLoop()
+	return p
+}
+
+func (p *faultyTCPProxy) addr() string { return p.ln.Addr().String() }
+
+func (p *faultyTCPProxy) acceptLoop() {
+	for {
+		client, err := p.ln.Accept()
+		if err != nil {
+			return
+		}
+		p.connCount.Add(1)
+		upstream, err := net.Dial("tcp", p.target)
+		if err != nil {
+			_ = client.Close()
+			continue
+		}
+		pair := &proxyPair{a: client, b: upstream}
+		p.mu.Lock()
+		if p.closed {
+			p.mu.Unlock()
+			pair.close()
+			return
+		}
+		p.pairs = append(p.pairs, pair)
+		p.mu.Unlock()
+		go p.pipe(pair, client, upstream)
+		go p.pipe(pair, upstream, client)
+	}
+}
+
+func (p *faultyTCPProxy) pipe(pair *proxyPair, dst, src net.Conn) {
+	buf := make([]byte, 16*1024)
+	for {
+		n, err := src.Read(buf)
+		if n > 0 {
+			pair.waitUnfrozen()
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if err != nil {
+			_ = dst.Close()
+			return
+		}
+	}
+}
+
+func (p *faultyTCPProxy) dropAll() {
+	p.mu.Lock()
+	pairs := p.pairs
+	p.pairs = nil
+	p.mu.Unlock()
+	for _, pair := range pairs {
+		pair.close()
+	}
+}
+
+// blackholeCurrent 仅冻结当前已有连接模拟半开僵尸连接，新建重连连接不受影响。
+func (p *faultyTCPProxy) blackholeCurrent() {
+	p.mu.Lock()
+	pairs := slices.Clone(p.pairs)
+	p.mu.Unlock()
+	for _, pair := range pairs {
+		pair.mu.Lock()
+		if pair.freeze == nil {
+			pair.freeze = make(chan struct{})
+		}
+		pair.mu.Unlock()
+	}
+}
+
+func (p *faultyTCPProxy) close() {
+	p.mu.Lock()
+	p.closed = true
+	pairs := p.pairs
+	p.pairs = nil
+	p.mu.Unlock()
+	_ = p.ln.Close()
+	for _, pair := range pairs {
+		pair.close()
+	}
+}
+
+// 前台自动静默重连、回前台探活半开僵尸连接、后台不空耗电重连与友好中文断连文案黑盒 E2E 测试。
+func TestMobileForegroundAutoReconnectProbeAndFriendlyErrorE2E(t *testing.T) {
+	var turn atomic.Int32
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := turn.Add(1)
+		writeSSEText(w, fmt.Sprintf("第 %d 轮远程同步回复", n))
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	stack := setupRemoteStack(t, llmSrv.URL)
+	proxy := newFaultyTCPProxy(t, stack.addr)
+	proxyURL := "wss://" + proxy.addr() + ws.Path
+
+	p, err := stack.auth.CreatePairing(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uri := ws.BuildPairingURI(proxyURL, stack.fp, p.Code)
+
+	app, tt := mountMobileApp(t)
+	pairFromLanding(t, tt, uri)
+
+	// 先发一轮建立已保存会话，便于验证自动重连后追平桌面端后台消息。
+	sendMobilePrompt(t, tt, "建立同步会话")
+	waitForUI(t, tt, "首轮回复送达", func() bool {
+		return tt.HasText("第 1 轮远程同步回复")
+	})
+
+	// 1. 前台 TCP 突然被系统掐断（模拟 Android ECONNABORTED 晚于 onResume 到达）：
+	//    无需手动点击「重新连接」或再次触发 onResume，移动端应静默自动重连并追平新消息。
+	beforeConns := proxy.connCount.Load()
+	doneCh := make(chan struct{}, 2)
+	desktop := stack.hub.Connect(subFunc(func(n protocol.Notification) {
+		if rs, ok := n.Update.(protocol.RunStateUpdate); ok && !rs.Running {
+			doneCh <- struct{}{}
+		}
+	}))
+	listed, err := desktop.ListSessions(t.Context(), protocol.ListSessionsRequest{All: true})
+	if err != nil || len(listed.Sessions) == 0 {
+		t.Fatalf("桌面端查询会话失败：err=%v list=%+v", err, listed.Sessions)
+	}
+	sid := listed.Sessions[0].SessionID
+	if _, err := desktop.OpenSession(t.Context(), protocol.OpenSessionRequest{SessionID: sid}); err != nil {
+		t.Fatal(err)
+	}
+	proxy.dropAll()
+	if _, err := desktop.SendPrompt(t.Context(), protocol.SendPromptRequest{
+		SessionID: sid,
+		Prompt:    []protocol.ContentBlock{protocol.Text("断连瞬间桌面追加消息")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待桌面端第 2 轮完成超时")
+	}
+	sawRawErr := false
+	waitForUI(t, tt, "前台 TCP 中止后静默自动重连并追平回复", func() bool {
+		joined := strings.Join(tt.Texts(), "\n")
+		if strings.Contains(joined, "read tcp") || strings.Contains(joined, "failed to get reader") {
+			sawRawErr = true
+		}
+		return proxy.connCount.Load() > beforeConns &&
+			tt.HasText("第 2 轮远程同步回复") && !tt.HasText("重新连接")
+	})
+	if sawRawErr {
+		t.Fatal("前台断连期间不应暴露底层英文 read tcp 错误文案")
+	}
+
+	// 2. 退到后台后发生断连：后台期间不应发起无意义重连；回前台后立刻自动恢复。
+	app.SimulateBackground()
+	bgBefore := proxy.connCount.Load()
+	proxy.dropAll()
+	waitForUI(t, tt, "后台断连后进入断开态且展示友好中文文案", func() bool {
+		return tt.HasText("与桌面端的连接已中断") && tt.HasText("重新连接")
+	})
+	tt.Advance(2 * time.Second)
+	if got := proxy.connCount.Load(); got != bgBefore {
+		t.Fatalf("应用在后台期间不应自动发起重连，期望连接数=%d 实际=%d", bgBefore, got)
+	}
+	app.SimulateForeground()
+	waitForUI(t, tt, "回到前台后立即自动重连成功", func() bool {
+		return proxy.connCount.Load() > bgBefore &&
+			!tt.HasText("重新连接") && !tt.HasText("连接中…")
+	})
+
+	// 3. 半开僵尸连接：回前台通过 2s 短超时 Ping 探活识别假在线并自动静默重建连接。
+	zombieBefore := proxy.connCount.Load()
+	proxy.blackholeCurrent()
+	app.SimulateForeground()
+	waitForUI(t, tt, "回前台探活发现僵尸连接并重建新连接", func() bool {
+		return proxy.connCount.Load() > zombieBefore &&
+			stack.wsServer.Status().Clients >= 1 &&
+			!tt.HasText("重新连接") && !tt.HasText("连接中…")
+	})
+
+	// 4. 桌面端真正关闭时展示友好中文错误，并在桌面端恢复后经前台退避定时器自动重连。
+	stopCtx, cancelStop := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = stack.wsServer.Stop(stopCtx)
+	cancelStop()
+	proxy.dropAll()
+	waitForUI(t, tt, "桌面端停服时展示友好中文提示且不暴露英文错误", func() bool {
+		joined := strings.Join(tt.Texts(), "\n")
+		if strings.Contains(joined, "connection refused") ||
+			strings.Contains(joined, "read tcp") ||
+			strings.Contains(joined, "EOF") {
+			t.Fatalf("不应向用户暴露底层英文错误：%q", joined)
+		}
+		return tt.HasText("与桌面端的连接已中断") && tt.HasText("重新连接")
+	})
+	if _, err := stack.wsServer.Start(stack.addr); err != nil {
+		t.Fatalf("重启 wsServer 失败：%v", err)
+	}
+	tt.Advance(1100 * time.Millisecond)
+	waitForUI(t, tt, "桌面端恢复后前台退避自动重连成功", func() bool {
+		return !tt.HasText("重新连接") && tt.HasText("第 2 轮远程同步回复")
+	})
+	assertReactiveHealth(t, tt)
 }
