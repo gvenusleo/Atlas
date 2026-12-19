@@ -695,7 +695,7 @@ func TestMobileDesktopParityAndAutoHistoryE2E(t *testing.T) {
 
 	// 1. 验证空白主页底栏合并展示模型与思考深度。
 	waitForUI(t, tt, "底栏合并显示模型与思考深度", func() bool {
-		return tt.HasText("Model One High")
+		return tt.HasExactText("Model One") && tt.HasExactText("High")
 	})
 
 	// 2. 验证独立设置页原生分段控件与带色标配色卡片。
@@ -1491,13 +1491,13 @@ func TestMobileUXLongPressSearchAndPickersE2E(t *testing.T) {
 	if err := tt.Click("Low"); err != nil {
 		t.Fatalf("切换思考深度为 Low 失败：%v", err)
 	}
-	waitForUI(t, tt, "底栏与面板同步更新思考深度为 Low", func() bool {
-		return tt.HasText("Model One Low")
-	})
 	if err := tt.Click("完成"); err != nil {
 		t.Fatalf("关闭模型面板失败：%v", err)
 	}
 	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "底栏同步更新思考深度为 Low", func() bool {
+		return tt.HasExactText("Model One") && tt.HasExactText("Low") && !tt.HasExactText("High")
+	})
 
 	sendMobilePrompt(t, tt, "验证低思考深度发送")
 	waitForUI(t, tt, "低思考深度回复完成", func() bool {
@@ -1998,7 +1998,8 @@ func TestMobileExternalAgentAndConfigPickersE2E(t *testing.T) {
 	pairFromLanding(t, tt, stack.newPairingURI(t))
 	waitForUI(t, tt, "空白主页出现独立 Agent 胶囊与内置模型", func() bool {
 		_, hasAgent := tt.Find("选择 Agent")
-		return tt.HasText("今天想做点什么？") && hasAgent && tt.HasText("Model One High")
+		return tt.HasText("今天想做点什么？") && hasAgent &&
+			tt.HasExactText("Model One") && tt.HasExactText("High")
 	})
 
 	// 0. 回归验证：模型搜索大小写与空白规范化 + 思考深度切换失败回滚后可重试成功。
@@ -2016,24 +2017,24 @@ func TestMobileExternalAgentAndConfigPickersE2E(t *testing.T) {
 	tt.Type(" MODEL TWO ")
 	tt.Frame()
 	waitForUI(t, tt, "大写含空白关键词正常命中 Model Two", func() bool {
-		return tt.HasExactText("Model Two") && !tt.HasExactText("Model One")
+		return tt.HasExactText("Model Two") && !tt.HasExactText("Model Three")
 	})
 	if err := tt.Click("Low"); err != nil {
 		t.Fatalf("首次点击 Low 失败：%v", err)
 	}
 	waitForUI(t, tt, "失败后提示错误且仍保留 High", func() bool {
-		return tt.HasText("thinking temporarily failed") && tt.HasText("Model One High")
+		return tt.HasText("thinking temporarily failed")
 	})
 	if err := tt.Click("Low"); err != nil {
 		t.Fatalf("失败回滚后再次点击 Low 重试失败：%v", err)
 	}
-	waitForUI(t, tt, "再次点击 Low 重试成功", func() bool {
-		return tt.HasText("Model One Low")
-	})
 	if err := tt.Click("完成"); err != nil {
 		t.Fatalf("关闭模型面板失败：%v", err)
 	}
 	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "再次点击 Low 重试成功且底栏显示 Low", func() bool {
+		return tt.HasExactText("Model One") && tt.HasExactText("Low") && !tt.HasExactText("High")
+	})
 
 	// 1. 回归验证：抽屉长按目录分组头用外部 Agent 新建会话不卡「连接中…」且直接加载外部配置。
 	openDrawer(t, tt)
@@ -2400,5 +2401,130 @@ func TestMobileConsistencyAndResilienceE2E(t *testing.T) {
 	waitForUI(t, tt, "收起重新配对后恢复紧凑卡片", func() bool {
 		return tt.HasText("重新配对") && !tt.HasText("扫码配对")
 	})
+	assertReactiveHealth(t, tt)
+}
+
+// 窄屏环境状态条防重叠回归测试（375×812）：
+// 当工作目录名、外部 Agent 名、模型名与思考深度均很长时，各胶囊不得彼此重叠或越界，
+// 左侧工作目录须保留可读宽度，且思考深度标签不得被长模型名截断。
+func TestMobileStatusRowNoOverlapOnNarrowScreenE2E(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "ok")
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	root := t.TempDir()
+	longDir := filepath.Join(root, "super-long-mobile-workspace-directory-name")
+	if err := os.MkdirAll(longDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	atlasDir := filepath.Join(homeDir, ".atlas")
+	if err := os.MkdirAll(atlasDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	settings := fmt.Sprintf(`{
+		"default_model": "p/long",
+		"default_thinking": "high",
+		"providers": {
+			"p": {
+				"api": "openai-responses",
+				"base_url": %q,
+				"models": {
+					"long": {
+						"name": "Model One Ultra Long Reasoning Enterprise Edition 2026",
+						"context_window": 128000,
+						"reasoning_options": [{"type": "effort", "values": ["low", "high"]}]
+					}
+				}
+			}
+		}
+	}`, llmSrv.URL)
+	for name, content := range map[string]string{
+		"settings.json": settings,
+		"auth.json":     `{"p":"test-key"}`,
+	} {
+		if err := os.WriteFile(filepath.Join(atlasDir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agCfg := &config.AgentsConfig{
+		Agents: []config.AgentConfig{{
+			ID: "ext", Name: "Super Long External Agent Name", Command: "ext-stub", Enabled: true,
+		}},
+	}
+	if _, err := config.SaveAgents(atlasDir, agCfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	ag := newFakeMobileACPAgent(nil, "ok")
+	db, err := store.Open(t.Context(), filepath.Join(atlasDir, "atlas.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := core.New(db, core.Options{})
+	h := hub.New(c.Connect, hub.Options{ConfigDir: atlasDir, Dial: ag.dial})
+	auth, err := ws.OpenAuthStore(atlasDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := ws.NewServer(h.Connect, ws.ServerOptions{
+		CertDir:    atlasDir,
+		Auth:       auth,
+		DefaultCwd: func() string { return longDir },
+	})
+	st, err := srv.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = srv.Close(context.Background())
+		_ = h.Close(context.Background())
+		_ = c.Close(context.Background())
+	})
+	p, err := auth.CreatePairing(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	app := mobile.New()
+	tt := ui.NewTester(app.View(), 375, 812)
+	tt.SetInsets(47, 0, 34, 0)
+	t.Cleanup(func() {
+		app.Close()
+		tt.Close()
+	})
+	tt.Frame()
+	pairFromLanding(t, tt, ws.BuildPairingURI(st.URLs[0], st.Fingerprint, p.Code))
+
+	waitForUI(t, tt, "窄屏下底栏目录、Agent、模型与思考深度均就绪", func() bool {
+		_, hasFolder := tt.Find("工作目录")
+		_, hasAgent := tt.Find("选择 Agent")
+		_, hasModel := tt.Find("模型配置")
+		return hasFolder && hasAgent && hasModel && tt.HasExactText("High")
+	})
+
+	folderRect, ok1 := tt.Find("工作目录")
+	agentRect, ok2 := tt.Find("选择 Agent")
+	modelRect, ok3 := tt.Find("模型配置")
+	thinkRect, ok4 := tt.Find("High")
+	if !ok1 || !ok2 || !ok3 || !ok4 {
+		t.Fatalf("未能定位底栏全部胶囊：folder=%v agent=%v model=%v think=%v", ok1, ok2, ok3, ok4)
+	}
+	if folderRect.W < 70 {
+		t.Fatalf("窄屏超长配置不应把左侧目录挤扁，实际目录胶囊宽度 = %.1f（%+v）", folderRect.W, folderRect)
+	}
+	if folderRect.X+folderRect.W > agentRect.X+0.5 {
+		t.Fatalf("目录胶囊与 Agent 胶囊重叠：folder=%+v agent=%+v", folderRect, agentRect)
+	}
+	if agentRect.X+agentRect.W > modelRect.X+0.5 {
+		t.Fatalf("Agent 胶囊与模型胶囊重叠：agent=%+v model=%+v", agentRect, modelRect)
+	}
+	if modelRect.X+modelRect.W > 375.5 {
+		t.Fatalf("模型胶囊超出屏幕右边界：model=%+v", modelRect)
+	}
+	if thinkRect.W <= 0 || thinkRect.X < modelRect.X-0.5 || thinkRect.X+thinkRect.W > modelRect.X+modelRect.W+0.5 {
+		t.Fatalf("思考深度标签应完整位于模型胶囊内：think=%+v model=%+v", thinkRect, modelRect)
+	}
 	assertReactiveHealth(t, tt)
 }

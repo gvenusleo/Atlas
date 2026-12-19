@@ -65,39 +65,53 @@ func ModelProvider(ref string) string {
 func SummarizeModelChoice(
 	choices []ModelChoice, modelRef, fallbackLabel, thinking string,
 ) string {
-	label := cmp.Or(modelRef, fallbackLabel)
+	model, think := SplitModelChoice(choices, modelRef, fallbackLabel, thinking)
+	if model != "" && think != "" {
+		return model + " " + think
+	}
+	return cmp.Or(model, think)
+}
+
+// SplitModelChoice 将当前选中的模型名与思考深度拆分为独立文案，便于窄屏下仅截断模型名而保留思考深度。
+func SplitModelChoice(
+	choices []ModelChoice, modelRef, fallbackLabel, thinking string,
+) (modelLabel, thinkingLabel string) {
+	modelLabel = cmp.Or(modelRef, fallbackLabel)
 	if i := slices.IndexFunc(choices, func(c ModelChoice) bool {
 		return c.Value == modelRef
 	}); i >= 0 {
 		ch := choices[i]
-		label = ch.Label
+		modelLabel = ch.Label
 		if prov := ModelProvider(ch.Value); prov != "" && slices.ContainsFunc(choices,
 			func(other ModelChoice) bool {
 				return other.Value != "" && other.Value != ch.Value && other.Label == ch.Label
 			}) {
-			label += " (" + prov + ")"
+			modelLabel += " (" + prov + ")"
 		}
 		if thinking != "" {
 			if j := slices.IndexFunc(ch.Thinking, func(t ThinkingChoice) bool {
 				return t.Value == thinking
 			}); j >= 0 && ch.Thinking[j].Label != "" {
-				return label + " " + ch.Thinking[j].Label
+				return modelLabel, ch.Thinking[j].Label
 			}
-			return label + " " + ThinkingDisplayName(thinking)
+			return modelLabel, ThinkingDisplayName(thinking)
 		}
-		return label
+		return modelLabel, ""
 	}
-	if thinking != "" {
-		if label == "" {
-			return ThinkingDisplayName(thinking)
-		}
-		return label + " " + ThinkingDisplayName(thinking)
-	}
-	return label
+	return modelLabel, ThinkingDisplayName(thinking)
 }
 
 // SummarizeSessionModel 从会话配置项中汇总「模型 + 思考深度」紧凑标签，供输入区底栏显示。
 func SummarizeSessionModel(options []protocol.ConfigOption) string {
+	model, think := SplitSessionModelSummary(options)
+	if model != "" && think != "" {
+		return model + " " + think
+	}
+	return cmp.Or(model, think)
+}
+
+// SplitSessionModelSummary 从会话配置项中提取分离的模型名与思考深度文案，缺省模型回退为「选择模型」。
+func SplitSessionModelSummary(options []protocol.ConfigOption) (modelLabel, thinkingLabel string) {
 	var modelOpt protocol.ConfigOption
 	hasModel := false
 	for _, opt := range options {
@@ -108,7 +122,7 @@ func SummarizeSessionModel(options []protocol.ConfigOption) string {
 		}
 	}
 	if !hasModel || modelOpt.CurrentValue == "" {
-		return "选择模型"
+		return "选择模型", ""
 	}
 	choices := make([]ModelChoice, len(modelOpt.Options))
 	for i, v := range modelOpt.Options {
@@ -120,15 +134,16 @@ func SummarizeSessionModel(options []protocol.ConfigOption) string {
 	}
 	thinking := ""
 	for _, opt := range options {
-		if opt.ID == protocol.ConfigThinking || opt.Category == protocol.ConfigCategoryThoughtLevel {
+		if opt.ID == protocol.ConfigThinking ||
+			opt.Category == protocol.ConfigCategoryThoughtLevel {
 			thinking = opt.CurrentValue
 			break
 		}
 	}
-	return cmp.Or(
-		SummarizeModelChoice(choices, modelOpt.CurrentValue, modelOpt.CurrentValue, thinking),
-		"选择模型",
+	modelLabel, thinkingLabel = SplitModelChoice(
+		choices, modelOpt.CurrentValue, modelOpt.CurrentValue, thinking,
 	)
+	return cmp.Or(modelLabel, "选择模型"), thinkingLabel
 }
 
 // OrderedConfigOptions 过滤有效配置项并按桌面端统一的语义分类顺序稳定排序。

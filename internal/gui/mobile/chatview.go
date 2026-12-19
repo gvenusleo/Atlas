@@ -871,7 +871,15 @@ func (a *App) composerAttachments(ch *chatSession) {
 
 // composerStatusRow 渲染输入区下方的触控环境胶囊，对齐桌面端 statusRow：
 // 左置工作目录，右置条件出现的 Agent 选择器、模型/外部配置触发器与上下文圆环。
+// 右侧容器在存在工作目录时限制最大占比为 72%，避免超长配置把左侧目录挤扁。
 func (a *App) composerStatusRow(ch *chatSession) {
+	rightMaxW := func() s.Length {
+		ch.rev.Get()
+		if ch.cwd != "" {
+			return s.Percent(72)
+		}
+		return s.Percent(100)
+	}
 	ui.Row().Style(
 		s.Width(s.Fill), s.Align(s.Center), s.Gap(kit.Space1), s.Padding(0, kit.Space1),
 	).Children(func() {
@@ -879,7 +887,8 @@ func (a *App) composerStatusRow(ch *chatSession) {
 			a.composerFolderPill(ch)
 		})
 		ui.Row().Style(
-			s.Align(s.Center), s.Gap(kit.Space1), s.MinWidth(0), s.Shrink(1),
+			s.Align(s.Center), s.Gap(kit.Space1),
+			s.MinWidth(0), s.Shrink(1), s.MaxWidth(rightMaxW),
 		).Children(func() {
 			a.composerAgentPill(ch)
 			a.composerConfigPills(ch)
@@ -957,7 +966,8 @@ func (a *App) composerAgentPill(ch *chatSession) {
 				s.FontSize(kit.IconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
 			)
 			ui.Text(k.name).Style(
-				s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+				s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
+				s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
 			)
 		})
 	})
@@ -967,6 +977,8 @@ const maxInlineExternalConfigs = 2
 
 type composerConfigKey struct {
 	mode     uint8 // 0=empty, 1=builtin, 2=connecting, 3=external
+	model    string
+	thinking string
 	summary  string
 	disabled bool
 	hasOver  bool
@@ -979,8 +991,9 @@ func (a *App) composerConfigPillKey(ch *chatSession) composerConfigKey {
 		if len(ch.options) == 0 {
 			return composerConfigKey{}
 		}
+		model, thinking := kit.SplitSessionModelSummary(ch.options)
 		return composerConfigKey{
-			mode: 1, summary: kit.SummarizeSessionModel(ch.options), disabled: disabled,
+			mode: 1, model: model, thinking: thinking, disabled: disabled,
 		}
 	}
 	ordered := kit.OrderedConfigOptions(ch.options)
@@ -1014,10 +1027,16 @@ func (a *App) composerConfigPills(ch *chatSession) {
 				Disabled(k.disabled).
 				OnClick(a.openModelPicker).
 				Style(mStatusPillStyle).Children(func() {
-				ui.Text(k.summary).Style(
+				ui.Text(k.model).Style(
 					s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
 					s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
 				)
+				if k.thinking != "" {
+					ui.Text(k.thinking).Style(
+						s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
+						s.SingleLine(true), s.NoShrink(true),
+					)
+				}
 			})
 		case 2:
 			ui.Row().Style(
@@ -1064,7 +1083,8 @@ func (a *App) composerExternalConfigPill(
 			OnClick(func() { a.setConfigOption(ch, opt.ID, "", new(next)) }).
 			Style(st).Children(func() {
 			ui.Text(name).Style(
-				s.FontSize(mCaptionSize), s.TextColor(textColor), s.SingleLine(true),
+				s.FontSize(mCaptionSize), s.TextColor(textColor),
+				s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
 			)
 		})
 		return

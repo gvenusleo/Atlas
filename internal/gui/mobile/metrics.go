@@ -107,7 +107,7 @@ var (
 
 	mStatusPillStyle = s.Of(
 		s.Height(mPillHeight), s.Gap(kit.Space1), s.Align(s.Center),
-		s.Padding(0, kit.Space2), s.Radius(kit.RadiusMD),
+		s.Padding(0, kit.Space2), s.Radius(kit.RadiusMD), s.Overflow(s.Clip),
 		s.MinWidth(0), s.NoShrink(false), s.Shrink(1),
 		s.Hover(s.Background(kit.TokenFillHover)),
 		s.Pressed(s.Background(kit.TokenFillPressed)),
