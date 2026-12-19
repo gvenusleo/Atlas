@@ -127,10 +127,7 @@ func (a *App) renderAgentMenuItems(m *ui.MenuParts, open *ui.Signal[bool], ch *c
 			agentIconSlot(a.agentIconByID(id, ag.Name), iconSM, iconXS)
 			ui.Text(label).Style(s.FontSize(uiSize), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 			if ag.Status == protocol.AgentDisconnected || ag.Status == protocol.AgentError {
-				ui.Row().Style(
-					s.Width(statusDotSize), s.Height(statusDotSize),
-					s.Radius(radiusXS), s.Background(s.Palette.Danger),
-				)
+				kit.InlineStatusDot(s.Palette.Danger)
 			}
 			if id == ch.agentID {
 				ui.Icon(checkIcon).Style(s.FontSize(iconSM), s.TextColor(s.Palette.Accent))
@@ -329,31 +326,35 @@ func currentOptionLabel(opt protocol.ConfigOption) string { return kit.CurrentOp
 func (a *App) renderSelectConfigItems(
 	m *ui.MenuParts, open *ui.Signal[bool], ch *chat, opt protocol.ConfigOption,
 ) {
-	lastGroup := ""
-	for _, v := range opt.Options {
-		if v.Group != "" && v.Group != lastGroup {
-			if lastGroup != "" {
-				ui.Divider().Key("grp-sep-" + opt.ID + "-" + v.Group).Style(s.Margin(space1, space2))
+	groups := kit.GroupOptionValues(opt)
+	for gi, grp := range groups {
+		if grp.Title != "" {
+			if gi > 0 {
+				ui.Divider().Key("grp-sep-" + opt.ID + "-" + grp.Title).
+					Style(s.Margin(space1, space2))
 			}
-			modelMenuHeader(v.Group)
-			lastGroup = v.Group
+			modelMenuHeader(grp.Title)
 		}
-		val, id := v.Value, opt.ID
-		label := cmp.Or(v.Name, v.Value)
-		item := popupItem(m.Item()).Key("opt-"+id+"-"+val).
-			Style(s.Align(s.Center), s.Gap(space2)).Label(label)
-		item.OnClick(func() {
-			open.Set(false)
-			if val != opt.CurrentValue {
-				a.choose(ch, id, val, "")
-			}
-		})
-		item.Children(func() {
-			ui.Text(label).Style(s.FontSize(uiSize), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-			if val == opt.CurrentValue {
-				ui.Icon(checkIcon).Style(s.FontSize(iconSM), s.TextColor(s.Palette.Accent))
-			}
-		})
+		for _, v := range grp.Values {
+			val, id := v.Value, opt.ID
+			label := cmp.Or(v.Name, v.Value)
+			item := popupItem(m.Item()).Key("opt-"+id+"-"+val).
+				Style(s.Align(s.Center), s.Gap(space2)).Label(label)
+			item.OnClick(func() {
+				open.Set(false)
+				if val != opt.CurrentValue {
+					a.choose(ch, id, val, "")
+				}
+			})
+			item.Children(func() {
+				ui.Text(label).Style(
+					s.FontSize(uiSize), s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+				)
+				if val == opt.CurrentValue {
+					ui.Icon(checkIcon).Style(s.FontSize(iconSM), s.TextColor(s.Palette.Accent))
+				}
+			})
+		}
 	}
 }
 

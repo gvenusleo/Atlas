@@ -12,7 +12,9 @@ package core
 
 import (
 	"context"
+	"maps"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -36,6 +38,7 @@ type Core struct {
 
 	mu       sync.Mutex
 	sessions map[string]*session // 本进程加载的会话
+	conns    []*conn             // 本进程已建立的客户端连接，用于推送列表与运行态变化
 	closing  bool
 	working  sync.WaitGroup // 进行中的请求与一轮，Close 等它们结束再关库
 	versions atomic.Uint64  // 运行和队列的标识与版本，重新加载会话时也单调递增
@@ -63,7 +66,36 @@ func New(db *store.DB, opts Options) *Core {
 
 // Connect 为一个客户端建连接：它订阅的会话的更新都推给 sub。
 func (c *Core) Connect(sub protocol.Subscriber) protocol.Service {
-	return &conn{core: c, sub: sub}
+	cn := &conn{core: c, sub: sub}
+	if sub != nil {
+		c.mu.Lock()
+		c.conns = append(c.conns, cn)
+		c.mu.Unlock()
+	}
+	return cn
+}
+
+// runningSessions 返回本进程内存中正在运行一轮的会话标识集合。
+func (c *Core) runningSessions() map[string]bool {
+	c.mu.Lock()
+	loaded := slices.Collect(maps.Values(c.sessions))
+	c.mu.Unlock()
+	if len(loaded) == 0 {
+		return nil
+	}
+	var running map[string]bool
+	for _, s := range loaded {
+		s.mu.Lock()
+		active := s.runState.Running
+		s.mu.Unlock()
+		if active {
+			if running == nil {
+				running = make(map[string]bool)
+			}
+			running[s.id] = true
+		}
+	}
+	return running
 }
 
 // Close 不再接收请求，取消所有正在运行的一轮，等请求和一轮都结束后关库。ctx 到期时不再等，
@@ -145,7 +177,7 @@ func (c *Core) lockSession(ctx context.Context, id string) (func(), error) {
 
 // open 加载会话，并在订阅时取得当前状态和历史边界。
 func (c *Core) open(
-	ctx context.Context, id string, sub protocol.Subscriber,
+	ctx context.Context, id string, cn *conn,
 ) (protocol.OpenSessionResponse, error) {
 	var response protocol.OpenSessionResponse
 	done, err := c.lockSession(ctx, id)
@@ -171,14 +203,14 @@ func (c *Core) open(
 		}
 		return response, err
 	}
-	state, seq, err := s.subscribe(sub, info.Title)
+	state, seq, err := s.subscribe(cn, info.Title)
 	return protocol.OpenSessionResponse{ConfigOptions: options, State: state, LastSeq: seq}, err
 }
 
-// adopt 登记新建的会话，并让 sub 订阅它。
-func (c *Core) adopt(s *session, sub protocol.Subscriber) protocol.SessionState {
+// adopt 登记新建的会话，并让 cn 订阅它。
+func (c *Core) adopt(s *session, cn *conn) protocol.SessionState {
 	// 新会话的标识尚未公布；先登记订阅再将它写进会话表。
-	s.subscribers = []protocol.Subscriber{sub}
+	s.subscribers = []*conn{cn}
 	c.register(s)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -186,14 +218,14 @@ func (c *Core) adopt(s *session, sub protocol.Subscriber) protocol.SessionState 
 }
 
 // release 取消订阅。运行结束、队列清空或配置更新后，会再次检查是否可以卸载。
-func (c *Core) release(ctx context.Context, id string, sub protocol.Subscriber) error {
+func (c *Core) release(ctx context.Context, id string, cn *conn) error {
 	done, err := c.lockSession(ctx, id)
 	if err != nil {
 		return err
 	}
 	defer done()
 	if s, err := c.lookup(id); err == nil {
-		s.unsubscribe(sub)
+		s.unsubscribe(cn)
 		if s.idle() {
 			c.forget(s)
 		}

@@ -95,51 +95,55 @@ func (a *App) contextBanner(ch *chat) {
 				a.disconnectedBanner(ch)
 			})
 		case bannerError:
-			ui.Row().Key("error-banner").Style(
-				s.Align(s.Center), s.Gap(space2), s.Padding(space2, space3),
-				s.Margin(0, 0, space2, 0), s.Radius(radiusMD),
-				s.Background(bannerBg(s.Palette.Danger)),
-				s.BorderWidth(1), s.BorderColor(s.Palette.Danger),
-			).Children(func() {
-				ui.Text(func() string {
-					ch.stateRev.Get()
-					return ch.err
-				}).Style(
-					s.FontSize(captionSize), s.TextColor(s.Palette.Danger),
-					s.Grow(1), s.MinWidth(0),
-				).Selectable()
-				ui.Show(func() bool {
-					ch.stateRev.Get()
-					return ch.canRetryRun()
-				}, func() {
-					uiTextButton("重试", "重新发送本轮的首条用户消息", func() bool {
-						ch.stateRev.Get()
-						return !ch.canSend() || ch.loadingRetry
-					}, func() { a.retryFailedRun(ch) })
-				})
-				iconButton(closeIcon, "关闭错误提示", barButton, func() {
-					ch.err = ""
-					ch.bump()
-				})
-			})
+			a.errorBanner(ch)
 		case bannerRetry:
-			ui.Row().Key("retry-banner").Style(
-				s.Align(s.Center), s.Gap(space2), s.Padding(space2, space3),
-				s.Margin(0, 0, space2, 0), s.Radius(radiusMD),
-				s.Background(bannerBg(s.Palette.Warning)),
-				s.BorderWidth(1), s.BorderColor(s.Palette.Warning),
-			).Children(func() {
-				loading.Ring(loading.Options{Size: iconSM, Color: s.Palette.Warning}).
-					Style(s.NoShrink(true))
-				ui.Text(func() string {
-					ch.stateRev.Get()
-					return ch.retry
-				}).Style(
-					s.FontSize(captionSize), s.TextColor(s.Palette.Text),
-					s.Grow(1), s.MinWidth(0),
-				)
-			})
+			a.retryBanner(ch)
 		}
+	})
+}
+
+func (a *App) errorBanner(ch *chat) {
+	ui.Row().Key("error-banner").Style(
+		kit.BannerStyle(s.Palette.Danger, space2),
+		s.Align(s.Center), s.Gap(space2),
+	).Children(func() {
+		ui.Text(func() string {
+			ch.stateRev.Get()
+			return ch.err
+		}).Style(
+			s.FontSize(captionSize), s.TextColor(s.Palette.Danger),
+			s.Grow(1), s.MinWidth(0),
+		).Selectable()
+		ui.Show(func() bool {
+			ch.stateRev.Get()
+			return ch.canRetryRun()
+		}, func() {
+			uiTextButton("重试", "重新发送本轮的首条用户消息", func() bool {
+				ch.stateRev.Get()
+				return !ch.canSend() || ch.loadingRetry
+			}, func() { a.retryFailedRun(ch) })
+		})
+		iconButton(closeIcon, "关闭错误提示", barButton, func() {
+			ch.err = ""
+			ch.bump()
+		})
+	})
+}
+
+func (a *App) retryBanner(ch *chat) {
+	ui.Row().Key("retry-banner").Style(
+		kit.BannerStyle(s.Palette.Warning, space2),
+		s.Align(s.Center), s.Gap(space2),
+	).Children(func() {
+		loading.Ring(loading.Options{Size: iconSM, Color: s.Palette.Warning}).
+			Style(s.NoShrink(true))
+		ui.Text(func() string {
+			ch.stateRev.Get()
+			return ch.retry
+		}).Style(
+			s.FontSize(captionSize), s.TextColor(s.Palette.Text),
+			s.Grow(1), s.MinWidth(0),
+		)
 	})
 }
 
@@ -150,9 +154,7 @@ func (a *App) authBanner(ch *chat) {
 	}
 	busy := ch.authenticating || ch.reconnecting
 	ui.Column().Key("auth-banner").Style(
-		s.Gap(space2), s.Padding(space2, space3), s.Margin(0, 0, space2, 0),
-		s.Radius(radiusMD), s.Background(bannerBg(s.Palette.Warning)),
-		s.BorderWidth(1), s.BorderColor(s.Palette.Warning),
+		kit.BannerStyle(s.Palette.Warning, space2), s.Gap(space2),
 	).Children(func() {
 		ui.Text(msg).Style(s.FontSize(captionSize), s.TextColor(s.Palette.Text)).Selectable()
 		if ch.authErr != "" {
@@ -184,9 +186,7 @@ func (a *App) disconnectedBanner(ch *chat) {
 		msg = "外部 Agent 进程已断开连接"
 	}
 	ui.Column().Key("disconnect-banner").Style(
-		s.Gap(space2), s.Padding(space2, space3), s.Margin(0, 0, space2, 0),
-		s.Radius(radiusMD), s.Background(bannerBg(s.Palette.Danger)),
-		s.BorderWidth(1), s.BorderColor(s.Palette.Danger),
+		kit.BannerStyle(s.Palette.Danger, space2), s.Gap(space2),
 	).Children(func() {
 		ui.Row().Style(s.Align(s.Center), s.Gap(space2)).Children(func() {
 			ui.Text(msg).Style(

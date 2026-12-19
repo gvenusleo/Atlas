@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/egoist/mygo"
@@ -25,6 +26,13 @@ type pendingAttachment struct {
 	bmp      *ui.Bitmap
 }
 
+type failedDraft struct {
+	id          string
+	text        string
+	attachments []pendingAttachment
+	reason      string
+}
+
 type chatSession struct {
 	key       string // 本地稳定标识，新会话入库前后不变
 	id        string // 远端会话 ID；空白新建态启动前为空
@@ -33,44 +41,55 @@ type chatSession struct {
 	agentID   string
 	agentName string
 
-	agentStatus    protocol.AgentStatus
-	agentError     string
-	auth           *protocol.AuthChallenge
-	authErr        string
-	reconnecting   bool
-	authenticating bool
+	agentStatus     protocol.AgentStatus
+	agentError      string
+	agentStderr     string
+	agentStderrOpen bool
+	auth            *protocol.AuthChallenge
+	authErr         string
+	reconnecting    bool
+	authenticating  bool
 
 	used        uint64
 	epoch       uint64
 	historyEnd  int64
 	starts      int
 	saved       bool
+	starting    bool
 	loading     bool
 	paging      bool
 	pagingErr   string
 	ready       bool
 	invalidated bool
 	sending     bool
+	resuming    bool
 	choosing    bool
 	unread      bool
 	err         string
 	retryNote   string
 	lastRunText string
 
-	caps     protocol.SessionCapabilities
-	options  []protocol.ConfigOption
-	boolOpts map[string]*ui.Signal[bool]
-	usage    protocol.Usage
-	run      protocol.RunStateUpdate
-	runSig   *ui.Signal[protocol.RunStateUpdate]
-	queue    protocol.PromptQueue
-	plans    []protocol.PlanState
+	caps        protocol.SessionCapabilities
+	options     []protocol.ConfigOption
+	boolOpts    map[string]*ui.Signal[bool]
+	thinkingIdx *ui.Signal[int]
+	usage       protocol.Usage
+	run         protocol.RunStateUpdate
+	runSig      *ui.Signal[protocol.RunStateUpdate]
+	queue       protocol.PromptQueue
+	plans       []protocol.PlanState
+
+	lastPrompt    []protocol.ContentBlock
+	failedDrafts  []failedDraft
+	nextDraftID   int
+	preparingImgs int
 
 	stream  *kit.Stream
 	pending []protocol.Notification // 历史加载期间到达的实时通知
 
 	rev         *ui.Signal[int]
 	inputSig    *ui.Signal[string]
+	composerEl  ui.Element
 	attachments []pendingAttachment
 	attachRev   *ui.Signal[int]
 	planOpen    *ui.Signal[bool]
@@ -82,35 +101,44 @@ func (a *App) newChatSession(id string, info protocol.SessionInfo) *chatSession 
 	st := kit.NewStream()
 	st.External = info.AgentID != ""
 	return &chatSession{
-		key:        a.nextLocalChatKey(),
-		id:         id,
-		cwd:        info.Cwd,
-		title:      info.Title,
-		agentID:    info.AgentID,
-		agentName:  a.agentDisplayName(info.AgentID, info.AgentName),
-		caps:       info.Capabilities,
-		boolOpts:   make(map[string]*ui.Signal[bool]),
-		runSig:     ui.NewSignal(protocol.RunStateUpdate{}),
-		stream:     st,
-		rev:        ui.NewSignal(0),
-		inputSig:   ui.NewSignal(""),
-		attachRev:  ui.NewSignal(0),
-		planOpen:   ui.NewSignal(false),
-		listScroll: ui.NewScrollState(),
+		key:         a.nextLocalChatKey(),
+		id:          id,
+		cwd:         info.Cwd,
+		title:       info.Title,
+		agentID:     info.AgentID,
+		agentName:   a.agentDisplayName(info.AgentID, info.AgentName),
+		caps:        info.Capabilities,
+		boolOpts:    make(map[string]*ui.Signal[bool]),
+		thinkingIdx: ui.NewSignal(0),
+		runSig:      ui.NewSignal(protocol.RunStateUpdate{}),
+		stream:      st,
+		rev:         ui.NewSignal(0),
+		inputSig:    ui.NewSignal(""),
+		attachRev:   ui.NewSignal(0),
+		planOpen:    ui.NewSignal(false),
+		listScroll:  ui.NewScrollState(),
 	}
 }
 
 func (ch *chatSession) resetInFlight() {
 	ch.ready = false
+	ch.starting = false
 	ch.loading = false
 	ch.paging = false
 	ch.pagingErr = ""
 	ch.sending = false
+	ch.resuming = false
 	ch.choosing = false
 	ch.reconnecting = false
 	ch.authenticating = false
+	ch.preparingImgs = 0
 	ch.pending = nil
+	bump(ch.attachRev)
 	bump(ch.rev)
+}
+
+func (ch *chatSession) canRetryRun() bool {
+	return !ch.run.Running && ch.err != "" && ch.err == ch.run.Error && len(ch.lastPrompt) > 0
 }
 
 func (ch *chatSession) acceptsImages() bool {
@@ -132,6 +160,15 @@ func (ch *chatSession) fresh() bool {
 func (ch *chatSession) setRun(u protocol.RunStateUpdate) {
 	ch.run = u
 	ch.runSig.Set(u)
+}
+
+func (ch *chatSession) option(id string) (protocol.ConfigOption, bool) {
+	for _, opt := range ch.options {
+		if opt.ID == id {
+			return opt, true
+		}
+	}
+	return protocol.ConfigOption{}, false
 }
 
 func (a *App) ensureChat(id string, info protocol.SessionInfo) *chatSession {
@@ -163,7 +200,7 @@ func (a *App) touchChat(ch *chatSession) {
 func (a *App) evictIdleChats() {
 	var idle []*chatSession
 	for _, ch := range a.chats {
-		if ch == a.current || ch.id == "" || ch.run.Running ||
+		if ch == a.current || ch.id == "" || (ch.ready && ch.run.Running) ||
 			ch.sending || ch.loading || len(ch.queue.Items) > 0 {
 			continue
 		}
@@ -203,9 +240,9 @@ func (a *App) startBlankSession(cwd, agentID string) {
 	a.restored.SessionID = ""
 	a.currentSig.Set(ch)
 	a.drawerOpen.Set(false)
-	a.optionsOpen.Set(false)
+	a.closeAllPickers()
 	a.evictIdleChats()
-	if cwd != "" && a.client != nil && agentID == "" {
+	if cwd != "" && a.client != nil {
 		a.startDraftSession(ch)
 	}
 }
@@ -238,12 +275,12 @@ func (a *App) fillBlankWorkspace() {
 	}
 	ch.cwd = def
 	bump(ch.rev)
-	if ch.agentID == "" && a.client != nil {
+	if a.client != nil {
 		a.startDraftSession(ch)
 	}
 }
 
-// startDraftSession 为空白内置主页调用 NewSession（不写 SQLite）以获取实时模型与思考深度配置项。
+// startDraftSession 为空白主页调用 NewSession（不写 SQLite）以获取实时模型与配置项。
 func (a *App) startDraftSession(ch *chatSession) {
 	cli := a.client
 	if cli == nil || ch.cwd == "" {
@@ -251,6 +288,7 @@ func (a *App) startDraftSession(ch *chatSession) {
 	}
 	ch.starts++
 	gen, cgen, cwd, agentID := ch.starts, a.connGen, ch.cwd, ch.agentID
+	ch.starting = true
 	ch.ready = false
 	ch.err = ""
 	bump(ch.rev)
@@ -263,16 +301,20 @@ func (a *App) startDraftSession(ch *chatSession) {
 		})
 		cancel()
 		a.post(func() {
-			if a.connGen != cgen || ch.starts != gen || a.current != ch || ch.id != "" || ch.sending {
+			stale := a.connGen != cgen || ch.starts != gen ||
+				a.current != ch || ch.id != "" || ch.sending
+			if stale {
 				if err == nil && resp.SessionID != "" {
 					go func() {
 						cctx, cc := withTimeout()
-						_ = cli.CloseSession(cctx, protocol.CloseSessionRequest{SessionID: resp.SessionID})
+						req := protocol.CloseSessionRequest{SessionID: resp.SessionID}
+						_ = cli.CloseSession(cctx, req)
 						cc()
 					}()
 				}
 				return
 			}
+			ch.starting = false
 			if err != nil {
 				ch.err = "准备会话失败：" + err.Error()
 				bump(ch.rev)
@@ -281,6 +323,9 @@ func (a *App) startDraftSession(ch *chatSession) {
 			ch.id = resp.SessionID
 			a.chats[ch.id] = ch
 			ch.attach(resp.ConfigOptions, resp.State)
+			if ag, ok := a.agentInfo(ch.agentID); ok && ag.Stderr != "" {
+				ch.agentStderr = ag.Stderr
+			}
 			ch.ready = true
 			bump(ch.rev)
 		})
@@ -307,17 +352,18 @@ func (a *App) selectWorkspace(cwd string) {
 	ch.options = nil
 	clear(ch.boolOpts)
 	ch.choosing = false
+	ch.starting = false
 	ch.ready = false
 	ch.err = ""
 	bump(ch.rev)
-	if ch.agentID == "" && a.client != nil {
+	if a.client != nil {
 		a.startDraftSession(ch)
 	}
 }
 
 // selectAgent 在空白主页切换内置 Atlas 或外部 Agent。
 func (a *App) selectAgent(agentID string) {
-	a.workspaceOpen.Set(false)
+	a.agentPickerOpen.Set(false)
 	ch := a.current
 	if ch == nil || !ch.fresh() {
 		a.startBlankSession(a.preferredWorkspace(), agentID)
@@ -333,6 +379,7 @@ func (a *App) selectAgent(agentID string) {
 	ch.options = nil
 	clear(ch.boolOpts)
 	ch.choosing = false
+	ch.starting = false
 	ch.ready = false
 	ch.err = ""
 	bump(ch.rev)
@@ -351,15 +398,17 @@ func (a *App) openSessionInfo(info protocol.SessionInfo) {
 		ch.unread = false
 		bump(a.sessionsRev)
 	}
+	alreadyOpen := a.current == ch && ch.ready && !ch.loading && !ch.invalidated
 	a.current = ch
 	a.touchChat(ch)
 	a.restored.SessionID = ch.id
 	a.currentSig.Set(ch)
 	a.drawerOpen.Set(false)
-	a.optionsOpen.Set(false)
-	a.usageOpen.Set(false)
+	a.closeAllPickers()
 	a.evictIdleChats()
-	a.openSavedChat(ch)
+	if !alreadyOpen {
+		a.openSavedChat(ch)
+	}
 }
 
 func (a *App) openChatByID(id string) {
@@ -409,6 +458,10 @@ func (a *App) openSavedChat(ch *chatSession) {
 				ch.err = "打开会话失败：" + openErr.Error()
 			} else {
 				ch.attach(openResp.ConfigOptions, openResp.State)
+				a.setSessionInfoRunning(ch.id, openResp.State.Run.Running)
+				if ag, ok := a.agentInfo(ch.agentID); ok && ag.Stderr != "" {
+					ch.agentStderr = ag.Stderr
+				}
 				ch.historyEnd = openResp.LastSeq
 				ch.invalidated = openResp.State.Run.Invalidated
 				ch.ready = !ch.invalidated
@@ -524,6 +577,20 @@ func (ch *chatSession) syncOptionSignals() {
 			ch.boolOpts[opt.ID] = ui.NewSignal(opt.BoolValue)
 		}
 	}
+	if ch.thinkingIdx == nil {
+		ch.thinkingIdx = ui.NewSignal(0)
+	}
+	if thinkOpt, ok := ch.option(protocol.ConfigThinking); ok && len(thinkOpt.Options) > 0 {
+		idx := slices.IndexFunc(thinkOpt.Options, func(v protocol.ConfigValue) bool {
+			return v.Value == thinkOpt.CurrentValue
+		})
+		if idx < 0 {
+			idx = 0
+		}
+		if ch.thinkingIdx.Peek() != idx {
+			ch.thinkingIdx.Set(idx)
+		}
+	}
 }
 
 func (ch *chatSession) boolOptionSignal(id string, initial bool) *ui.Signal[bool] {
@@ -549,6 +616,9 @@ func (a *App) handleNotification(n protocol.Notification) {
 	}
 	ch := a.chats[n.SessionID]
 	if ch == nil {
+		if u, ok := n.Update.(protocol.RunStateUpdate); ok {
+			a.setSessionInfoRunning(n.SessionID, u.Running)
+		}
 		return
 	}
 	if ch.loading {
@@ -587,6 +657,7 @@ func (a *App) applyAgentStateUpdate(u protocol.AgentStateUpdate) {
 		if ch != nil && ch.agentID == u.AgentID {
 			ch.agentStatus = u.Status
 			ch.agentError = u.Error
+			ch.agentStderr = u.Stderr
 			ch.auth = u.Auth
 			bump(ch.rev)
 		}
@@ -606,6 +677,10 @@ func (a *App) applyAgentStateUpdate(u protocol.AgentStateUpdate) {
 func (a *App) applySessionListUpdate(u protocol.SessionListUpdate) {
 	if u.Deleted && u.SessionID != "" {
 		delete(a.chats, u.SessionID)
+		if a.menuSessionID == u.SessionID {
+			a.menuOpen.Set(false)
+			a.menuSessionID = ""
+		}
 		if a.renameID == u.SessionID {
 			a.renameOpen.Set(false)
 			a.renameID = ""
@@ -616,12 +691,34 @@ func (a *App) applySessionListUpdate(u protocol.SessionListUpdate) {
 			a.deleteConfirmID = ""
 		}
 		if a.current != nil && a.current.id == u.SessionID {
-			a.optionsOpen.Set(false)
-			a.usageOpen.Set(false)
+			a.closeAllPickers()
 			a.startBlankSession(a.preferredWorkspace(), "")
 		}
+		a.refreshSessions()
+		return
+	}
+	if u.Running != nil && u.SessionID != "" {
+		found := a.setSessionInfoRunning(u.SessionID, *u.Running)
+		if !found || !*u.Running || a.sessionsLoading {
+			a.refreshSessions()
+		}
+		return
 	}
 	a.refreshSessions()
+}
+
+func (a *App) setSessionInfoRunning(id string, running bool) bool {
+	i := slices.IndexFunc(a.sessions, func(s protocol.SessionInfo) bool {
+		return s.SessionID == id
+	})
+	if i < 0 {
+		return false
+	}
+	if a.sessions[i].Running != running {
+		a.sessions[i].Running = running
+		bump(a.sessionsRev)
+	}
+	return true
 }
 
 func (a *App) applyUpdate(ch *chatSession, u protocol.Update) {
@@ -651,33 +748,7 @@ func (a *App) applyUpdate(ch *chatSession, u protocol.Update) {
 	case protocol.UsageUpdate:
 		ch.usage = u.Usage
 	case protocol.RunStateUpdate:
-		if !kit.AcceptsRunState(ch.run, u) {
-			return
-		}
-		wasRunning := ch.run.Running
-		ch.setRun(u)
-		if !u.Running || u.PreviousRunID != 0 {
-			ch.retryNote = ""
-			ch.stream.Settle("已中断")
-			if u.Error != "" {
-				ch.err = u.Error
-			}
-			if wasRunning && !u.Running {
-				if a.current != ch {
-					ch.unread = true
-				}
-				if ch.agentID != "" {
-					a.markAgentQuotaDirty(ch.agentID)
-				}
-			}
-		}
-		if u.Invalidated {
-			ch.invalidated = true
-			ch.ready = false
-		}
-		if wasRunning != u.Running || u.Error != "" {
-			bump(a.sessionsRev)
-		}
+		a.applyRunStateUpdate(ch, u)
 	case protocol.PromptQueueUpdate:
 		if u.Version > ch.queue.Version || (u.Version == 0 && ch.queue.Version == 0) {
 			ch.queue = u.PromptQueue
@@ -686,6 +757,37 @@ func (a *App) applyUpdate(ch *chatSession, u protocol.Update) {
 		ch.applyPlan(u)
 	}
 	bump(ch.rev)
+}
+
+func (a *App) applyRunStateUpdate(ch *chatSession, u protocol.RunStateUpdate) {
+	if !kit.AcceptsRunState(ch.run, u) {
+		return
+	}
+	wasRunning := ch.run.Running
+	ch.setRun(u)
+	a.setSessionInfoRunning(ch.id, u.Running)
+	if !u.Running || u.PreviousRunID != 0 {
+		ch.retryNote = ""
+		ch.stream.Settle("已中断")
+		if u.Error != "" {
+			ch.err = u.Error
+		}
+		if wasRunning && !u.Running {
+			if a.current != ch {
+				ch.unread = true
+			}
+			if ch.agentID != "" {
+				a.markAgentQuotaDirty(ch.agentID)
+			}
+		}
+	}
+	if u.Invalidated {
+		ch.invalidated = true
+		ch.ready = false
+	}
+	if wasRunning != u.Running || u.Error != "" {
+		bump(a.sessionsRev)
+	}
 }
 
 func (ch *chatSession) applyPlan(u protocol.PlanUpdate) {
@@ -754,6 +856,7 @@ func (a *App) sendPrompt(ch *chatSession) {
 	bump(ch.attachRev)
 	ch.sending = true
 	ch.err = ""
+	ch.lastPrompt = slices.Clone(req.Prompt)
 	bump(ch.rev)
 
 	cgen := a.connGen
@@ -761,51 +864,62 @@ func (a *App) sendPrompt(ch *chatSession) {
 	if needCreate {
 		// 递增 starts 使任何在途的 startDraftSession 回调作废并关闭草稿，避免双重 NewSession 竞态。
 		ch.starts++
+		ch.starting = false
 	}
 	cwd, agentID := ch.cwd, ch.agentID
-	go func() {
-		ctx, cancel := withTimeout()
-		defer cancel()
-		var created *protocol.NewSessionResponse
-		if needCreate {
-			resp, err := cli.NewSession(ctx, protocol.NewSessionRequest{
-				Cwd:     cwd,
-				AgentID: agentID,
-			})
-			if err != nil {
-				a.post(func() { a.finishSendError(cgen, ch, text, atts, "创建会话失败："+err.Error()) })
-				return
-			}
-			created = &resp
-			req.SessionID = resp.SessionID
-			a.post(func() {
-				if a.connGen != cgen {
-					return
-				}
-				ch.id = resp.SessionID
-				a.chats[ch.id] = ch
-				ch.attach(resp.ConfigOptions, resp.State)
-				ch.ready = true
-				bump(ch.rev)
-			})
-		}
-		_, err := cli.SendPrompt(ctx, req)
-		a.post(func() {
-			if a.connGen != cgen || (created == nil && a.chats[req.SessionID] != ch && a.current != ch) {
-				return
-			}
-			ch.sending = false
-			if err != nil {
-				a.restoreDraftOnError(ch, text, atts, "发送失败："+err.Error())
-			} else {
-				mygo.Haptics.Light()
-			}
-			bump(ch.rev)
-		})
-	}()
+	go a.dispatchSendPrompt(cli, cgen, ch, req, needCreate, cwd, agentID, text, atts)
 }
 
-func (a *App) finishSendError(cgen int, ch *chatSession, text string, atts []pendingAttachment, msg string) {
+func (a *App) dispatchSendPrompt(
+	cli protocol.Service, cgen int, ch *chatSession, req protocol.SendPromptRequest,
+	needCreate bool, cwd, agentID, text string, atts []pendingAttachment,
+) {
+	ctx, cancel := withTimeout()
+	defer cancel()
+	var created *protocol.NewSessionResponse
+	if needCreate {
+		resp, err := cli.NewSession(ctx, protocol.NewSessionRequest{
+			Cwd:     cwd,
+			AgentID: agentID,
+		})
+		if err != nil {
+			a.post(func() {
+				a.finishSendError(cgen, ch, text, atts, "创建会话失败："+err.Error())
+			})
+			return
+		}
+		created = &resp
+		req.SessionID = resp.SessionID
+		a.post(func() {
+			if a.connGen != cgen {
+				return
+			}
+			ch.id = resp.SessionID
+			a.chats[ch.id] = ch
+			ch.attach(resp.ConfigOptions, resp.State)
+			ch.ready = true
+			bump(ch.rev)
+		})
+	}
+	_, err := cli.SendPrompt(ctx, req)
+	a.post(func() {
+		if a.connGen != cgen ||
+			(created == nil && a.chats[req.SessionID] != ch && a.current != ch) {
+			return
+		}
+		ch.sending = false
+		if err != nil {
+			a.restoreDraftOnError(ch, text, atts, "发送失败："+err.Error())
+		} else {
+			mygo.Haptics.Light()
+		}
+		bump(ch.rev)
+	})
+}
+
+func (a *App) finishSendError(
+	cgen int, ch *chatSession, text string, atts []pendingAttachment, msg string,
+) {
 	if a.connGen != cgen {
 		return
 	}
@@ -814,13 +928,97 @@ func (a *App) finishSendError(cgen int, ch *chatSession, text string, atts []pen
 	bump(ch.rev)
 }
 
-func (a *App) restoreDraftOnError(ch *chatSession, text string, atts []pendingAttachment, msg string) {
+func (a *App) restoreDraftOnError(
+	ch *chatSession, text string, atts []pendingAttachment, msg string,
+) {
 	if strings.TrimSpace(ch.inputSig.Peek()) == "" && len(ch.attachments) == 0 {
 		ch.inputSig.Set(text)
 		ch.attachments = atts
 		bump(ch.attachRev)
+	} else if text != "" || len(atts) > 0 {
+		ch.nextDraftID++
+		ch.failedDrafts = append(ch.failedDrafts, failedDraft{
+			id:          "fd-" + strconv.Itoa(ch.nextDraftID),
+			text:        text,
+			attachments: atts,
+			reason:      msg,
+		})
 	}
 	ch.err = msg
+}
+
+func (a *App) retryFailedRun(ch *chatSession) {
+	cli := a.client
+	if cli == nil || !ch.canRetryRun() || !a.canSendChat(ch) || ch.id == "" {
+		return
+	}
+	blocks := slices.Clone(ch.lastPrompt)
+	cgen, id := a.connGen, ch.id
+	ch.sending = true
+	ch.err = ""
+	bump(ch.rev)
+	go func() {
+		ctx, cancel := withTimeout()
+		_, err := cli.SendPrompt(ctx, protocol.SendPromptRequest{
+			SessionID: id,
+			Prompt:    blocks,
+		})
+		cancel()
+		a.post(func() {
+			if a.connGen != cgen || a.chats[id] != ch {
+				return
+			}
+			ch.sending = false
+			if err != nil {
+				ch.err = "重试失败：" + err.Error()
+			} else {
+				mygo.Haptics.Light()
+			}
+			bump(ch.rev)
+		})
+	}()
+}
+
+func (a *App) restoreFailedDraft(ch *chatSession, f failedDraft, appendMode bool) {
+	ch.failedDrafts = slices.DeleteFunc(ch.failedDrafts, func(d failedDraft) bool {
+		return d.id == f.id
+	})
+	if appendMode {
+		cur := ch.inputSig.Peek()
+		if cur != "" && f.text != "" {
+			ch.inputSig.Set(cur + "\n" + f.text)
+		} else if f.text != "" {
+			ch.inputSig.Set(f.text)
+		}
+		if len(f.attachments) > 0 {
+			ch.attachments = append(ch.attachments, f.attachments...)
+		}
+	} else {
+		ch.inputSig.Set(f.text)
+		ch.attachments = slices.Clone(f.attachments)
+	}
+	bump(ch.attachRev)
+	bump(ch.rev)
+	if ch.composerEl.Valid() {
+		ch.composerEl.Focus()
+	}
+}
+
+func (a *App) removeFailedDraft(ch *chatSession, f failedDraft) {
+	idx := slices.IndexFunc(ch.failedDrafts, func(d failedDraft) bool { return d.id == f.id })
+	if idx < 0 {
+		return
+	}
+	ch.failedDrafts = slices.Delete(ch.failedDrafts, idx, idx+1)
+	bump(ch.rev)
+	a.showToastAction("已移除未发送的草稿", "撤销", func() {
+		if slices.ContainsFunc(ch.failedDrafts, func(d failedDraft) bool { return d.id == f.id }) {
+			return
+		}
+		pos := min(idx, len(ch.failedDrafts))
+		ch.failedDrafts = slices.Insert(ch.failedDrafts, pos, f)
+		bump(ch.rev)
+	})
 }
 
 func (a *App) reconnectAgent(ch *chatSession) {
@@ -918,6 +1116,24 @@ func (a *App) cancelTurn(ch *chatSession) {
 }
 
 func (a *App) setConfigOption(ch *chatSession, configID, value string, boolVal *bool) {
+	a.sendConfigOption(ch, protocol.SetConfigOptionRequest{
+		SessionID: ch.id,
+		ConfigID:  configID,
+		Value:     value,
+		BoolValue: boolVal,
+	})
+}
+
+func (a *App) setModelOption(ch *chatSession, model, thinking string) {
+	a.sendConfigOption(ch, protocol.SetConfigOptionRequest{
+		SessionID: ch.id,
+		ConfigID:  protocol.ConfigModel,
+		Value:     model,
+		Thinking:  thinking,
+	})
+}
+
+func (a *App) sendConfigOption(ch *chatSession, req protocol.SetConfigOptionRequest) {
 	cli := a.client
 	if cli == nil || ch.choosing || ch.id == "" {
 		ch.syncOptionSignals()
@@ -929,12 +1145,7 @@ func (a *App) setConfigOption(ch *chatSession, configID, value string, boolVal *
 
 	go func() {
 		ctx, cancel := withTimeout()
-		resp, err := cli.SetConfigOption(ctx, protocol.SetConfigOptionRequest{
-			SessionID: id,
-			ConfigID:  configID,
-			Value:     value,
-			BoolValue: boolVal,
-		})
+		resp, err := cli.SetConfigOption(ctx, req)
 		cancel()
 		a.post(func() {
 			if a.connGen != cgen || ch.starts != gen || a.chats[id] != ch {
@@ -981,10 +1192,12 @@ func (a *App) deleteQueuedPrompt(ch *chatSession, q protocol.QueuedPrompt) {
 
 func (a *App) resumePromptQueue(ch *chatSession) {
 	cli := a.client
-	if cli == nil || ch.id == "" {
+	if cli == nil || ch.id == "" || ch.resuming {
 		return
 	}
 	cgen, id := a.connGen, ch.id
+	ch.resuming = true
+	bump(ch.rev)
 	go func() {
 		ctx, cancel := withTimeout()
 		err := cli.ResumePromptQueue(ctx, protocol.ResumePromptQueueRequest{SessionID: id})
@@ -993,6 +1206,8 @@ func (a *App) resumePromptQueue(ch *chatSession) {
 			if a.connGen != cgen {
 				return
 			}
+			ch.resuming = false
+			bump(ch.rev)
 			if err != nil {
 				a.showToast("恢复待发队列失败：" + err.Error())
 			}
@@ -1002,6 +1217,14 @@ func (a *App) resumePromptQueue(ch *chatSession) {
 
 func (a *App) pickImages(ch *chatSession) {
 	cgen := a.connGen
+	ch.preparingImgs++
+	bump(ch.attachRev)
+	donePreparing := func() {
+		if ch.preparingImgs > 0 {
+			ch.preparingImgs--
+			bump(ch.attachRev)
+		}
+	}
 	go func() {
 		paths, err := imagepicker.Pick(context.Background(), imagepicker.Options{
 			Kind:  imagepicker.Images,
@@ -1009,7 +1232,11 @@ func (a *App) pickImages(ch *chatSession) {
 		})
 		if err != nil {
 			a.post(func() {
-				if a.connGen != cgen || a.current != ch {
+				if a.connGen != cgen {
+					return
+				}
+				donePreparing()
+				if a.current != ch {
 					return
 				}
 				if errors.Is(err, errors.ErrUnsupported) {
@@ -1021,30 +1248,20 @@ func (a *App) pickImages(ch *chatSession) {
 			return
 		}
 		if len(paths) == 0 {
+			a.post(func() {
+				if a.connGen == cgen {
+					donePreparing()
+				}
+			})
 			return
 		}
-		var added []pendingAttachment
-		var firstErr error
-		for _, p := range paths {
-			raw, rerr := os.ReadFile(p)
-			if rerr != nil {
-				firstErr = cmp.Or(firstErr, rerr)
-				continue
-			}
-			img, perr := imaging.PrepareBytes(raw)
-			if perr != nil {
-				firstErr = cmp.Or(firstErr, perr)
-				continue
-			}
-			bmp, _ := kit.DecodePicture(protocol.Image(img.Data, img.MIMEType), 256)
-			added = append(added, pendingAttachment{
-				data:     img.Data,
-				mimeType: img.MIMEType,
-				bmp:      bmp,
-			})
-		}
+		added, firstErr := loadPendingAttachments(paths)
 		a.post(func() {
-			if a.connGen != cgen || a.current != ch || !ch.acceptsImages() {
+			if a.connGen != cgen {
+				return
+			}
+			donePreparing()
+			if a.current != ch || !ch.acceptsImages() {
 				return
 			}
 			if len(added) > 0 {
@@ -1056,6 +1273,30 @@ func (a *App) pickImages(ch *chatSession) {
 			}
 		})
 	}()
+}
+
+func loadPendingAttachments(paths []string) ([]pendingAttachment, error) {
+	var added []pendingAttachment
+	var firstErr error
+	for _, p := range paths {
+		raw, rerr := os.ReadFile(p)
+		if rerr != nil {
+			firstErr = cmp.Or(firstErr, rerr)
+			continue
+		}
+		img, perr := imaging.PrepareBytes(raw)
+		if perr != nil {
+			firstErr = cmp.Or(firstErr, perr)
+			continue
+		}
+		bmp, _ := kit.DecodePicture(protocol.Image(img.Data, img.MIMEType), 256)
+		added = append(added, pendingAttachment{
+			data:     img.Data,
+			mimeType: img.MIMEType,
+			bmp:      bmp,
+		})
+	}
+	return added, firstErr
 }
 
 func (a *App) removeAttachment(ch *chatSession, idx int) {
@@ -1073,12 +1314,4 @@ func (a *App) copyText(text string) {
 	mygo.Clipboard.WriteText(text)
 	mygo.Haptics.Light()
 	a.showToast("已复制到剪贴板")
-}
-
-func (a *App) openSelectText(text string) {
-	if strings.TrimSpace(text) == "" {
-		return
-	}
-	a.selectTextSig.Set(text)
-	a.selectOpen.Set(true)
 }

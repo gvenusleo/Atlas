@@ -11,10 +11,11 @@ import (
 
 // MermaidRenderer 串行调度后台 Mermaid 图表排版，并通过信号通知视图重绘。
 type MermaidRenderer struct {
-	Update   func(func())
-	ThemeCfg *ui.Signal[ThemeConfig]
-	OnExpand func(*MermaidLayout)
-	QueueRev *ui.Signal[int]
+	Update    func(func())
+	ThemeCfg  *ui.Signal[ThemeConfig]
+	OnExpand  func(*MermaidLayout)
+	QueueRev  *ui.Signal[int]
+	TouchMode bool // true：移动端常显图表操作按钮并支持点图直接展开预览
 
 	busy  bool
 	font  string

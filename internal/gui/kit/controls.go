@@ -27,6 +27,7 @@ var (
 		s.Radius(RadiusXS), s.TextColor(s.Palette.TextMuted),
 		s.Hover(s.Background(TokenFillHover), s.TextColor(s.Palette.Text)),
 		s.Pressed(s.Background(TokenFillPressed), s.TextColor(s.Palette.Text)),
+		s.Disabled(s.Opacity(DisabledAlpha)),
 		s.Checked(
 			s.Background(TokenSegmentedThumb), SegmentedShadowAttr, s.TextColor(s.Palette.Text),
 		),
@@ -59,10 +60,21 @@ func Segmented(
 	key, label string, selected *ui.Signal[int], n int, width, height float32,
 	onChange func(), content func(i int), name func(i int) string,
 ) {
+	SegmentedDisabled(key, label, selected, n, width, height, nil, onChange, content, name)
+}
+
+// SegmentedDisabled 渲染支持禁用态绑定的跨端共享安静分段控件。
+func SegmentedDisabled(
+	key, label string, selected *ui.Signal[int], n int, width, height float32,
+	disabled func() bool, onChange func(), content func(i int), name func(i int) string,
+) {
 	seg := ui.SegmentedBase(selected)
 	seg.Group.Key(key).Style(SegmentedTrackStyle).Label(label)
 	if width == SegmentedFill {
 		seg.Group.Style(s.Width(s.Fill))
+	}
+	if disabled != nil {
+		seg.Group.Disabled(disabled)
 	}
 	if onChange != nil {
 		seg.Group.OnChange(onChange)
@@ -70,6 +82,9 @@ func Segmented(
 	seg.Group.Children(func() {
 		for i := range n {
 			item := seg.Segment().Style(SegmentedItemBaseStyle).Label(name(i))
+			if disabled != nil {
+				item.Disabled(disabled)
+			}
 			switch {
 			case width > 0:
 				item.Style(s.Width(width), s.Height(height)).Tooltip(name(i))

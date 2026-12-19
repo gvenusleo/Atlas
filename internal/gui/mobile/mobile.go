@@ -36,8 +36,15 @@ const (
 	olderNear      = 5
 	connectTimeout = 10 * time.Second
 	requestTimeout = 15 * time.Second
+	probeTimeout   = 2 * time.Second
 	toastDuration  = 2200 * time.Millisecond
 )
+
+var autoReconnectDelays = [...]time.Duration{
+	time.Second,
+	2 * time.Second,
+	4 * time.Second,
+}
 
 type connState int
 
@@ -69,6 +76,7 @@ type savedRoute struct {
 type App struct {
 	win          *mygo.Window
 	mainCtx      *ui.Context
+	router       *ui.Router
 	persistPrefs bool
 	prefs        mobilePrefs
 	restored     savedRoute
@@ -83,29 +91,39 @@ type App struct {
 	mermaid    *kit.MermaidRenderer
 
 	// 远程连接与配对鉴权状态。
-	client           *ws.Client
-	connGen          int
-	pairGen          int
-	manualDisconnect bool
-	authRevoked      bool
-	pairing          bool
-	pairErr          string
-	serverURL        string
-	fingerprint      string
-	token            string
-	deviceID         string
-	pairInput        *ui.Signal[string]
-	connState        connState
-	connErr          string
-	connRev          *ui.Signal[int]
-	connectOpen      *ui.Signal[bool]
-	clearPairOpen    *ui.Signal[bool]
-	scannerCam       *ui.Signal[*camera.Camera]
-	scannerOpen      *ui.Signal[bool]
-	secretsMu        sync.Mutex
-	secretsGen       atomic.Uint64
+	booting            bool
+	bootCancel         func()
+	inForeground       bool
+	silentReconnecting bool
+	hapticOnConnect    bool
+	probing            bool
+	autoRetryAttempt   int
+	reconnectCancel    func()
+	client             *ws.Client
+	connGen            int
+	pairGen            int
+	manualDisconnect   bool
+	authRevoked        bool
+	pairing            bool
+	pairErr            string
+	serverURL          string
+	fingerprint        string
+	token              string
+	deviceID           string
+	pairInput          *ui.Signal[string]
+	connState          connState
+	connErr            string
+	connRev            *ui.Signal[int]
+	connectGoHome      bool
+	clearPairOpen      *ui.Signal[bool]
+	connDetailsOpen    *ui.Signal[bool]
+	repairOpen         *ui.Signal[bool]
+	scannerCam         *ui.Signal[*camera.Camera]
+	scannerOpen        *ui.Signal[bool]
+	secretsMu          sync.Mutex
+	secretsGen         atomic.Uint64
 
-	// 左侧会话抽屉、工作目录与 Agent 状态。
+	// 左侧会话抽屉、搜索、工作目录与 Agent 状态。
 	drawerOpen         *ui.Signal[bool]
 	collapsedGroups    *ui.Set[string]
 	expandedGroups     *ui.Set[string]
@@ -117,12 +135,25 @@ type App struct {
 	sessionsErr        string
 	sessionsRefreshing *ui.Signal[bool]
 	sessionsRev        *ui.Signal[int]
-	searchOpen         *ui.Signal[bool]
 	searchQuery        *ui.Signal[string]
 
-	// 工作目录、重命名与删除确认弹窗状态。
+	// 独立配置选择器、操作菜单、重命名与删除确认弹窗状态。
 	workspaceOpen           *ui.Signal[bool]
+	workspaceQuery          *ui.Signal[string]
 	workspaceInput          *ui.Signal[string]
+	workspaceCustomOpen     *ui.Signal[bool]
+	agentPickerOpen         *ui.Signal[bool]
+	modelPickerOpen         *ui.Signal[bool]
+	modelQuery              *ui.Signal[string]
+	configPickerOpen        *ui.Signal[bool]
+	configPickerID          string
+	configPickerRev         *ui.Signal[int]
+	menuOpen                *ui.Signal[bool]
+	menuSessionID           string
+	menuTitle               string
+	menuSubtitle            string
+	menuActions             []menuAction
+	menuRev                 *ui.Signal[int]
 	renameOpen              *ui.Signal[bool]
 	renameGen               int
 	renameID                string
@@ -142,18 +173,14 @@ type App struct {
 	current        *chatSession
 	currentSig     *ui.Signal[*chatSession]
 	nextChatKey    int
-	optionsOpen    *ui.Signal[bool]
 	usageOpen      *ui.Signal[bool]
 	quotas         *kit.QuotaStore
-	selectOpen     *ui.Signal[bool]
-	selectTextSig  *ui.Signal[string]
 	lightboxSig    *ui.Signal[*ui.Bitmap]
 	lightboxZoom   *ui.Signal[uimobile.Zoom]
 	mermaidOpen    *ui.Signal[bool]
 	mermaidJob     *ui.Signal[*kit.MermaidLayout]
+	mermaidMode    *ui.Signal[int]
 	mermaidZoom    *ui.Signal[uimobile.Zoom]
-	toastSig       *ui.Signal[string]
-	cancelToast    func()
 	lifecycleOff   []func()
 	sessionsReqGen int
 }
@@ -198,19 +225,28 @@ func loadMobilePrefs(persist bool) mobilePrefs {
 }
 
 func newApp(persist bool) *App {
+	registerEmbeddedFonts()
 	p := loadMobilePrefs(persist)
+	router := newMobileRouter()
 	a := &App{
-		persistPrefs:       persist,
-		prefs:              p,
-		themeCfg:           ui.NewSignal(kit.ThemeConfig{Palette: p.Palette}),
+		router:       router,
+		persistPrefs: persist,
+		prefs:        p,
+		booting:      persist,
+		inForeground: true,
+		themeCfg: ui.NewSignal(kit.ThemeConfig{
+			Palette:  p.Palette,
+			CodeFont: mCodeFontFamily,
+		}),
 		themeSrc:           ui.NewSignal(p.Theme),
-		themeIdx:           ui.NewSignal(themeOptionIndex(p.Theme)),
+		themeIdx:           ui.NewSignal(kit.ThemeOptionIndex(p.Theme)),
 		paletteSig:         ui.NewSignal(p.Palette),
 		clockTick:          ui.NewSignal(0),
 		pairInput:          ui.NewSignal(""),
 		connRev:            ui.NewSignal(0),
-		connectOpen:        ui.NewSignal(false),
 		clearPairOpen:      ui.NewSignal(false),
+		connDetailsOpen:    ui.NewSignal(false),
+		repairOpen:         ui.NewSignal(false),
 		scannerCam:         ui.NewSignal[*camera.Camera](nil),
 		scannerOpen:        ui.NewSignal(false),
 		drawerOpen:         ui.NewSignal(false),
@@ -218,57 +254,157 @@ func newApp(persist bool) *App {
 		expandedGroups:     ui.NewSet[string](),
 		sessionsRefreshing: ui.NewSignal(false),
 		sessionsRev:        ui.NewSignal(0),
-		searchOpen:         ui.NewSignal(false),
 		searchQuery:        ui.NewSignal(""),
-		workspaceOpen:      ui.NewSignal(false),
-		workspaceInput:     ui.NewSignal(""),
-		renameOpen:         ui.NewSignal(false),
-		renameInput:        ui.NewSignal(""),
-		renameBusy:         ui.NewSignal(false),
-		renameErr:          ui.NewSignal(""),
-		deleteConfirmOpen:  ui.NewSignal(false),
-		deleteConfirmRev:   ui.NewSignal(0),
 		chats:              make(map[string]*chatSession),
 		currentSig:         ui.NewSignal[*chatSession](nil),
-		optionsOpen:        ui.NewSignal(false),
 		usageOpen:          ui.NewSignal(false),
 		quotas:             kit.NewQuotaStore(),
-		selectOpen:         ui.NewSignal(false),
-		selectTextSig:      ui.NewSignal(""),
 		lightboxSig:        ui.NewSignal[*ui.Bitmap](nil),
 		lightboxZoom:       ui.NewSignal(uimobile.Zoom{Scale: 1}),
 		mermaidOpen:        ui.NewSignal(false),
 		mermaidJob:         ui.NewSignal[*kit.MermaidLayout](nil),
+		mermaidMode:        ui.NewSignal(0),
 		mermaidZoom:        ui.NewSignal(uimobile.Zoom{Scale: 1}),
-		toastSig:           ui.NewSignal(""),
+	}
+	a.initPickerSignals()
+	// 离开设置页时关闭确认弹层并收起页内折叠区，防止浮层残留或下次进入停在展开态。
+	router.BeforeNavigate = func(ev ui.NavigationEvent) bool {
+		if ev.From == "/settings" && ev.To != "/settings" {
+			a.clearPairOpen.Set(false)
+			a.connDetailsOpen.Set(false)
+			a.repairOpen.Set(false)
+		}
+		return true
 	}
 	a.initRenderers()
 	return a
 }
 
+func newMobileRouter() *ui.Router {
+	router := ui.NewRouter("/")
+	if runtime.GOOS == "android" {
+		router.Transition = ui.PageSlideFade
+	} else {
+		router.Transition = ui.PageSlide
+	}
+	return router
+}
+
+func (a *App) initPickerSignals() {
+	a.workspaceOpen = ui.NewSignal(false)
+	a.workspaceQuery = ui.NewSignal("")
+	a.workspaceInput = ui.NewSignal("")
+	a.workspaceCustomOpen = ui.NewSignal(false)
+	a.agentPickerOpen = ui.NewSignal(false)
+	a.modelPickerOpen = ui.NewSignal(false)
+	a.modelQuery = ui.NewSignal("")
+	a.configPickerOpen = ui.NewSignal(false)
+	a.configPickerRev = ui.NewSignal(0)
+	a.menuOpen = ui.NewSignal(false)
+	a.menuRev = ui.NewSignal(0)
+	a.renameOpen = ui.NewSignal(false)
+	a.renameInput = ui.NewSignal("")
+	a.renameBusy = ui.NewSignal(false)
+	a.renameErr = ui.NewSignal("")
+	a.deleteConfirmOpen = ui.NewSignal(false)
+	a.deleteConfirmRev = ui.NewSignal(0)
+}
+
+func (a *App) openSettings() {
+	a.drawerOpen.Set(false)
+	a.closeAllPickers()
+	if a.router.Path() != "/settings" {
+		a.router.Push("/settings")
+	}
+}
+
+func (a *App) closeSettings() {
+	if a.router.Path() == "/settings" {
+		a.navigateBack()
+	}
+}
+
+func (a *App) openSearch() {
+	a.drawerOpen.Set(false)
+	a.closeAllPickers()
+	a.searchQuery.Set("")
+	if a.router.Path() != "/search" {
+		a.router.Push("/search")
+	}
+}
+
+func (a *App) closeSearch() {
+	if a.router.Path() == "/search" {
+		a.navigateBack()
+	}
+}
+
+func (a *App) navigateBack() {
+	if a.router.CanGoBack() {
+		a.router.Back()
+		return
+	}
+	if a.router.Path() != "/" {
+		a.router.Replace("/")
+	}
+}
+
+func (a *App) goHome() {
+	for a.router.CanGoBack() && a.router.Path() != "/" {
+		a.router.Back()
+	}
+	if a.router.Path() != "/" {
+		a.router.Replace("/")
+	}
+}
+
+func (a *App) closeAllPickers() {
+	a.workspaceOpen.Set(false)
+	a.agentPickerOpen.Set(false)
+	a.modelPickerOpen.Set(false)
+	a.configPickerOpen.Set(false)
+	a.usageOpen.Set(false)
+	a.menuOpen.Set(false)
+	a.menuSessionID = ""
+	a.lightboxSig.Set(nil)
+	a.mermaidOpen.Set(false)
+}
+
 func (a *App) initRenderers() {
 	math := kit.NewMathRenderer()
 	kit.InitMarkdownOptions(&a.md, mBodySize, mCodeSize, math)
-	kit.InitMarkdownOptions(&a.mdNote, mBodySize-1, mCodeSize, math)
+	kit.InitMarkdownOptions(&a.mdNote, mCaptionSize, mCodeSize, math)
 	a.mermaid = kit.NewMermaidRenderer(a.themeCfg, func(job *kit.MermaidLayout) {
 		a.mermaidJob.Set(job)
+		a.mermaidMode.Set(0)
 		a.mermaidZoom.Set(uimobile.Zoom{Scale: 1})
 		a.mermaidOpen.Set(true)
 	})
+	a.mermaid.TouchMode = true
 }
 
 func (a *App) bindLifecycle() {
 	a.lifecycleOff = append(a.lifecycleOff,
 		mygo.App.OnActivate(func(visible bool) {
 			if visible {
-				a.ensureConnected()
+				a.onEnterForeground()
 			}
 		}),
+		mygo.App.OnDidBecomeActive(func() {
+			a.onEnterForeground()
+		}),
+		mygo.App.OnDidResignActive(func() {
+			a.onEnterBackground()
+		}),
 		mygo.Power.OnResume(func() {
-			a.ensureConnected()
+			a.onEnterForeground()
+		}),
+		mygo.Power.OnSuspend(func() {
+			a.onEnterBackground()
 		}),
 		mygo.Network.OnChanged(func(st mygo.NetworkStatus) {
-			if st.Online {
+			if st.Online && a.inForeground {
+				a.autoRetryAttempt = 0
 				a.ensureConnected()
 			}
 		}),
@@ -276,20 +412,46 @@ func (a *App) bindLifecycle() {
 }
 
 func (a *App) closeAll() {
+	a.stopBootTimer()
+	a.stopReconnectTimer()
 	a.closeScanner()
 	for _, off := range a.lifecycleOff {
 		off()
 	}
 	a.lifecycleOff = nil
-	if a.cancelToast != nil {
-		a.cancelToast()
-		a.cancelToast = nil
-	}
 	a.connGen++
 	if cli := a.client; cli != nil {
 		a.client = nil
 		go func() { _ = cli.Close() }()
 	}
+}
+
+func (a *App) startBootGrace(c *ui.Context) {
+	if !a.booting {
+		return
+	}
+	a.stopBootTimer()
+	a.bootCancel = c.After(mBootGracePeriod, func() {
+		a.bootCancel = nil
+		a.finishBoot()
+	})
+	ui.OnCleanup(a.stopBootTimer)
+}
+
+func (a *App) stopBootTimer() {
+	if a.bootCancel != nil {
+		a.bootCancel()
+		a.bootCancel = nil
+	}
+}
+
+func (a *App) finishBoot() {
+	a.stopBootTimer()
+	if !a.booting {
+		return
+	}
+	a.booting = false
+	bump(a.connRev)
 }
 
 // post 把后台结果安全投递回主线程。
@@ -321,6 +483,7 @@ func (a *App) savePrefs() {
 
 func (a *App) loadCredentialsAndConnect() {
 	if !a.persistPrefs {
+		a.finishBoot()
 		return
 	}
 	go func() {
@@ -328,17 +491,25 @@ func (a *App) loadCredentialsAndConnect() {
 		raw, err := mygo.Secrets.Get(secretCredsKey)
 		a.secretsMu.Unlock()
 		if err != nil {
-			if !errors.Is(err, mygo.ErrSecretNotFound) && !errors.Is(err, errors.ErrUnsupported) {
-				a.post(func() { a.showToast("读取已保存配对凭据失败：" + err.Error()) })
-			}
+			a.post(func() {
+				a.finishBoot()
+				if !errors.Is(err, mygo.ErrSecretNotFound) &&
+					!errors.Is(err, errors.ErrUnsupported) {
+					a.showToast("读取已保存配对凭据失败：" + err.Error())
+				}
+			})
 			return
 		}
 		var creds remoteCredentials
 		if json.Unmarshal(raw, &creds) != nil || strings.TrimSpace(creds.ServerURL) == "" {
+			a.post(a.finishBoot)
 			return
 		}
 		a.post(func() {
-			if a.pairing || a.serverURL != "" || a.connState == connConnected || a.connState == connConnecting {
+			busy := a.pairing || a.serverURL != "" ||
+				a.connState == connConnected || a.connState == connConnecting
+			if busy {
+				a.finishBoot()
 				return
 			}
 			a.applyCredentials(creds, false)
@@ -398,7 +569,7 @@ func (a *App) deleteSavedCredentials() {
 func (a *App) setThemeSource(src mygo.ThemeSource) {
 	a.prefs.Theme = src
 	a.themeSrc.Set(src)
-	if idx := themeOptionIndex(src); a.themeIdx.Peek() != idx {
+	if idx := kit.ThemeOptionIndex(src); a.themeIdx.Peek() != idx {
 		a.themeIdx.Set(idx)
 	}
 	if a.win != nil {
@@ -430,28 +601,34 @@ func (a *App) refreshOpenToolThemes(sc kit.Scheme) {
 }
 
 func (a *App) showToast(msg string) {
-	if a.cancelToast != nil {
-		a.cancelToast()
-		a.cancelToast = nil
+	if a.mainCtx == nil || msg == "" {
+		return
 	}
-	a.toastSig.Set(msg)
-	if a.mainCtx != nil {
-		a.cancelToast = a.mainCtx.After(toastDuration, func() {
-			a.toastSig.Set("")
-			a.cancelToast = nil
-		})
+	a.mainCtx.AddToast(ui.Toast{
+		ID:      msg,
+		Title:   msg,
+		Timeout: toastDuration,
+	})
+}
+
+func (a *App) showToastAction(msg, action string, onAction func()) {
+	if a.mainCtx == nil || msg == "" {
+		return
 	}
+	a.mainCtx.AddToast(ui.Toast{
+		ID:       msg,
+		Title:    msg,
+		Action:   action,
+		OnAction: onAction,
+		Timeout:  2 * toastDuration,
+	})
 }
 
 func (a *App) peekScheme() kit.Scheme {
 	return kit.SchemeByID(a.themeCfg.Peek().Palette)
 }
 
-func bump(sig *ui.Signal[int]) {
-	if sig != nil {
-		sig.Set(sig.Peek() + 1)
-	}
-}
+func bump(sig *ui.Signal[int]) { kit.Bump(sig) }
 
 func withTimeout() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), requestTimeout)

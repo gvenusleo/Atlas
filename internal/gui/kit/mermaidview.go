@@ -7,10 +7,12 @@ import (
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/firede/limu/style"
 
 	"github.com/gvenusleo/atlas/internal/limuui"
+	"github.com/gvenusleo/atlas/internal/limuui/mermaid"
 )
 
 const (
@@ -30,6 +32,11 @@ var (
 		s.GroupHover(s.Opacity(1)),
 		s.GroupFocusWithin(s.Opacity(1)),
 	)
+	diagramTouchActionStyle = s.Of(
+		s.Width(ControlHeightMD+Space1), s.Height(ControlHeightMD+Space1),
+		s.Background(TokenSurfaceElevated),
+		s.BorderWidth(1), s.BorderColor(TokenBorderSubtle),
+	)
 )
 
 // UseCodeBlocks 将 mermaid 代码块渲染器绑定到 Markdown 选项。
@@ -44,7 +51,8 @@ func (m *MermaidRenderer) UseCodeBlocks(
 }
 
 func (m *MermaidRenderer) showCodeBlock(
-	b *markdown.CodeBlockView, layouts *MermaidLayouts, scroll *ui.ScrollState, scrollEl *ui.Element,
+	b *markdown.CodeBlockView, layouts *MermaidLayouts,
+	scroll *ui.ScrollState, scrollEl *ui.Element,
 ) {
 	c := ui.Current()
 	line := b.SourceLine()
@@ -65,16 +73,14 @@ func (m *MermaidRenderer) showCodeBlock(
 	box := ui.Column().Key("mermaid").Style(s.AlignSelf(s.Stretch), s.MinWidth(0))
 	box.Children(func() {
 		ui.Dynamic(func() {
-			open := b.Open()
 			var job *MermaidLayout
-			if open {
+			if b.Open() {
 				// 仅在代码块闭合后再读取 b.Code()，避免流式输出期间每帧重建整个 DefaultCodeBlock。
 				delete(*layouts, line)
 			} else {
-				code := b.Code()
 				fk := fontKey.Get()
 				job = m.layoutDiagram(
-					layouts, line, code, fk.uiFont, fk.codeFont, float64(fk.fontSize),
+					layouts, line, b.Code(), fk.uiFont, fk.codeFont, float64(fk.fontSize),
 				)
 				if job == nil && m.QueueRev != nil {
 					m.QueueRev.Get()
@@ -91,20 +97,31 @@ func (m *MermaidRenderer) showCodeBlock(
 				return
 			}
 			if job != nil && job.Err != "" {
-				ui.Row().Key("mermaid-err").Style(
-					s.Align(s.Center), s.Gap(Space2), s.Padding(Space1+1, Space2+2),
-					s.Margin(0, 0, Space1, 0), s.Radius(RadiusSM),
-					s.Background(BannerBg(s.Palette.Warning)),
-					s.BorderWidth(1), s.BorderColor(s.Palette.Warning),
-				).Children(func() {
-					ui.Text("图表渲染失败，已回退为源码："+job.Err).Style(
-						s.FontSize(CaptionSize), s.TextColor(s.Palette.Text), s.SingleLine(true),
-					)
-				})
+				showMermaidErrorBanner(job.Err)
 			}
 			markdown.DefaultCodeBlock(b)
 		})
 	})
+}
+
+func showMermaidErrorBanner(errText string) {
+	ui.Row().Key("mermaid-err").Style(
+		s.Align(s.Center), s.Gap(Space2), s.Padding(Space1, Space2),
+		s.Margin(0, 0, Space1, 0), s.Radius(RadiusSM),
+		s.Background(BannerBg(s.Palette.Warning)),
+		s.BorderWidth(1), s.BorderColor(s.Palette.Warning),
+	).Children(func() {
+		ui.Text("图表渲染失败，已回退为源码："+errText).Style(
+			s.FontSize(CaptionSize), s.TextColor(s.Palette.Text), s.SingleLine(true),
+		)
+	})
+}
+
+// ReadOnlyMermaidSource 构造只读高亮 Mermaid 源码编辑器状态，避免上层直接依赖 limuui/mermaid。
+func ReadOnlyMermaidSource(source string, font editor.Font) *editor.State {
+	st := ReadOnlyCode(source, mermaid.Language, font, "Mermaid 源码")
+	st.FitContent = false
+	return st
 }
 
 // compensateMermaidScroll 在视口上方的 Mermaid 源码被图表替换后补偿滚动位置，防止正文跳动。
@@ -148,7 +165,8 @@ func (m *MermaidRenderer) showDiagram(
 	job *MermaidLayout, maxWidth func() float32, ratio float32,
 ) {
 	ui.Column().Key("inline-diagram").Group().Style(
-		s.AlignSelf(s.Stretch), s.Align(s.Center), s.Justify(s.Center), s.MinHeight(ControlHeightSM),
+		s.AlignSelf(s.Stretch), s.Align(s.Center),
+		s.Justify(s.Center), s.MinHeight(ControlHeightSM),
 	).Children(func() {
 		box := ui.Box().Key("diagram").Style(
 			s.Width(maxWidth), s.MaxWidth(s.Percent(100)), s.AspectRatio(ratio),
@@ -156,8 +174,15 @@ func (m *MermaidRenderer) showDiagram(
 		DrawMermaid(box, job, m.ThemeCfg, func(r ui.Rect) (float32, float32, float64) {
 			return r.X, r.Y, FitMermaid(r, job)
 		})
+		if m.TouchMode && m.OnExpand != nil {
+			box.OnClick(func() { m.OnExpand(job) })
+		}
+		gap := float32(2)
+		if m.TouchMode {
+			gap = Space1
+		}
 		ui.Row().Key(job).Style(
-			s.Gap(2), s.Position(s.Absolute), s.Top(0), s.Right(0),
+			s.Gap(gap), s.Position(s.Absolute), s.Top(0), s.Right(0),
 		).Children(func() {
 			m.showDiagramActions(job)
 		})
@@ -185,6 +210,12 @@ func (m *MermaidRenderer) showDiagramActions(job *MermaidLayout) {
 		}
 		return "复制源码"
 	}
+	actionStyle := diagramActionStyle
+	iconSize := float32(IconSM)
+	if m.TouchMode {
+		actionStyle = diagramTouchActionStyle
+		iconSize = IconMD
+	}
 	ui.ButtonBase().OnClick(func() {
 		mygo.Clipboard.WriteText(job.Source)
 		copied.Set(true)
@@ -192,16 +223,16 @@ func (m *MermaidRenderer) showDiagramActions(job *MermaidLayout) {
 			cancel()
 		}
 		cancel = c.After(mermaidCopiedFor, func() { copied.Set(false) })
-	}).Label("复制源码").Style(diagramQuietBtnStyle, diagramActionStyle).Tooltip(copyTip).
+	}).Label("复制源码").Style(diagramQuietBtnStyle, actionStyle).Tooltip(copyTip).
 		Children(func() {
-			ui.Icon(copyGlyph).Style(s.FontSize(IconSM), s.TextColor(s.Palette.TextMuted))
+			ui.Icon(copyGlyph).Style(s.FontSize(iconSize), s.TextColor(s.Palette.TextMuted))
 		})
 
 	if m.OnExpand != nil {
 		ui.ButtonBase().OnClick(func() { m.OnExpand(job) }).Label("展开图表").
-			Style(diagramQuietBtnStyle, diagramActionStyle).Tooltip("展开图表").
+			Style(diagramQuietBtnStyle, actionStyle).Tooltip("展开图表").
 			Children(func() {
-				ui.Icon(ExpandIcon).Style(s.FontSize(IconSM), s.TextColor(s.Palette.TextMuted))
+				ui.Icon(ExpandIcon).Style(s.FontSize(iconSize), s.TextColor(s.Palette.TextMuted))
 			})
 	}
 }

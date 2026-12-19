@@ -37,22 +37,33 @@ func (c *Client) SendPrompt(
 		return protocol.SendPromptResponse{}, err
 	}
 
+	s.emitMu.Lock()
 	s.mu.Lock()
+	if s.invalidated {
+		s.mu.Unlock()
+		s.emitMu.Unlock()
+		return protocol.SendPromptResponse{}, protocol.ErrNotFound
+	}
 	if s.replaying {
 		s.mu.Unlock()
+		s.emitMu.Unlock()
 		return protocol.SendPromptResponse{}, protocol.ErrBusy
 	}
 	if s.runState.Running {
-		return c.enqueueRunningLocked(s, req)
+		resp, err := c.enqueueRunningLocked(s, req)
+		s.emitMu.Unlock()
+		return resp, err
 	}
 	if req.Delivery != "" {
 		s.mu.Unlock()
+		s.emitMu.Unlock()
 		return protocol.SendPromptResponse{}, protocol.ErrTurnChanged
 	}
 	launch := s.beginTurnLocked(req.Prompt, 0)
 	s.mu.Unlock()
 
-	c.dispatchTurn(s, launch, slices.Clone(req.Prompt))
+	c.dispatchTurnLocked(s, launch, slices.Clone(req.Prompt))
+	s.emitMu.Unlock()
 	return protocol.SendPromptResponse{}, nil
 }
 
@@ -107,7 +118,7 @@ func (c *Client) enqueueRunningLocked(
 	})
 	qSnap := s.queueSnapshotLocked()
 	s.mu.Unlock()
-	c.emit(s, protocol.PromptQueueUpdate{PromptQueue: qSnap})
+	c.emitLocked(s, protocol.PromptQueueUpdate{PromptQueue: qSnap})
 	return protocol.SendPromptResponse{}, nil
 }
 
@@ -246,13 +257,20 @@ func (c *Client) ResumePromptQueue(
 	if err != nil {
 		return err
 	}
+	s.emitMu.Lock()
 	s.mu.Lock()
+	if s.invalidated {
+		s.mu.Unlock()
+		s.emitMu.Unlock()
+		return protocol.ErrNotFound
+	}
 	if s.runState.Running || len(s.queue.Items) == 0 {
 		s.queue.Paused, s.queue.Error = false, ""
 		s.queue.Version++
 		qSnap := s.queueSnapshotLocked()
 		s.mu.Unlock()
-		c.emit(s, protocol.PromptQueueUpdate{PromptQueue: qSnap})
+		c.emitLocked(s, protocol.PromptQueueUpdate{PromptQueue: qSnap})
+		s.emitMu.Unlock()
 		return nil
 	}
 	next := s.queue.Items[0]
@@ -263,8 +281,9 @@ func (c *Client) ResumePromptQueue(
 	launch := s.beginTurnLocked(next.Prompt, 0)
 	s.mu.Unlock()
 
-	c.emit(s, protocol.PromptQueueUpdate{PromptQueue: qSnap})
-	c.dispatchTurn(s, launch, next.Prompt)
+	c.emitLocked(s, protocol.PromptQueueUpdate{PromptQueue: qSnap})
+	c.dispatchTurnLocked(s, launch, next.Prompt)
+	s.emitMu.Unlock()
 	return nil
 }
 
@@ -325,15 +344,18 @@ func (s *session) beginTurnLocked(
 	}
 }
 
-func (c *Client) dispatchTurn(s *session, launch turnLaunch, prompt []protocol.ContentBlock) {
+// dispatchTurnLocked 在持有 s.emitMu 时推送新轮开始与列表触达，保证与 finishTurn 严格有序。
+func (c *Client) dispatchTurnLocked(
+	s *session, launch turnLaunch, prompt []protocol.ContentBlock,
+) {
 	updates := make([]seqUpdate, 0, 2+len(launch.userChunks))
 	updates = append(updates, seqUpdate{update: launch.runState})
 	if launch.infoUpdate != nil {
 		updates = append(updates, seqUpdate{update: *launch.infoUpdate})
 	}
 	updates = append(updates, launch.userChunks...)
-	c.emitSeq(s, updates...)
-	c.touchSession(s, false)
+	c.emitSeqLocked(s, updates...)
+	c.touchSessionWithRunning(s, false, true)
 	c.turnWG.Go(func() {
 		c.runTurn(s, launch.ctx, launch.cancel, launch.runState.RunID, prompt)
 	})
@@ -389,11 +411,38 @@ func (c *Client) runTurn(
 }
 
 func (s *session) finishTurn(runID uint64, reason protocol.StopReason, errText string) {
+	s.emitMu.Lock()
 	s.mu.Lock()
 	if !s.runState.Running || s.runState.RunID != runID {
 		s.mu.Unlock()
+		s.emitMu.Unlock()
 		return
 	}
+	cancelRequested := s.clearTurnRuntimeLocked()
+
+	if errText == "" && reason == protocol.StopEndTurn && !cancelRequested &&
+		len(s.queue.Items) > 0 && !s.queue.Paused {
+		next, qSnap, launch := s.dequeueNextTurnLocked(runID)
+		s.mu.Unlock()
+
+		s.client.invalidateQuota()
+		s.client.emitLocked(s, protocol.PromptQueueUpdate{PromptQueue: qSnap})
+		s.client.dispatchTurnLocked(s, launch, next.Prompt)
+		s.emitMu.Unlock()
+		return
+	}
+
+	items := s.buildFinishUpdatesLocked(runID, reason, errText, cancelRequested)
+	s.mu.Unlock()
+
+	s.client.invalidateQuota()
+	s.client.emitSeqLocked(s, items...)
+	s.client.touchSessionWithRunning(s, false, false)
+	s.emitMu.Unlock()
+	s.client.unloadIfClosed(s)
+}
+
+func (s *session) clearTurnRuntimeLocked() bool {
 	s.turnCancel = nil
 	cancelRequested := s.cancelSent
 	s.cancelSent = false
@@ -402,30 +451,29 @@ func (s *session) finishTurn(runID uint64, reason protocol.StopReason, errText s
 		s.cancelTimer = nil
 	}
 	s.activeUserMsg, s.activeAgentMsg = "", ""
+	return cancelRequested
+}
 
-	if errText == "" && reason == protocol.StopEndTurn && !cancelRequested &&
-		len(s.queue.Items) > 0 && !s.queue.Paused {
-		next := s.queue.Items[0]
-		s.queue.Items = s.queue.Items[1:]
-		s.queue.Version++
-		qSnap := s.queueSnapshotLocked()
-		launch := s.beginTurnLocked(next.Prompt, runID)
-		s.mu.Unlock()
+func (s *session) dequeueNextTurnLocked(
+	runID uint64,
+) (protocol.QueuedPrompt, protocol.PromptQueue, turnLaunch) {
+	next := s.queue.Items[0]
+	s.queue.Items = s.queue.Items[1:]
+	s.queue.Version++
+	return next, s.queueSnapshotLocked(), s.beginTurnLocked(next.Prompt, runID)
+}
 
-		s.client.invalidateQuota()
-		s.client.emit(s, protocol.PromptQueueUpdate{PromptQueue: qSnap})
-		s.client.dispatchTurn(s, launch, next.Prompt)
-		return
-	}
-
-	var updates []protocol.Update
+func (s *session) buildFinishUpdatesLocked(
+	runID uint64, reason protocol.StopReason, errText string, cancelRequested bool,
+) []seqUpdate {
+	items := make([]seqUpdate, 0, 2)
 	if len(s.queue.Items) > 0 &&
 		(errText != "" || reason != protocol.StopEndTurn || cancelRequested) {
 		s.queue.Paused = true
 		s.queue.Error = errText
 		s.queue.Version++
-		updates = append(updates, protocol.PromptQueueUpdate{
-			PromptQueue: s.queueSnapshotLocked(),
+		items = append(items, seqUpdate{
+			update: protocol.PromptQueueUpdate{PromptQueue: s.queueSnapshotLocked()},
 		})
 	}
 	s.runState = protocol.RunStateUpdate{
@@ -436,13 +484,7 @@ func (s *session) finishTurn(runID uint64, reason protocol.StopReason, errText s
 		StopReason: reason,
 		Error:      errText,
 	}
-	updates = append(updates, s.runState)
-	s.mu.Unlock()
-
-	s.client.invalidateQuota()
-	s.client.emit(s, updates...)
-	s.client.touchSession(s, false)
-	s.client.unloadIfClosed(s)
+	return append(items, seqUpdate{update: s.runState})
 }
 
 func (s *session) abortDisconnected(errText string) {

@@ -23,6 +23,13 @@ const (
 	userFade          = 28
 	actionBarH        = ControlHeightSM + Space1 // 28 DIP
 	actionBtnSize     = ControlHeightSM          // 24 DIP
+	touchActionSize   = 32
+	touchTriggerMinH  = 36
+	touchBodySize     = 15
+	touchUISize       = 15
+	touchCaptionSize  = 13
+	deletedRowMinH    = 18
+	deletedLineNumW   = 32
 	bodyRunes         = 4000
 	outputRunes       = 20000
 	stepPanelHeight   = 280
@@ -46,14 +53,27 @@ var (
 		s.Height(ControlHeightSM), s.Padding(0, Space1+2), s.Radius(RadiusSM),
 		s.Align(s.Center), s.Justify(s.Center), s.Gap(Space1),
 		s.Hover(s.Background(TokenFillHover)),
+		s.Pressed(s.Background(TokenFillPressed)),
+	)
+	skillPillTouchStyle = s.Of(
+		skillPillStyle,
+		s.Height(touchActionSize), s.Padding(0, Space2),
 	)
 	expandCardTriggerStyle = s.Of(
 		s.Align(s.Center), s.Gap(Space1+2), s.Padding(Space2, Space3),
 		s.Hover(s.Background(TokenFillSubtle)),
 	)
+	expandCardTouchTriggerStyle = s.Of(
+		expandCardTriggerStyle,
+		s.MinHeight(touchTriggerMinH),
+	)
 	expandFlatTriggerStyle = s.Of(
 		s.Align(s.Center), s.Gap(Space1+2), s.AlignSelf(s.Start),
 		s.MinHeight(ControlHeightSM), s.Padding(Space1/2, 0),
+	)
+	expandFlatTouchTriggerStyle = s.Of(
+		expandFlatTriggerStyle,
+		s.MinHeight(touchTriggerMinH), s.Padding(Space1, 0),
 	)
 	stepHeaderAnim  = ui.Animation{Duration: 150 * time.Millisecond, Ease: ui.EaseOut}
 	stepMorph       = ui.ContentTransition{Morph: true, Animation: stepHeaderAnim}
@@ -80,7 +100,7 @@ var (
 
 // StreamViewOptions 配置共享对话流渲染器在桌面端与移动端之间的少量交互差异。
 type StreamViewOptions struct {
-	TouchMode      bool // true：移动端常显紧凑操作栏并支持自由选词；false：桌面端悬停淡入
+	TouchMode      bool // true：移动端常显紧凑操作栏；false：桌面端悬停淡入
 	Cwd            string
 	RunSig         *ui.Signal[protocol.RunStateUpdate]
 	ClockTick      *ui.Signal[int]
@@ -93,7 +113,6 @@ type StreamViewOptions struct {
 	RenderPictures func(pics []*Picture, user bool)
 	OnOpenFile     func(path string, line int)
 	OnRefillInput  func(text string)
-	OnSelectText   func(text string)
 }
 
 func (o *StreamViewOptions) holdPlace() {
@@ -132,6 +151,34 @@ func (o *StreamViewOptions) bubbleWidthAttr() s.Attr {
 		return s.MaxWidth(s.Percent(88))
 	}
 	return s.MaxWidth(680)
+}
+
+func (o *StreamViewOptions) bodySize() float32 {
+	if o.TouchMode {
+		return touchBodySize
+	}
+	return BodySize
+}
+
+func (o *StreamViewOptions) uiSize() float32 {
+	if o.TouchMode {
+		return touchUISize
+	}
+	return UISize
+}
+
+func (o *StreamViewOptions) captionSize() float32 {
+	if o.TouchMode {
+		return touchCaptionSize
+	}
+	return CaptionSize
+}
+
+func (o *StreamViewOptions) actionSize() float32 {
+	if o.TouchMode {
+		return touchActionSize
+	}
+	return actionBtnSize
 }
 
 // OlderStatusView 渲染对话流顶部的「加载更早记录」轻状态行：加载中展示旋转环，失败时提供点击重试。
@@ -209,7 +256,9 @@ func renderPart(itemsSig *ui.Signal[[]*Item], opts *StreamViewOptions) {
 	case ItemThinking, ItemTool:
 		renderStepGroup(itemsSig, opts)
 	case ItemNotice:
-		ui.Text(it.TextSig).Style(s.FontSize(UISize), s.TextColor(s.Palette.TextMuted)).Selectable()
+		ui.Text(it.TextSig).Style(
+			s.FontSize(opts.uiSize()), s.TextColor(s.Palette.TextMuted),
+		).Selectable()
 	case ItemCompaction:
 		renderCompaction(it, opts)
 	case ItemSkill:
@@ -218,6 +267,7 @@ func renderPart(itemsSig *ui.Signal[[]*Item], opts *StreamViewOptions) {
 }
 
 func renderCompaction(it *Item, opts *StreamViewOptions) {
+	capSize := opts.captionSize()
 	ui.Show(func() bool { return !it.DoneSig.Get() }, func() {
 		ui.Row().Style(
 			s.Justify(s.Center), s.Align(s.Center), s.Gap(Space2), s.Padding(Space2, 0),
@@ -225,18 +275,22 @@ func renderCompaction(it *Item, opts *StreamViewOptions) {
 			loading.Slide(loading.Options{Size: IconSM, Color: s.Palette.TextMuted}).
 				Style(s.NoShrink(true))
 			ui.Text("正在压缩上下文").Style(
-				s.FontSize(CaptionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+				s.FontSize(capSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
 			)
 		})
 	})
 	ui.Show(it.DoneSig, func() {
 		p := ui.CollapsibleBase(it.OpenSig)
-		p.Trigger.Style(
+		trigStyle := s.Of(
 			s.Justify(s.Center), s.Align(s.Center), s.Gap(Space2), s.Padding(Space2, 0),
-		).Label("已压缩较早的对话").OnChange(opts.holdPlace).Children(func() {
+		)
+		if opts.TouchMode {
+			trigStyle = s.Of(trigStyle, s.MinHeight(touchTriggerMinH))
+		}
+		p.Trigger.Style(trigStyle).Label("已压缩较早的对话").OnChange(opts.holdPlace).Children(func() {
 			ui.Box().Style(s.Grow(1), s.Height(1), s.Background(TokenBorderSubtle))
 			ui.Text("已压缩较早的对话").Style(
-				s.FontSize(CaptionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+				s.FontSize(capSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
 			)
 			ui.Icon(ChevronIcon).Style(
 				s.FontSize(IconSM), s.TextColor(s.Palette.TextMuted), ChevronAnimAttr,
@@ -261,11 +315,12 @@ func renderCompaction(it *Item, opts *StreamViewOptions) {
 }
 
 func renderSkillRow(it *Item, opts *StreamViewOptions) {
-	expandable(opts.holdPlace, it.OpenSig, "已载入技能 "+it.Skill, false, func() {
+	uiFont := opts.uiSize()
+	expandable(opts.holdPlace, it.OpenSig, "已载入技能 "+it.Skill, false, opts.TouchMode, func() {
 		ui.Text("已载入技能").Style(
-			s.FontSize(UISize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+			s.FontSize(uiFont), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
 		)
-		ui.Text(it.Skill).Style(s.FontSize(UISize), s.SingleLine(true))
+		ui.Text(it.Skill).Style(s.FontSize(uiFont), s.SingleLine(true))
 	}, func() {
 		scrolledPanelBody(false, func() {
 			if opts.RenderMarkdown != nil {
@@ -304,14 +359,14 @@ func renderUserMessage(cb *ChatBlock, opts *StreamViewOptions) {
 				})
 			})
 			ui.Show(func() bool { return it.TextSig.Get() != "" }, func() {
-				renderUserBubble(it, maxW, opts.holdPlace, opts.TouchMode)
+				renderUserBubble(it, maxW, opts)
 			})
 			ui.Show(func() bool { return len(skills.Get()) > 0 }, func() {
 				ui.Row().Style(
 					s.Wrap(true), s.Gap(Space1), s.Justify(s.End), maxW,
 				).Children(func() {
 					ui.For(skills, func(sk *Item) int { return sk.ID }, func(sk *Item) {
-						renderSkillPillTrigger(sk, opts.holdPlace)
+						renderSkillPillTrigger(sk, opts)
 					})
 				})
 				ui.For(skills, func(sk *Item) int { return sk.ID }, func(sk *Item) {
@@ -333,15 +388,19 @@ func renderUserMessage(cb *ChatBlock, opts *StreamViewOptions) {
 	})
 }
 
-func renderSkillPillTrigger(sk *Item, holdPlace func()) {
-	ui.ButtonBase().Key(sk.ID).Style(skillPillStyle, s.When(sk.OpenSig, s.Background(TokenFillSubtle))).
+func renderSkillPillTrigger(sk *Item, opts *StreamViewOptions) {
+	pillStyle := skillPillStyle
+	if opts.TouchMode {
+		pillStyle = skillPillTouchStyle
+	}
+	ui.ButtonBase().Key(sk.ID).Style(pillStyle, s.When(sk.OpenSig, s.Background(TokenFillSubtle))).
 		Label("已载入技能 /" + sk.Skill).Tooltip("查看已载入的技能内容").
 		OnClick(func() {
-			holdPlace()
+			opts.holdPlace()
 			sk.OpenSig.Set(!sk.OpenSig.Peek())
 		}).Children(func() {
 		ui.Text("已载入技能 /"+sk.Skill).Style(
-			s.FontSize(CaptionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+			s.FontSize(opts.captionSize()), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
 		)
 		ui.Icon(ChevronIcon).Style(
 			s.FontSize(IconSM), s.TextColor(s.Palette.TextMuted), ChevronAnimAttr,
@@ -355,14 +414,9 @@ func renderSkillPillTrigger(sk *Item, holdPlace func()) {
 	})
 }
 
-func renderUserBubble(it *Item, maxW s.Attr, holdPlace func(), touchMode bool) {
+func renderUserBubble(it *Item, maxW s.Attr, opts *StreamViewOptions) {
 	c := ui.Current()
-	bodySize := float32(BodySize)
-	toggleH := float32(ControlHeightSM)
-	if touchMode {
-		bodySize = BodySize + 1
-		toggleH = 32
-	}
+	bodySize := opts.bodySize()
 	bubbleFill := func() s.Color {
 		t := c.Theme()
 		return t.Resolve(TokenFillSubtle).Over(t.Background)
@@ -376,59 +430,69 @@ func renderUserBubble(it *Item, maxW s.Attr, holdPlace func(), touchMode bool) {
 		s.Radius(RadiusLG), s.Background(bubbleFill), maxW,
 	).Children(func() {
 		ui.Show(tooLong, func() {
-			display := func() string {
-				txt := it.TextSig.Get()
-				if it.OpenSig.Get() {
-					return txt
-				}
-				return FoldText(txt, userFolded, userFoldLines)
-			}
-			label := func() string {
-				if it.OpenSig.Get() {
-					return "收起"
-				}
-				return "显示更多"
-			}
-			ui.Column().Children(func() {
-				ui.Text(display).Selectable().Style(s.FontSize(bodySize))
-				ui.Show(func() bool { return !it.OpenSig.Get() }, func() {
-					ui.Box().Style(
-						s.Position(s.Absolute), s.Left(-userBubblePad), s.Right(-userBubblePad),
-						s.Bottom(0), s.Height(userFade),
-						s.Dynamic(func() s.Attr {
-							fill := bubbleFill()
-							return ui.GradientFill(ui.LinearGradient{Angle: 180, Stops: []ui.GradientStop{
-								{Color: fill.Alpha(0), At: 0},
-								{Color: fill, At: 1},
-							}})
-						}),
-					).PassThrough(true)
-				})
-			})
-			ui.ButtonBase().Label(label).OnClick(func() {
-				holdPlace()
-				it.OpenSig.Set(!it.OpenSig.Peek())
-			}).Style(
-				s.AlignSelf(s.Start), s.Height(toggleH), s.Padding(0, Space1+2),
-				s.Radius(RadiusSM), s.Align(s.Center), s.Justify(s.Center),
-				s.Hover(s.Background(TokenFillHover)),
-				s.Pressed(s.Background(TokenFillPressed)),
-			).Children(func() {
-				ui.Text(label).Style(s.FontSize(CaptionSize), s.TextColor(s.Palette.TextMuted))
-			})
+			renderFoldedUserText(it, bubbleFill, opts)
 		}, func() {
 			ui.Text(it.TextSig).Selectable().Style(s.FontSize(bodySize))
 		})
 	})
 }
 
+func renderFoldedUserText(it *Item, bubbleFill func() s.Color, opts *StreamViewOptions) {
+	bodySize := opts.bodySize()
+	toggleH := opts.actionSize()
+	capSize := opts.captionSize()
+	display := func() string {
+		txt := it.TextSig.Get()
+		if it.OpenSig.Get() {
+			return txt
+		}
+		return FoldText(txt, userFolded, userFoldLines)
+	}
+	label := func() string {
+		if it.OpenSig.Get() {
+			return "收起"
+		}
+		return "显示更多"
+	}
+	ui.Column().Children(func() {
+		ui.Text(display).Selectable().Style(s.FontSize(bodySize))
+		ui.Show(func() bool { return !it.OpenSig.Get() }, func() {
+			ui.Box().Style(
+				s.Position(s.Absolute), s.Left(-userBubblePad), s.Right(-userBubblePad),
+				s.Bottom(0), s.Height(userFade),
+				s.Dynamic(func() s.Attr {
+					fill := bubbleFill()
+					return ui.GradientFill(ui.LinearGradient{
+						Angle: 180,
+						Stops: []ui.GradientStop{
+							{Color: fill.Alpha(0), At: 0},
+							{Color: fill, At: 1},
+						},
+					})
+				}),
+			).PassThrough(true)
+		})
+	})
+	ui.ButtonBase().Label(label).OnClick(func() {
+		opts.holdPlace()
+		it.OpenSig.Set(!it.OpenSig.Peek())
+	}).Style(
+		s.AlignSelf(s.Start), s.Height(toggleH), s.Padding(0, Space1+2),
+		s.Radius(RadiusSM), s.Align(s.Center), s.Justify(s.Center),
+		s.Hover(s.Background(TokenFillHover)),
+		s.Pressed(s.Background(TokenFillPressed)),
+	).Children(func() {
+		ui.Text(label).Style(s.FontSize(capSize), s.TextColor(s.Palette.TextMuted))
+	})
+}
+
 func renderUserActions(it *Item, opts *StreamViewOptions) {
 	rowStyle := hoverActionsStyle
-	btnSize := float32(actionBtnSize)
 	if opts.TouchMode {
 		rowStyle = touchActionsStyle
-		btnSize = 32
 	}
+	btnSize := opts.actionSize()
+	capSize := opts.captionSize()
 	ui.Row().Style(rowStyle).Children(func() {
 		ui.Show(it.DoneSig, func() {
 			if !it.At.IsZero() {
@@ -438,12 +502,12 @@ func renderUserActions(it *Item, opts *StreamViewOptions) {
 					}
 					return Ago(it.At)
 				}).Style(
-					s.FontSize(CaptionSize), s.TextColor(s.Palette.TextMuted),
+					s.FontSize(capSize), s.TextColor(s.Palette.TextMuted),
 					s.SingleLine(true), s.Padding(0, Space1, 0, 0),
 				).Tooltip(it.At.Local().Format("2006-01-02 15:04:05"))
 			}
 			ui.Show(func() bool { return it.TextSig.Get() != "" }, func() {
-				CopyActionButton(func() string { return it.TextSig.Peek() }, btnSize, opts.TouchMode)
+				CopyActionButton(func() string { return it.TextSig.Peek() }, btnSize)
 				if opts.OnRefillInput != nil {
 					ui.ButtonBase().Key("refill-input").Label("填入输入框").Tooltip("填入输入框").
 						OnClick(func() { opts.OnRefillInput(it.TextSig.Peek()) }).
@@ -456,9 +520,6 @@ func renderUserActions(it *Item, opts *StreamViewOptions) {
 						ui.Icon(PencilIcon).Style(s.FontSize(IconSM), s.TextColor(s.Palette.TextMuted))
 					})
 				}
-				if opts.OnSelectText != nil {
-					touchTextActionButton("选择文本", btnSize, func() { opts.OnSelectText(it.TextSig.Peek()) })
-				}
 			})
 		})
 	})
@@ -466,11 +527,11 @@ func renderUserActions(it *Item, opts *StreamViewOptions) {
 
 func renderAssistantActions(rg *ReplyGroup, opts *StreamViewOptions) {
 	rowStyle := s.Of(hoverActionsStyle, s.When(rg.ActiveSig, s.Opacity(1)))
-	btnSize := float32(actionBtnSize)
 	if opts.TouchMode {
 		rowStyle = touchActionsStyle
-		btnSize = 32
 	}
+	btnSize := opts.actionSize()
+	capSize := opts.captionSize()
 	ui.Row().Key("assistant-actions").Group().Style(rowStyle).Children(func() {
 		info := ui.NewMemo(func() struct {
 			hasText bool
@@ -496,7 +557,7 @@ func renderAssistantActions(rg *ReplyGroup, opts *StreamViewOptions) {
 				}
 				return Ago(info.Get().at)
 			}).Style(
-				s.FontSize(CaptionSize), s.TextColor(s.Palette.TextMuted),
+				s.FontSize(capSize), s.TextColor(s.Palette.TextMuted),
 				s.SingleLine(true), s.Padding(0, Space1, 0, 0),
 			).Tooltip(func() string { return info.Get().at.Local().Format("2006-01-02 15:04:05") })
 		})
@@ -505,22 +566,8 @@ func renderAssistantActions(rg *ReplyGroup, opts *StreamViewOptions) {
 				text, _ := ReplyText(rg.ItemsSig.Peek())
 				return text
 			}
-			CopyActionButton(getText, btnSize, opts.TouchMode)
-			if opts.OnSelectText != nil {
-				touchTextActionButton("选择文本", btnSize, func() { opts.OnSelectText(getText()) })
-			}
+			CopyActionButton(getText, btnSize)
 		})
-	})
-}
-
-func touchTextActionButton(label string, height float32, onClick func()) {
-	ui.ButtonBase().Label(label).OnClick(onClick).Style(
-		s.Height(height), s.Padding(0, Space2), s.Radius(RadiusSM),
-		s.Align(s.Center), s.Justify(s.Center),
-		s.Hover(s.Background(TokenFillHover)),
-		s.Pressed(s.Background(TokenFillPressed)),
-	).Children(func() {
-		ui.Text(label).Style(s.FontSize(CaptionSize), s.TextColor(s.Palette.TextMuted))
 	})
 }
 
@@ -607,32 +654,53 @@ func RunStatusView(
 
 // ---- 步骤组、思考与工具卡片 ----
 
+type stepGroupSummary struct {
+	label          string
+	added, removed int
+}
+
 func renderStepGroup(itemsSig *ui.Signal[[]*Item], opts *StreamViewOptions) {
 	c := ui.Current()
 	ui.Show(func() bool { return len(itemsSig.Get()) > 1 }, func() {
-		items := itemsSig.Peek()
-		if len(items) == 0 {
-			return
-		}
-		first := items[0]
-		runningSig := stepRunState(c, opts.RunSig, itemsSig)
-		summary := ui.NewMemo(func() struct {
-			label          string
-			added, removed int
-		} {
-			cur := itemsSig.Get()
-			for _, it := range cur {
-				it.Rev.Get()
+		renderMultiStepGroup(c, itemsSig, opts)
+	}, func() {
+		ui.DynamicOn(func() *Item {
+			if items := itemsSig.Get(); len(items) == 1 {
+				return items[0]
 			}
-			l, ad, rm := GroupSummary(cur, runningSig.Get())
-			return struct {
-				label          string
-				added, removed int
-			}{l, ad, rm}
+			return nil
+		}, func(it *Item) {
+			if it != nil {
+				renderStepRow(it, false, opts)
+			}
 		})
-		expandable(opts.holdPlace, first.ShownSig, func() string { return summary.Get().label }, false, func() {
-			ui.Text(func() string { return summary.Get().label }).ContentTransition(stepMorph).Style(
-				s.FontSize(UISize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+	})
+}
+
+func renderMultiStepGroup(
+	c *ui.Context, itemsSig *ui.Signal[[]*Item], opts *StreamViewOptions,
+) {
+	items := itemsSig.Peek()
+	if len(items) == 0 {
+		return
+	}
+	first := items[0]
+	runningSig := stepRunState(c, opts.RunSig, itemsSig)
+	summary := ui.NewMemo(func() stepGroupSummary {
+		cur := itemsSig.Get()
+		for _, it := range cur {
+			it.Rev.Get()
+		}
+		l, ad, rm := GroupSummary(cur, runningSig.Get())
+		return stepGroupSummary{label: l, added: ad, removed: rm}
+	})
+	uiFont := opts.uiSize()
+	expandable(
+		opts.holdPlace, first.ShownSig, func() string { return summary.Get().label },
+		false, opts.TouchMode, func() {
+			ui.Text(func() string { return summary.Get().label }).
+				ContentTransition(stepMorph).Style(
+				s.FontSize(uiFont), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
 			)
 			ui.Show(func() bool {
 				st := summary.Get()
@@ -657,18 +725,6 @@ func renderStepGroup(itemsSig *ui.Signal[[]*Item], opts *StreamViewOptions) {
 				})
 			})
 		})
-	}, func() {
-		ui.DynamicOn(func() *Item {
-			if items := itemsSig.Get(); len(items) == 1 {
-				return items[0]
-			}
-			return nil
-		}, func(it *Item) {
-			if it != nil {
-				renderStepRow(it, false, opts)
-			}
-		})
-	})
 }
 
 func renderStepRow(it *Item, card bool, opts *StreamViewOptions) {
@@ -708,9 +764,10 @@ func renderThinkStep(it *Item, card bool, opts *StreamViewOptions) {
 		}
 		return ThinkingLabel(it)
 	}
-	expandable(opts.holdPlace, it.OpenSig, label, card, func() {
+	uiFont := opts.uiSize()
+	expandable(opts.holdPlace, it.OpenSig, label, card, opts.TouchMode, func() {
 		ui.Text(label).ContentTransition(ui.ContentTransition{Numeric: true}).Style(
-			s.FontSize(UISize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+			s.FontSize(uiFont), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
 		)
 	}, func() {
 		scrolledPanelBody(card, func() {
@@ -740,13 +797,14 @@ func renderToolStep(it *Item, card bool, opts *StreamViewOptions) {
 		st := info.Get()
 		return strings.TrimSpace(st.verb + " " + st.subject)
 	}
-	expandable(opts.holdPlace, it.OpenSig, label, card, func() {
+	uiFont := opts.uiSize()
+	expandable(opts.holdPlace, it.OpenSig, label, card, opts.TouchMode, func() {
 		ui.Text(func() string { return info.Get().verb }).ContentTransition(stepMorph).Style(
-			s.FontSize(UISize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+			s.FontSize(uiFont), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
 		)
 		ui.Show(func() bool { return info.Get().subject != "" }, func() {
 			ui.Text(func() string { return info.Get().subject }).Style(
-				s.FontSize(UISize), s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+				s.FontSize(uiFont), s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
 			).Tooltip(func() string { return info.Get().tip })
 		})
 		ui.Show(func() bool {
@@ -760,7 +818,7 @@ func renderToolStep(it *Item, card bool, opts *StreamViewOptions) {
 		})
 		ui.Show(func() bool { return info.Get().failed }, func() {
 			ui.Text("失败").Style(
-				s.FontSize(UISize), s.TextColor(s.Palette.Danger), s.SingleLine(true),
+				s.FontSize(uiFont), s.TextColor(s.Palette.Danger), s.SingleLine(true),
 			)
 		})
 	}, func() {
@@ -807,12 +865,18 @@ func scrolledStep(fn func()) {
 }
 
 func expandable[L ui.StringValue](
-	holdPlace func(), open *ui.Signal[bool], label L, card bool, head, body func(),
+	holdPlace func(), open *ui.Signal[bool], label L, card, touchMode bool, head, body func(),
 ) {
 	p := ui.CollapsibleBase(open)
 	trigStyle := expandFlatTriggerStyle
+	if touchMode {
+		trigStyle = expandFlatTouchTriggerStyle
+	}
 	if card {
 		trigStyle = expandCardTriggerStyle
+		if touchMode {
+			trigStyle = expandCardTouchTriggerStyle
+		}
 	}
 	p.Trigger.Style(trigStyle).Label(label).OnChange(holdPlace).Children(func() {
 		head()
@@ -1091,7 +1155,7 @@ func renderDiffBox(ds []*editor.DiffState, opts *StreamViewOptions) {
 func renderCodeBox(st *editor.State, opts *StreamViewOptions) {
 	st.Theme, st.Font = opts.codeTheme(), opts.codeFont()
 	boxedCode(func() {
-		ui.Column().Style(s.Padding(8, 10)).Children(func() {
+		ui.Column().Style(s.Padding(Space2, Space3)).Children(func() {
 			editor.View(st).Style(s.Width(s.Fill))
 		})
 	})
@@ -1179,11 +1243,15 @@ func renderDeletedRows(args ToolArgs, starts []int, opts *StreamViewOptions) {
 			for _, i := range InFileOrder(starts) {
 				for j, line := range TextLines(args.Edits[i].OldText) {
 					ui.Row().Style(
-						s.MinHeight(18), s.Gap(Space2), s.Padding(0, Space2+2),
+						s.MinHeight(deletedRowMinH), s.Gap(Space2), s.Padding(0, Space2),
 						s.Background(BannerBg(s.Palette.Danger)),
 					).Children(func() {
-						mono(strconv.Itoa(starts[i]+j),
-							s.TextColor(s.Palette.Danger), s.Width(32), s.TextAlign(s.End))
+						mono(
+							strconv.Itoa(starts[i]+j),
+							s.TextColor(s.Palette.Danger),
+							s.Width(deletedLineNumW),
+							s.TextAlign(s.End),
+						)
 						mono("-", s.TextColor(s.Palette.Danger))
 						mono(line, s.Grow(1), s.MinWidth(0)).Selectable()
 					})

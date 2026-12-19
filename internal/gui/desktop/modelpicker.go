@@ -57,14 +57,13 @@ func configModelThinking(m config.Model) []thinkingChoice {
 }
 
 func protocolModelThinking(values []protocol.ConfigValue) []thinkingChoice {
-	if len(values) == 0 {
+	src := kit.ProtocolModelThinking(values)
+	if len(src) == 0 {
 		return nil
 	}
-	out := make([]thinkingChoice, len(values))
-	for i, v := range values {
-		out[i] = thinkingChoice{
-			value: v.Value, label: cmp.Or(v.Name, thinkingDisplayName(v.Value)),
-		}
+	out := make([]thinkingChoice, len(src))
+	for i, c := range src {
+		out[i] = thinkingChoice{value: c.Value, label: c.Label}
 	}
 	return out
 }

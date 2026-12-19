@@ -185,6 +185,7 @@ func (a *App) finishOpen(
 			a.dialog.reopenOpen.Set(false)
 		}
 		ch.attach(resp.ConfigOptions, resp.State)
+		a.setSessionInfoRunning(ch.id, resp.State.Run.Running)
 		if ch.agentID != "" && ch.agentStatus == protocol.AgentReady {
 			a.onAgentReadyForQuota(ch.agentID)
 		}
@@ -432,6 +433,46 @@ func (a *App) loadOlder(ch *chat) {
 			ch.prepend(history.Updates, history.Oldest)
 		})
 	}()
+}
+
+// applySessionListUpdate 同步同进程内其他连接引发的列表变化；已知会话开始运行时仅原地更新
+// 运行态避免冗余重查，结束、新建、重命名、删除或列表读取在途时再刷新完整列表。
+func (a *App) applySessionListUpdate(u protocol.SessionListUpdate) {
+	if u.Deleted && u.SessionID != "" {
+		a.dropChat(u.SessionID)
+		a.refresh()
+		return
+	}
+	if u.Running != nil && u.SessionID != "" {
+		found := a.setSessionInfoRunning(u.SessionID, *u.Running)
+		if !found || !*u.Running || a.nav.reading || a.nav.duringDrag != nil {
+			a.refresh()
+		}
+		return
+	}
+	a.refresh()
+}
+
+func (a *App) setSessionInfoRunning(id string, running bool) bool {
+	i := slices.IndexFunc(a.nav.infos, func(s protocol.SessionInfo) bool {
+		return s.SessionID == id
+	})
+	if i < 0 {
+		return false
+	}
+	changed := a.nav.infos[i].Running != running
+	a.nav.infos[i].Running = running
+	for gi := range a.nav.groups {
+		for ii := range a.nav.groups[gi].infos {
+			if a.nav.groups[gi].infos[ii].SessionID == id {
+				a.nav.groups[gi].infos[ii].Running = running
+			}
+		}
+	}
+	if changed {
+		a.bumpNav()
+	}
+	return true
 }
 
 // refresh 重新读取侧栏会话。同一次查询期间收到的请求只补读一次。

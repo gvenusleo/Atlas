@@ -82,9 +82,9 @@ cmd/icon ────── 生成应用图标与托盘图标的独立开发工�
 | `imaging`、`shellenv` | 图片校验缩放与 EXIF 转正；从登录 shell 读取子进程环境；供 `tools`、`acpclient` 与 `gui` 复用 |
 | `schedule` | 定时任务类型、`schedule.json` 存取与触发判定；仅依赖标准库，由 `gui` 驱动，当前仅面向内置 Agent |
 | `limuui` | 将 `limu` Mermaid 图表场景（线条、描边、文字、字体度量）与 `limuui/mermaid` 源码高亮适配到 MyGo 1.0 绘制接口的本地薄适配层；仅依赖 `limu` 与 `mygo`，供 `gui/kit` 与 `gui/desktop` 复用 |
-| `gui/kit` | 桌面端与移动端共享的界面基础层：视觉 Token、配色方案、嵌入图标、Markdown/公式（`untie`）/Mermaid（`limuui`）渲染、图片解码、对话流状态机、工具步骤/Diff/计划/输入卡/待发队列/上下文圆环与分段用量/配色色标/分段控件/渐隐边缘等共享组件与配置摘要逻辑；仅依赖 `protocol`、`imaging`、`limuui` 与 `mygo` |
+| `gui/kit` | 桌面端与移动端共享的界面基础层：视觉 Token、配色方案、嵌入图标、Markdown/公式（`untie`）/Mermaid（`limuui`）渲染、图片解码、对话流状态机、按钮与输入原语/空态错误态/横幅/工具步骤/Diff/计划/输入卡/待发队列/上下文圆环与分段用量/配色色标/分段控件/渐隐边缘等共享组件与配置分组摘要逻辑；仅依赖 `protocol`、`imaging`、`limuui` 与 `mygo` |
 | `gui/desktop` | 桌面客户端；会话功能只经 `protocol` 使用后端，禁止 import `core`、`agent`、`store`、`hub`、`acpclient`；复用 `gui/kit`，本地实现检查器（更改、文件、终端）、工作树隔离、定时任务驱动与设置窗口 |
-| `gui/mobile` | 移动端远程控制客户端；仅经 `ws` 客户端与 `protocol.Service` 连接桌面端实例，禁止 import `core`、`agent`、`store`、`hub`、`acpclient` 及桌面终端插件；复用 `gui/kit` 对话流、工具步骤、计划卡片、附着式待发队列、上下文圆环与用量详情、静默输入卡、原生分段控件与同心色标配色卡并适配移动端字号与触控热区，提供底部固定输入栏的新建会话空白主页、滚动近顶自动加载更早历史、左侧会话抽屉栏（含目录重名消歧、运行态/未读/错误状态与二次删除确认）、独立全屏设置页（扫码/粘贴配对码接入与外观设置）、证书指纹钉扎 `wss://`、系统钥匙串凭据存储、自由文本选择与断连重连恢复 |
+| `gui/mobile` | 移动端远程控制客户端；仅经 `ws` 客户端与 `protocol.Service` 连接桌面端实例，禁止 import `core`、`agent`、`store`、`hub`、`acpclient` 及桌面终端插件；内嵌 JetBrains Mono 静态等宽字体用于代码与等宽文本（界面与正文维持系统默认字体），复用 `gui/kit` 按钮/输入/状态原语、对话流、工具步骤、计划卡片、附着式待发队列、上下文圆环与用量详情、静默输入卡、原生分段控件与同心色标配色卡并适配移动端字号与触控热区，提供底部固定输入栏的新建会话空白主页、基于路由转场的独立全屏搜索页与设置页（扫码/一键粘贴配对码接入与外观设置）、原生顶层 Toast 视口（含撤销动作）、Mermaid 预览与源码切换浮层、发送失败未发草稿保留与外部 Agent 日志展开、冷启动防闪烁宽限期与加载延迟显现、滚动近顶自动加载更早历史、跟手拖拽的左侧会话抽屉栏（含目录平滑折叠、重名消歧、运行态/未读/错误状态、新建/会话/目录组长按操作菜单及二次删除确认）、工作目录/Agent/模型与思考深度/外部配置独立选择面板、纯图标复制、证书指纹钉扎 `wss://`、系统钥匙串凭据存储、回前台主动探活与前台静默退避重连恢复 |
 | `acp` | 预留服务端远程/协议适配包，负责在 `protocol` 与 ACP 线上格式之间转换 |
 | `ws` | 远程 WebSocket 服务端与客户端适配包，负责在 `protocol` 与 JSON/WebSocket 线上格式之间转换，提供自签名 ECDSA TLS 证书与 SHA-256 指纹钉扎、一次性配对码换取单设备 Bearer 令牌（`/pair`）及设备撤销踢线；仅依赖 `protocol`、标准库与 WebSocket 库，客户端实现 `protocol.Service` |
 
@@ -133,7 +133,7 @@ SendPrompt ───────────► 受理：独占会话，预检�
 
 - **订阅边界**：`SendPrompt`、`CancelTurn`、队列操作、`SetConfigOption`、`CloseSession` 仅对当前连接已订阅的会话有效；`DeleteSession`、`RenameSession`、`ListHistory`、`ListUserMessages` 可直接按会话标识调用。
 - **实时与回放同源**：后端用同一套更新结构承载流式增量与历史回放；打开会话在同一临界区订阅并记录历史边界，客户端先读历史再衔接实时更新。
-- **多 Agent 与能力声明**：`Service` 提供 `ListAgents`、`ReconnectAgent`、`AuthenticateAgent`、`ReloadAgents`、`TestAgent` 与按需查询订阅额度的 `GetAgentQuota`；`NewSessionRequest` 携带 `AgentID`（空表示内置 Atlas），`SessionInfo` 与 `SessionState` 携带 `AgentID`、`AgentName` 与 `Capabilities`（分页、重命名、删除、插队与下一轮排队、可重载、图片、压缩、订阅额度），客户端按能力降级而不硬编码判断后端种类。`Usage` 除已用与窗口总量外，可选携带自动压缩预留量与分类明细（系统提示词、技能、工具、消息），外部 Agent 未提供分类时留空。
+- **多 Agent 与能力声明**：`Service` 提供 `ListAgents`、`ReconnectAgent`、`AuthenticateAgent`、`ReloadAgents`、`TestAgent` 与按需查询订阅额度的 `GetAgentQuota`；`NewSessionRequest` 携带 `AgentID`（空表示内置 Atlas），`SessionInfo` 与 `SessionState` 携带 `AgentID`、`AgentName` 与 `Capabilities`（分页、重命名、删除、插队与下一轮排队、可重载、图片、压缩、订阅额度），`SessionInfo` 另携带当前进程内的运行态 `Running`，客户端按能力降级而不硬编码判断后端种类。`Usage` 除已用与窗口总量外，可选携带自动压缩预留量与分类明细（系统提示词、技能、工具、消息），外部 Agent 未提供分类时留空。
 - **配置项、工具与计划**：`ConfigOption` 支持通用 `Category`（如 `mode`、`model`、`thought_level`、`speed`、`model_config`）与 `Type`（`select`、`boolean`）；`ToolCallUpdate` 支持增量更新标题、类型与 `Locations`，`ToolCallContent` 支持文本/图片、`diff` 与 `terminal`；新增 `PlanUpdate`（支持条目清单、Markdown 与移除）及鉴权状态字段。`Subscriber.Receive` 由后端同步调用且必须快速返回，远程适配包需自行维护有界队列与断连恢复。
 
 ### `hub` 与 `acpclient`
@@ -214,7 +214,7 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 全仓彻底禁用单元测试，只保留**端到端（E2E）黑盒测试**与**子包集成测试**两层，优先从最高层公开入口验证用户可见行为，减少内部实现耦合：
 
 - **测试分层与黑盒约束**：测试默认使用外部测试包（`package xxx_test`），只通过公开接口与真实入口驱动，禁止直接断言私有字段或以内部 mock 拼接孤立单测；仅 `internal/core`（显式并发同步点测试）与 `internal/gui/{desktop,mobile}`（本地集成及仅测试编译的 `export_test.go`）保留同包测试辅助，避免为测试扩大生产导出面。除最外层不可控边界（本地 `httptest` 假模型服务、假 ACP 对端、临时目录与 Git 仓库、注入时钟或废纸篓回调）外，内部组件按真实路径装配。异步等待使用事件通知或带超时的状态轮询，禁止固定 `time.Sleep`，全量测试须可并行且通过 `-race`。
-- **端到端（E2E）黑盒测试优先**：覆盖所有能从顶层入口观察到的产品行为，分为四条路径：无头应用全链路（`hub_test` 真实装配 `hub`、`core`、`acpclient`、`agent`、`llm`、`tools`、`store`、`config` 与 `skills` 验证完整会话、路由、工具、重试、压缩与冲突恢复）、独立命令行（`cmd/atlas-cli` 编译真实 `atlas` 二进制对真实数据库执行子命令并校验输出与分页截断）、桌面界面核心旅程（`desktop_test` 基于 `ui.NewTester` 驱动真实 `hub`/`core`/`httptest` 做黑盒语义、状态与 MyGo 响应式健康断言，不做像素比对；一次性外观核对的临时截图测试仍用完即删）、移动端界面核心旅程（`mobile_test` 基于 `ui.NewTester` 触控手势与安全区模拟，经真实 `ws.Server` 连接 `hub`/`core`/`httptest`，验证远程建连、建会话流式回复、配置切换、取消、消息复制/自由选择与断连重连追平）。
+- **端到端（E2E）黑盒测试优先**：覆盖所有能从顶层入口观察到的产品行为，分为四条路径：无头应用全链路（`hub_test` 真实装配 `hub`、`core`、`acpclient`、`agent`、`llm`、`tools`、`store`、`config` 与 `skills` 验证完整会话、路由、工具、重试、压缩与冲突恢复）、独立命令行（`cmd/atlas-cli` 编译真实 `atlas` 二进制对真实数据库执行子命令并校验输出与分页截断）、桌面界面核心旅程（`desktop_test` 基于 `ui.NewTester` 驱动真实 `hub`/`core`/`httptest` 做黑盒语义、状态与 MyGo 响应式健康断言，不做像素比对；一次性外观核对的临时截图测试仍用完即删）、移动端界面核心旅程（`mobile_test` 基于 `ui.NewTester` 触控手势与安全区模拟，经真实 `ws.Server` 连接 `hub`/`core`/`httptest`，验证远程建连、页面过渡、侧栏长按菜单与全屏搜索、建会话流式回复、目录/Agent/模型与思考深度等独立选择器、取消、消息纯图标复制与断连重连追平）。
 - **子包集成测试兜底**：仅用于端到端入口难以稳定触达或精准定位的子包边界，包括数据库结构迁移与只读兼容（`store`）、配置文件并发保存与损坏恢复（`config`、`schedule`）、外部协议流式适配与真实 stdio 子进程交互（`llm`、`acpclient`）、图片缩放与 EXIF 转正（`imaging`）、真实系统进程与文件系统集成（`git`、工作树、`shell`、排他重命名、CLI 软链安装与 Windows 注册表），以及需要显式同步点才能稳定复现的并发竞态窗口。
 
 需要自动测试持续保证的核心契约：
@@ -230,6 +230,6 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 
 ## 已知边界与预留扩展
 
-- **会话列表与跨进程同步**：同进程内由 `hub` 经 `SessionListUpdate` 实时同步各连接（含桌面端与远程移动端）的会话列表；跨进程间无实时通道，仅在写入时通过序号发现冲突；多个 App 进程并发运行可能重复触发定时任务。
+- **会话列表与跨进程同步**：同进程内由 `core` 与 `hub` 经 `SessionListUpdate` 实时同步各连接（含桌面端与远程移动端）的会话列表与运行态，初始快照随 `ListSessions` 的 `SessionInfo.Running` 返回；跨进程间无实时通道，仅在写入时通过序号发现冲突；多个 App 进程并发运行可能重复触发定时任务。
 - **运行与资源限制**：单轮仅限制模型请求次数（200 次），没有时长或费用上限；任何订阅者均可取消当前轮；`ListHistory` 仍内联返回历史图片数据；高频定时任务产生的历史会话目前仅随删除任务清理。
 - **远程协议扩展（`acp`、`ws`）**：适配包负责向外部协议映射，不反过来污染 `protocol`。桌面端「设置 → 远程连接」默认关闭，开启后在局域网启用自签名 ECDSA TLS（`wss://`，证书持久化于 `~/.atlas/remote-tls.pem`）与单设备 Bearer 令牌鉴权（设备哈希表持久化于 `~/.atlas/remote-devices.json`）；移动端仅通过扫码或粘贴 5 分钟有效的一次性配对码（二维码或 `atlas-pair://v1` 文本串），经钉扎 TLS 的 `POST /pair` 换取设备令牌，并将令牌与证书指纹存入系统安全存储（`mygo.Secrets`），桌面端撤销设备时立即以关闭码 `4003` 断开该设备在线连接。服务端维护有界推送队列（溢出以关闭码 `4001` 断开慢客户端）与断连会话订阅清理。

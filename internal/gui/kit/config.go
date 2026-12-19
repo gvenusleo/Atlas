@@ -65,39 +65,53 @@ func ModelProvider(ref string) string {
 func SummarizeModelChoice(
 	choices []ModelChoice, modelRef, fallbackLabel, thinking string,
 ) string {
-	label := cmp.Or(modelRef, fallbackLabel)
+	model, think := SplitModelChoice(choices, modelRef, fallbackLabel, thinking)
+	if model != "" && think != "" {
+		return model + " " + think
+	}
+	return cmp.Or(model, think)
+}
+
+// SplitModelChoice 将当前选中的模型名与思考深度拆分为独立文案，便于窄屏下仅截断模型名而保留思考深度。
+func SplitModelChoice(
+	choices []ModelChoice, modelRef, fallbackLabel, thinking string,
+) (modelLabel, thinkingLabel string) {
+	modelLabel = cmp.Or(modelRef, fallbackLabel)
 	if i := slices.IndexFunc(choices, func(c ModelChoice) bool {
 		return c.Value == modelRef
 	}); i >= 0 {
 		ch := choices[i]
-		label = ch.Label
+		modelLabel = ch.Label
 		if prov := ModelProvider(ch.Value); prov != "" && slices.ContainsFunc(choices,
 			func(other ModelChoice) bool {
 				return other.Value != "" && other.Value != ch.Value && other.Label == ch.Label
 			}) {
-			label += " (" + prov + ")"
+			modelLabel += " (" + prov + ")"
 		}
 		if thinking != "" {
 			if j := slices.IndexFunc(ch.Thinking, func(t ThinkingChoice) bool {
 				return t.Value == thinking
 			}); j >= 0 && ch.Thinking[j].Label != "" {
-				return label + " " + ch.Thinking[j].Label
+				return modelLabel, ch.Thinking[j].Label
 			}
-			return label + " " + ThinkingDisplayName(thinking)
+			return modelLabel, ThinkingDisplayName(thinking)
 		}
-		return label
+		return modelLabel, ""
 	}
-	if thinking != "" {
-		if label == "" {
-			return ThinkingDisplayName(thinking)
-		}
-		return label + " " + ThinkingDisplayName(thinking)
-	}
-	return label
+	return modelLabel, ThinkingDisplayName(thinking)
 }
 
 // SummarizeSessionModel 从会话配置项中汇总「模型 + 思考深度」紧凑标签，供输入区底栏显示。
 func SummarizeSessionModel(options []protocol.ConfigOption) string {
+	model, think := SplitSessionModelSummary(options)
+	if model != "" && think != "" {
+		return model + " " + think
+	}
+	return cmp.Or(model, think)
+}
+
+// SplitSessionModelSummary 从会话配置项中提取分离的模型名与思考深度文案，缺省模型回退为「选择模型」。
+func SplitSessionModelSummary(options []protocol.ConfigOption) (modelLabel, thinkingLabel string) {
 	var modelOpt protocol.ConfigOption
 	hasModel := false
 	for _, opt := range options {
@@ -108,7 +122,7 @@ func SummarizeSessionModel(options []protocol.ConfigOption) string {
 		}
 	}
 	if !hasModel || modelOpt.CurrentValue == "" {
-		return "选择模型"
+		return "选择模型", ""
 	}
 	choices := make([]ModelChoice, len(modelOpt.Options))
 	for i, v := range modelOpt.Options {
@@ -120,15 +134,16 @@ func SummarizeSessionModel(options []protocol.ConfigOption) string {
 	}
 	thinking := ""
 	for _, opt := range options {
-		if opt.ID == protocol.ConfigThinking || opt.Category == protocol.ConfigCategoryThoughtLevel {
+		if opt.ID == protocol.ConfigThinking ||
+			opt.Category == protocol.ConfigCategoryThoughtLevel {
 			thinking = opt.CurrentValue
 			break
 		}
 	}
-	return cmp.Or(
-		SummarizeModelChoice(choices, modelOpt.CurrentValue, modelOpt.CurrentValue, thinking),
-		"选择模型",
+	modelLabel, thinkingLabel = SplitModelChoice(
+		choices, modelOpt.CurrentValue, modelOpt.CurrentValue, thinking,
 	)
+	return cmp.Or(modelLabel, "选择模型"), thinkingLabel
 }
 
 // OrderedConfigOptions 过滤有效配置项并按桌面端统一的语义分类顺序稳定排序。
@@ -286,4 +301,98 @@ func VisibleGroupSessions(
 		}
 	}
 	return sessions[:GroupSessionLimit]
+}
+
+// OptionValueGroup 表示按提供方或协议分组归类后的一组配置项值。
+type OptionValueGroup struct {
+	Title  string
+	Values []protocol.ConfigValue
+}
+
+// GroupOptionValues 按协议声明的 Group 字段对配置项值做稳定分组。
+func GroupOptionValues(opt protocol.ConfigOption) []OptionValueGroup {
+	var groups []OptionValueGroup
+	index := make(map[string]int)
+	for _, v := range opt.Options {
+		g := v.Group
+		i, ok := index[g]
+		if !ok {
+			i = len(groups)
+			index[g] = i
+			groups = append(groups, OptionValueGroup{Title: g})
+		}
+		groups[i].Values = append(groups[i].Values, v)
+	}
+	if len(groups) == 1 && groups[0].Title != "" {
+		groups[0].Title = ""
+	}
+	return groups
+}
+
+// ModelProviders 提取模型选项中去重并排序后的提供方列表。
+func ModelProviders(values []protocol.ConfigValue) []string {
+	var providers []string
+	for _, v := range values {
+		if p := ModelProvider(v.Value); p != "" && !slices.Contains(providers, p) {
+			providers = append(providers, p)
+		}
+	}
+	slices.Sort(providers)
+	return providers
+}
+
+// FilterModelGroups 按查询词（大小写不敏感并忽略首尾空白）过滤内置模型列表并按提供方分组
+// （单提供方时归并到「模型」）。
+func FilterModelGroups(opt protocol.ConfigOption, query string) []OptionValueGroup {
+	q := strings.ToLower(strings.TrimSpace(query))
+	providers := ModelProviders(opt.Options)
+	matches := func(v protocol.ConfigValue) bool {
+		if q == "" {
+			return true
+		}
+		return strings.Contains(strings.ToLower(cmp.Or(v.Name, v.Value)), q) ||
+			strings.Contains(strings.ToLower(v.Value), q) ||
+			strings.Contains(strings.ToLower(ModelProvider(v.Value)), q)
+	}
+	if len(providers) <= 1 {
+		var vals []protocol.ConfigValue
+		for _, v := range opt.Options {
+			if matches(v) {
+				vals = append(vals, v)
+			}
+		}
+		if len(vals) == 0 {
+			return nil
+		}
+		return []OptionValueGroup{{Title: "模型", Values: vals}}
+	}
+	var groups []OptionValueGroup
+	for _, prov := range providers {
+		var vals []protocol.ConfigValue
+		for _, v := range opt.Options {
+			if ModelProvider(v.Value) == prov && matches(v) {
+				vals = append(vals, v)
+			}
+		}
+		if len(vals) > 0 {
+			groups = append(groups, OptionValueGroup{Title: prov, Values: vals})
+		}
+	}
+	var others []protocol.ConfigValue
+	for _, v := range opt.Options {
+		if ModelProvider(v.Value) == "" && matches(v) {
+			others = append(others, v)
+		}
+	}
+	if len(others) > 0 {
+		groups = append(groups, OptionValueGroup{Title: "其他", Values: others})
+	}
+	return groups
+}
+
+// HasExternalSession 报告会话列表中是否存在外部 Agent 会话。
+func HasExternalSession(sessions []protocol.SessionInfo) bool {
+	return slices.ContainsFunc(sessions, func(info protocol.SessionInfo) bool {
+		return info.AgentID != ""
+	})
 }

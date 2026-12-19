@@ -38,11 +38,7 @@ const (
 )
 
 // bump 递增版本号信号，通知订阅该模块的绑定刷新。
-func bump(sig *ui.Signal[int]) {
-	if sig != nil {
-		sig.Set(sig.Peek() + 1)
-	}
-}
+func bump(sig *ui.Signal[int]) { kit.Bump(sig) }
 
 // setSig 安全写入信号，兼容测试中直接构造的零值结构体。
 func setSig[T any](sig *ui.Signal[T], v T) {
@@ -439,10 +435,7 @@ func (a *App) Receive(n protocol.Notification) {
 			a.applyAgentStateUpdate(u)
 		}
 		if u, ok := n.Update.(protocol.SessionListUpdate); ok {
-			if u.Deleted && u.SessionID != "" {
-				a.dropChat(u.SessionID)
-			}
-			a.refresh()
+			a.applySessionListUpdate(u)
 			return
 		}
 		if n.SessionID == "" {
@@ -450,6 +443,9 @@ func (a *App) Receive(n protocol.Notification) {
 		}
 		ch := a.chats[n.SessionID]
 		if ch == nil {
+			if u, ok := n.Update.(protocol.RunStateUpdate); ok {
+				a.setSessionInfoRunning(n.SessionID, u.Running)
+			}
 			return
 		}
 		if ch.loading {
@@ -520,6 +516,7 @@ func (a *App) applyNotification(ch *chat, n protocol.Notification) {
 			return
 		}
 		ch.apply(u)
+		a.setSessionInfoRunning(ch.id, u.Running)
 		a.bumpNav()
 		if u.Invalidated {
 			ch.recoverQueue()

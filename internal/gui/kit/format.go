@@ -126,8 +126,8 @@ func PanelLoadingSpinner(label string, loader func(...loading.Options) ui.Elemen
 	})
 }
 
-// CopyActionButton 渲染消息操作栏中的复制按钮，点击后短暂切为「已复制」。
-func CopyActionButton(getText func() string, size float32, showText bool) ui.Element {
+// CopyActionButton 渲染消息操作栏中的纯图标复制按钮，点击后短暂切为勾图标。
+func CopyActionButton(getText func() string, size float32) ui.Element {
 	c := ui.Current()
 	copied := ui.NewSignal(false)
 	var cancel func()
@@ -155,17 +155,6 @@ func CopyActionButton(getText func() string, size float32, showText bool) ui.Ele
 			cancel()
 		}
 		cancel = c.After(CopiedFor, func() { copied.Set(false) })
-	}
-	if showText {
-		return ui.ButtonBase().Key("copy-action").Label(label).OnClick(onClick).Style(
-			s.Height(size), s.Padding(0, Space2), s.Radius(RadiusSM),
-			s.Align(s.Center), s.Justify(s.Center), s.Gap(Space1),
-			s.Hover(s.Background(TokenFillHover)),
-			s.Pressed(s.Background(TokenFillPressed)),
-		).Children(func() {
-			ui.Icon(glyph).Style(s.FontSize(IconSM), s.TextColor(s.Palette.TextMuted))
-			ui.Text(label).Style(s.FontSize(CaptionSize), s.TextColor(s.Palette.TextMuted))
-		})
 	}
 	return ui.ButtonBase().Key("copy-action").Label(label).Tooltip(label).OnClick(onClick).Style(
 		s.Width(size), s.Height(size), s.Radius(RadiusSM),

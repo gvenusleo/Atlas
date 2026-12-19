@@ -522,24 +522,236 @@ func TestE2ESessionListSyncNoEchoToSubscribers(t *testing.T) {
 	sendE2ETurn(t, svcA, recA, created.SessionID, "第二轮双订阅")
 	recB.waitEnd(t)
 
-	countList := func(r *e2eRecorder) int {
+	listUpdates := func(r *e2eRecorder) []protocol.SessionListUpdate {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		n := 0
+		var out []protocol.SessionListUpdate
 		for _, u := range r.updates {
-			if _, ok := u.(protocol.SessionListUpdate); ok {
-				n++
+			if lu, ok := u.(protocol.SessionListUpdate); ok {
+				out = append(out, lu)
 			}
 		}
-		return n
+		return out
 	}
-	if n := countList(recA); n != 0 {
-		t.Fatalf("已订阅连接 A 不应收到 SessionListUpdate 回声，实际收到 %d 次", n)
+	if got := listUpdates(recA); len(got) != 0 {
+		t.Fatalf("已订阅连接 A 不应收到 SessionListUpdate 回声，实际收到 %d 次", len(got))
 	}
-	if n := countList(recB); n != 0 {
-		t.Fatalf("已订阅连接 B 不应收到 SessionListUpdate 回声，实际收到 %d 次", n)
+	if got := listUpdates(recB); len(got) != 0 {
+		t.Fatalf("已订阅连接 B 不应收到 SessionListUpdate 回声，实际收到 %d 次", len(got))
 	}
-	if n := countList(recC); n != 1 {
-		t.Fatalf("未订阅连接 C 应恰好收到 1 次 SessionListUpdate，实际收到 %d 次", n)
+	gotC := listUpdates(recC)
+	if len(gotC) != 2 || gotC[0].Running == nil || !*gotC[0].Running ||
+		gotC[1].Running == nil || *gotC[1].Running {
+		t.Fatalf("未订阅连接 C 应依次收到运行开始与结束 2 次广播，实际：%+v", gotC)
+	}
+}
+
+// 端到端验证：内置会话在运行中时，未订阅连接通过 ListSessions 即可拿到 Running=true；
+// 且即便唯一订阅者中途退订导致无订阅者，轮次结束后未订阅连接仍能收到 Running=false。
+func TestE2ESessionListRunningSnapshotAndSubscriberDisconnect(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		entered chan struct{}
+		hold    chan struct{}
+	)
+	setHold := func() (enterCh chan struct{}, release func()) {
+		enterCh = make(chan struct{})
+		relCh := make(chan struct{})
+		release = sync.OnceFunc(func() { close(relCh) })
+		t.Cleanup(release)
+		mu.Lock()
+		entered, hold = enterCh, relCh
+		mu.Unlock()
+		return enterCh, release
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		enterCh, relCh := entered, hold
+		entered, hold = nil, nil
+		mu.Unlock()
+		if enterCh != nil {
+			close(enterCh)
+		}
+		if relCh != nil {
+			select {
+			case <-relCh:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		writeSSEText(w, "完成", 40, 10)
+	}))
+	t.Cleanup(server.Close)
+
+	atlasDir, dbPath := setupE2EEnv(t, server.URL, 64000, 1800)
+	h, _ := openE2EHub(t, atlasDir, dbPath)
+	listCh := make(chan protocol.SessionListUpdate, 8)
+	recA := newE2ERecorder()
+	svcA := h.Connect(recA)
+	svcC := h.Connect(subFunc(func(n protocol.Notification) {
+		if u, ok := n.Update.(protocol.SessionListUpdate); ok {
+			listCh <- u
+		}
+	}))
+	ctx, cwd := t.Context(), t.TempDir()
+
+	created, err := svcA.NewSession(ctx, protocol.NewSessionRequest{Cwd: cwd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendE2ETurn(t, svcA, recA, created.SessionID, "首轮落库")
+	// 等待首轮落库与结束广播到达后再检验第二轮运行态快照与 0 订阅者收尾广播。
+	for {
+		select {
+		case u := <-listCh:
+			if u.Running != nil && !*u.Running {
+				goto turn1Done
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("等待首轮结束列表广播超时")
+		}
+	}
+turn1Done:
+
+	enter2, release2 := setHold()
+	if _, err := svcA.SendPrompt(ctx, protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("第二轮运行")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-enter2:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待第二轮进入模型请求超时")
+	}
+
+	select {
+	case u := <-listCh:
+		if u.SessionID != created.SessionID || u.Running == nil || !*u.Running {
+			t.Fatalf("应收到 Running=true 广播，实际：%+v", u)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待 Running=true 广播超时")
+	}
+
+	list, err := svcC.ListSessions(ctx, protocol.ListSessionsRequest{All: true})
+	if err != nil || len(list.Sessions) != 1 || !list.Sessions[0].Running {
+		t.Fatalf("运行中 ListSessions 应返回 Running=true：err=%v sessions=%+v", err, list.Sessions)
+	}
+
+	// 唯一订阅者中途退订后放行模型响应，未订阅连接仍应收到 Running=false。
+	closeReq := protocol.CloseSessionRequest{SessionID: created.SessionID}
+	if err := svcA.CloseSession(ctx, closeReq); err != nil {
+		t.Fatal(err)
+	}
+	release2()
+
+	select {
+	case u := <-listCh:
+		if u.SessionID != created.SessionID || u.Running == nil || *u.Running {
+			t.Fatalf("无订阅者轮次结束后仍应收到 Running=false 广播，实际：%+v", u)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待 Running=false 广播超时")
+	}
+
+	after, err := svcC.ListSessions(ctx, protocol.ListSessionsRequest{All: true})
+	if err != nil || len(after.Sessions) != 1 || after.Sessions[0].Running {
+		t.Fatalf("结束后 ListSessions 应返回 Running=false：err=%v sessions=%+v", err, after.Sessions)
+	}
+
+	// 验证暂停队列恢复（ResumePromptQueue）同样广播 Running=true 与 Running=false。
+	if _, err := svcA.OpenSession(ctx, protocol.OpenSessionRequest{
+		SessionID: created.SessionID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	enter3, release3 := setHold()
+	if _, err := svcA.SendPrompt(ctx, protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("第三轮取消以暂停队列")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-enter3:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待第三轮进入模型请求超时")
+	}
+	<-listCh // Running=true
+	var activeRunID uint64
+	recA.mu.Lock()
+	for i := len(recA.updates) - 1; i >= 0; i-- {
+		if rs, ok := recA.updates[i].(protocol.RunStateUpdate); ok && rs.Running {
+			activeRunID = rs.RunID
+			break
+		}
+	}
+	recA.mu.Unlock()
+	if _, err := svcA.SendPrompt(ctx, protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("排队待恢复")},
+		Delivery:  protocol.PromptNextTurn,
+		RunID:     activeRunID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svcA.CancelTurn(ctx, protocol.CancelTurnRequest{
+		SessionID: created.SessionID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	release3()
+	select {
+	case u := <-listCh:
+		if u.Running == nil || *u.Running {
+			t.Fatalf("取消第三轮后应收到 Running=false，实际：%+v", u)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待第三轮取消广播超时")
+	}
+
+	enter4, release4 := setHold()
+	if err := svcA.ResumePromptQueue(ctx, protocol.ResumePromptQueueRequest{
+		SessionID: created.SessionID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-enter4:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待恢复队列进入模型请求超时")
+	}
+	select {
+	case u := <-listCh:
+		if u.SessionID != created.SessionID || u.Running == nil || !*u.Running {
+			t.Fatalf("恢复暂停队列应广播 Running=true，实际：%+v", u)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待恢复队列 Running=true 广播超时")
+	}
+	release4()
+	select {
+	case u := <-listCh:
+		if u.SessionID != created.SessionID || u.Running == nil || *u.Running {
+			t.Fatalf("恢复队列完成后应广播 Running=false，实际：%+v", u)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待恢复队列 Running=false 广播超时")
+	}
+
+	// 验证直接 Close 连接会清理其内置会话订阅，避免滞留 s.subscribers。
+	if closer, ok := svcA.(interface{ Close() error }); ok {
+		if err := closer.Close(); err != nil {
+			t.Fatalf("关闭连接 A 失败：%v", err)
+		}
+	}
+	if _, err := svcA.SendPrompt(ctx, protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("关闭后不应仍订阅")},
+	}); !errors.Is(err, protocol.ErrNotFound) {
+		t.Fatalf("Close 连接后应取消内置会话订阅并返回 ErrNotFound，实际：%v", err)
 	}
 }

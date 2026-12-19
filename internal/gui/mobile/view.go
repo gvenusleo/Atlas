@@ -33,47 +33,100 @@ func (a *App) view() {
 		}
 	})
 
+	a.mountToastViewport()
+	a.startBootGrace(c)
+
 	showLanding := ui.NewMemo(func() bool {
 		a.connRev.Get()
-		return a.currentSig.Get() == nil && a.connState != connConnected
+		return !a.booting && a.currentSig.Get() == nil && a.connState != connConnected
+	})
+	showWorkspace := ui.NewMemo(func() bool {
+		a.connRev.Get()
+		return !a.booting && (a.currentSig.Get() != nil || a.connState == connConnected)
 	})
 
 	ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background)).
 		Children(func() {
-			ui.Show(showLanding, a.disconnectedLanding, func() {
-				ui.DynamicOn(a.currentSig.Get, a.workspaceView)
-			})
-
+			a.routerView(showLanding, showWorkspace)
 			a.drawerOverlay()
 			a.workspaceSheet()
-			a.chatOptionsSheet()
+			a.agentPickerSheet()
+			a.modelPickerSheet()
+			a.configPickerSheet()
 			a.usageSheet()
+			a.actionMenuSheet()
 			a.renameSheet()
 			a.deleteConfirmSheet()
-			a.selectTextSheet()
 			a.imagePreviewOverlay()
 			a.mermaidSheet()
-			a.settingsPageOverlay()
 			a.clearPairingConfirmSheet()
 			a.scannerOverlay()
-			a.toastOverlay()
 		})
 }
 
-func (a *App) toastOverlay() {
-	ui.Show(func() bool { return a.toastSig.Get() != "" }, func() {
-		ui.Box().PassThrough(true).Style(
+func (a *App) routerView(showLanding, showWorkspace *ui.Memo[bool]) {
+	layerStyle := s.Of(
+		s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
+		mPageCrossfadeAttr,
+	)
+	a.router.View(func(r *ui.Route) {
+		switch {
+		case r.Match("/settings"):
+			r.Title("设置")
+			a.settingsPage()
+		case r.Match("/search"):
+			r.Title("搜索会话")
+			r.KeepAlive(false)
+			a.searchPage()
+		default:
+			r.Title("Atlas")
+			ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				ui.Show(showLanding, func() {
+					ui.Box().Style(layerStyle).Children(a.disconnectedLanding)
+				})
+				ui.Show(showWorkspace, func() {
+					ui.Box().Style(layerStyle).Children(func() {
+						ui.DynamicOn(a.currentSig.Get, a.workspaceView)
+					})
+				})
+			})
+		}
+	}).Style(s.Width(s.Fill), s.Height(s.Fill))
+}
+
+// mountToastViewport 使用 MyGo 原生 layerTop 承接 Toast，天然位于抽屉与底部 Sheet 之上并自带淡入淡出与读屏播报。
+func (a *App) mountToastViewport() {
+	c := ui.Current()
+	safe := c.SafeArea()
+	ui.ToastViewportBase(func(v ui.Element) {
+		v.PassThrough(true).Style(
 			s.Position(s.Absolute), s.Left(kit.Space4), s.Right(kit.Space4),
-			s.Top(mTopBarHeight+kit.Space2), s.Align(s.Center),
-		).Children(func() {
-			ui.Box().Style(
-				s.Padding(kit.Space2+2, kit.Space4), s.Radius(kit.RadiusLG),
-				s.Background(s.Palette.Inverse), kit.PopoverShadowAttr,
+			s.Top(func() float32 { return safe.Get().Top + mTopBarHeight + kit.Space2 }),
+			s.Align(s.Center), s.Gap(kit.Space2),
+		)
+	}, func(t ui.ToastParts) {
+		bg, fg := s.Palette.Inverse, s.Palette.InverseText
+		if t.Type == "error" {
+			bg, fg = s.Palette.Danger, kit.OnMediaOverlayFg()
+		}
+		t.Root.Style(
+			s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(kit.Space3),
+			s.Padding(kit.Space2, kit.Space4), s.Radius(kit.RadiusLG),
+			s.Background(bg), kit.PopoverShadowAttr, mToastAnimAttr,
+		)
+		ui.Text(t.Title).Style(
+			s.FontSize(mCaptionSize), s.TextColor(fg), s.Shrink(1), s.MinWidth(0),
+		)
+		if t.Action != "" {
+			t.ActionButton().Style(
+				s.Height(mPillHeight), s.Padding(0, kit.Space3), s.Radius(kit.RadiusSM),
+				s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+				kit.ToastActionBgStyle(fg),
 			).Children(func() {
-				ui.Text(a.toastSig).Style(
-					s.FontSize(mCaptionSize), s.TextColor(s.Palette.InverseText),
+				ui.Text(t.Action).Style(
+					s.FontSize(mCaptionSize), s.FontWeight(s.Medium), s.TextColor(fg),
 				)
 			})
-		})
+		}
 	})
 }

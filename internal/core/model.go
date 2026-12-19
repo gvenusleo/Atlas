@@ -231,12 +231,12 @@ func checkCwd(cwd string) error {
 
 // setConfig 换模型或思考深度：配好新模型，保存，再采用；返回完整的配置项，并推送给所有订阅者。
 func (s *session) setConfig(
-	ctx context.Context, sub protocol.Subscriber, id, value, extraThinking string,
+	ctx context.Context, cn *conn, id, value, extraThinking string,
 ) ([]protocol.ConfigOption, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	s.mu.Lock()
-	if s.runState.Invalidated || !slices.Contains(s.subscribers, sub) {
+	if s.runState.Invalidated || !slices.Contains(s.subscribers, cn) {
 		s.mu.Unlock()
 		return nil, protocol.ErrNotFound
 	}

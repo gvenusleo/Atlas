@@ -56,8 +56,8 @@ type session struct {
 	messages     []agent.Message // 上下文 = Fold(历史)
 	// seqs 是上下文里每条消息在历史中的序号，与 messages 一一对应；压缩时用它定出新的上下文起点。
 	seqs        []int64
-	subscribers []protocol.Subscriber // 订阅该会话的连接
-	ids         int                   // 已分配的消息 ID 数
+	subscribers []*conn // 订阅该会话的连接
+	ids         int     // 已分配的消息 ID 数
 }
 
 // busy 是占用会话的操作。删除不关联可取消的运行。
@@ -284,35 +284,35 @@ func toolset(cwd, sessionID, dbPath string) []agent.Tool {
 	}
 }
 
-// subscribe 让 sub 收到这个会话的更新，并在同一边界取得历史位置。
+// subscribe 让 cn 收到这个会话的更新，并在同一边界取得历史位置。
 func (s *session) subscribe(
-	sub protocol.Subscriber, title string,
+	cn *conn, title string,
 ) (protocol.SessionState, int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.runState.Invalidated {
 		return protocol.SessionState{}, 0, protocol.ErrNotFound
 	}
-	if !slices.Contains(s.subscribers, sub) {
-		s.subscribers = append(s.subscribers, sub)
+	if !slices.Contains(s.subscribers, cn) {
+		s.subscribers = append(s.subscribers, cn)
 	}
 	return s.state(title), s.seq, nil
 }
 
-// unsubscribe 让 sub 不再收到更新。
-func (s *session) unsubscribe(sub protocol.Subscriber) {
+// unsubscribe 让 cn 不再收到更新。
+func (s *session) unsubscribe(cn *conn) {
 	s.mu.Lock()
-	s.subscribers = slices.DeleteFunc(s.subscribers, func(c protocol.Subscriber) bool {
-		return c == sub
+	s.subscribers = slices.DeleteFunc(s.subscribers, func(c *conn) bool {
+		return c == cn
 	})
 	s.mu.Unlock()
 }
 
-// subscribed 报告 sub 是否订阅着这个会话。
-func (s *session) subscribed(sub protocol.Subscriber) bool {
+// subscribed 报告 cn 是否订阅着这个会话。
+func (s *session) subscribed(cn *conn) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return slices.Contains(s.subscribers, sub)
+	return slices.Contains(s.subscribers, cn)
 }
 
 // idle 报告会话能否卸载。没有订阅者时也保留队列，直到用户回来处理。
@@ -332,9 +332,37 @@ func (s *session) broadcastRecord(seq int64, updates ...protocol.Update) {
 	subs := slices.Clone(s.subscribers)
 	s.mu.Unlock()
 	for _, u := range updates {
-		for _, sub := range subs {
-			sub.Receive(protocol.Notification{SessionID: s.id, Epoch: s.epoch, Seq: seq, Update: u})
+		n := protocol.Notification{SessionID: s.id, Epoch: s.epoch, Seq: seq, Update: u}
+		for _, cn := range subs {
+			if cn.sub != nil {
+				cn.sub.Receive(n)
+			}
 		}
+	}
+}
+
+// broadcastListUpdate 向本进程内未订阅该会话的其他连接推送交互会话的列表与运行态变化。
+// 即使所有订阅者中途断开导致 s.subscribers 为空，轮次结束时仍能通知其他连接更新侧栏状态。
+func (s *session) broadcastListUpdate(running *bool) {
+	if s.sessionType != protocol.SessionInteractive {
+		return
+	}
+	s.mu.Lock()
+	subs := slices.Clone(s.subscribers)
+	s.mu.Unlock()
+
+	s.core.mu.Lock()
+	conns := slices.Clone(s.core.conns)
+	s.core.mu.Unlock()
+
+	n := protocol.Notification{
+		Update: protocol.SessionListUpdate{SessionID: s.id, Running: running},
+	}
+	for _, cn := range conns {
+		if cn.sub == nil || slices.Contains(subs, cn) {
+			continue
+		}
+		cn.sub.Receive(n)
 	}
 }
 

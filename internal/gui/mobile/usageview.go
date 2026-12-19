@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 
-	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	uimobile "github.com/egoist/mygo/ui/mobile"
 
@@ -88,22 +87,16 @@ func (a *App) loadAgentQuota(agentID string, refresh bool) {
 	})
 }
 
-// usageSheet 复用 kit 上下文分段条、图例与订阅额度区块，以移动端 Sheet 呈现。
+// usageSheet 复用 kit 上下文分段条、图例与订阅额度区块，以统一固定顶栏 Sheet 呈现。
 func (a *App) usageSheet() {
 	uimobile.Sheet(a.usageOpen, uimobile.SheetOptions{
 		Detents: []float32{0.52, 0.82},
 		Label:   "上下文与用量",
 	}, func() {
-		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
-			ui.Column().Style(
-				s.Width(s.Fill), s.Padding(kit.Space4, kit.Space4, kit.Space6, kit.Space4),
-				s.Gap(kit.Space4),
-			).Children(func() {
-				ui.Text("上下文与用量").Style(
-					s.FontSize(mHeadingSize), s.FontWeight(s.Semibold),
-				)
-				ui.DynamicOn(a.currentSig.Get, a.usageSheetContent)
-			})
+		sheetScaffold("上下文与用量", nil, func() {
+			sheetDoneButton("完成", func() { a.usageOpen.Set(false) })
+		}, func() {
+			ui.DynamicOn(a.currentSig.Get, a.usageSheetContent)
 		})
 	})
 }
@@ -155,8 +148,7 @@ func (a *App) drawMobileQuotaSection(agentID string) {
 		ActionIconSize:  mIconSM,
 		LoadingIconSize: mIconSM,
 		RenderRetry: func(onClick func()) {
-			ui.Button("重试").OnClick(onClick).
-				Style(s.Height(mInputHeight), s.Padding(0, kit.Space4), s.FontSize(mUISize))
+			mSegmentButton(kit.BtnSecondary, kit.RotateCCWIcon, "重试", false, onClick)
 		},
 	})
 }

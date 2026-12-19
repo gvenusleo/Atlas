@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -308,6 +309,29 @@ func (c *Client) ListSessions(
 	return out, true, false, nil
 }
 
+// RunningSessions 返回该外部 Agent 当前内存中正在运行一轮的远端会话标识集合。
+func (c *Client) RunningSessions() map[string]bool {
+	c.mu.Lock()
+	loaded := slices.Collect(maps.Values(c.sessions))
+	c.mu.Unlock()
+	if len(loaded) == 0 {
+		return nil
+	}
+	var running map[string]bool
+	for _, s := range loaded {
+		s.mu.Lock()
+		active := !s.invalidated && s.runState.Running
+		s.mu.Unlock()
+		if active {
+			if running == nil {
+				running = make(map[string]bool)
+			}
+			running[s.remoteID] = true
+		}
+	}
+	return running
+}
+
 // CloseSession 取消订阅：空闲且队列为空时卸载并通知远端 session/close；运行中不中止。
 func (c *Client) CloseSession(ctx context.Context, remoteID string) error {
 	unlock := c.lockSession(remoteID)
@@ -610,12 +634,30 @@ func (c *Client) emit(s *session, updates ...protocol.Update) {
 	c.emitSeq(s, items...)
 }
 
+func (c *Client) emitLocked(s *session, updates ...protocol.Update) {
+	if len(updates) == 0 {
+		return
+	}
+	items := make([]seqUpdate, len(updates))
+	for i, u := range updates {
+		items[i] = seqUpdate{update: u}
+	}
+	c.emitSeqLocked(s, items...)
+}
+
 func (c *Client) emitSeq(s *session, items ...seqUpdate) {
 	if c.opts.OnNotify == nil || len(items) == 0 {
 		return
 	}
 	s.emitMu.Lock()
 	defer s.emitMu.Unlock()
+	c.emitSeqLocked(s, items...)
+}
+
+func (c *Client) emitSeqLocked(s *session, items ...seqUpdate) {
+	if c.opts.OnNotify == nil || len(items) == 0 {
+		return
+	}
 	for _, it := range items {
 		c.opts.OnNotify(protocol.Notification{
 			SessionID: s.remoteID, Epoch: s.epoch, Seq: it.seq, Update: it.update,
@@ -624,6 +666,16 @@ func (c *Client) emitSeq(s *session, items ...seqUpdate) {
 }
 
 func (c *Client) touchSession(s *session, titleExplicit bool) {
+	s.mu.Lock()
+	running := s.runState.Running
+	s.mu.Unlock()
+	c.touchSessionWithRunning(s, titleExplicit, running)
+}
+
+// touchSessionWithRunning 同步刷新路由层本地索引并向未订阅连接广播列表与运行态变化。
+// 轮次启停时在持有 s.emitMu 期间调用，以保证运行态广播与流式状态通知严格有序；
+// 该路径只做单条索引更新与轻量转发，不回调会话锁。
+func (c *Client) touchSessionWithRunning(s *session, titleExplicit, running bool) {
 	if c.opts.OnSessionTouched == nil {
 		return
 	}
@@ -644,6 +696,7 @@ func (c *Client) touchSession(s *session, titleExplicit bool) {
 		Cwd:          cwd,
 		Title:        title,
 		UpdatedAt:    time.Now(),
+		Running:      running,
 		Type:         protocol.SessionInteractive,
 	}
 	c.mu.Unlock()

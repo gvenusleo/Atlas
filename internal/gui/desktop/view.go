@@ -281,10 +281,7 @@ func (a *App) titleAgentPill(ch *chat) {
 		})
 	btn.Children(func() {
 		ui.Show(disconnectedFn, func() {
-			ui.Row().Style(
-				s.Width(statusDotSize), s.Height(statusDotSize),
-				s.Radius(radiusXS), s.Background(s.Palette.Danger),
-			)
+			kit.InlineStatusDot(s.Palette.Danger)
 		})
 		ui.Icon(iconFn).Style(
 			s.FontSize(iconXS), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
@@ -341,10 +338,7 @@ func (a *App) drawAgentStatusPopover(
 			}
 		})
 		ui.Row().Style(s.Align(s.Center), s.Gap(space1), s.NoShrink(true)).Children(func() {
-			ui.Row().Style(
-				s.Width(statusDotSize), s.Height(statusDotSize),
-				s.Radius(radiusXS), s.Background(statusColor),
-			)
+			kit.InlineStatusDot(statusColor)
 			ui.Text(statusText).Style(
 				s.FontSize(captionSize), s.TextColor(statusColor), s.SingleLine(true),
 			)

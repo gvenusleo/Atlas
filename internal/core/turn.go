@@ -166,8 +166,12 @@ func (s *session) publishTurnStart(t *turn) {
 	defer s.runMu.Unlock()
 	s.mu.Lock()
 	state := s.activateTurn(t, protocol.RunStateUpdate{})
+	saved := s.saved
 	s.mu.Unlock()
 	s.broadcast(state)
+	if saved {
+		s.broadcastListUpdate(new(true))
+	}
 }
 
 // activateTurn 的调用方持有会话锁。预留下轮时同时更新状态，取消与提交看到同一个目标。
@@ -209,6 +213,7 @@ func (s *session) finishTurn(t *turn, state protocol.RunStateUpdate) *turn {
 	s.busy = nil
 	state.Version = s.core.versions.Add(1)
 	s.runState = state
+	saved := s.saved
 	s.mu.Unlock()
 	if state.Invalidated {
 		s.core.forget(s)
@@ -217,6 +222,9 @@ func (s *session) finishTurn(t *turn, state protocol.RunStateUpdate) *turn {
 		s.broadcast(*queue)
 	}
 	s.broadcast(state)
+	if saved {
+		s.broadcastListUpdate(new(false))
+	}
 	return nil
 }
 
@@ -353,6 +361,7 @@ func (s *session) save(ctx context.Context, m agent.Message) (int64, error) {
 	}
 	if newlySaved {
 		s.broadcast(protocol.SessionInfoUpdate{Title: title})
+		s.broadcastListUpdate(nil)
 	}
 	if usageChanged {
 		s.publishUsage()

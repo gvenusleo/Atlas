@@ -1,6 +1,7 @@
 package mobile
 
 import (
+	"cmp"
 	"strings"
 
 	"github.com/egoist/mygo"
@@ -30,15 +31,21 @@ func (a *App) streamViewOptions(ch *chatSession) *kit.StreamViewOptions {
 			}
 		},
 		CodeTheme: func() *editor.Theme { return kit.CodeTheme(a.peekScheme()) },
-		CodeFont:  func() editor.Font { return editor.Font{Family: kit.MonoFamily, Size: mCodeSize} },
+		CodeFont: func() editor.Font {
+			return editor.Font{Family: mCodeFontFamily, Size: mCodeSize}
+		},
+		CodeFontFamily: func() string { return mCodeFontFamily },
 		RenderMarkdown: func(it *kit.Item) {
 			a.renderItemMarkdown(it)
 		},
 		RenderPictures: func(pics []*kit.Picture, user bool) {
 			a.renderStreamPictures(pics, user)
 		},
-		OnSelectText: func(text string) {
-			a.openSelectText(text)
+		OnRefillInput: func(text string) {
+			ch.inputSig.Set(text)
+			if ch.composerEl.Valid() {
+				ch.composerEl.Focus()
+			}
 		},
 	}
 }
@@ -63,7 +70,7 @@ func (a *App) renderItemMarkdown(it *kit.Item) {
 func (a *App) makeMarkdownOptions(
 	base *markdown.Options, palette string, layouts *kit.MermaidLayouts,
 ) *markdown.Options {
-	o := kit.CloneMarkdownOptions(base, palette, "")
+	o := kit.CloneMarkdownOptions(base, palette, mCodeFontFamily)
 	o.Block = func(d *parser.Document, i int) bool {
 		b := d.Block(i)
 		if b.Kind == parser.MathBlock && b.Open && base.Math != nil {
@@ -84,9 +91,10 @@ func (a *App) makeMarkdownOptions(
 }
 
 func (a *App) renderStreamPictures(pics []*kit.Picture, user bool) {
-	maxEdge := float32(220)
+	c := ui.Current()
+	maxEdge := float32(mThumbMaxUser)
 	if !user {
-		maxEdge = 320
+		maxEdge = mThumbMaxAssistant
 	}
 	ui.Row().Style(s.Wrap(true), s.Gap(kit.Space2)).Children(func() {
 		for i, p := range pics {
@@ -95,26 +103,15 @@ func (a *App) renderStreamPictures(pics []*kit.Picture, user bool) {
 				ui.Dynamic(func() {
 					p.Rev.Get()
 					if p.Bitmap == nil {
-						ui.Column().Style(
-							s.Width(mThumbPlaceholderW), s.Height(mThumbPlaceholderH),
-							s.Padding(kit.Space2),
-							s.Radius(kit.RadiusMD), s.Background(kit.TokenFillSubtle),
-							s.Justify(s.Center), s.Align(s.Center),
-						).Children(func() {
-							if p.Err != "" {
-								ui.Text("图片加载失败").Style(
-									s.FontSize(kit.CaptionSize), s.TextColor(s.Palette.Danger),
-								)
-							} else {
-								loading.Ring(loading.Options{
-									Size: kit.IconMD, Color: s.Palette.TextMuted,
-								})
-							}
-						})
+						a.renderPicturePlaceholder(p)
 						return
 					}
+					limit := maxEdge
+					if winW := c.Size().Get().Width; winW > 0 {
+						limit = min(maxEdge, max(mPreviewMinEdge, winW-kit.Space6*2))
+					}
 					pw, ph := p.Bitmap.Size()
-					scale := min(1, maxEdge/float32(max(pw, 1)), maxEdge/float32(max(ph, 1)))
+					scale := min(1, limit/float32(max(pw, 1)), limit/float32(max(ph, 1)))
 					w, h := float32(pw)*scale, float32(ph)*scale
 					ui.ButtonBase().Label("查看大图").OnClick(func() {
 						a.lightboxZoom.Set(uimobile.Zoom{Scale: 1})
@@ -128,44 +125,60 @@ func (a *App) renderStreamPictures(pics []*kit.Picture, user bool) {
 	})
 }
 
+func (a *App) renderPicturePlaceholder(p *kit.Picture) {
+	ui.Column().Style(
+		s.Width(mThumbPlaceholderW), s.Height(mThumbPlaceholderH),
+		s.Padding(kit.Space2), s.Gap(kit.Space1),
+		s.Radius(kit.RadiusMD), s.Background(kit.TokenFillSubtle),
+		s.Justify(s.Center), s.Align(s.Center),
+	).Children(func() {
+		if p.Err != "" {
+			ui.Text("图片加载失败").Tooltip(p.Err).Style(
+				s.FontSize(mCaptionSize), s.TextColor(s.Palette.Danger), s.TextAlign(s.Center),
+			)
+			return
+		}
+		loading.Ring(loading.Options{Size: kit.IconMD, Color: s.Palette.TextMuted})
+	})
+}
+
 func (a *App) imagePreviewOverlay() {
 	c := ui.Current()
 	safe := c.SafeArea()
 	closePreview := func() { a.lightboxSig.Set(nil) }
-	ui.Show(func() bool { return a.lightboxSig.Get() != nil }, func() {
+	var lastBmp *ui.Bitmap
+	alpha := ui.AnimateTo(func() float32 {
+		if bmp := a.lightboxSig.Get(); bmp != nil {
+			lastBmp = bmp
+			return 1
+		}
+		return 0
+	}, mOverlayFadeAnim)
+	visible := ui.NewMemo(func() bool {
+		return a.lightboxSig.Get() != nil || alpha.Get() > 0
+	})
+	ui.Show(visible, func() {
+		// 退场动画结束销毁浮层时释放缓存的位图引用，避免大图常驻内存。
+		ui.OnCleanup(func() {
+			if a.lightboxSig.Peek() == nil {
+				lastBmp = nil
+			}
+		})
 		ui.Overlay(func() {
-			ui.Box().Style(
-				s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
-				s.Background(kit.MaskOpaqueColor()), s.Align(s.Center), s.Justify(s.Center),
-			).Children(func() {
+			ui.Box().
+				IgnoreInput(func() bool { return a.lightboxSig.Get() == nil }).
+				AccessHidden(func() bool { return a.lightboxSig.Get() == nil }).
+				OverlayShortcut(0, ui.KeyEscape, closePreview).
+				Style(
+					s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
+					s.Background(kit.MaskOpaqueColor()), s.Align(s.Center), s.Justify(s.Center),
+					ui.LiveOpacity(alpha),
+				).Children(func() {
+				ui.Box().Hidden(func() bool { return a.lightboxSig.Get() == nil }).Modal()
 				ui.ButtonBase().Label("关闭大图预览").OnClick(closePreview).Style(
 					s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
 				)
-				uimobile.Zoomable(a.lightboxZoom, uimobile.ZoomOptions{
-					Min: 1, Max: 4, DoubleTap: 2.2,
-				}, func() {
-					ui.Box().Style(
-						s.Width(s.Fill), s.Height(s.Fill),
-						s.Align(s.Center), s.Justify(s.Center),
-					).Children(func() {
-						ui.Dynamic(func() {
-							bmp := a.lightboxSig.Get()
-							if bmp == nil {
-								return
-							}
-							sz := c.Size().Get()
-							in := safe.Get()
-							maxW := max(120, sz.Width-kit.Space6)
-							maxH := max(120, sz.Height-in.Top-in.Bottom-mTopBarHeight-kit.Space6)
-							pw, ph := bmp.Size()
-							scale := min(1, maxW/float32(max(pw, 1)), maxH/float32(max(ph, 1)))
-							ui.Image(bmp).Style(
-								s.Width(float32(pw)*scale), s.Height(float32(ph)*scale),
-								s.Radius(kit.RadiusMD),
-							)
-						})
-					})
-				}).Style(s.Width(s.Fill), s.Height(s.Fill))
+				a.imagePreviewZoomBody(c, safe, alpha, func() *ui.Bitmap { return lastBmp })
 				ui.Row().Style(s.Dynamic(func() s.Attr {
 					return s.Of(
 						s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(0),
@@ -173,42 +186,45 @@ func (a *App) imagePreviewOverlay() {
 						s.Justify(s.End),
 					)
 				})).Children(func() {
-					ui.Button("关闭").OnClick(closePreview).
-						Style(s.Height(mCompactBtnH), s.FontSize(mCaptionSize))
+					mMediaButton("关闭", closePreview)
 				})
 			})
 		})
 	})
 }
 
-func (a *App) selectTextSheet() {
-	uimobile.Sheet(a.selectOpen, uimobile.SheetOptions{
-		Detents: []float32{0.6, 0.9},
+func (a *App) imagePreviewZoomBody(
+	c *ui.Context, safe ui.Reader[ui.Insets], alpha *ui.Animated, fallback func() *ui.Bitmap,
+) {
+	uimobile.Zoomable(a.lightboxZoom, uimobile.ZoomOptions{
+		Min: 1, Max: 4, DoubleTap: 2.2,
 	}, func() {
-		ui.Column().Style(
-			s.Width(s.Fill), s.Grow(1), s.Padding(kit.Space4), s.Gap(kit.Space3),
+		ui.Box().Style(
+			s.Width(s.Fill), s.Height(s.Fill),
+			s.Align(s.Center), s.Justify(s.Center),
+			s.Scale(func() float32 { return 0.96 + 0.04*alpha.Get() }),
 		).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-				ui.Text("选择文本").Style(s.FontSize(mHeadingSize), s.FontWeight(s.Semibold))
-				ui.Row().Style(s.Gap(kit.Space2)).Children(func() {
-					ui.Button("复制全部").OnClick(func() {
-						a.copyText(a.selectTextSig.Peek())
-					}).Style(s.Height(mCompactBtnH), s.FontSize(mCaptionSize))
-					ui.Button("完成").OnClick(func() { a.selectOpen.Set(false) }).
-						Style(s.Height(mCompactBtnH), s.FontSize(mCaptionSize))
-				})
-			})
-			ui.TextAreaBase(a.selectTextSig).
-				ReadOnly(true).
-				Style(
-					s.Width(s.Fill), s.Grow(1), s.MinHeight(mSelectAreaMinH),
-					s.Padding(kit.Space3), s.Radius(kit.RadiusMD),
-					s.Background(kit.TokenFillSubtle),
-					s.BorderWidth(1), s.BorderColor(kit.TokenBorderSubtle),
-					s.FontSize(mBodySize),
+			ui.Dynamic(func() {
+				bmp := a.lightboxSig.Get()
+				if bmp == nil {
+					bmp = fallback()
+				}
+				if bmp == nil {
+					return
+				}
+				sz := c.Size().Get()
+				in := safe.Get()
+				maxW := max(mPreviewMinEdge, sz.Width-kit.Space6)
+				maxH := max(mPreviewMinEdge, sz.Height-in.Top-in.Bottom-mTopBarHeight-kit.Space6)
+				pw, ph := bmp.Size()
+				scale := min(1, maxW/float32(max(pw, 1)), maxH/float32(max(ph, 1)))
+				ui.Image(bmp).Style(
+					s.Width(float32(pw)*scale), s.Height(float32(ph)*scale),
+					s.Radius(kit.RadiusMD),
 				)
+			})
 		})
-	})
+	}).Style(s.Width(s.Fill), s.Height(s.Fill))
 }
 
 func (a *App) mermaidSheet() {
@@ -221,35 +237,72 @@ func (a *App) mermaidSheet() {
 			if job == nil || job.Scene == nil {
 				return
 			}
-			ui.Column().Style(
-				s.Grow(1), s.Width(s.Fill),
-				s.Padding(kit.Space2, kit.Space4, kit.Space4, kit.Space4), s.Gap(kit.Space2),
-			).Children(func() {
-				ui.Row().Style(s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-					ui.Text("图表预览").Style(
-						s.FontSize(mHeadingSize), s.FontWeight(s.Semibold),
+			a.mermaidSheetBody(job)
+		})
+	})
+}
+
+func (a *App) mermaidSheetBody(job *kit.MermaidLayout) {
+	labels := [...]string{"预览", "源码"}
+	title := cmp.Or(job.Scene.Title, "图表预览")
+	var srcState *editor.State
+	ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+		sheetHeaderBar(title, nil, func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(kit.Space1), s.NoShrink(true)).Children(func() {
+				kit.CopyActionButton(func() string { return job.Source }, mCompactBtnH)
+				sheetDoneButton("完成", func() { a.mermaidOpen.Set(false) })
+			})
+		})
+		ui.Column().Style(
+			s.Grow(1), s.Width(s.Fill), s.MinHeight(0),
+			s.Padding(0, kit.Space4, kit.Space4, kit.Space4), s.Gap(kit.Space3),
+		).Children(func() {
+			kit.Segmented(
+				"m-mermaid-mode", "图表显示方式", a.mermaidMode, len(labels),
+				kit.SegmentedFill, mSegmentHeight, nil,
+				func(i int) {
+					ui.Text(labels[i]).Style(s.FontSize(mUISize), s.FontWeight(s.Medium))
+				},
+				func(i int) string { return labels[i] },
+			)
+			ui.Show(func() bool { return a.mermaidMode.Get() == 0 }, func() {
+				a.mermaidPreviewCanvas(job)
+			}, func() {
+				if srcState == nil {
+					srcState = kit.ReadOnlyMermaidSource(
+						job.Source,
+						editor.Font{Family: mCodeFontFamily, Size: mCodeSize},
 					)
-					ui.Button("复制源码").OnClick(func() { a.copyText(job.Source) }).
-						Style(s.Height(mCompactBtnH), s.FontSize(mCaptionSize))
+				}
+				srcState.Theme = kit.CodeTheme(a.peekScheme())
+				ui.Column().Style(
+					s.Grow(1), s.Width(s.Fill), s.MinHeight(0), s.Padding(kit.Space3),
+					s.Radius(kit.RadiusMD), s.Background(kit.TokenSurfaceCode),
+				).Children(func() {
+					editor.View(srcState).Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0))
 				})
-				uimobile.Zoomable(a.mermaidZoom, uimobile.ZoomOptions{
-					Min: 1, Max: 5, DoubleTap: 2.5,
-				}, func() {
-					box := ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill))
-					kit.DrawMermaid(
-						box, job, a.themeCfg,
-						func(r ui.Rect) (float32, float32, float64) {
-							scale := kit.FitMermaid(r, job)
-							w := float32(job.Scene.Width * scale)
-							h := float32(job.Scene.Height * scale)
-							return r.X + (r.W-w)/2, r.Y + (r.H-h)/2, scale
-						},
-					)
-				}).Style(
-					s.Grow(1), s.Width(s.Fill),
-					s.Radius(kit.RadiusMD), s.Background(s.Palette.Surface),
-				)
 			})
 		})
 	})
+}
+
+func (a *App) mermaidPreviewCanvas(job *kit.MermaidLayout) {
+	uimobile.Zoomable(a.mermaidZoom, uimobile.ZoomOptions{
+		Min: 1, Max: 5, DoubleTap: 2.5,
+	}, func() {
+		box := ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill))
+		kit.DrawMermaid(
+			box, job, a.themeCfg,
+			func(r ui.Rect) (float32, float32, float64) {
+				scale := kit.FitMermaid(r, job)
+				w := float32(job.Scene.Width * scale)
+				h := float32(job.Scene.Height * scale)
+				return r.X + (r.W-w)/2, r.Y + (r.H-h)/2, scale
+			},
+		)
+	}).Style(
+		s.Grow(1), s.Width(s.Fill), s.MinHeight(0),
+		s.Radius(kit.RadiusMD), s.Background(s.Palette.Background),
+		s.BorderWidth(1), s.BorderColor(kit.TokenBorderSubtle),
+	)
 }

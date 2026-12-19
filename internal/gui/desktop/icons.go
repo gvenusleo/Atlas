@@ -37,8 +37,6 @@ var (
 	downloadIcon         = kit.DownloadIcon
 	paletteIcon          = kit.PaletteIcon
 	monitorIcon          = kit.MonitorIcon
-	sunIcon              = kit.SunIcon
-	moonIcon             = kit.MoonIcon
 	scrollIcon           = kit.ScrollIcon
 	packageIcon          = kit.PackageIcon
 	plugIcon             = kit.PlugIcon

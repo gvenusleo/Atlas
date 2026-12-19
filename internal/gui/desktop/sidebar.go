@@ -602,12 +602,7 @@ func (a *App) session(id, groupKey string, selectedSel *ui.Selector[string]) {
 }
 
 func (a *App) showSidebarAgentIcons() bool {
-	if a.hasExternalAgents() {
-		return true
-	}
-	return slices.ContainsFunc(a.nav.infos, func(info protocol.SessionInfo) bool {
-		return info.AgentID != ""
-	})
+	return a.hasExternalAgents() || kit.HasExternalSession(a.nav.infos)
 }
 
 func (a *App) sessionAgentName(info protocol.SessionInfo) string {
@@ -632,6 +627,48 @@ func sidebarAgentIcon(svg *ui.SVG, selected func() bool) {
 	})
 }
 
+type sidebarTrailKind int
+
+const (
+	trailTime sidebarTrailKind = iota
+	trailRunning
+	trailError
+	trailUnread
+)
+
+func (a *App) sessionTrailKind(id string) sidebarTrailKind {
+	a.nav.rev.Get()
+	if ch := a.chats[id]; ch != nil {
+		ch.runSig.Get()
+		ch.stateRev.Get()
+		if ch.ready {
+			if ch.run.Running {
+				return trailRunning
+			}
+		} else if info, ok := a.findSessionInfo(id); ok && info.Running {
+			return trailRunning
+		}
+		if ch.err != "" {
+			return trailError
+		}
+		if ch.unread {
+			return trailUnread
+		}
+		return trailTime
+	}
+	if info, ok := a.findSessionInfo(id); ok && info.Running {
+		return trailRunning
+	}
+	b := a.badges[id]
+	if b.err != "" {
+		return trailError
+	}
+	if b.unread {
+		return trailUnread
+	}
+	return trailTime
+}
+
 // trail 画行尾：平时是相对时间、运行中脉动或状态点，悬停或聚焦整行时由 Group 样式切换为 ⋯ 按钮。
 func (a *App) trail(id string, updatedFn func() time.Time, menu func(*ui.Menu)) {
 	ui.Row().Style(
@@ -639,43 +676,13 @@ func (a *App) trail(id string, updatedFn func() time.Time, menu func(*ui.Menu)) 
 		s.Align(s.Center), s.Justify(s.End),
 	).Children(func() {
 		ui.Row().Style(s.Height(s.Fill), sidebarTrailNormalStyle).Children(func() {
-			type trailKind int
-			const (
-				trailTime trailKind = iota
-				trailRunning
-				trailError
-				trailUnread
-			)
-			kind := func() trailKind {
-				a.nav.rev.Get()
-				ch := a.chats[id]
-				if ch != nil {
-					ch.runSig.Get()
-					ch.stateRev.Get()
-					if ch.run.Running {
-						return trailRunning
-					}
-					if ch.err != "" {
-						return trailError
-					}
-					if ch.unread {
-						return trailUnread
-					}
-					return trailTime
-				}
-				b := a.badges[id]
-				if b.err != "" {
-					return trailError
-				}
-				if b.unread {
-					return trailUnread
-				}
-				return trailTime
-			}
-			ui.DynamicOn(kind, func(k trailKind) {
+			kind := func() sidebarTrailKind { return a.sessionTrailKind(id) }
+			ui.DynamicOn(kind, func(k sidebarTrailKind) {
 				switch k {
 				case trailRunning:
-					loading.Pulse(loading.Options{Size: runningSize, Color: s.Palette.TextMuted}).Label("运行中")
+					loading.Pulse(loading.Options{
+						Size: runningSize, Color: s.Palette.TextMuted,
+					}).Label("运行中")
 				case trailError:
 					statusDot(s.Palette.Danger)
 				case trailUnread:
@@ -685,7 +692,8 @@ func (a *App) trail(id string, updatedFn func() time.Time, menu func(*ui.Menu)) 
 						a.clockTick.Get()
 						return ago(updatedFn())
 					}).Style(
-						s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+						s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+						s.SingleLine(true),
 					)
 				}
 			})

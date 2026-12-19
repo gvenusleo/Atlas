@@ -22,7 +22,7 @@ Atlas 是面向 macOS 的本地异步 AI Agent 指挥台，核心闭环为「定
 
 ## 3. 视觉 Token 体系
 
-所有字号、圆角、间距、尺寸、语义色与阴影集中在 [theme.go](../internal/gui/kit/theme.go) 与 [schemes.go](../internal/gui/kit/schemes.go) 定义（桌面端专属尺寸常量位于 [theme.go](../internal/gui/desktop/theme.go)）。业务视图禁止直接书写 `style.RGBA`、`style.RGB`、裸 `Alpha(...)`、按控件尺寸比例缩放图标或未登记的像素字面量。
+所有字号、圆角、间距、尺寸、语义色与阴影集中在 [theme.go](../internal/gui/kit/theme.go) 与 [schemes.go](../internal/gui/kit/schemes.go) 定义（桌面端专属尺寸常量位于 [theme.go](../internal/gui/desktop/theme.go)，移动端专属尺寸与内嵌 JetBrains Mono 等宽代码字体位于 [metrics.go](../internal/gui/mobile/metrics.go) 与 [fonts.go](../internal/gui/mobile/fonts.go)）。业务视图禁止直接书写 `style.RGBA`、`style.RGB`、裸 `Alpha(...)`、按控件尺寸比例缩放图标或未登记的像素字面量。
 
 | 类别 | Token 与取值 | 用途 |
 | --- | --- | --- |
@@ -48,7 +48,7 @@ Atlas 是面向 macOS 的本地异步 AI Agent 指挥台，核心闭环为「定
 
 ## 4. 标准 UI 原语
 
-标准原语集中在 [primitives.go](../internal/gui/desktop/primitives.go)、[segmented.go](../internal/gui/desktop/segmented.go) 与 [modelpicker.go](../internal/gui/desktop/modelpicker.go) 实现。所有带禁用态的可交互控件内置 Default、Hover、Pressed、FocusVisible、Disabled 五态，禁用态统一降为 `disabledAlpha`（0.45）且不响应悬停背景；`quietButton` 仅用于无禁用态的轻量行按钮。
+跨端共享的基础原语（按钮、输入框、横幅、行内状态点、空态/加载/错误态与分段控件等）集中在 [primitives.go](../internal/gui/kit/primitives.go) 与 [controls.go](../internal/gui/kit/controls.go)，桌面端薄封装与复合选择器位于 [primitives.go](../internal/gui/desktop/primitives.go)、[segmented.go](../internal/gui/desktop/segmented.go) 与 [modelpicker.go](../internal/gui/desktop/modelpicker.go)。所有带禁用态的可交互控件内置 Default、Hover、Pressed、FocusVisible、Disabled 五态，禁用态统一降为 `disabledAlpha`（0.45）且不响应悬停背景；`quietButton` 仅用于无禁用态的轻量行按钮。
 
 - **按钮（`uiButton`）**：五种变体为 `btnPrimary`（实心强调色）、`btnSecondary`（浅底细边框）、`btnGhost`（无底工具栏图标或文字按钮）、`btnDanger`（实心危险色，用于确认框的不可逆主动作）与 `btnDangerGhost`（危险文字色配浅危险悬停底，用于表单内联删除入口）。
 - **选择器与分段控件（`fieldSelect`、`styleSelectTrigger`、`modelThinkingPicker`、`segmented`、`toggleGroup`）**：2 至 3 项简短互斥选项优先使用分段控件 `segmented`（细边框轨道配高对比滑块与共心内圆角），简短多选切换组使用基于 `ui.ToggleGroup` 的 `toggleGroup`，长文本、动态项或 4 项以上单选使用表单下拉 `fieldSelect`（单级超过 12 项自动切换可搜索下拉，支持 `↑`/`↓`、`Ctrl+P`/`Ctrl+N`、`Enter`、`Esc`），底栏状态行用无框无箭头的紧凑触发器（超长截断并带完整 Tooltip）。模型与思考深度统一由 `modelThinkingPicker`（基于 `ui.MenuBase`）提供两级级联菜单，供底栏、定时任务表单与「默认模型」复用；默认只显示模型名与思考深度，跨服务重名时补充服务名消歧，多服务时按服务分组。
