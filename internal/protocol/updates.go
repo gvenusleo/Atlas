@@ -264,10 +264,12 @@ type AgentStateUpdate struct {
 	Auth         *AuthChallenge `json:"auth,omitempty"`
 }
 
-// SessionListUpdate 报告同进程内其他连接新建入库、重命名或删除了会话，供订阅方刷新列表。
+// SessionListUpdate 报告同进程内其他连接新建入库、重命名、删除或启停了会话，供订阅方同步列表。
+// Running 非空时表示该会话的运行态发生变化（true 开始运行，false 结束运行）。
 type SessionListUpdate struct {
 	SessionID string `json:"sessionId,omitempty"`
 	Deleted   bool   `json:"deleted,omitzero"`
+	Running   *bool  `json:"running,omitempty"`
 }
 
 func (UserMessageChunk) Type() string        { return "user_message_chunk" }

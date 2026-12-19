@@ -100,8 +100,12 @@ func (s *session) resumePromptQueue() error {
 	t := s.reserveQueuedTurn()
 	run := s.activateTurn(t, protocol.RunStateUpdate{})
 	update := s.queueChanged()
+	saved := s.saved
 	s.mu.Unlock()
 	s.broadcast(run, update)
+	if saved {
+		s.broadcastListUpdate(new(true))
+	}
 	s.core.working.Go(func() { s.runTurns(t, agent.Input{}, agent.UserMessage{}) })
 	return nil
 }

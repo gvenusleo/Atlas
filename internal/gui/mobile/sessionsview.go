@@ -441,7 +441,11 @@ func (a *App) drawerSessionTrail(info protocol.SessionInfo) {
 		if ch := a.chats[info.SessionID]; ch != nil {
 			ch.runSig.Get()
 			ch.rev.Get()
-			if ch.run.Running {
+			if ch.ready {
+				if ch.run.Running {
+					return trailRunning
+				}
+			} else if info.Running {
 				return trailRunning
 			}
 			if ch.err != "" {
@@ -450,6 +454,10 @@ func (a *App) drawerSessionTrail(info protocol.SessionInfo) {
 			if ch.unread {
 				return trailUnread
 			}
+			return trailTime
+		}
+		if info.Running {
+			return trailRunning
 		}
 		return trailTime
 	}

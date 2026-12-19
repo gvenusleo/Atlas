@@ -1024,3 +1024,229 @@ func TestMobileConnRevPreservesFocusClearPairingConfirmAndLocalOnlyE2E(t *testin
 
 	assertReactiveHealth(t, tt)
 }
+
+type subFunc func(protocol.Notification)
+
+func (f subFunc) Receive(n protocol.Notification) { f(n) }
+
+// 移动端黑盒端到端测试：桌面端已有会话正在运行一轮时，移动端刚配对建连、仅打开左侧抽屉
+// （不点进该会话）即可看到「运行中」指示；轮次结束与后续桌面端再次发起运行时，抽屉无需重进即可实时同步。
+func TestMobileDrawerShowsDesktopRunningSessionE2E(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		turnNum int
+		hold    chan struct{}
+		entered chan struct{}
+	)
+	setHold := func() (enterCh chan struct{}, release func()) {
+		enterCh = make(chan struct{})
+		relCh := make(chan struct{})
+		release = sync.OnceFunc(func() { close(relCh) })
+		t.Cleanup(release)
+		mu.Lock()
+		entered = enterCh
+		hold = relCh
+		mu.Unlock()
+		return enterCh, release
+	}
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		turnNum++
+		cur := turnNum
+		enterCh, relCh := entered, hold
+		entered, hold = nil, nil
+		mu.Unlock()
+		if enterCh != nil {
+			close(enterCh)
+		}
+		if relCh != nil {
+			select {
+			case <-relCh:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		writeSSEText(w, fmt.Sprintf("桌面第 %d 轮回复", cur))
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	stack := setupRemoteStack(t, llmSrv.URL)
+	doneCh := make(chan struct{}, 4)
+	desktop := stack.hub.Connect(subFunc(func(n protocol.Notification) {
+		if u, ok := n.Update.(protocol.RunStateUpdate); ok && !u.Running {
+			doneCh <- struct{}{}
+		}
+	}))
+	created, err := desktop.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: stack.homeDir})
+	if err != nil {
+		t.Fatalf("桌面端新建会话失败：%v", err)
+	}
+	if _, err := desktop.SendPrompt(t.Context(), protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("桌面运行中的会话")},
+	}); err != nil {
+		t.Fatalf("桌面端发送首轮失败：%v", err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待桌面端首轮完成超时")
+	}
+
+	// 启动桌面端第 2 轮并阻塞在模型请求中，再让移动端首次连接并只打开抽屉。
+	enter2, release2 := setHold()
+	if _, err := desktop.SendPrompt(t.Context(), protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("第二轮执行中")},
+	}); err != nil {
+		t.Fatalf("桌面端发送第二轮失败：%v", err)
+	}
+	select {
+	case <-enter2:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待桌面端第二轮进入模型请求超时")
+	}
+
+	_, tt := mountMobileApp(t)
+	pairFromLanding(t, tt, stack.newPairingURI(t))
+	openDrawer(t, tt)
+	waitForUI(t, tt, "未点开会话时抽屉直接显示运行中指示", func() bool {
+		_, hasRunning := tt.Find("运行中")
+		return tt.HasText("桌面运行中的会话") && hasRunning
+	})
+
+	// 放行第 2 轮，抽屉应自动清除运行中指示。
+	release2()
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待桌面端第二轮结束超时")
+	}
+	waitForUI(t, tt, "桌面端轮次结束后抽屉清除运行中指示", func() bool {
+		_, hasRunning := tt.Find("运行中")
+		return tt.HasText("桌面运行中的会话") && !hasRunning
+	})
+
+	// 移动端保持未点开该会话状态，桌面端发起第 3 轮，抽屉应经 SessionListUpdate 实时亮起运行中。
+	enter3, release3 := setHold()
+	if _, err := desktop.SendPrompt(t.Context(), protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("第三轮实时同步")},
+	}); err != nil {
+		t.Fatalf("桌面端发送第三轮失败：%v", err)
+	}
+	select {
+	case <-enter3:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待桌面端第三轮进入模型请求超时")
+	}
+	waitForUI(t, tt, "桌面端再次启动后抽屉实时亮起运行中指示", func() bool {
+		_, hasRunning := tt.Find("运行中")
+		return hasRunning
+	})
+
+	release3()
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待桌面端第三轮结束超时")
+	}
+	waitForUI(t, tt, "第三轮结束后抽屉再次清除运行中指示", func() bool {
+		_, hasRunning := tt.Find("运行中")
+		return !hasRunning
+	})
+
+	// 回归测试：移动端缓存过后台运行中会话后发生断连，桌面端在断连期间跑完该轮，
+	// 移动端重连后抽屉不得卡在旧运行态，且桌面端再次启动时仍能实时亮起运行中。
+	enter4, release4 := setHold()
+	if _, err := desktop.SendPrompt(t.Context(), protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("第四轮断连回归")},
+	}); err != nil {
+		t.Fatalf("桌面端发送第四轮失败：%v", err)
+	}
+	select {
+	case <-enter4:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待桌面端第四轮进入模型请求超时")
+	}
+	if err := tt.Click("桌面运行中的会话"); err != nil {
+		t.Fatalf("打开运行中会话失败：%v", err)
+	}
+	waitForUI(t, tt, "进入运行中会话并显示停止按钮", func() bool {
+		_, hasStop := tt.Find("停止")
+		return hasStop
+	})
+	openDrawer(t, tt)
+	if err := tt.Click("新建会话"); err != nil {
+		t.Fatalf("切回新建空白主页失败：%v", err)
+	}
+	waitForUI(t, tt, "回到空白主页，原会话留在后台缓存", func() bool {
+		return tt.HasText("今天想做点什么？")
+	})
+
+	stopCtx, cancelStop := context.WithTimeout(context.Background(), 2*time.Second)
+	if err := stack.wsServer.Stop(stopCtx); err != nil {
+		cancelStop()
+		t.Fatalf("停止 wsServer 失败：%v", err)
+	}
+	cancelStop()
+	waitForUI(t, tt, "断连后展示重新连接横幅", func() bool {
+		return tt.HasText("重新连接")
+	})
+
+	// 断连期间放行第 4 轮，随后重启服务端并重连。
+	release4()
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待桌面端第四轮结束超时")
+	}
+	if _, err := stack.wsServer.Start(stack.addr); err != nil {
+		t.Fatalf("重启 wsServer 失败：%v", err)
+	}
+	if err := tt.Click("重新连接"); err != nil {
+		t.Fatalf("点击重新连接失败：%v", err)
+	}
+	waitForUI(t, tt, "重连恢复成功", func() bool {
+		return !tt.HasText("重新连接") && tt.HasText("今天想做点什么？")
+	})
+
+	openDrawer(t, tt)
+	waitForUI(t, tt, "重连后后台已完成会话不得卡在运行中", func() bool {
+		_, hasRunning := tt.Find("运行中")
+		return tt.HasText("桌面运行中的会话") && !hasRunning
+	})
+
+	// 同一后台未重开缓存会话再次由桌面端启动，抽屉应实时亮起运行中并在结束后清除。
+	enter5, release5 := setHold()
+	if _, err := desktop.SendPrompt(t.Context(), protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("第五轮重连后再启动")},
+	}); err != nil {
+		t.Fatalf("桌面端发送第五轮失败：%v", err)
+	}
+	select {
+	case <-enter5:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待桌面端第五轮进入模型请求超时")
+	}
+	waitForUI(t, tt, "重连后后台缓存会话再次运行时抽屉亮起运行中", func() bool {
+		_, hasRunning := tt.Find("运行中")
+		return hasRunning
+	})
+
+	release5()
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待桌面端第五轮结束超时")
+	}
+	waitForUI(t, tt, "第五轮结束后抽屉清除运行中", func() bool {
+		_, hasRunning := tt.Find("运行中")
+		return !hasRunning
+	})
+
+	assertReactiveHealth(t, tt)
+}

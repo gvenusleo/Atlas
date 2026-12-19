@@ -30,6 +30,7 @@ type stubAgent struct {
 	listSessions []acp.SessionInfo
 	infinitePage bool
 	deletedIDs   []string
+	onPrompt     func(context.Context)
 }
 
 func (a *stubAgent) Initialize(
@@ -138,6 +139,12 @@ func (a *stubAgent) Cancel(_ context.Context, _ acp.CancelNotification) error { 
 func (a *stubAgent) Prompt(
 	ctx context.Context, params acp.PromptRequest,
 ) (acp.PromptResponse, error) {
+	a.mu.Lock()
+	hook := a.onPrompt
+	a.mu.Unlock()
+	if hook != nil {
+		hook(ctx)
+	}
 	_ = a.conn.SessionUpdate(ctx, acp.SessionNotification{
 		SessionId: params.SessionId,
 		Update: acp.SessionUpdate{
@@ -499,5 +506,159 @@ func TestHubLocalOnlyDeleteHiddenTruncatedListAndSharedClose(t *testing.T) {
 	})
 	if !found {
 		t.Fatalf("分页截断不应清理第 21 页的已有本地索引：%q", extra.SessionID)
+	}
+}
+
+// 验证外部 ACP 会话在运行期间，未订阅连接通过 ListSessions 可拿到 Running=true，
+// 且能通过 SessionListUpdate 实时同步运行开始与结束。
+func TestHubExternalSessionRunningSnapshotAndBroadcast(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	dir := filepath.Join(homeDir, ".atlas")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.AgentsConfig{
+		Agents: []config.AgentConfig{{
+			ID: "stub", Name: "Stub Agent", Command: "stub", Enabled: true,
+		}},
+	}
+	if _, err := config.SaveAgents(dir, cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu      sync.Mutex
+		entered chan struct{}
+		hold    chan struct{}
+	)
+	setHold := func() (enterCh chan struct{}, release func()) {
+		enterCh = make(chan struct{})
+		relCh := make(chan struct{})
+		release = sync.OnceFunc(func() { close(relCh) })
+		t.Cleanup(release)
+		mu.Lock()
+		entered, hold = enterCh, relCh
+		mu.Unlock()
+		return enterCh, release
+	}
+
+	ag := &stubAgent{
+		onPrompt: func(ctx context.Context) {
+			mu.Lock()
+			enterCh, relCh := entered, hold
+			entered, hold = nil, nil
+			mu.Unlock()
+			if enterCh != nil {
+				close(enterCh)
+			}
+			if relCh != nil {
+				select {
+				case <-relCh:
+				case <-ctx.Done():
+				}
+			}
+		},
+	}
+	dial := func(_ context.Context, _ config.AgentConfig) (*acpclient.Transport, error) {
+		c2aR, c2aW := io.Pipe()
+		a2cR, a2cW := io.Pipe()
+		ag.conn = acp.NewAgentSideConnection(ag, a2cW, c2aR)
+		return &acpclient.Transport{
+			Stdin: c2aW, Stdout: a2cR,
+			Close: func() error { _ = c2aW.Close(); _ = a2cW.Close(); return nil },
+		}, nil
+	}
+
+	c := openRealCore(t, filepath.Join(dir, "atlas.db"))
+	h := hub.New(c.Connect, hub.Options{ConfigDir: dir, Dial: dial})
+	t.Cleanup(func() { _ = h.Close(context.Background()) })
+
+	doneA := make(chan struct{}, 4)
+	listB := make(chan protocol.SessionListUpdate, 8)
+	svcA := h.Connect(subFunc(func(n protocol.Notification) {
+		if rs, ok := n.Update.(protocol.RunStateUpdate); ok && !rs.Running {
+			doneA <- struct{}{}
+		}
+	}))
+	svcB := h.Connect(subFunc(func(n protocol.Notification) {
+		if u, ok := n.Update.(protocol.SessionListUpdate); ok {
+			listB <- u
+		}
+	}))
+
+	ctx, cwd := t.Context(), t.TempDir()
+	created, err := svcA.NewSession(ctx, protocol.NewSessionRequest{Cwd: cwd, AgentID: "stub"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svcA.SendPrompt(ctx, protocol.SendPromptRequest{
+		SessionID: created.SessionID, Prompt: []protocol.ContentBlock{protocol.Text("首轮入索引")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-doneA:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待外部首轮结束超时")
+	}
+	// 等待首轮新建入索引与结束广播全部到达后再测第二轮。
+	for {
+		select {
+		case u := <-listB:
+			if u.Running != nil && !*u.Running {
+				goto turn1Done
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("等待外部首轮结束列表广播超时")
+		}
+	}
+turn1Done:
+
+	enter2, release2 := setHold()
+	if _, err := svcA.SendPrompt(ctx, protocol.SendPromptRequest{
+		SessionID: created.SessionID, Prompt: []protocol.ContentBlock{protocol.Text("第二轮外部运行")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-enter2:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待外部第二轮进入 Prompt 超时")
+	}
+
+	select {
+	case u := <-listB:
+		if u.SessionID != created.SessionID || u.Running == nil || !*u.Running {
+			t.Fatalf("未订阅连接 B 应收到外部会话 Running=true，实际：%+v", u)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待外部会话 Running=true 广播超时")
+	}
+
+	listed, err := svcB.ListSessions(ctx, protocol.ListSessionsRequest{All: true})
+	if err != nil || len(listed.Sessions) != 1 || !listed.Sessions[0].Running {
+		t.Fatalf("运行中外部会话 ListSessions 应返回 Running=true：err=%v list=%+v",
+			err, listed.Sessions)
+	}
+
+	release2()
+	select {
+	case <-doneA:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待外部第二轮结束超时")
+	}
+	select {
+	case u := <-listB:
+		if u.SessionID != created.SessionID || u.Running == nil || *u.Running {
+			t.Fatalf("未订阅连接 B 应收到外部会话 Running=false，实际：%+v", u)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待外部会话 Running=false 广播超时")
+	}
+	after, err := svcB.ListSessions(ctx, protocol.ListSessionsRequest{All: true})
+	if err != nil || len(after.Sessions) != 1 || after.Sessions[0].Running {
+		t.Fatalf("结束后外部会话 ListSessions 应返回 Running=false：err=%v list=%+v",
+			err, after.Sessions)
 	}
 }

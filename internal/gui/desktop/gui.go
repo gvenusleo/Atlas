@@ -439,10 +439,7 @@ func (a *App) Receive(n protocol.Notification) {
 			a.applyAgentStateUpdate(u)
 		}
 		if u, ok := n.Update.(protocol.SessionListUpdate); ok {
-			if u.Deleted && u.SessionID != "" {
-				a.dropChat(u.SessionID)
-			}
-			a.refresh()
+			a.applySessionListUpdate(u)
 			return
 		}
 		if n.SessionID == "" {
@@ -450,6 +447,9 @@ func (a *App) Receive(n protocol.Notification) {
 		}
 		ch := a.chats[n.SessionID]
 		if ch == nil {
+			if u, ok := n.Update.(protocol.RunStateUpdate); ok {
+				a.setSessionInfoRunning(n.SessionID, u.Running)
+			}
 			return
 		}
 		if ch.loading {
@@ -520,6 +520,7 @@ func (a *App) applyNotification(ch *chat, n protocol.Notification) {
 			return
 		}
 		ch.apply(u)
+		a.setSessionInfoRunning(ch.id, u.Running)
 		a.bumpNav()
 		if u.Invalidated {
 			ch.recoverQueue()

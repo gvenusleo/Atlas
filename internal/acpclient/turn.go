@@ -37,22 +37,33 @@ func (c *Client) SendPrompt(
 		return protocol.SendPromptResponse{}, err
 	}
 
+	s.emitMu.Lock()
 	s.mu.Lock()
+	if s.invalidated {
+		s.mu.Unlock()
+		s.emitMu.Unlock()
+		return protocol.SendPromptResponse{}, protocol.ErrNotFound
+	}
 	if s.replaying {
 		s.mu.Unlock()
+		s.emitMu.Unlock()
 		return protocol.SendPromptResponse{}, protocol.ErrBusy
 	}
 	if s.runState.Running {
-		return c.enqueueRunningLocked(s, req)
+		resp, err := c.enqueueRunningLocked(s, req)
+		s.emitMu.Unlock()
+		return resp, err
 	}
 	if req.Delivery != "" {
 		s.mu.Unlock()
+		s.emitMu.Unlock()
 		return protocol.SendPromptResponse{}, protocol.ErrTurnChanged
 	}
 	launch := s.beginTurnLocked(req.Prompt, 0)
 	s.mu.Unlock()
 
-	c.dispatchTurn(s, launch, slices.Clone(req.Prompt))
+	c.dispatchTurnLocked(s, launch, slices.Clone(req.Prompt))
+	s.emitMu.Unlock()
 	return protocol.SendPromptResponse{}, nil
 }
 
@@ -107,7 +118,7 @@ func (c *Client) enqueueRunningLocked(
 	})
 	qSnap := s.queueSnapshotLocked()
 	s.mu.Unlock()
-	c.emit(s, protocol.PromptQueueUpdate{PromptQueue: qSnap})
+	c.emitLocked(s, protocol.PromptQueueUpdate{PromptQueue: qSnap})
 	return protocol.SendPromptResponse{}, nil
 }
 
@@ -246,13 +257,20 @@ func (c *Client) ResumePromptQueue(
 	if err != nil {
 		return err
 	}
+	s.emitMu.Lock()
 	s.mu.Lock()
+	if s.invalidated {
+		s.mu.Unlock()
+		s.emitMu.Unlock()
+		return protocol.ErrNotFound
+	}
 	if s.runState.Running || len(s.queue.Items) == 0 {
 		s.queue.Paused, s.queue.Error = false, ""
 		s.queue.Version++
 		qSnap := s.queueSnapshotLocked()
 		s.mu.Unlock()
-		c.emit(s, protocol.PromptQueueUpdate{PromptQueue: qSnap})
+		c.emitLocked(s, protocol.PromptQueueUpdate{PromptQueue: qSnap})
+		s.emitMu.Unlock()
 		return nil
 	}
 	next := s.queue.Items[0]
@@ -263,8 +281,9 @@ func (c *Client) ResumePromptQueue(
 	launch := s.beginTurnLocked(next.Prompt, 0)
 	s.mu.Unlock()
 
-	c.emit(s, protocol.PromptQueueUpdate{PromptQueue: qSnap})
-	c.dispatchTurn(s, launch, next.Prompt)
+	c.emitLocked(s, protocol.PromptQueueUpdate{PromptQueue: qSnap})
+	c.dispatchTurnLocked(s, launch, next.Prompt)
+	s.emitMu.Unlock()
 	return nil
 }
 
@@ -325,15 +344,18 @@ func (s *session) beginTurnLocked(
 	}
 }
 
-func (c *Client) dispatchTurn(s *session, launch turnLaunch, prompt []protocol.ContentBlock) {
+// dispatchTurnLocked 在持有 s.emitMu 时推送新轮开始与列表触达，保证与 finishTurn 严格有序。
+func (c *Client) dispatchTurnLocked(
+	s *session, launch turnLaunch, prompt []protocol.ContentBlock,
+) {
 	updates := make([]seqUpdate, 0, 2+len(launch.userChunks))
 	updates = append(updates, seqUpdate{update: launch.runState})
 	if launch.infoUpdate != nil {
 		updates = append(updates, seqUpdate{update: *launch.infoUpdate})
 	}
 	updates = append(updates, launch.userChunks...)
-	c.emitSeq(s, updates...)
-	c.touchSession(s, false)
+	c.emitSeqLocked(s, updates...)
+	c.touchSessionWithRunning(s, false, true)
 	c.turnWG.Go(func() {
 		c.runTurn(s, launch.ctx, launch.cancel, launch.runState.RunID, prompt)
 	})
@@ -389,9 +411,11 @@ func (c *Client) runTurn(
 }
 
 func (s *session) finishTurn(runID uint64, reason protocol.StopReason, errText string) {
+	s.emitMu.Lock()
 	s.mu.Lock()
 	if !s.runState.Running || s.runState.RunID != runID {
 		s.mu.Unlock()
+		s.emitMu.Unlock()
 		return
 	}
 	s.turnCancel = nil
@@ -413,8 +437,9 @@ func (s *session) finishTurn(runID uint64, reason protocol.StopReason, errText s
 		s.mu.Unlock()
 
 		s.client.invalidateQuota()
-		s.client.emit(s, protocol.PromptQueueUpdate{PromptQueue: qSnap})
-		s.client.dispatchTurn(s, launch, next.Prompt)
+		s.client.emitLocked(s, protocol.PromptQueueUpdate{PromptQueue: qSnap})
+		s.client.dispatchTurnLocked(s, launch, next.Prompt)
+		s.emitMu.Unlock()
 		return
 	}
 
@@ -440,8 +465,13 @@ func (s *session) finishTurn(runID uint64, reason protocol.StopReason, errText s
 	s.mu.Unlock()
 
 	s.client.invalidateQuota()
-	s.client.emit(s, updates...)
-	s.client.touchSession(s, false)
+	items := make([]seqUpdate, len(updates))
+	for i, u := range updates {
+		items[i] = seqUpdate{update: u}
+	}
+	s.client.emitSeqLocked(s, items...)
+	s.client.touchSessionWithRunning(s, false, false)
+	s.emitMu.Unlock()
 	s.client.unloadIfClosed(s)
 }
 

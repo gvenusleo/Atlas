@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,10 +26,30 @@ type conn struct {
 	sub  protocol.Subscriber
 }
 
+// Close 将该连接从 Core 连接表摘除并清理其尚未显式关闭的会话订阅，
+// 避免远端断连清理超时或直接 Close 连接时泄漏订阅者引用与滞留空闲会话。
+func (c *conn) Close() error {
+	c.core.mu.Lock()
+	c.core.conns = slices.DeleteFunc(c.core.conns, func(item *conn) bool { return item == c })
+	loaded := slices.Collect(maps.Values(c.core.sessions))
+	c.core.mu.Unlock()
+
+	var subIDs []string
+	for _, s := range loaded {
+		if s.subscribed(c) {
+			subIDs = append(subIDs, s.id)
+		}
+	}
+	for _, id := range subIDs {
+		_ = c.core.release(context.Background(), id, c)
+	}
+	return nil
+}
+
 // session 返回这个连接订阅着的会话。
 func (c *conn) session(id string) (*session, error) {
 	s, err := c.core.lookup(id)
-	if err != nil || !s.subscribed(c.sub) {
+	if err != nil || !s.subscribed(c) {
 		return nil, protocol.ErrNotFound
 	}
 	return s, nil
@@ -49,7 +71,7 @@ func (c *conn) NewSession(
 	if err != nil {
 		return protocol.NewSessionResponse{}, err
 	}
-	state := c.core.adopt(s, c.sub)
+	state := c.core.adopt(s, c)
 	return protocol.NewSessionResponse{SessionID: s.id, ConfigOptions: options, State: state}, nil
 }
 
@@ -61,7 +83,7 @@ func (c *conn) OpenSession(
 		return protocol.OpenSessionResponse{}, err
 	}
 	defer end()
-	return c.core.open(ctx, req.SessionID, c.sub)
+	return c.core.open(ctx, req.SessionID, c)
 }
 
 func (c *conn) ListSessions(
@@ -96,12 +118,14 @@ func (c *conn) ListSessions(
 	if err != nil {
 		return protocol.ListSessionsResponse{}, err
 	}
+	running := c.core.runningSessions()
 	var resp protocol.ListSessionsResponse
 	for _, info := range infos {
 		resp.Sessions = append(resp.Sessions, protocol.SessionInfo{
 			SessionID: info.ID, AgentName: "Atlas", Capabilities: protocol.BuiltinCapabilities(),
 			Cwd: info.Cwd, Title: info.Title, UpdatedAt: info.UpdatedAt,
-			Type: protocol.SessionType(info.Type), OwnerID: info.OwnerID,
+			Running: running[info.ID],
+			Type:    protocol.SessionType(info.Type), OwnerID: info.OwnerID,
 		})
 	}
 	if !req.All && len(infos) == listPage {
@@ -154,7 +178,7 @@ func (c *conn) CloseSession(ctx context.Context, req protocol.CloseSessionReques
 		return err
 	}
 	defer end()
-	return c.core.release(ctx, req.SessionID, c.sub)
+	return c.core.release(ctx, req.SessionID, c)
 }
 
 // RenameSession 修改标题；订阅该会话的连接都会收到新标题。不要求当前连接打开过它。
@@ -244,7 +268,7 @@ func (c *conn) SetConfigOption(
 	if err != nil {
 		return protocol.SetConfigOptionResponse{}, err
 	}
-	options, err := s.setConfig(ctx, c.sub, req.ConfigID, req.Value, req.Thinking)
+	options, err := s.setConfig(ctx, c, req.ConfigID, req.Value, req.Thinking)
 	c.core.unloadIfIdle(s) // 期间若所有订阅者都关闭了会话，现在可以卸载
 	return protocol.SetConfigOptionResponse{ConfigOptions: options}, err
 }

@@ -163,7 +163,7 @@ func (a *App) touchChat(ch *chatSession) {
 func (a *App) evictIdleChats() {
 	var idle []*chatSession
 	for _, ch := range a.chats {
-		if ch == a.current || ch.id == "" || ch.run.Running ||
+		if ch == a.current || ch.id == "" || (ch.ready && ch.run.Running) ||
 			ch.sending || ch.loading || len(ch.queue.Items) > 0 {
 			continue
 		}
@@ -549,6 +549,9 @@ func (a *App) handleNotification(n protocol.Notification) {
 	}
 	ch := a.chats[n.SessionID]
 	if ch == nil {
+		if u, ok := n.Update.(protocol.RunStateUpdate); ok {
+			a.setSessionInfoRunning(n.SessionID, u.Running)
+		}
 		return
 	}
 	if ch.loading {
@@ -620,8 +623,31 @@ func (a *App) applySessionListUpdate(u protocol.SessionListUpdate) {
 			a.usageOpen.Set(false)
 			a.startBlankSession(a.preferredWorkspace(), "")
 		}
+		a.refreshSessions()
+		return
+	}
+	if u.Running != nil && u.SessionID != "" {
+		found := a.setSessionInfoRunning(u.SessionID, *u.Running)
+		if !found || !*u.Running || a.sessionsLoading {
+			a.refreshSessions()
+		}
+		return
 	}
 	a.refreshSessions()
+}
+
+func (a *App) setSessionInfoRunning(id string, running bool) bool {
+	i := slices.IndexFunc(a.sessions, func(s protocol.SessionInfo) bool {
+		return s.SessionID == id
+	})
+	if i < 0 {
+		return false
+	}
+	if a.sessions[i].Running != running {
+		a.sessions[i].Running = running
+		bump(a.sessionsRev)
+	}
+	return true
 }
 
 func (a *App) applyUpdate(ch *chatSession, u protocol.Update) {
@@ -656,6 +682,7 @@ func (a *App) applyUpdate(ch *chatSession, u protocol.Update) {
 		}
 		wasRunning := ch.run.Running
 		ch.setRun(u)
+		a.setSessionInfoRunning(ch.id, u.Running)
 		if !u.Running || u.PreviousRunID != 0 {
 			ch.retryNote = ""
 			ch.stream.Settle("已中断")

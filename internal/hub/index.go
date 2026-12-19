@@ -85,18 +85,19 @@ func validIndexEntry(it indexedSession) bool {
 	return it.SessionID != "" && it.AgentID != "" && !strings.ContainsRune(it.AgentID, ':')
 }
 
-func (idx *sessionIndex) upsert(entry indexedSession, titleExplicit bool) {
+func (idx *sessionIndex) upsert(entry indexedSession, titleExplicit bool) bool {
 	if !validIndexEntry(entry) {
-		return
+		return false
 	}
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 	idx.unhideLocked(entry.AgentID, entry.SessionID)
-	idx.upsertLocked(entry, titleExplicit)
+	created := idx.upsertLocked(entry, titleExplicit)
 	idx.saveLocked()
+	return created
 }
 
-func (idx *sessionIndex) upsertLocked(entry indexedSession, titleExplicit bool) {
+func (idx *sessionIndex) upsertLocked(entry indexedSession, titleExplicit bool) bool {
 	if entry.UpdatedAt.IsZero() {
 		entry.UpdatedAt = time.Now()
 	}
@@ -111,9 +112,10 @@ func (idx *sessionIndex) upsertLocked(entry indexedSession, titleExplicit bool) 
 			entry.Cwd = idx.items[i].Cwd
 		}
 		idx.items[i] = entry
-		return
+		return false
 	}
 	idx.items = append(idx.items, entry)
+	return true
 }
 
 // hiddenSet 返回指定外部 Agent 的隐藏会话集合快照，避免在循环里反复加锁。

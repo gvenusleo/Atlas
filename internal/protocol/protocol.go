@@ -163,6 +163,7 @@ type SessionInfo struct {
 	Cwd          string              `json:"cwd"`
 	Title        string              `json:"title,omitempty"`
 	UpdatedAt    time.Time           `json:"updatedAt"`
+	Running      bool                `json:"running,omitzero"`
 	// Type 与 OwnerID 见 NewSessionRequest。
 	Type    SessionType `json:"type"`
 	OwnerID string      `json:"ownerId,omitempty"`

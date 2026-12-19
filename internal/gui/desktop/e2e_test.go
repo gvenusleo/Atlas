@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1641,6 +1642,122 @@ func TestGUIHeadlessRemoteSessionListLiveSyncE2E(t *testing.T) {
 	}
 	waitForUI(t, tt, "桌面端侧栏自动移除远端删除的会话", func() bool {
 		return !tt.HasText("移动端改名后的会话") && tt.HasText("没有会话")
+	})
+	assertUIReactiveHealth(t, tt)
+}
+
+// 跨连接运行态指示测试：远端连接（模拟移动端）启动桌面端未打开的会话时，
+// 桌面端侧栏应实时展示「运行中」脉动指示并在结束后自动清除。
+func TestGUIHeadlessRemoteRunningSessionIndicatorE2E(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		entered chan struct{}
+		hold    chan struct{}
+	)
+	setHold := func() (enterCh chan struct{}, release func()) {
+		enterCh = make(chan struct{})
+		relCh := make(chan struct{})
+		release = sync.OnceFunc(func() { close(relCh) })
+		t.Cleanup(release)
+		mu.Lock()
+		entered, hold = enterCh, relCh
+		mu.Unlock()
+		return enterCh, release
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		enterCh, relCh := entered, hold
+		entered, hold = nil, nil
+		mu.Unlock()
+		if enterCh != nil {
+			close(enterCh)
+		}
+		if relCh != nil {
+			select {
+			case <-relCh:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		writeGUISSEText(w, "远端回复完成")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	_, tt, h := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "桌面端初始空白侧栏就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("没有会话")
+	})
+
+	doneCh := make(chan struct{}, 4)
+	peer := h.Connect(&guiSubBox{fn: func(n protocol.Notification) {
+		if u, ok := n.Update.(protocol.RunStateUpdate); ok && !u.Running {
+			doneCh <- struct{}{}
+		}
+	}})
+	created, err := peer.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: homeDir})
+	if err != nil {
+		t.Fatalf("远端新建会话失败：%v", err)
+	}
+
+	// 第 1 轮（新建会话）：落库后桌面端侧栏应直接以运行中状态展示。
+	enter1, release1 := setHold()
+	if _, err := peer.SendPrompt(t.Context(), protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("移动端远程运行会话")},
+	}); err != nil {
+		t.Fatalf("远端发送首轮失败：%v", err)
+	}
+	select {
+	case <-enter1:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待远端首轮进入模型请求超时")
+	}
+	waitForUI(t, tt, "桌面端侧栏直接展示远端新建运行中会话", func() bool {
+		_, hasRunning := tt.Find("运行中")
+		return tt.HasText("移动端远程运行会话") && hasRunning
+	})
+
+	release1()
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待远端首轮结束超时")
+	}
+	waitForUI(t, tt, "首轮结束后桌面端侧栏清除运行中指示", func() bool {
+		_, hasRunning := tt.Find("运行中")
+		return tt.HasText("移动端远程运行会话") && !hasRunning
+	})
+
+	// 第 2 轮（已有未打开会话）：桌面端侧栏应原地亮起运行中指示并在结束后清除。
+	enter2, release2 := setHold()
+	if _, err := peer.SendPrompt(t.Context(), protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("第二轮远程运行")},
+	}); err != nil {
+		t.Fatalf("远端发送第二轮失败：%v", err)
+	}
+	select {
+	case <-enter2:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待远端第二轮进入模型请求超时")
+	}
+	waitForUI(t, tt, "已有未打开会话再次运行时侧栏亮起运行中指示", func() bool {
+		_, hasRunning := tt.Find("运行中")
+		return hasRunning
+	})
+
+	release2()
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待远端第二轮结束超时")
+	}
+	waitForUI(t, tt, "第二轮结束后侧栏再次清除运行中指示", func() bool {
+		_, hasRunning := tt.Find("运行中")
+		return !hasRunning
 	})
 	assertUIReactiveHealth(t, tt)
 }
