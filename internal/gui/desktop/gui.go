@@ -38,11 +38,7 @@ const (
 )
 
 // bump 递增版本号信号，通知订阅该模块的绑定刷新。
-func bump(sig *ui.Signal[int]) {
-	if sig != nil {
-		sig.Set(sig.Peek() + 1)
-	}
-}
+func bump(sig *ui.Signal[int]) { kit.Bump(sig) }
 
 // setSig 安全写入信号，兼容测试中直接构造的零值结构体。
 func setSig[T any](sig *ui.Signal[T], v T) {

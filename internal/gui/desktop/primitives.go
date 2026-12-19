@@ -7,18 +7,29 @@ import (
 	"github.com/egoist/mygo/plugins/loading"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 )
 
-// btnVariant 区分标准按钮的五种语义外观。
-type btnVariant uint8
+// btnVariant 复用 kit.ButtonVariant 区分标准按钮的五种语义外观。
+type btnVariant = kit.ButtonVariant
 
 const (
-	btnPrimary btnVariant = iota
-	btnSecondary
-	btnGhost
-	btnDanger
-	btnDangerGhost
+	btnPrimary     = kit.BtnPrimary
+	btnSecondary   = kit.BtnSecondary
+	btnGhost       = kit.BtnGhost
+	btnDanger      = kit.BtnDanger
+	btnDangerGhost = kit.BtnDangerGhost
 )
+
+var desktopButtonMetrics = kit.ButtonMetrics{
+	Height:   controlHeightMD,
+	PadX:     space3,
+	Radius:   radiusSM,
+	Gap:      space2,
+	FontSize: uiSize,
+	IconSize: iconSM,
+}
 
 const (
 	// selectSearchThreshold 超过该项数时为下拉选择器提供搜索过滤。
@@ -31,40 +42,14 @@ const (
 
 // 标准原语的包级共享样式：驻留为单个 4 字节样式 ID，交互态由引擎零绑定驱动。
 var (
-	btnBaseStyle = s.Of(
-		s.Align(s.Center), s.Justify(s.Center), s.Gap(space2),
-		s.Height(controlHeightMD), s.Padding(0, space3), s.Radius(radiusSM),
-	)
+	btnBaseStyle     = kit.ButtonBaseStyle(desktopButtonMetrics)
 	btnVariantStyles = [5]s.Attr{
-		btnPrimary: s.Of(
-			s.Background(s.Palette.Accent),
-			s.TextColor(s.Palette.AccentText),
-			s.Hover(s.Background(s.Palette.AccentHover)),
-			s.Pressed(s.Background(s.Palette.AccentPressed)),
-		),
-		btnSecondary: s.Of(
-			s.BorderWidth(1), s.BorderColor(s.Palette.Border),
-			s.Background(tokenFillSubtle),
-			s.TextColor(s.Palette.Text),
-			s.Hover(s.Background(tokenFillHover)),
-			s.Pressed(s.Background(tokenFillPressed)),
-		),
-		btnGhost: s.Of(
-			s.TextColor(s.Palette.Text),
-			s.Hover(s.Background(tokenFillHover)),
-			s.Pressed(s.Background(tokenFillPressed)),
-		),
-		btnDanger: s.Of(
-			s.Background(s.Palette.Danger),
-			s.TextColor(onMediaOverlayFg()),
-		),
-		btnDangerGhost: s.Of(
-			s.TextColor(s.Palette.Danger),
-			s.Hover(s.Background(tokenFillDangerSubtle)),
-			s.Pressed(s.Background(tokenFillDangerHover)),
-		),
+		btnPrimary:     kit.ButtonVariantStyle(btnPrimary),
+		btnSecondary:   kit.ButtonVariantStyle(btnSecondary),
+		btnGhost:       kit.ButtonVariantStyle(btnGhost),
+		btnDanger:      kit.ButtonVariantStyle(btnDanger),
+		btnDangerGhost: kit.ButtonVariantStyle(btnDangerGhost),
 	}
-
 	quietBtnStyle = s.Of(
 		s.Radius(radiusSM), s.Justify(s.Center), s.Align(s.Center),
 		s.Hover(s.Background(tokenFillHover)),
@@ -83,18 +68,8 @@ var (
 		s.Hover(s.Background(tokenFillHover)),
 		s.Pressed(s.Background(tokenFillPressed)),
 	)
-	textFieldStyle = s.Of(
-		s.Padding(space1+1, space2), s.Radius(radiusSM),
-		s.BorderWidth(1), s.BorderColor(s.Palette.Border),
-		s.Focused(s.BorderColor(s.Palette.Focus)),
-		s.Invalid(s.BorderColor(s.Palette.Danger)),
-	)
-	textAreaStyle = s.Of(
-		s.Padding(space2, space3), s.Radius(radiusSM),
-		s.BorderWidth(1), s.BorderColor(s.Palette.Border),
-		s.Focused(s.BorderColor(s.Palette.Focus)),
-		s.Invalid(s.BorderColor(s.Palette.Danger)),
-	)
+	textFieldStyle            = kit.TextFieldStyle(radiusSM, space1+1, space2)
+	textAreaStyle             = kit.TextFieldStyle(radiusSM, space2, space3)
 	selectTriggerCompactStyle = s.Of(
 		s.Justify(s.Start), s.Align(s.Center), s.Gap(space1),
 		s.Height(controlHeightSM), s.Padding(0, space2), s.Radius(radiusSM),
@@ -129,30 +104,7 @@ var (
 func uiButton[L ui.StringValue, D ui.BoolValue](
 	variant btnVariant, glyph *ui.SVG, label L, disabled D, click func(),
 ) ui.Element {
-	btn := ui.ButtonBase().
-		Style(btnBaseStyle, btnVariantStyles[variant]).
-		Label(label).Disabled(disabled)
-	if variant == btnDanger {
-		c := ui.Current()
-		btn.Style(s.Dynamic(func() s.Attr {
-			d := c.Theme().Danger
-			black := maskOpaqueColor()
-			return s.Of(
-				s.Hover(s.Background(d.Mix(black, 0.1))),
-				s.Pressed(s.Background(d.Mix(black, 0.2))),
-			)
-		}))
-	}
-	if click != nil {
-		btn.OnClick(click)
-	}
-	btn.Children(func() {
-		if glyph != nil {
-			ui.Icon(glyph).Style(s.FontSize(iconSM), s.NoShrink(true))
-		}
-		ui.Text(label).Style(s.FontSize(uiSize), s.SingleLine(true))
-	})
-	return btn
+	return kit.Button(variant, desktopButtonMetrics, glyph, label, disabled, click)
 }
 
 // quietButton 为工具栏与页签提供 Ghost 按钮基础样式，内置 Hover/Pressed 态。
@@ -565,33 +517,18 @@ func panelLoading(label string) {
 }
 
 func panelLoadingSpinner(label string, spinner func(...loading.Options) ui.Element) {
-	ui.Column().Style(
-		s.Grow(1), s.Justify(s.Center), s.Align(s.Center), s.Gap(space2), s.Padding(space6),
-	).Children(func() {
-		spinner(loading.Options{Color: s.Palette.TextMuted})
-		if label != "" {
-			ui.Text(label).Style(s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted))
-		}
-	})
+	kit.PanelLoadingSpinner(label, spinner)
 }
 
 // panelError 渲染异步面板统一的错误状态，提供可选恢复按钮。
 func panelError[T, D ui.StringValue](title T, detail D, retryLabel string, retry func()) {
-	ui.Column().Style(
-		s.Grow(1), s.Justify(s.Center), s.Align(s.Center), s.Gap(space2), s.Padding(space6),
-	).Children(func() {
-		ui.Text(title).Style(
-			s.FontSize(bodySize), s.TextColor(s.Palette.Danger), s.TextAlign(s.Center),
-		)
-		ui.Show(func() bool { return evalString(detail) != "" }, func() {
-			ui.Text(detail).Style(
-				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center),
-			).Selectable()
-		})
-		if retry != nil && retryLabel != "" {
+	var renderRetry func()
+	if retry != nil && retryLabel != "" {
+		renderRetry = func() {
 			uiButton(btnSecondary, rotateCCWIcon, retryLabel, false, retry)
 		}
-	})
+	}
+	kit.PanelError(title, detail, bodySize, captionSize, renderRetry)
 }
 
 // panelEmpty 渲染空状态：图标、标题、辅助说明与可选主动作。
@@ -607,27 +544,7 @@ func panelEmpty(glyph *ui.SVG, title, hint, actionLabel string, action func()) {
 
 // panelEmptyActions 渲染空状态，并在说明下方水平排布一组操作按钮。
 func panelEmptyActions(glyph *ui.SVG, title, hint string, actions func()) {
-	ui.Column().Style(
-		s.Grow(1), s.Justify(s.Center), s.Align(s.Center), s.Gap(space2), s.Padding(space6),
-	).Children(func() {
-		if glyph != nil {
-			ui.Icon(glyph).Style(s.FontSize(iconLG), s.TextColor(s.Palette.TextMuted))
-		}
-		ui.Text(title).Style(
-			s.FontSize(bodySize), s.TextColor(s.Palette.Text), s.TextAlign(s.Center),
-		)
-		if hint != "" {
-			ui.Text(hint).Style(
-				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center),
-			)
-		}
-		if actions != nil {
-			ui.Row().Style(
-				s.Align(s.Center), s.Justify(s.Center), s.Wrap(true),
-				s.Gap(space2), s.Margin(space1, 0, 0),
-			).Children(actions)
-		}
-	})
+	kit.PanelEmpty(glyph, title, hint, iconLG, bodySize, captionSize, actions)
 }
 
 // atlasFindBar 为检查器窄面板（Markdown、CSV、终端）提供紧凑的中文查找栏，避免宽按钮在小宽度下裁切。
@@ -682,33 +599,7 @@ func atlasFindBar(open *ui.Signal[bool], query *ui.Signal[string], matches func(
 }
 
 // evalBool 读取任意 ui.BoolValue 的当前值（可在绑定或 handler 中复用）。
-func evalBool[V ui.BoolValue](v V) bool {
-	switch x := any(v).(type) {
-	case bool:
-		return x
-	case func() bool:
-		return x()
-	case *ui.Signal[bool]:
-		return x.Get()
-	case *ui.Memo[bool]:
-		return x.Get()
-	default:
-		return false
-	}
-}
+func evalBool[V ui.BoolValue](v V) bool { return kit.EvalBool(v) }
 
 // evalString 读取任意 ui.StringValue 的当前值。
-func evalString[V ui.StringValue](v V) string {
-	switch x := any(v).(type) {
-	case string:
-		return x
-	case func() string:
-		return x()
-	case *ui.Signal[string]:
-		return x.Get()
-	case *ui.Memo[string]:
-		return x.Get()
-	default:
-		return ""
-	}
-}
+func evalString[V ui.StringValue](v V) string { return kit.EvalString(v) }

@@ -128,26 +128,31 @@ func (a *App) groupedSessions() []workspaceGroup {
 const recentSearchLimit = 8
 
 // searchSessions 返回全屏搜索页的扁平会话列表：空输入展示最近会话，
-// 有关键词时按空格分词要求全部命中标题、目录或 Agent 名称。
+// 有关键词时按空格分词要求全部命中标题、目录或解析后的 Agent 名称，且标题前缀命中排在前面。
 func (a *App) searchSessions(query string) []protocol.SessionInfo {
 	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" {
 		n := min(len(a.sessions), recentSearchLimit)
 		return slices.Clone(a.sessions[:n])
 	}
-	var out []protocol.SessionInfo
+	var prefix, other []protocol.SessionInfo
 	for _, info := range a.sessions {
-		if matchesSession(info, q) {
-			out = append(out, info)
+		if !a.matchesSession(info, q) {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(info.Title)), q) {
+			prefix = append(prefix, info)
+		} else {
+			other = append(other, info)
 		}
 	}
-	return out
+	return append(prefix, other...)
 }
 
-func matchesSession(info protocol.SessionInfo, q string) bool {
+func (a *App) matchesSession(info protocol.SessionInfo, q string) bool {
 	title := strings.ToLower(info.Title)
 	cwd := strings.ToLower(info.Cwd)
-	agent := strings.ToLower(info.AgentName)
+	agent := strings.ToLower(a.agentDisplayName(info.AgentID, info.AgentName))
 	for term := range strings.FieldsSeq(q) {
 		if !strings.Contains(title, term) &&
 			!strings.Contains(cwd, term) &&
@@ -156,6 +161,19 @@ func matchesSession(info protocol.SessionInfo, q string) bool {
 		}
 	}
 	return true
+}
+
+// sessionSubtitle 生成与桌面启动器一致的副文本：外部会话为「Agent · 目录」，内置会话为目录名。
+func (a *App) sessionSubtitle(info protocol.SessionInfo) string {
+	dir := kit.DirShortName(info.Cwd)
+	if info.AgentID == "" {
+		return dir
+	}
+	agName := a.agentDisplayName(info.AgentID, info.AgentName)
+	if dir == "" {
+		return agName
+	}
+	return agName + " · " + dir
 }
 
 func (a *App) openActionMenu(sessionID, title, subtitle string, actions []menuAction) {
@@ -172,15 +190,7 @@ func (a *App) openActionMenu(sessionID, title, subtitle string, actions []menuAc
 
 func (a *App) openSessionMenu(info protocol.SessionInfo) {
 	title := cmp.Or(strings.TrimSpace(info.Title), "新会话")
-	subtitle := kit.DirShortName(info.Cwd)
-	if info.AgentID != "" {
-		agName := a.agentDisplayName(info.AgentID, info.AgentName)
-		if subtitle != "" {
-			subtitle += " · " + agName
-		} else {
-			subtitle = agName
-		}
-	}
+	subtitle := a.sessionSubtitle(info)
 	actions := make([]menuAction, 0, 3)
 	if info.AgentID == "" || info.Capabilities.Rename {
 		actions = append(actions, menuAction{
@@ -198,7 +208,7 @@ func (a *App) openSessionMenu(info protocol.SessionInfo) {
 		})
 	}
 	removeOnly := info.AgentID != "" && !info.Capabilities.Delete
-	delLabel := "删除会话…"
+	delLabel := "删除此会话…"
 	if removeOnly {
 		delLabel = "从列表移除…"
 	}
@@ -225,19 +235,40 @@ func (a *App) openCurrentSessionMenu(ch *chatSession) {
 	})
 }
 
+func newAgentActionLabel(ag protocol.AgentInfo) string {
+	if ag.Kind == protocol.AgentBuiltin {
+		return "使用 Atlas（内置）新建会话"
+	}
+	return "使用 " + ag.Name + " 新建会话"
+}
+
+func (a *App) openNewSessionAgentMenu() {
+	if !a.hasExternalAgents() {
+		return
+	}
+	cwd := a.preferredWorkspace()
+	actions := make([]menuAction, 0, len(a.agents))
+	for _, ag := range a.agents {
+		id := ag.ID
+		actions = append(actions, menuAction{
+			icon:  kit.AgentIcon(id, ag.Name),
+			label: newAgentActionLabel(ag),
+			onTap: func() { a.startBlankSession(cwd, id) },
+		})
+	}
+	a.openActionMenu("", "新建会话", kit.DirShortName(cwd), actions)
+}
+
 func (a *App) openGroupMenu(g workspaceGroup, collapsed bool) {
 	cwd := g.cwd
 	title := cmp.Or(g.title, kit.DirShortName(cwd))
 	actions := make([]menuAction, 0, len(a.agents)+3)
 	if a.hasExternalAgents() {
 		for _, ag := range a.agents {
-			id, name := ag.ID, ag.Name
-			if ag.Kind == protocol.AgentBuiltin {
-				name = "Atlas"
-			}
+			id := ag.ID
 			actions = append(actions, menuAction{
 				icon:  kit.AgentIcon(id, ag.Name),
-				label: "使用 " + name + " 新建会话",
+				label: newAgentActionLabel(ag),
 				onTap: func() { a.startBlankSession(cwd, id) },
 			})
 		}

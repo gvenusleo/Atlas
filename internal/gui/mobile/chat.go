@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/egoist/mygo"
@@ -25,6 +26,13 @@ type pendingAttachment struct {
 	bmp      *ui.Bitmap
 }
 
+type failedDraft struct {
+	id          string
+	text        string
+	attachments []pendingAttachment
+	reason      string
+}
+
 type chatSession struct {
 	key       string // 本地稳定标识，新会话入库前后不变
 	id        string // 远端会话 ID；空白新建态启动前为空
@@ -33,12 +41,14 @@ type chatSession struct {
 	agentID   string
 	agentName string
 
-	agentStatus    protocol.AgentStatus
-	agentError     string
-	auth           *protocol.AuthChallenge
-	authErr        string
-	reconnecting   bool
-	authenticating bool
+	agentStatus     protocol.AgentStatus
+	agentError      string
+	agentStderr     string
+	agentStderrOpen bool
+	auth            *protocol.AuthChallenge
+	authErr         string
+	reconnecting    bool
+	authenticating  bool
 
 	used        uint64
 	epoch       uint64
@@ -52,6 +62,7 @@ type chatSession struct {
 	ready       bool
 	invalidated bool
 	sending     bool
+	resuming    bool
 	choosing    bool
 	unread      bool
 	err         string
@@ -68,11 +79,17 @@ type chatSession struct {
 	queue       protocol.PromptQueue
 	plans       []protocol.PlanState
 
+	lastPrompt    []protocol.ContentBlock
+	failedDrafts  []failedDraft
+	nextDraftID   int
+	preparingImgs int
+
 	stream  *kit.Stream
 	pending []protocol.Notification // 历史加载期间到达的实时通知
 
 	rev         *ui.Signal[int]
 	inputSig    *ui.Signal[string]
+	composerEl  ui.Element
 	attachments []pendingAttachment
 	attachRev   *ui.Signal[int]
 	planOpen    *ui.Signal[bool]
@@ -110,11 +127,18 @@ func (ch *chatSession) resetInFlight() {
 	ch.paging = false
 	ch.pagingErr = ""
 	ch.sending = false
+	ch.resuming = false
 	ch.choosing = false
 	ch.reconnecting = false
 	ch.authenticating = false
+	ch.preparingImgs = 0
 	ch.pending = nil
+	bump(ch.attachRev)
 	bump(ch.rev)
+}
+
+func (ch *chatSession) canRetryRun() bool {
+	return !ch.run.Running && ch.err != "" && ch.err == ch.run.Error && len(ch.lastPrompt) > 0
 }
 
 func (ch *chatSession) acceptsImages() bool {
@@ -296,6 +320,9 @@ func (a *App) startDraftSession(ch *chatSession) {
 			ch.id = resp.SessionID
 			a.chats[ch.id] = ch
 			ch.attach(resp.ConfigOptions, resp.State)
+			if ag, ok := a.agentInfo(ch.agentID); ok && ag.Stderr != "" {
+				ch.agentStderr = ag.Stderr
+			}
 			ch.ready = true
 			bump(ch.rev)
 		})
@@ -428,6 +455,9 @@ func (a *App) openSavedChat(ch *chatSession) {
 				ch.err = "打开会话失败：" + openErr.Error()
 			} else {
 				ch.attach(openResp.ConfigOptions, openResp.State)
+				if ag, ok := a.agentInfo(ch.agentID); ok && ag.Stderr != "" {
+					ch.agentStderr = ag.Stderr
+				}
 				ch.historyEnd = openResp.LastSeq
 				ch.invalidated = openResp.State.Run.Invalidated
 				ch.ready = !ch.invalidated
@@ -623,6 +653,7 @@ func (a *App) applyAgentStateUpdate(u protocol.AgentStateUpdate) {
 		if ch != nil && ch.agentID == u.AgentID {
 			ch.agentStatus = u.Status
 			ch.agentError = u.Error
+			ch.agentStderr = u.Stderr
 			ch.auth = u.Auth
 			bump(ch.rev)
 		}
@@ -817,6 +848,7 @@ func (a *App) sendPrompt(ch *chatSession) {
 	bump(ch.attachRev)
 	ch.sending = true
 	ch.err = ""
+	ch.lastPrompt = slices.Clone(req.Prompt)
 	bump(ch.rev)
 
 	cgen := a.connGen
@@ -855,7 +887,8 @@ func (a *App) sendPrompt(ch *chatSession) {
 		}
 		_, err := cli.SendPrompt(ctx, req)
 		a.post(func() {
-			if a.connGen != cgen || (created == nil && a.chats[req.SessionID] != ch && a.current != ch) {
+			if a.connGen != cgen ||
+				(created == nil && a.chats[req.SessionID] != ch && a.current != ch) {
 				return
 			}
 			ch.sending = false
@@ -869,7 +902,9 @@ func (a *App) sendPrompt(ch *chatSession) {
 	}()
 }
 
-func (a *App) finishSendError(cgen int, ch *chatSession, text string, atts []pendingAttachment, msg string) {
+func (a *App) finishSendError(
+	cgen int, ch *chatSession, text string, atts []pendingAttachment, msg string,
+) {
 	if a.connGen != cgen {
 		return
 	}
@@ -878,13 +913,97 @@ func (a *App) finishSendError(cgen int, ch *chatSession, text string, atts []pen
 	bump(ch.rev)
 }
 
-func (a *App) restoreDraftOnError(ch *chatSession, text string, atts []pendingAttachment, msg string) {
+func (a *App) restoreDraftOnError(
+	ch *chatSession, text string, atts []pendingAttachment, msg string,
+) {
 	if strings.TrimSpace(ch.inputSig.Peek()) == "" && len(ch.attachments) == 0 {
 		ch.inputSig.Set(text)
 		ch.attachments = atts
 		bump(ch.attachRev)
+	} else if text != "" || len(atts) > 0 {
+		ch.nextDraftID++
+		ch.failedDrafts = append(ch.failedDrafts, failedDraft{
+			id:          "fd-" + strconv.Itoa(ch.nextDraftID),
+			text:        text,
+			attachments: atts,
+			reason:      msg,
+		})
 	}
 	ch.err = msg
+}
+
+func (a *App) retryFailedRun(ch *chatSession) {
+	cli := a.client
+	if cli == nil || !ch.canRetryRun() || !a.canSendChat(ch) || ch.id == "" {
+		return
+	}
+	blocks := slices.Clone(ch.lastPrompt)
+	cgen, id := a.connGen, ch.id
+	ch.sending = true
+	ch.err = ""
+	bump(ch.rev)
+	go func() {
+		ctx, cancel := withTimeout()
+		_, err := cli.SendPrompt(ctx, protocol.SendPromptRequest{
+			SessionID: id,
+			Prompt:    blocks,
+		})
+		cancel()
+		a.post(func() {
+			if a.connGen != cgen || a.chats[id] != ch {
+				return
+			}
+			ch.sending = false
+			if err != nil {
+				ch.err = "重试失败：" + err.Error()
+			} else {
+				mygo.Haptics.Light()
+			}
+			bump(ch.rev)
+		})
+	}()
+}
+
+func (a *App) restoreFailedDraft(ch *chatSession, f failedDraft, appendMode bool) {
+	ch.failedDrafts = slices.DeleteFunc(ch.failedDrafts, func(d failedDraft) bool {
+		return d.id == f.id
+	})
+	if appendMode {
+		cur := ch.inputSig.Peek()
+		if cur != "" && f.text != "" {
+			ch.inputSig.Set(cur + "\n" + f.text)
+		} else if f.text != "" {
+			ch.inputSig.Set(f.text)
+		}
+		if len(f.attachments) > 0 {
+			ch.attachments = append(ch.attachments, f.attachments...)
+		}
+	} else {
+		ch.inputSig.Set(f.text)
+		ch.attachments = slices.Clone(f.attachments)
+	}
+	bump(ch.attachRev)
+	bump(ch.rev)
+	if ch.composerEl.Valid() {
+		ch.composerEl.Focus()
+	}
+}
+
+func (a *App) removeFailedDraft(ch *chatSession, f failedDraft) {
+	idx := slices.IndexFunc(ch.failedDrafts, func(d failedDraft) bool { return d.id == f.id })
+	if idx < 0 {
+		return
+	}
+	ch.failedDrafts = slices.Delete(ch.failedDrafts, idx, idx+1)
+	bump(ch.rev)
+	a.showToastAction("已移除未发送的草稿", "撤销", func() {
+		if slices.ContainsFunc(ch.failedDrafts, func(d failedDraft) bool { return d.id == f.id }) {
+			return
+		}
+		pos := min(idx, len(ch.failedDrafts))
+		ch.failedDrafts = slices.Insert(ch.failedDrafts, pos, f)
+		bump(ch.rev)
+	})
 }
 
 func (a *App) reconnectAgent(ch *chatSession) {
@@ -1058,10 +1177,12 @@ func (a *App) deleteQueuedPrompt(ch *chatSession, q protocol.QueuedPrompt) {
 
 func (a *App) resumePromptQueue(ch *chatSession) {
 	cli := a.client
-	if cli == nil || ch.id == "" {
+	if cli == nil || ch.id == "" || ch.resuming {
 		return
 	}
 	cgen, id := a.connGen, ch.id
+	ch.resuming = true
+	bump(ch.rev)
 	go func() {
 		ctx, cancel := withTimeout()
 		err := cli.ResumePromptQueue(ctx, protocol.ResumePromptQueueRequest{SessionID: id})
@@ -1070,6 +1191,8 @@ func (a *App) resumePromptQueue(ch *chatSession) {
 			if a.connGen != cgen {
 				return
 			}
+			ch.resuming = false
+			bump(ch.rev)
 			if err != nil {
 				a.showToast("恢复待发队列失败：" + err.Error())
 			}
@@ -1079,6 +1202,14 @@ func (a *App) resumePromptQueue(ch *chatSession) {
 
 func (a *App) pickImages(ch *chatSession) {
 	cgen := a.connGen
+	ch.preparingImgs++
+	bump(ch.attachRev)
+	donePreparing := func() {
+		if ch.preparingImgs > 0 {
+			ch.preparingImgs--
+			bump(ch.attachRev)
+		}
+	}
 	go func() {
 		paths, err := imagepicker.Pick(context.Background(), imagepicker.Options{
 			Kind:  imagepicker.Images,
@@ -1086,7 +1217,11 @@ func (a *App) pickImages(ch *chatSession) {
 		})
 		if err != nil {
 			a.post(func() {
-				if a.connGen != cgen || a.current != ch {
+				if a.connGen != cgen {
+					return
+				}
+				donePreparing()
+				if a.current != ch {
 					return
 				}
 				if errors.Is(err, errors.ErrUnsupported) {
@@ -1098,6 +1233,11 @@ func (a *App) pickImages(ch *chatSession) {
 			return
 		}
 		if len(paths) == 0 {
+			a.post(func() {
+				if a.connGen == cgen {
+					donePreparing()
+				}
+			})
 			return
 		}
 		var added []pendingAttachment
@@ -1121,7 +1261,11 @@ func (a *App) pickImages(ch *chatSession) {
 			})
 		}
 		a.post(func() {
-			if a.connGen != cgen || a.current != ch || !ch.acceptsImages() {
+			if a.connGen != cgen {
+				return
+			}
+			donePreparing()
+			if a.current != ch || !ch.acceptsImages() {
 				return
 			}
 			if len(added) > 0 {

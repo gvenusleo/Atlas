@@ -9,7 +9,7 @@ import (
 	"github.com/gvenusleo/atlas/internal/gui/kit"
 )
 
-// 移动端专属排版与触控标尺（单位：DIP，对齐 4px 基准）。
+// 移动端专属排版与触控标尺（单位：DIP，严格对齐 4px 基准）。
 // 桌面端由 kit 统一维持紧凑鼠标尺寸，移动端在此放大字号、间距与可点热区。
 const (
 	mTitleSize   = 24 // 欢迎页主标题
@@ -39,8 +39,13 @@ const (
 	mJumpBtnSize       = 40  // 回到最新浮动圆按钮直径
 	mListFadeH         = 16  // 对话列表上下边缘渐隐高度
 	mRunningSize       = 20  // 抽屉行尾脉动环与状态点槽位边长
+	mSwitchW           = 48  // 移动端布尔开关轨道宽度
+	mSwitchH           = 28  // 移动端布尔开关轨道高度
 	mThumbPlaceholderW = 100 // 图片加载占位宽
 	mThumbPlaceholderH = 76  // 图片加载占位高
+	mThumbMaxUser      = 220 // 用户图片缩略图最大边长
+	mThumbMaxAssistant = 320 // 助手图片缩略图最大边长
+	mPreviewMinEdge    = 120 // 大图预览最小边长下限
 	mQueueMaxH         = 180 // 待发队列最大滚动高度
 )
 
@@ -50,6 +55,41 @@ var (
 		ui.Animate(&ui.Transition{Animation: kit.ActionFadeIn, Opacity: true}),
 		s.Enter(s.Opacity(0)),
 	)
+	mToastAnimAttr = s.Of(
+		ui.Animate(&ui.Transition{
+			Animation:    ui.Animation{Duration: 160 * time.Millisecond, Ease: ui.EaseOut},
+			ExitDuration: 120 * time.Millisecond,
+			ExitEase:     ui.EaseIn,
+			Opacity:      true, Pose: true,
+		}),
+		s.Enter(s.Opacity(0), s.Y(-8), s.Scale(0.96)),
+		s.Exit(s.Opacity(0), s.Y(-6), s.Scale(0.97)),
+	)
+
+	mButtonMetrics = kit.ButtonMetrics{
+		Height:   mButtonHeight,
+		PadX:     kit.Space4,
+		Radius:   kit.RadiusMD,
+		Gap:      kit.Space2,
+		FontSize: mUISize,
+		IconSize: mIconSM,
+	}
+	mSegmentButtonMetrics = kit.ButtonMetrics{
+		Height:   mSegmentHeight,
+		PadX:     kit.Space4,
+		Radius:   kit.RadiusMD,
+		Gap:      kit.Space2,
+		FontSize: mUISize,
+		IconSize: mIconSM,
+	}
+	mCompactButtonMetrics = kit.ButtonMetrics{
+		Height:   mCompactBtnH,
+		PadX:     kit.Space3,
+		Radius:   kit.RadiusMD,
+		Gap:      kit.Space1,
+		FontSize: mCaptionSize,
+		IconSize: kit.IconSM,
+	}
 
 	mIconButtonStyle = s.Of(
 		s.Width(mTouchTarget), s.Height(mTouchTarget), s.Radius(kit.RadiusMD),
@@ -66,8 +106,8 @@ var (
 	mComposerImageEnabledStyle = mComposerActions.ImageEnabled
 
 	mStatusPillStyle = s.Of(
-		s.Height(mPillHeight), s.Gap(kit.Space1+2), s.Align(s.Center),
-		s.Padding(0, kit.Space2+2), s.Radius(kit.RadiusMD),
+		s.Height(mPillHeight), s.Gap(kit.Space1), s.Align(s.Center),
+		s.Padding(0, kit.Space2), s.Radius(kit.RadiusMD),
 		s.MinWidth(0), s.NoShrink(false), s.Shrink(1),
 		s.Hover(s.Background(kit.TokenFillHover)),
 		s.Pressed(s.Background(kit.TokenFillPressed)),
@@ -86,7 +126,7 @@ var (
 	)
 
 	mSheetRowStyle = s.Of(
-		s.Width(s.Fill), s.MinHeight(mRowHeight), s.Padding(kit.Space2+2, kit.Space3+2),
+		s.Width(s.Fill), s.MinHeight(mRowHeight), s.Padding(kit.Space2, kit.Space4),
 		s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(kit.Space3),
 		s.Hover(s.Background(kit.TokenFillHover)),
 		s.Pressed(s.Background(kit.TokenFillPressed)),
@@ -95,5 +135,17 @@ var (
 	mSectionTitleStyle = s.Of(
 		s.Padding(0, kit.Space1), s.FontSize(mCaptionSize),
 		s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted),
+	)
+
+	mMediaOverlayBtnStyle = s.Of(
+		s.Height(mCompactBtnH), s.Padding(0, kit.Space4), s.Radius(mCompactBtnH/2),
+		s.Background(kit.OnMediaOverlayBg()), s.TextColor(kit.OnMediaOverlayFg()),
+		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+		s.Hover(s.Opacity(0.9)), s.Pressed(s.Opacity(0.75)),
+	)
+
+	mPaletteCardExtraStyle = s.Of(
+		s.BorderColor(kit.TokenBorderSubtle),
+		s.Background(s.Palette.Surface),
 	)
 )

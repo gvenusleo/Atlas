@@ -3,6 +3,7 @@ package mobile
 import (
 	"cmp"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,10 +24,11 @@ func (a *App) disconnectedLanding() {
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background)).
 		Children(func() {
 			ui.Row().Style(
-				s.Width(s.Fill), s.MinHeight(mTopBarHeight), s.Padding(kit.Space1, kit.Space2, kit.Space1, kit.Space4),
+				s.Width(s.Fill), s.MinHeight(mTopBarHeight),
+				s.Padding(kit.Space1, kit.Space2, kit.Space1, kit.Space4),
 				s.Align(s.Center), s.Justify(s.SpaceBetween), s.NoShrink(true),
 			).Children(func() {
-				ui.Text("Atlas").Style(s.FontSize(mHeadingSize+1), s.FontWeight(s.Bold))
+				ui.Text("Atlas").Style(s.FontSize(mHeadingSize), s.FontWeight(s.Bold))
 				ui.ButtonBase().Label("设置").OnClick(a.openSettings).
 					Style(mIconButtonStyle).Children(func() {
 					ui.Icon(kit.SettingsIcon).Style(
@@ -41,28 +43,28 @@ func (a *App) disconnectedLanding() {
 				).Children(func() {
 					ui.Column().Style(
 						s.Width(s.Fill), s.Padding(kit.Space5), s.Gap(kit.Space4),
-						s.Radius(kit.RadiusLG+2), s.Background(s.Palette.Surface),
+						s.Radius(kit.RadiusLG), s.Background(s.Palette.Surface),
 						s.BorderWidth(1), s.BorderColor(kit.TokenBorderSubtle),
 						kit.CardShadowAttr,
 					).Children(func() {
-						ui.Column().Style(s.Gap(kit.Space1 + 2)).Children(func() {
+						ui.Column().Style(s.Gap(kit.Space2)).Children(func() {
 							ui.Row().Style(s.Align(s.Center), s.Gap(kit.Space2)).Children(func() {
 								ui.Icon(kit.PlugIcon).Style(
 									s.FontSize(mIconLG), s.TextColor(s.Palette.Accent),
 								)
 								ui.Text("连接桌面端").Style(
-									s.FontSize(mHeadingSize+2), s.FontWeight(s.Semibold),
+									s.FontSize(mHeadingSize), s.FontWeight(s.Semibold),
 								)
 							})
 							ui.Text("扫描桌面端二维码，或粘贴配对码").Style(
-								s.FontSize(mCaptionSize+1), s.TextColor(s.Palette.TextMuted),
+								s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
 							)
 						})
 						a.pairingControls()
 						ui.Dynamic(func() {
 							a.connRev.Get()
 							if a.connErr != "" {
-								ui.Text(a.connErr).Style(
+								ui.Text(a.connErr).Selectable().Style(
 									s.FontSize(mCaptionSize), s.TextColor(s.Palette.Danger),
 								)
 							}
@@ -245,24 +247,25 @@ func (a *App) bindDrawerDrag(
 	})
 }
 
-// drawerEntries 复刻桌面端侧栏顶部固定入口：图标与下方会话行左缘对齐，搜索跳转独立全屏页。
+// drawerEntries 复刻桌面端侧栏顶部固定入口：图标与下方会话行左缘对齐，搜索跳转独立全屏页；
+// 启用外部 Agent 时长按「新建会话」可按指定 Agent 新建。
 func (a *App) drawerEntries() {
 	ui.Column().Style(
 		s.Width(s.Fill), s.Padding(0, kit.Space2, kit.Space2, kit.Space2),
-		s.Gap(kit.Space1/2), s.NoShrink(true),
+		s.Gap(kit.Space1), s.NoShrink(true),
 	).Children(func() {
 		drawerEntryButton(kit.PlusIcon, "新建会话", true, func() {
 			a.startBlankSession(a.preferredWorkspace(), "")
-		})
+		}).OnLongPress(a.openNewSessionAgentMenu)
 		drawerEntryButton(kit.SearchIcon, "搜索", false, a.openSearch)
 	})
 }
 
-func drawerEntryButton(icon *ui.SVG, label string, primary bool, onClick func()) {
-	ui.ButtonBase().Label(label).OnClick(onClick).Style(
-		s.Width(s.Fill), s.MinHeight(mDrawerRowH), s.Padding(kit.Space1+2, kit.Space3),
+func drawerEntryButton(icon *ui.SVG, label string, primary bool, onClick func()) ui.Element {
+	return ui.ButtonBase().Label(label).OnClick(onClick).Style(
+		s.Width(s.Fill), s.MinHeight(mDrawerRowH), s.Padding(kit.Space2, kit.Space3),
 		s.Radius(kit.RadiusMD), s.Direction(s.Horizontal),
-		s.Justify(s.Start), s.Align(s.Center), s.Gap(kit.Space2+2),
+		s.Justify(s.Start), s.Align(s.Center), s.Gap(kit.Space3),
 		s.Hover(s.Background(kit.TokenFillHover)),
 		s.Pressed(s.Background(kit.TokenFillPressed)),
 	).Children(func() {
@@ -291,7 +294,7 @@ func (a *App) drawerSessionList() {
 		Children(func() {
 			ui.Column().Style(
 				s.Width(s.Fill), s.Padding(kit.Space1, kit.Space2, kit.Space4, kit.Space2),
-				s.Gap(kit.Space2+2),
+				s.Gap(kit.Space3),
 			).Children(func() {
 				a.sessionsListContent()
 			})
@@ -308,7 +311,7 @@ func (a *App) drawerFooter(safe ui.Reader[ui.Insets]) {
 		ui.ButtonBase().OnClick(a.openSettings).Label("设置").Style(
 			s.Width(s.Fill), s.MinHeight(mRowHeight), s.Padding(0, kit.Space3),
 			s.Radius(kit.RadiusMD), s.Direction(s.Horizontal),
-			s.Align(s.Center), s.Gap(kit.Space2+2),
+			s.Align(s.Center), s.Gap(kit.Space3),
 			s.Hover(s.Background(kit.TokenFillHover)),
 			s.Pressed(s.Background(kit.TokenFillPressed)),
 		).Children(func() {
@@ -324,11 +327,8 @@ func (a *App) drawerFooter(safe ui.Reader[ui.Insets]) {
 			ui.Dynamic(func() {
 				a.connRev.Get()
 				dotColor := a.connStatusDotColor()
-				ui.Row().Style(s.Align(s.Center), s.Gap(kit.Space1+2), s.NoShrink(true)).Children(func() {
-					ui.Box().Style(
-						s.Width(kit.StatusDotSize+1), s.Height(kit.StatusDotSize+1),
-						s.Radius((kit.StatusDotSize+1)/2), s.Background(dotColor),
-					)
+				ui.Row().Style(s.Align(s.Center), s.Gap(kit.Space2), s.NoShrink(true)).Children(func() {
+					kit.InlineStatusDot(dotColor)
 					ui.Text(a.connStatusText()).Style(
 						s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted), s.NoWrap(true),
 					)
@@ -339,102 +339,181 @@ func (a *App) drawerFooter(safe ui.Reader[ui.Insets]) {
 }
 
 func (a *App) sessionsListContent() {
-	ui.Dynamic(func() {
+	type listMode uint8
+	const (
+		modeLoading listMode = iota
+		modeError
+		modeEmpty
+		modeList
+	)
+	mode := func() listMode {
 		a.sessionsRev.Get()
-		if a.sessionsLoading && len(a.sessions) == 0 {
-			ui.Column().Style(
-				s.Width(s.Fill), s.Padding(kit.Space6), s.Align(s.Center), s.Gap(kit.Space2),
-			).Children(func() {
-				loading.Ring(loading.Options{Size: mIconMD, Color: s.Palette.TextMuted})
-				ui.Text("载入中…").Style(
-					s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-				)
+		switch {
+		case a.sessionsLoading && len(a.sessions) == 0:
+			return modeLoading
+		case a.sessionsErr != "" && len(a.sessions) == 0:
+			return modeError
+		case len(a.sessions) == 0:
+			return modeEmpty
+		default:
+			return modeList
+		}
+	}
+	groupsMemo := ui.NewMemoFunc(func() []workspaceGroup {
+		a.sessionsRev.Get()
+		return a.groupedSessions()
+	}, nil)
+	groupKeys := ui.NewMemoFunc(func() []string {
+		gs := groupsMemo.Get()
+		keys := make([]string, len(gs))
+		for i, g := range gs {
+			keys[i] = g.cwd
+		}
+		return keys
+	}, slices.Equal)
+
+	ui.DynamicOn(mode, func(m listMode) {
+		switch m {
+		case modeLoading:
+			kit.PanelLoadingSpinner("正在读取会话…", loading.Ring)
+		case modeError:
+			kit.PanelError("读取会话失败", func() string {
+				a.sessionsRev.Get()
+				return a.sessionsErr
+			}, mBodySize, mCaptionSize, func() {
+				mSegmentButton(kit.BtnSecondary, kit.RotateCCWIcon, "重试", false, a.refreshSessions)
 			})
-			return
-		}
-		if a.sessionsErr != "" && len(a.sessions) == 0 {
-			ui.Column().Style(
-				s.Width(s.Fill), s.Padding(kit.Space4), s.Align(s.Center), s.Gap(kit.Space3),
-			).Children(func() {
-				ui.Text(a.sessionsErr).Style(
-					s.FontSize(mCaptionSize), s.TextColor(s.Palette.Danger),
-				)
-				ui.Button("重试").OnClick(a.refreshSessions).
-					Style(s.Height(mInputHeight), s.Padding(0, kit.Space4), s.FontSize(mUISize))
+		case modeEmpty:
+			kit.PanelEmpty(nil, "没有会话", "发送消息后，会话会列在这里", mIconLG, mBodySize, mCaptionSize, nil)
+		case modeList:
+			ui.For(groupKeys, func(cwd string) string { return cwd }, func(cwd string) {
+				a.drawerWorkspaceGroup(cwd, groupsMemo)
 			})
-			return
-		}
-		groups := a.groupedSessions()
-		if len(groups) == 0 {
-			ui.Column().Style(
-				s.Width(s.Fill), s.Padding(kit.Space6, kit.Space3),
-				s.Align(s.Center),
-			).Children(func() {
-				ui.Text("暂无会话").Style(s.FontSize(mUISize), s.TextColor(s.Palette.TextMuted))
-			})
-			return
-		}
-		showAgents := a.hasExternalAgents() || hasExternalSession(a.sessions)
-		selectedID := ""
-		if ch := a.currentSig.Get(); ch != nil {
-			selectedID = ch.id
-		}
-		for _, g := range groups {
-			collapsed := a.collapsedGroups.Has(g.cwd)
-			expanded := a.expandedGroups.Has(g.cwd)
-			a.drawerWorkspaceGroup(g, showAgents, collapsed, expanded, selectedID)
+			a.sessionsListErrorBar()
 		}
 	})
 }
 
-func hasExternalSession(list []protocol.SessionInfo) bool {
-	for _, info := range list {
-		if info.AgentID != "" {
-			return true
-		}
-	}
-	return false
+func (a *App) sessionsListErrorBar() {
+	ui.Show(func() bool {
+		a.sessionsRev.Get()
+		return a.sessionsErr != ""
+	}, func() {
+		ui.Row().Style(
+			s.Width(s.Fill), s.Align(s.Center), s.Gap(kit.Space2),
+			s.Padding(kit.Space2, kit.Space3),
+		).Children(func() {
+			ui.Text(func() string {
+				a.sessionsRev.Get()
+				return a.sessionsErr
+			}).Style(
+				s.Grow(1), s.MinWidth(0),
+				s.FontSize(mCaptionSize), s.TextColor(s.Palette.Danger),
+			)
+			mCompactButton(kit.BtnGhost, kit.RotateCCWIcon, "重试", false, a.refreshSessions).
+				Style(s.NoShrink(true))
+		})
+	})
 }
 
-func (a *App) drawerWorkspaceGroup(
-	g workspaceGroup, showAgents, collapsed, expanded bool, selectedID string,
-) {
-	cwd := g.cwd
-	groupTitle := cmp.Or(g.title, kit.DirShortName(cwd))
-	title := groupTitle
-	if collapsed {
-		title += " · " + strconv.Itoa(len(g.sessions))
+func (a *App) drawerWorkspaceGroup(cwd string, groupsMemo *ui.Memo[[]workspaceGroup]) {
+	findGroup := func() (workspaceGroup, bool) {
+		for _, g := range groupsMemo.Get() {
+			if g.cwd == cwd {
+				return g, true
+			}
+		}
+		return workspaceGroup{}, false
 	}
-	ui.Column().Key(cwd).Style(s.Width(s.Fill), s.Gap(kit.Space1/2)).Children(func() {
-		ui.ButtonBase().Label("切换分组 "+groupTitle).
-			OnClick(func() { a.collapsedGroups.Toggle(cwd) }).
-			OnLongPress(func() { a.openGroupMenu(g, collapsed) }).
-			Style(
-				s.Width(s.Fill), s.MinHeight(mGroupHeaderH), s.Padding(kit.Space1, kit.Space3),
-				s.Radius(kit.RadiusSM), s.Direction(s.Horizontal),
-				s.Align(s.Center), s.Gap(kit.Space2),
-				s.Hover(s.Background(kit.TokenFillHover)),
-				s.Pressed(s.Background(kit.TokenFillPressed)),
-			).Children(func() {
-			ui.Text(title).Style(
-				s.FontSize(mCaptionSize), s.FontWeight(s.Bold),
-				s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
-				s.Grow(1), s.MinWidth(0),
-			)
-			ui.Icon(kit.ChevronIcon).Style(
-				s.FontSize(kit.IconSM), s.TextColor(s.Palette.TextMuted),
-				kit.ChevronAnimAttr,
-				s.Rotate(func() float32 {
-					if !collapsed {
-						return 90
-					}
-					return 0
-				}),
-			)
+	open := ui.NewSignal(!a.collapsedGroups.PeekHas(cwd))
+	ui.Watch(func() bool {
+		return !a.collapsedGroups.Has(cwd)
+	}, func(want, _ bool) {
+		if open.Peek() != want {
+			open.Set(want)
+		}
+	})
+	ui.Column().Key(cwd).Style(s.Width(s.Fill), s.Gap(kit.Space1)).Children(func() {
+		co := ui.CollapsibleBase(open)
+		a.drawerGroupTrigger(co.Trigger, cwd, open, findGroup)
+		co.Panel(func(panel ui.Element) {
+			panel.Style(s.NoShrink(true), s.Gap(kit.Space1), kit.CollapsiblePanelAttr)
+			a.drawerGroupRows(cwd, findGroup)
 		})
-		if collapsed {
+	})
+}
+
+func (a *App) drawerGroupTrigger(
+	trigger ui.Element, cwd string, open *ui.Signal[bool],
+	findGroup func() (workspaceGroup, bool),
+) {
+	groupTitle := func() string {
+		if g, ok := findGroup(); ok {
+			return cmp.Or(g.title, kit.DirShortName(cwd))
+		}
+		return kit.DirShortName(cwd)
+	}
+	headerText := func() string {
+		t := groupTitle()
+		if !open.Get() {
+			if g, ok := findGroup(); ok {
+				return t + " · " + strconv.Itoa(len(g.sessions))
+			}
+		}
+		return t
+	}
+	trigger.Label(func() string { return "切换分组 " + groupTitle() }).
+		OnChange(func() {
+			if open.Peek() {
+				a.collapsedGroups.Delete(cwd)
+			} else {
+				a.collapsedGroups.Add(cwd)
+			}
+		}).
+		OnLongPress(func() {
+			if g, ok := findGroup(); ok {
+				a.openGroupMenu(g, !open.Peek())
+			}
+		}).
+		Style(
+			s.Width(s.Fill), s.MinHeight(mGroupHeaderH), s.Padding(kit.Space1, kit.Space3),
+			s.Radius(kit.RadiusSM), s.Direction(s.Horizontal),
+			s.Align(s.Center), s.Gap(kit.Space2),
+			s.Hover(s.Background(kit.TokenFillHover)),
+			s.Pressed(s.Background(kit.TokenFillPressed)),
+		).Children(func() {
+		ui.Text(headerText).Style(
+			s.FontSize(mCaptionSize), s.FontWeight(s.Bold),
+			s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+			s.Grow(1), s.MinWidth(0),
+		)
+		ui.Icon(kit.ChevronIcon).Style(
+			s.FontSize(kit.IconSM), s.TextColor(s.Palette.TextMuted),
+			kit.ChevronAnimAttr,
+			s.Rotate(func() float32 {
+				if open.Get() {
+					return 90
+				}
+				return 0
+			}),
+		)
+	})
+}
+
+func (a *App) drawerGroupRows(cwd string, findGroup func() (workspaceGroup, bool)) {
+	ui.Dynamic(func() {
+		g, ok := findGroup()
+		if !ok {
 			return
 		}
+		expanded := a.expandedGroups.Has(cwd)
+		selectedID := ""
+		if len(g.sessions) > kit.GroupSessionLimit && !expanded {
+			if ch := a.currentSig.Get(); ch != nil {
+				selectedID = ch.id
+			}
+		}
+		showAgents := a.hasExternalAgents() || kit.HasExternalSession(a.sessions)
 		list := kit.VisibleGroupSessions(g.sessions, selectedID, expanded)
 		for _, info := range list {
 			a.sessionRow(info, showAgents)
@@ -480,6 +559,7 @@ func (a *App) sessionRow(info protocol.SessionInfo, showAgents bool) {
 		if showAgents {
 			ui.Icon(kit.AgentIcon(info.AgentID, info.AgentName)).Style(
 				s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+				s.When(isActive, s.TextColor(s.Palette.Text)),
 			)
 		}
 		ui.Text(title).Style(
@@ -548,25 +628,29 @@ func (a *App) reconnectBanner() {
 	msg := cmp.Or(a.connErr, "连接已断开")
 	actionLabel := "重新连接"
 	action := a.connectCurrent
-	if a.authRevoked {
+	if a.connState == connConnecting {
+		msg = "正在连接桌面端…"
+		actionLabel = "连接中…"
+	} else if a.authRevoked {
 		actionLabel = "重新配对"
 		action = a.openSettings
 	}
+	disabled := a.connState == connConnecting
 	ui.Row().Style(
-		s.Width(s.Fill), s.Padding(kit.Space2+2, kit.Space4),
+		s.Width(s.Fill), s.Padding(kit.Space2, kit.Space4),
 		s.Background(kit.BannerBg(s.Palette.Warning)),
+		s.BorderWidth(0, 0, 1, 0), s.BorderColor(kit.TokenBorderSubtle),
 		s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(kit.Space2),
 		s.NoShrink(true),
 	).Children(func() {
 		ui.Text(msg).Style(
 			s.Grow(1), s.MinWidth(0), s.FontSize(mCaptionSize), s.TextColor(s.Palette.Text),
 		)
-		ui.Button(actionLabel).OnClick(action).
-			Style(s.Height(mCompactBtnH), s.Padding(0, kit.Space3), s.FontSize(mCaptionSize))
+		mCompactButton(kit.BtnSecondary, nil, actionLabel, disabled, action).Style(s.NoShrink(true))
 	})
 }
 
-// actionMenuSheet 以 Atlas 统一卡片风格展示长按菜单与顶栏会话操作菜单。
+// actionMenuSheet 以 Atlas 统一固定顶栏与圆角卡片风格展示长按菜单与顶栏会话操作菜单。
 func (a *App) actionMenuSheet() {
 	uimobile.Sheet(a.menuOpen, uimobile.SheetOptions{
 		DetentsFunc: func() []float32 {
@@ -579,37 +663,24 @@ func (a *App) actionMenuSheet() {
 		},
 		Label: "操作菜单",
 	}, func() {
-		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
-			ui.Column().Style(
-				s.Width(s.Fill), s.Padding(kit.Space3, kit.Space4, kit.Space6, kit.Space4),
-				s.Gap(kit.Space3),
-			).Children(func() {
-				ui.Dynamic(func() {
-					a.menuRev.Get()
-					ui.Column().Style(
-						s.Width(s.Fill), s.Gap(kit.Space1/2), s.Padding(0, kit.Space1),
-					).Children(func() {
-						if a.menuTitle != "" {
-							ui.Text(a.menuTitle).Style(
-								s.FontSize(mHeadingSize), s.FontWeight(s.Semibold),
-								s.SingleLine(true),
-							)
+		titleFn := func() string {
+			a.menuRev.Get()
+			return cmp.Or(a.menuTitle, "操作")
+		}
+		subtitleFn := func() string {
+			a.menuRev.Get()
+			return a.menuSubtitle
+		}
+		sheetScaffold(titleFn, subtitleFn, nil, func() {
+			ui.Dynamic(func() {
+				a.menuRev.Get()
+				ui.Column().Style(mCardGroupStyle).Children(func() {
+					for i, act := range a.menuActions {
+						if i > 0 {
+							ui.Divider()
 						}
-						if a.menuSubtitle != "" {
-							ui.Text(a.menuSubtitle).Style(
-								s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-								s.SingleLine(true),
-							)
-						}
-					})
-					ui.Column().Style(mCardGroupStyle).Children(func() {
-						for i, act := range a.menuActions {
-							if i > 0 {
-								ui.Divider()
-							}
-							a.renderMenuActionRow(i, act)
-						}
-					})
+						a.renderMenuActionRow(i, act)
+					}
 				})
 			})
 		})
@@ -647,27 +718,31 @@ func (a *App) renameSheet() {
 	c := ui.Current()
 	uimobile.Sheet(a.renameOpen, uimobile.SheetOptions{
 		Detents: []float32{0.38},
+		Label:   "重命名会话",
 	}, func() {
 		var inputEl ui.Element
+		hasErr := func() bool { return a.renameErr.Get() != "" }
+		saveDisabled := func() bool {
+			a.connRev.Get()
+			return a.renameBusy.Get() || a.client == nil
+		}
 		ui.Column().Style(
 			s.Width(s.Fill), s.Padding(kit.Space4, kit.Space4, kit.Space6, kit.Space4),
 			s.Gap(kit.Space3),
 		).Children(func() {
 			ui.Text("重命名会话").Style(s.FontSize(mHeadingSize), s.FontWeight(s.Semibold))
-			ui.TextInput(a.renameInput).
-				Placeholder("输入新标题").
+			mTextField("m-rename-input", a.renameInput, "输入新标题", hasErr).
+				ReturnKey(ui.ReturnDone).
 				OnSubmit(a.submitRename).
-				Style(s.Width(s.Fill), s.Height(mButtonHeight), s.FontSize(mUISize)).
+				Style(s.Width(s.Fill)).
 				Ref(&inputEl)
-			ui.Show(func() bool { return a.renameErr.Get() != "" }, func() {
+			ui.Show(hasErr, func() {
 				ui.Text(a.renameErr).Style(
 					s.FontSize(mCaptionSize), s.TextColor(s.Palette.Danger),
 				)
 			})
-			ui.PrimaryButton("保存").
-				Disabled(a.renameBusy).
-				OnClick(a.submitRename).
-				Style(s.Width(s.Fill), s.Height(mButtonHeight), s.FontSize(mUISize))
+			mButton(kit.BtnPrimary, nil, "保存", saveDisabled, a.submitRename).
+				Style(s.Width(s.Fill))
 		})
 		ui.Effect(func() {
 			if a.renameOpen.Get() {
@@ -704,19 +779,14 @@ func (a *App) deleteConfirmSheet() {
 				ui.Text(title).Style(s.FontSize(mHeadingSize), s.FontWeight(s.Semibold))
 				ui.Text(desc).Style(s.FontSize(mBodySize), s.TextColor(s.Palette.TextMuted))
 				ui.Row().Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
-					ui.Button("取消").OnClick(func() { a.deleteConfirmOpen.Set(false) }).Style(
-						s.Grow(1), s.NoShrink(false), s.Shrink(1),
-						s.Height(mButtonHeight), s.FontSize(mUISize),
-					)
-					ui.Button(action).OnClick(func() {
+					mButton(kit.BtnSecondary, nil, "取消", false, func() {
+						a.deleteConfirmOpen.Set(false)
+					}).AutoFocus().Style(s.Grow(1), s.NoShrink(false), s.Shrink(1))
+					mButton(kit.BtnDanger, nil, action, false, func() {
 						id := a.deleteConfirmID
 						a.deleteConfirmOpen.Set(false)
 						a.deleteSession(id, removeOnly)
-					}).Style(
-						s.Grow(1), s.NoShrink(false), s.Shrink(1),
-						s.Height(mButtonHeight), s.FontSize(mUISize),
-						s.Background(kit.TokenFillDangerSubtle), s.TextColor(s.Palette.Danger),
-					)
+					}).Style(s.Grow(1), s.NoShrink(false), s.Shrink(1))
 				})
 			})
 		})

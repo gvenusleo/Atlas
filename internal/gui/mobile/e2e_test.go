@@ -3,6 +3,7 @@ package mobile_test
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -338,7 +339,7 @@ func TestMobileRemoteConnectCreateStreamAndToolE2E(t *testing.T) {
 	tt.Advance(time.Second)
 	openDrawer(t, tt)
 	waitForUI(t, tt, "新主机抽屉中无旧会话", func() bool {
-		return tt.HasText("暂无会话") && !tt.HasText("请在桌面工作目录创建文件")
+		return tt.HasText("没有会话") && !tt.HasText("请在桌面工作目录创建文件")
 	})
 
 	assertReactiveHealth(t, tt)
@@ -425,10 +426,10 @@ func TestMobileRemoteConfigCancelAndReconnectCatchupE2E(t *testing.T) {
 		t.Fatal("等待阻塞请求进入 LLM 超时")
 	}
 	waitForUI(t, tt, "显示运行中与停止按钮", func() bool {
-		_, ok := tt.Find("停止")
+		_, ok := tt.Find("停止当前轮")
 		return ok && tt.HasText("运行中")
 	})
-	if err := tt.Click("停止"); err != nil {
+	if err := tt.Click("停止当前轮"); err != nil {
 		t.Fatalf("点击停止失败：%v", err)
 	}
 	waitForUI(t, tt, "运行已停止", func() bool { return !tt.HasText("运行中") })
@@ -760,20 +761,24 @@ func TestMobileDesktopParityAndAutoHistoryE2E(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("等待阻塞请求超时")
 	}
-	if err := tt.Focus(mobilePromptPlaceholder); err != nil {
+	waitForUI(t, tt, "进入运行态并切换排队占位提示", func() bool {
+		_, hasInput := tt.Find("输入要排队发送的消息…")
+		return hasInput
+	})
+	if err := tt.Focus("输入要排队发送的消息…"); err != nil {
 		t.Fatalf("聚焦输入框失败：%v", err)
 	}
 	tt.Type("排队下一轮")
 	waitForUI(t, tt, "运行中打字时同时保留下一轮发送与停止按钮", func() bool {
 		_, hasQueueSend := tt.Find("下一轮发送")
-		_, hasStop := tt.Find("停止")
+		_, hasStop := tt.Find("停止当前轮")
 		return hasQueueSend && hasStop
 	})
-	if err := tt.Click("停止"); err != nil {
+	if err := tt.Click("停止当前轮"); err != nil {
 		t.Fatalf("点击停止失败：%v", err)
 	}
 	waitForUI(t, tt, "停止完成", func() bool {
-		_, hasStop := tt.Find("停止")
+		_, hasStop := tt.Find("停止当前轮")
 		return !hasStop
 	})
 
@@ -783,9 +788,9 @@ func TestMobileDesktopParityAndAutoHistoryE2E(t *testing.T) {
 	}
 	tt.Advance(300 * time.Millisecond)
 	waitForUI(t, tt, "会话操作菜单展示删除会话入口", func() bool {
-		return tt.HasText("删除会话…")
+		return tt.HasText("删除此会话…")
 	})
-	if err := tt.Click("删除会话…"); err != nil {
+	if err := tt.Click("删除此会话…"); err != nil {
 		t.Fatalf("点击删除会话失败：%v", err)
 	}
 	tt.Advance(300 * time.Millisecond)
@@ -803,8 +808,8 @@ func TestMobileDesktopParityAndAutoHistoryE2E(t *testing.T) {
 		t.Fatalf("再次打开会话操作菜单失败：%v", err)
 	}
 	tt.Advance(300 * time.Millisecond)
-	waitForUI(t, tt, "会话操作菜单就绪", func() bool { return tt.HasText("删除会话…") })
-	if err := tt.Click("删除会话…"); err != nil {
+	waitForUI(t, tt, "会话操作菜单就绪", func() bool { return tt.HasText("删除此会话…") })
+	if err := tt.Click("删除此会话…"); err != nil {
 		t.Fatalf("点击删除会话失败：%v", err)
 	}
 	tt.Advance(300 * time.Millisecond)
@@ -1016,8 +1021,8 @@ func TestMobileConnRevPreservesFocusClearPairingConfirmAndLocalOnlyE2E(t *testin
 		t.Fatalf("打开设置页失败：%v", err)
 	}
 	tt.Advance(350 * time.Millisecond)
-	waitForUI(t, tt, "设置页展示清除配对", func() bool { return tt.HasText("清除配对") })
-	if err := tt.Click("清除配对"); err != nil {
+	waitForUI(t, tt, "设置页展示清除配对", func() bool { return tt.HasText("清除配对…") })
+	if err := tt.Click("清除配对…"); err != nil {
 		t.Fatalf("点击清除配对失败：%v", err)
 	}
 	tt.Advance(300 * time.Millisecond)
@@ -1029,9 +1034,9 @@ func TestMobileConnRevPreservesFocusClearPairingConfirmAndLocalOnlyE2E(t *testin
 	}
 	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "取消后保留配对状态", func() bool {
-		return !tt.HasText("清除配对信息？") && tt.HasText("清除配对")
+		return !tt.HasText("清除配对信息？") && tt.HasText("清除配对…")
 	})
-	if err := tt.Click("清除配对"); err != nil {
+	if err := tt.Click("清除配对…"); err != nil {
 		t.Fatalf("再次点击清除配对失败：%v", err)
 	}
 	tt.Advance(300 * time.Millisecond)
@@ -1197,7 +1202,7 @@ func TestMobileDrawerShowsDesktopRunningSessionE2E(t *testing.T) {
 		t.Fatalf("打开运行中会话失败：%v", err)
 	}
 	waitForUI(t, tt, "进入运行中会话并显示停止按钮", func() bool {
-		_, hasStop := tt.Find("停止")
+		_, hasStop := tt.Find("停止当前轮")
 		return hasStop
 	})
 	openDrawer(t, tt)
@@ -1358,7 +1363,7 @@ func TestMobileUXLongPressSearchAndPickersE2E(t *testing.T) {
 	})
 	longPressLabel(t, tt, "架构梳理任务-1")
 	waitForUI(t, tt, "长按会话行弹出操作菜单", func() bool {
-		return tt.HasText("重命名…") && tt.HasText("复制目录路径") && tt.HasText("删除会话…")
+		return tt.HasText("重命名…") && tt.HasText("复制目录路径") && tt.HasText("删除此会话…")
 	})
 	if err := tt.Click("重命名…"); err != nil {
 		t.Fatalf("点击重命名失败：%v", err)
@@ -1453,14 +1458,14 @@ func TestMobileUXLongPressSearchAndPickersE2E(t *testing.T) {
 	}
 	tt.Advance(300 * time.Millisecond)
 	waitForUI(t, tt, "独立工作目录面板展开且不含 Agent 选择", func() bool {
-		return tt.HasText("alpha-repo") && tt.HasText("输入其他路径…") && !tt.HasText("选择 Agent")
+		return tt.HasText("alpha-repo") && tt.HasText("输入其他路径") && !tt.HasText("选择 Agent")
 	})
 	if err := tt.Click(dirAlpha); err != nil {
 		t.Fatalf("切换工作目录失败：%v", err)
 	}
 	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "工作目录切换生效", func() bool {
-		return tt.HasText("alpha-repo") && !tt.HasText("输入其他路径…")
+		return tt.HasText("alpha-repo") && !tt.HasText("输入其他路径")
 	})
 
 	if err := tt.Click("模型配置"); err != nil {
@@ -1890,6 +1895,251 @@ func TestMobileExternalAgentAndConfigPickersE2E(t *testing.T) {
 	waitForUI(t, tt, "后台重连成功且停留在设置页", func() bool {
 		_, hasBack := tt.Find("返回")
 		return tt.HasText("已连接") && hasBack && tt.HasText("外观")
+	})
+	assertReactiveHealth(t, tt)
+}
+
+type resilienceSpyService struct {
+	*externalConfigSpyService
+	failSendCh   chan struct{}
+	sendBlockCh  chan struct{}
+	failNextSend bool
+}
+
+func (s *resilienceSpyService) SendPrompt(
+	_ context.Context, _ protocol.SendPromptRequest,
+) (protocol.SendPromptResponse, error) {
+	s.mu.Lock()
+	fail := s.failNextSend
+	s.failNextSend = false
+	block := s.sendBlockCh
+	entered := s.failSendCh
+	s.mu.Unlock()
+	if fail {
+		if entered != nil {
+			close(entered)
+		}
+		if block != nil {
+			<-block
+		}
+		return protocol.SendPromptResponse{}, errors.New("模拟发送失败")
+	}
+	return protocol.SendPromptResponse{}, nil
+}
+
+// 移动端黑盒端到端测试：验证移动端与桌面端一致性优化项：
+// 1. 用户消息「填入输入框」与 Mermaid 触屏常显展开按钮 + 「预览 / 源码」分段切换；
+// 2. 抽屉目录分组平滑折叠展开与长按「新建会话」按 Agent 新建菜单；
+// 3. 外部 Agent 断连横幅展开 stderr 日志；
+// 4. 发送失败时保留「未发送的草稿」并支持 Toast「撤销」与「追加到输入框」。
+func TestMobileConsistencyAndResilienceE2E(t *testing.T) {
+	base := newExternalConfigSpyService()
+	base.sessions = []protocol.SessionInfo{
+		{
+			SessionID: "ext-saved-1",
+			AgentID:   "ext",
+			Cwd:       "/tmp/workspace",
+			Title:     "图表演示会话",
+		},
+	}
+	spy := &resilienceSpyService{
+		externalConfigSpyService: base,
+		failSendCh:               make(chan struct{}),
+		sendBlockCh:              make(chan struct{}),
+		failNextSend:             true,
+	}
+	dir := t.TempDir()
+	auth, err := ws.OpenAuthStore(dir)
+	if err != nil {
+		t.Fatalf("创建远程认证存储失败：%v", err)
+	}
+	srv := ws.NewServer(func(sub protocol.Subscriber) protocol.Service {
+		spy.mu.Lock()
+		spy.sub = sub
+		spy.mu.Unlock()
+		return spy
+	}, ws.ServerOptions{
+		CertDir:    dir,
+		Auth:       auth,
+		DefaultCwd: func() string { return "/tmp/workspace" },
+	})
+	st, err := srv.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("启动 ws.Server 失败：%v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Close(ctx)
+	})
+	pairing, err := auth.CreatePairing(time.Minute)
+	if err != nil {
+		t.Fatalf("生成配对码失败：%v", err)
+	}
+
+	_, tt := mountMobileApp(t)
+	pairFromLanding(t, tt, ws.BuildPairingURI(st.URLs[0], st.Fingerprint, pairing.Code))
+
+	// 1. 抽屉长按「新建会话」弹出按 Agent 新建菜单，且目录组支持平滑折叠与展开。
+	openDrawer(t, tt)
+	waitForUI(t, tt, "抽屉列出外部会话", func() bool {
+		return tt.HasText("图表演示会话") && tt.HasText("workspace")
+	})
+	if err := tt.Click("切换分组 workspace"); err != nil {
+		t.Fatalf("折叠目录组失败：%v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	waitForUI(t, tt, "目录组折叠并显示计数", func() bool {
+		return tt.HasText("workspace · 1") && !tt.HasText("图表演示会话")
+	})
+	if err := tt.Click("切换分组 workspace"); err != nil {
+		t.Fatalf("展开目录组失败：%v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	waitForUI(t, tt, "目录组重新展开", func() bool {
+		return tt.HasText("图表演示会话")
+	})
+	longPressLabel(t, tt, "新建会话")
+	waitForUI(t, tt, "长按新建会话弹出按 Agent 新建菜单", func() bool {
+		return tt.HasText("使用 Atlas（内置）新建会话") && tt.HasText("使用 ExtCoder 新建会话")
+	})
+	tt.FingerDown(ui.Point{X: 195, Y: 30})
+	tt.FingerUp(ui.Point{X: 195, Y: 30})
+	tt.Advance(450 * time.Millisecond)
+
+	// 2. 搜索页按解析后的 Agent 名称匹配，并按「Agent · 目录」格式展示副文本。
+	if err := tt.Click("搜索"); err != nil {
+		t.Fatalf("打开搜索页失败：%v", err)
+	}
+	tt.Advance(350 * time.Millisecond)
+	tt.Type("ExtCoder")
+	tt.Frame()
+	waitForUI(t, tt, "按解析后的外部 Agent 名称命中会话并展示副文本", func() bool {
+		return tt.HasText("图表演示会话") && tt.HasText("ExtCoder · workspace")
+	})
+	if err := tt.Click("图表演示会话"); err != nil {
+		t.Fatalf("从搜索页打开会话失败：%v", err)
+	}
+	tt.Advance(350 * time.Millisecond)
+
+	// 3. 推送含 Mermaid 图表的助手回复，验证「填入输入框」及触屏 Mermaid 展开与「预览 / 源码」切换。
+	spy.mu.Lock()
+	sub := spy.sub
+	spy.mu.Unlock()
+	sub.Receive(protocol.Notification{
+		SessionID: "ext-saved-1",
+		Seq:       1,
+		Update: protocol.UserMessageChunk{
+			Content: protocol.Text("画出流程"),
+			At:      time.Now(),
+		},
+	})
+	sub.Receive(protocol.Notification{
+		SessionID: "ext-saved-1",
+		Seq:       2,
+		Update: protocol.AgentMessageChunk{
+			Content: protocol.Text("```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n```\n"),
+		},
+	})
+	sub.Receive(protocol.Notification{
+		SessionID: "ext-saved-1",
+		Seq:       3,
+		Update: protocol.RunStateUpdate{
+			RunID:   1,
+			Version: 1,
+			Running: false,
+		},
+	})
+	waitForUI(t, tt, "显示填入输入框与 Mermaid 触屏展开按钮", func() bool {
+		_, hasRefill := tt.Find("填入输入框")
+		_, hasExpand := tt.Find("展开图表")
+		return hasRefill && hasExpand
+	})
+	if err := tt.Click("填入输入框"); err != nil {
+		t.Fatalf("点击填入输入框失败：%v", err)
+	}
+	waitForUI(t, tt, "用户消息已回填至输入框", func() bool {
+		return tt.HasText("画出流程")
+	})
+	if err := tt.Click("展开图表"); err != nil {
+		t.Fatalf("点击展开图表失败：%v", err)
+	}
+	tt.Advance(350 * time.Millisecond)
+	waitForUI(t, tt, "Mermaid Sheet 展示预览与源码切换", func() bool {
+		return tt.HasText("预览") && tt.HasText("源码")
+	})
+	if err := tt.Click("源码"); err != nil {
+		t.Fatalf("切换到 Mermaid 源码视图失败：%v", err)
+	}
+	waitForUI(t, tt, "Mermaid 源码模式生效", func() bool {
+		_, hasCopy := tt.Find("复制")
+		return hasCopy && tt.HasText("源码")
+	})
+	if err := tt.Click("完成"); err != nil {
+		t.Fatalf("关闭 Mermaid Sheet 失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+
+	// 4. 验证发送失败且输入框已有新草稿时保留「未发送的草稿」，支持 Toast「撤销」与「追加到输入框」。
+	if err := tt.Click("发送"); err != nil {
+		t.Fatalf("发送失败测试消息时点击发送失败：%v", err)
+	}
+	select {
+	case <-spy.failSendCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待进入模拟失败的 SendPrompt 超时")
+	}
+	if err := tt.Focus(mobilePromptPlaceholder); err != nil {
+		t.Fatalf("发送期间聚焦输入框失败：%v", err)
+	}
+	tt.Type("新输入内容")
+	close(spy.sendBlockCh)
+	waitForUI(t, tt, "展示未发送的草稿与追加按钮", func() bool {
+		return tt.HasText("未发送的草稿") && tt.HasText("追加到输入框")
+	})
+	if err := tt.Click("移除草稿"); err != nil {
+		t.Fatalf("移除草稿失败：%v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	waitForUI(t, tt, "移除草稿后弹出可撤销 Toast", func() bool {
+		return !tt.HasExactText("未发送的草稿") && tt.HasText("已移除未发送的草稿") && tt.HasText("撤销")
+	})
+	if err := tt.Click("撤销"); err != nil {
+		t.Fatalf("点击撤销恢复草稿失败：%v", err)
+	}
+	waitForUI(t, tt, "撤销后未发送的草稿恢复", func() bool {
+		return tt.HasText("未发送的草稿") && tt.HasText("追加到输入框")
+	})
+	if err := tt.Click("追加到输入框"); err != nil {
+		t.Fatalf("点击追加到输入框失败：%v", err)
+	}
+	waitForUI(t, tt, "草稿已追加回输入框并清出队列面板", func() bool {
+		return !tt.HasText("未发送的草稿")
+	})
+
+	// 5. 验证外部 Agent 断连横幅支持展开与收起 stderr 日志。
+	sub.Receive(protocol.Notification{
+		Update: protocol.AgentStateUpdate{
+			AgentID: "ext",
+			Status:  protocol.AgentDisconnected,
+			Error:   "外部进程已退出",
+			Stderr:  "stderr-trace-line-42",
+		},
+	})
+	waitForUI(t, tt, "断连横幅显示查看日志按钮", func() bool {
+		return tt.HasText("外部进程已退出") && tt.HasText("查看日志")
+	})
+	if err := tt.Click("查看日志"); err != nil {
+		t.Fatalf("展开 stderr 日志失败：%v", err)
+	}
+	waitForUI(t, tt, "展开后展示 stderr 内容", func() bool {
+		return tt.HasText("stderr-trace-line-42") && tt.HasText("收起日志")
+	})
+	if err := tt.Click("收起日志"); err != nil {
+		t.Fatalf("收起 stderr 日志失败：%v", err)
+	}
+	waitForUI(t, tt, "收起后隐藏 stderr 内容", func() bool {
+		return !tt.HasText("stderr-trace-line-42") && tt.HasText("查看日志")
 	})
 	assertReactiveHealth(t, tt)
 }

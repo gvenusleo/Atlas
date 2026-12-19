@@ -17,11 +17,20 @@ import (
 const (
 	planScrollHeight = 180
 	planIconSlotH    = 18
+	planTouchMinH    = 40
+	planTouchFont    = CaptionSize + 1
 )
 
-var planTriggerStyle = s.Of(
-	s.Align(s.Center), s.Gap(Space2), s.Padding(Space2, Space3),
-	s.Hover(s.Background(TokenFillHover)),
+var (
+	planTriggerStyle = s.Of(
+		s.Align(s.Center), s.Gap(Space2), s.Padding(Space2, Space3),
+		s.Hover(s.Background(TokenFillHover)),
+		s.Pressed(s.Background(TokenFillPressed)),
+	)
+	planTouchTriggerStyle = s.Of(
+		planTriggerStyle,
+		s.MinHeight(planTouchMinH),
+	)
 )
 
 // PlanPanel 在输入卡上方以可折叠卡片展示 Agent 推送的活跃计划（支持清单与 Markdown）。
@@ -30,9 +39,33 @@ func PlanPanel(
 	open *ui.Signal[bool],
 	renderMarkdown func(md string),
 ) {
+	planPanel(plansFn, open, false, renderMarkdown)
+}
+
+// PlanPanelTouch 渲染适配移动端触控热区与字号的活跃计划卡片。
+func PlanPanelTouch(
+	plansFn func() []protocol.PlanState,
+	open *ui.Signal[bool],
+	renderMarkdown func(md string),
+) {
+	planPanel(plansFn, open, true, renderMarkdown)
+}
+
+func planPanel(
+	plansFn func() []protocol.PlanState,
+	open *ui.Signal[bool],
+	touchMode bool,
+	renderMarkdown func(md string),
+) {
 	plansMemo := ui.NewMemoFunc(plansFn, EqualPlans)
 	hasPlans := func() bool {
 		return len(plansMemo.Get()) > 0
+	}
+	trigStyle := planTriggerStyle
+	fontSize := float32(CaptionSize)
+	if touchMode {
+		trigStyle = planTouchTriggerStyle
+		fontSize = planTouchFont
 	}
 	ui.Show(hasPlans, func() {
 		summary := func() string {
@@ -44,12 +77,12 @@ func PlanPanel(
 			s.BorderColor(TokenBorderSubtle), s.Overflow(s.Clip),
 		).Children(func() {
 			p := ui.CollapsibleBase(open)
-			p.Trigger.Style(planTriggerStyle).Label(summary).Children(func() {
+			p.Trigger.Style(trigStyle).Label(summary).Children(func() {
 				ui.Icon(ListIcon).Style(
 					s.FontSize(IconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
 				)
 				ui.Text(summary).Style(
-					s.FontSize(CaptionSize), s.TextColor(s.Palette.Text),
+					s.FontSize(fontSize), s.TextColor(s.Palette.Text),
 					s.SingleLine(true), s.Grow(1), s.MinWidth(0),
 				)
 				ui.Icon(ChevronIcon).Style(
@@ -67,7 +100,7 @@ func PlanPanel(
 				panel.Style(CollapsiblePanelAttr)
 				ui.ScrollView().Style(s.MaxHeight(planScrollHeight)).Children(func() {
 					ui.Column().Style(
-						s.Padding(0, Space3, Space2+2, Space3), s.Gap(Space2),
+						s.Padding(0, Space3, Space2, Space3), s.Gap(Space2),
 					).Children(func() {
 						ui.Dynamic(func() {
 							for i, pl := range plansMemo.Get() {
@@ -76,7 +109,7 @@ func PlanPanel(
 									ui.Divider().Key("div-" + key)
 								}
 								ui.Column().Key(key).Style(s.Gap(Space1)).Children(func() {
-									drawPlanState(pl, renderMarkdown)
+									drawPlanState(pl, fontSize, renderMarkdown)
 								})
 							}
 						})
@@ -101,10 +134,10 @@ func EqualPlans(a, b []protocol.PlanState) bool {
 	return true
 }
 
-func drawPlanState(pl protocol.PlanState, renderMarkdown func(md string)) {
+func drawPlanState(pl protocol.PlanState, fontSize float32, renderMarkdown func(md string)) {
 	if pl.Title != "" {
 		ui.Text(pl.Title).Style(
-			s.FontSize(CaptionSize), s.FontWeight(s.Bold), s.TextColor(s.Palette.TextMuted),
+			s.FontSize(fontSize), s.FontWeight(s.Bold), s.TextColor(s.Palette.TextMuted),
 		)
 	}
 	if pl.Markdown != "" && renderMarkdown != nil {
@@ -132,7 +165,7 @@ func drawPlanState(pl protocol.PlanState, renderMarkdown func(md string)) {
 					color = s.Palette.TextMuted
 				}
 				ui.Text(e.Content).Style(
-					s.FontSize(CaptionSize), s.TextColor(color), s.Grow(1), s.MinWidth(0),
+					s.FontSize(fontSize), s.TextColor(color), s.Grow(1), s.MinWidth(0),
 				)
 			})
 		}

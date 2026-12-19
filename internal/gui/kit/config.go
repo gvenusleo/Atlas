@@ -287,3 +287,95 @@ func VisibleGroupSessions(
 	}
 	return sessions[:GroupSessionLimit]
 }
+
+// OptionValueGroup 表示按提供方或协议分组归类后的一组配置项值。
+type OptionValueGroup struct {
+	Title  string
+	Values []protocol.ConfigValue
+}
+
+// GroupOptionValues 按协议声明的 Group 字段对配置项值做稳定分组。
+func GroupOptionValues(opt protocol.ConfigOption) []OptionValueGroup {
+	var groups []OptionValueGroup
+	index := make(map[string]int)
+	for _, v := range opt.Options {
+		g := v.Group
+		i, ok := index[g]
+		if !ok {
+			i = len(groups)
+			index[g] = i
+			groups = append(groups, OptionValueGroup{Title: g})
+		}
+		groups[i].Values = append(groups[i].Values, v)
+	}
+	if len(groups) == 1 && groups[0].Title != "" {
+		groups[0].Title = ""
+	}
+	return groups
+}
+
+// ModelProviders 提取模型选项中去重并排序后的提供方列表。
+func ModelProviders(values []protocol.ConfigValue) []string {
+	var providers []string
+	for _, v := range values {
+		if p := ModelProvider(v.Value); p != "" && !slices.Contains(providers, p) {
+			providers = append(providers, p)
+		}
+	}
+	slices.Sort(providers)
+	return providers
+}
+
+// FilterModelGroups 按查询词过滤内置模型列表并按提供方分组（单提供方时归并到「模型」）。
+func FilterModelGroups(opt protocol.ConfigOption, query string) []OptionValueGroup {
+	providers := ModelProviders(opt.Options)
+	matches := func(v protocol.ConfigValue) bool {
+		if query == "" {
+			return true
+		}
+		return strings.Contains(strings.ToLower(cmp.Or(v.Name, v.Value)), query) ||
+			strings.Contains(strings.ToLower(v.Value), query) ||
+			strings.Contains(strings.ToLower(ModelProvider(v.Value)), query)
+	}
+	if len(providers) <= 1 {
+		var vals []protocol.ConfigValue
+		for _, v := range opt.Options {
+			if matches(v) {
+				vals = append(vals, v)
+			}
+		}
+		if len(vals) == 0 {
+			return nil
+		}
+		return []OptionValueGroup{{Title: "模型", Values: vals}}
+	}
+	var groups []OptionValueGroup
+	for _, prov := range providers {
+		var vals []protocol.ConfigValue
+		for _, v := range opt.Options {
+			if ModelProvider(v.Value) == prov && matches(v) {
+				vals = append(vals, v)
+			}
+		}
+		if len(vals) > 0 {
+			groups = append(groups, OptionValueGroup{Title: prov, Values: vals})
+		}
+	}
+	var others []protocol.ConfigValue
+	for _, v := range opt.Options {
+		if ModelProvider(v.Value) == "" && matches(v) {
+			others = append(others, v)
+		}
+	}
+	if len(others) > 0 {
+		groups = append(groups, OptionValueGroup{Title: "其他", Values: others})
+	}
+	return groups
+}
+
+// HasExternalSession 报告会话列表中是否存在外部 Agent 会话。
+func HasExternalSession(sessions []protocol.SessionInfo) bool {
+	return slices.ContainsFunc(sessions, func(info protocol.SessionInfo) bool {
+		return info.AgentID != ""
+	})
+}

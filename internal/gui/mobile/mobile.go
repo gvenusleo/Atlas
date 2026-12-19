@@ -162,9 +162,8 @@ type App struct {
 	lightboxZoom   *ui.Signal[uimobile.Zoom]
 	mermaidOpen    *ui.Signal[bool]
 	mermaidJob     *ui.Signal[*kit.MermaidLayout]
+	mermaidMode    *ui.Signal[int]
 	mermaidZoom    *ui.Signal[uimobile.Zoom]
-	toastSig       *ui.Signal[string]
-	cancelToast    func()
 	lifecycleOff   []func()
 	sessionsReqGen int
 }
@@ -211,14 +210,18 @@ func loadMobilePrefs(persist bool) mobilePrefs {
 func newApp(persist bool) *App {
 	p := loadMobilePrefs(persist)
 	router := ui.NewRouter("/")
-	router.Transition = ui.PageSlide
+	if runtime.GOOS == "android" {
+		router.Transition = ui.PageSlideFade
+	} else {
+		router.Transition = ui.PageSlide
+	}
 	a := &App{
 		router:              router,
 		persistPrefs:        persist,
 		prefs:               p,
 		themeCfg:            ui.NewSignal(kit.ThemeConfig{Palette: p.Palette}),
 		themeSrc:            ui.NewSignal(p.Theme),
-		themeIdx:            ui.NewSignal(themeOptionIndex(p.Theme)),
+		themeIdx:            ui.NewSignal(kit.ThemeOptionIndex(p.Theme)),
 		paletteSig:          ui.NewSignal(p.Palette),
 		clockTick:           ui.NewSignal(0),
 		pairInput:           ui.NewSignal(""),
@@ -257,8 +260,8 @@ func newApp(persist bool) *App {
 		lightboxZoom:        ui.NewSignal(uimobile.Zoom{Scale: 1}),
 		mermaidOpen:         ui.NewSignal(false),
 		mermaidJob:          ui.NewSignal[*kit.MermaidLayout](nil),
+		mermaidMode:         ui.NewSignal(0),
 		mermaidZoom:         ui.NewSignal(uimobile.Zoom{Scale: 1}),
-		toastSig:            ui.NewSignal(""),
 	}
 	// 离开设置页时关闭清除配对确认弹层，防止确认框浮在主页上方。
 	router.BeforeNavigate = func(ev ui.NavigationEvent) bool {
@@ -334,12 +337,14 @@ func (a *App) closeAllPickers() {
 func (a *App) initRenderers() {
 	math := kit.NewMathRenderer()
 	kit.InitMarkdownOptions(&a.md, mBodySize, mCodeSize, math)
-	kit.InitMarkdownOptions(&a.mdNote, mBodySize-1, mCodeSize, math)
+	kit.InitMarkdownOptions(&a.mdNote, mCaptionSize, mCodeSize, math)
 	a.mermaid = kit.NewMermaidRenderer(a.themeCfg, func(job *kit.MermaidLayout) {
 		a.mermaidJob.Set(job)
+		a.mermaidMode.Set(0)
 		a.mermaidZoom.Set(uimobile.Zoom{Scale: 1})
 		a.mermaidOpen.Set(true)
 	})
+	a.mermaid.TouchMode = true
 }
 
 func (a *App) bindLifecycle() {
@@ -366,10 +371,6 @@ func (a *App) closeAll() {
 		off()
 	}
 	a.lifecycleOff = nil
-	if a.cancelToast != nil {
-		a.cancelToast()
-		a.cancelToast = nil
-	}
 	a.connGen++
 	if cli := a.client; cli != nil {
 		a.client = nil
@@ -483,7 +484,7 @@ func (a *App) deleteSavedCredentials() {
 func (a *App) setThemeSource(src mygo.ThemeSource) {
 	a.prefs.Theme = src
 	a.themeSrc.Set(src)
-	if idx := themeOptionIndex(src); a.themeIdx.Peek() != idx {
+	if idx := kit.ThemeOptionIndex(src); a.themeIdx.Peek() != idx {
 		a.themeIdx.Set(idx)
 	}
 	if a.win != nil {
@@ -515,28 +516,34 @@ func (a *App) refreshOpenToolThemes(sc kit.Scheme) {
 }
 
 func (a *App) showToast(msg string) {
-	if a.cancelToast != nil {
-		a.cancelToast()
-		a.cancelToast = nil
+	if a.mainCtx == nil || msg == "" {
+		return
 	}
-	a.toastSig.Set(msg)
-	if a.mainCtx != nil {
-		a.cancelToast = a.mainCtx.After(toastDuration, func() {
-			a.toastSig.Set("")
-			a.cancelToast = nil
-		})
+	a.mainCtx.AddToast(ui.Toast{
+		ID:      msg,
+		Title:   msg,
+		Timeout: toastDuration,
+	})
+}
+
+func (a *App) showToastAction(msg, action string, onAction func()) {
+	if a.mainCtx == nil || msg == "" {
+		return
 	}
+	a.mainCtx.AddToast(ui.Toast{
+		ID:       msg,
+		Title:    msg,
+		Action:   action,
+		OnAction: onAction,
+		Timeout:  2 * toastDuration,
+	})
 }
 
 func (a *App) peekScheme() kit.Scheme {
 	return kit.SchemeByID(a.themeCfg.Peek().Palette)
 }
 
-func bump(sig *ui.Signal[int]) {
-	if sig != nil {
-		sig.Set(sig.Peek() + 1)
-	}
-}
+func bump(sig *ui.Signal[int]) { kit.Bump(sig) }
 
 func withTimeout() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), requestTimeout)

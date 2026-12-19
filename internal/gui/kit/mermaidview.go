@@ -30,6 +30,11 @@ var (
 		s.GroupHover(s.Opacity(1)),
 		s.GroupFocusWithin(s.Opacity(1)),
 	)
+	diagramTouchActionStyle = s.Of(
+		s.Width(ControlHeightMD+Space1), s.Height(ControlHeightMD+Space1),
+		s.Background(TokenSurfaceElevated),
+		s.BorderWidth(1), s.BorderColor(TokenBorderSubtle),
+	)
 )
 
 // UseCodeBlocks 将 mermaid 代码块渲染器绑定到 Markdown 选项。
@@ -92,7 +97,7 @@ func (m *MermaidRenderer) showCodeBlock(
 			}
 			if job != nil && job.Err != "" {
 				ui.Row().Key("mermaid-err").Style(
-					s.Align(s.Center), s.Gap(Space2), s.Padding(Space1+1, Space2+2),
+					s.Align(s.Center), s.Gap(Space2), s.Padding(Space1, Space2),
 					s.Margin(0, 0, Space1, 0), s.Radius(RadiusSM),
 					s.Background(BannerBg(s.Palette.Warning)),
 					s.BorderWidth(1), s.BorderColor(s.Palette.Warning),
@@ -156,8 +161,15 @@ func (m *MermaidRenderer) showDiagram(
 		DrawMermaid(box, job, m.ThemeCfg, func(r ui.Rect) (float32, float32, float64) {
 			return r.X, r.Y, FitMermaid(r, job)
 		})
+		if m.TouchMode && m.OnExpand != nil {
+			box.OnClick(func() { m.OnExpand(job) })
+		}
+		gap := float32(2)
+		if m.TouchMode {
+			gap = Space1
+		}
 		ui.Row().Key(job).Style(
-			s.Gap(2), s.Position(s.Absolute), s.Top(0), s.Right(0),
+			s.Gap(gap), s.Position(s.Absolute), s.Top(0), s.Right(0),
 		).Children(func() {
 			m.showDiagramActions(job)
 		})
@@ -185,6 +197,12 @@ func (m *MermaidRenderer) showDiagramActions(job *MermaidLayout) {
 		}
 		return "复制源码"
 	}
+	actionStyle := diagramActionStyle
+	iconSize := float32(IconSM)
+	if m.TouchMode {
+		actionStyle = diagramTouchActionStyle
+		iconSize = IconMD
+	}
 	ui.ButtonBase().OnClick(func() {
 		mygo.Clipboard.WriteText(job.Source)
 		copied.Set(true)
@@ -192,16 +210,16 @@ func (m *MermaidRenderer) showDiagramActions(job *MermaidLayout) {
 			cancel()
 		}
 		cancel = c.After(mermaidCopiedFor, func() { copied.Set(false) })
-	}).Label("复制源码").Style(diagramQuietBtnStyle, diagramActionStyle).Tooltip(copyTip).
+	}).Label("复制源码").Style(diagramQuietBtnStyle, actionStyle).Tooltip(copyTip).
 		Children(func() {
-			ui.Icon(copyGlyph).Style(s.FontSize(IconSM), s.TextColor(s.Palette.TextMuted))
+			ui.Icon(copyGlyph).Style(s.FontSize(iconSize), s.TextColor(s.Palette.TextMuted))
 		})
 
 	if m.OnExpand != nil {
 		ui.ButtonBase().OnClick(func() { m.OnExpand(job) }).Label("展开图表").
-			Style(diagramQuietBtnStyle, diagramActionStyle).Tooltip("展开图表").
+			Style(diagramQuietBtnStyle, actionStyle).Tooltip("展开图表").
 			Children(func() {
-				ui.Icon(ExpandIcon).Style(s.FontSize(IconSM), s.TextColor(s.Palette.TextMuted))
+				ui.Icon(ExpandIcon).Style(s.FontSize(iconSize), s.TextColor(s.Palette.TextMuted))
 			})
 	}
 }

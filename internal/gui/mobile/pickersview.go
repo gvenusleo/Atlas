@@ -19,33 +19,23 @@ const (
 	modelSearchThreshold     = 8
 )
 
-// workspaceSheet 渲染独立工作目录选择面板：圆角单选列表 + 条件搜索过滤 + 收起的自定义路径入口。
+// workspaceSheet 渲染独立工作目录选择面板：固定顶栏 + 圆角单选列表 + 条件搜索 + 平滑折叠自定义路径。
 func (a *App) workspaceSheet() {
 	uimobile.Sheet(a.workspaceOpen, uimobile.SheetOptions{
 		Detents: []float32{0.62, 0.88},
 		Label:   "工作目录",
 	}, func() {
-		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
-			ui.Column().Style(
-				s.Width(s.Fill), s.Padding(kit.Space3, kit.Space4, kit.Space6, kit.Space4),
-				s.Gap(kit.Space3),
-			).Children(func() {
-				ui.Text("工作目录").Style(s.FontSize(mHeadingSize), s.FontWeight(s.Semibold))
-				ui.Show(func() bool {
-					a.sessionsRev.Get()
-					return len(a.workspaces) >= workspaceSearchThreshold
-				}, func() {
-					ui.SearchField(a.workspaceQuery).
-						Placeholder("筛选工作目录").
-						Label("筛选工作目录").
-						Style(
-							s.Width(s.Fill), s.Height(mInputHeight),
-							s.FontSize(mUISize), s.Radius(kit.RadiusMD),
-						)
-				})
-				ui.Dynamic(a.workspaceListSection)
-				a.workspaceCustomPathSection()
+		sheetScaffold("工作目录", nil, func() {
+			sheetDoneButton("完成", func() { a.workspaceOpen.Set(false) })
+		}, func() {
+			ui.Show(func() bool {
+				a.sessionsRev.Get()
+				return len(a.workspaces) >= workspaceSearchThreshold
+			}, func() {
+				mSearchField(a.workspaceQuery, "筛选工作目录", "筛选工作目录")
 			})
+			ui.Dynamic(a.workspaceListSection)
+			a.workspaceCustomPathSection()
 		})
 	})
 }
@@ -69,10 +59,7 @@ func (a *App) workspaceListSection() {
 		if q != "" {
 			msg = "没有匹配的工作目录"
 		}
-		ui.Text(msg).Style(
-			s.Padding(kit.Space4, 0), s.FontSize(mUISize),
-			s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center),
-		)
+		kit.PanelEmpty(kit.FolderIcon, msg, "", mIconLG, mUISize, mCaptionSize, nil)
 		return
 	}
 	ui.Column().Style(mCardGroupStyle).Children(func() {
@@ -95,7 +82,7 @@ func (a *App) workspaceOptionRow(wsPath string, selected bool) {
 		ui.Icon(kit.FolderIcon).Style(
 			s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
 		)
-		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(kit.Space1/2)).Children(func() {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(kit.Space1)).Children(func() {
 			ui.Text(kit.DirShortName(wsPath)).Style(
 				s.FontSize(mUISize), s.FontWeight(s.Medium),
 				s.TextColor(titleColor), s.SingleLine(true),
@@ -114,13 +101,12 @@ func (a *App) workspaceOptionRow(wsPath string, selected bool) {
 
 func (a *App) workspaceCustomPathSection() {
 	ui.Column().Style(mCardGroupStyle).Children(func() {
-		ui.ButtonBase().Label("输入其他路径…").
-			OnClick(func() { a.workspaceCustomOpen.Set(!a.workspaceCustomOpen.Peek()) }).
-			Style(mSheetRowStyle).Children(func() {
+		co := ui.CollapsibleBase(a.workspaceCustomOpen)
+		co.Trigger.Label("输入其他路径").Style(mSheetRowStyle).Children(func() {
 			ui.Icon(kit.PlusIcon).Style(
 				s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
 			)
-			ui.Text("输入其他路径…").Style(
+			ui.Text("输入其他路径").Style(
 				s.Grow(1), s.MinWidth(0), s.FontSize(mUISize), s.TextColor(s.Palette.TextMuted),
 			)
 			ui.Icon(kit.ChevronIcon).Style(
@@ -134,22 +120,26 @@ func (a *App) workspaceCustomPathSection() {
 				}),
 			)
 		})
-		ui.Show(a.workspaceCustomOpen, func() {
+		co.Panel(func(panel ui.Element) {
+			panel.Style(kit.CollapsiblePanelAttr)
 			ui.Divider()
 			ui.Row().Style(
 				s.Width(s.Fill), s.Padding(kit.Space3), s.Gap(kit.Space2), s.Align(s.Center),
 			).Children(func() {
-				ui.TextInput(a.workspaceInput).
-					Placeholder("输入绝对路径").
+				applyDisabled := func() bool {
+					return strings.TrimSpace(a.workspaceInput.Get()) == ""
+				}
+				mTextField("m-ws-custom", a.workspaceInput, "输入绝对路径", false).
+					Keyboard(ui.KeyboardASCII).
+					Autocorrect(false).
+					Capitalize(ui.CapitalizeNone).
+					ReturnKey(ui.ReturnDone).
 					OnSubmit(func() { a.selectWorkspace(a.workspaceInput.Peek()) }).
 					AutoFocus().
-					Style(s.Grow(1), s.MinWidth(0), s.Height(mButtonHeight), s.FontSize(mUISize))
-				ui.PrimaryButton("应用").OnClick(func() {
+					Style(s.Grow(1), s.MinWidth(0))
+				mButton(kit.BtnPrimary, nil, "应用", applyDisabled, func() {
 					a.selectWorkspace(a.workspaceInput.Peek())
-				}).Style(
-					s.Height(mButtonHeight), s.Padding(0, kit.Space4),
-					s.FontSize(mUISize), s.NoShrink(true),
-				)
+				}).Style(s.NoShrink(true))
 			})
 		})
 	})
@@ -165,14 +155,10 @@ func (a *App) agentPickerSheet() {
 		},
 		Label: "选择 Agent",
 	}, func() {
-		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
-			ui.Column().Style(
-				s.Width(s.Fill), s.Padding(kit.Space3, kit.Space4, kit.Space6, kit.Space4),
-				s.Gap(kit.Space3),
-			).Children(func() {
-				ui.Text("选择 Agent").Style(s.FontSize(mHeadingSize), s.FontWeight(s.Semibold))
-				ui.Dynamic(a.agentPickerList)
-			})
+		sheetScaffold("选择 Agent", nil, func() {
+			sheetDoneButton("完成", func() { a.agentPickerOpen.Set(false) })
+		}, func() {
+			ui.Dynamic(a.agentPickerList)
 		})
 	})
 }
@@ -180,10 +166,7 @@ func (a *App) agentPickerSheet() {
 func (a *App) agentPickerList() {
 	a.sessionsRev.Get()
 	if len(a.agents) == 0 {
-		ui.Text("暂无可用 Agent").Style(
-			s.Padding(kit.Space4, 0), s.FontSize(mUISize),
-			s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center),
-		)
+		kit.PanelEmpty(kit.PlugIcon, "暂无可用 Agent", "", mIconLG, mUISize, mCaptionSize, nil)
 		return
 	}
 	curAgent := ""
@@ -217,11 +200,7 @@ func (a *App) agentPickerList() {
 					s.TextColor(textColor), s.SingleLine(true),
 				)
 				if ag.Status == protocol.AgentDisconnected || ag.Status == protocol.AgentError {
-					ui.Box().Style(
-						s.Width(kit.StatusDotSize+1), s.Height(kit.StatusDotSize+1),
-						s.Radius((kit.StatusDotSize+1)/2), s.Background(s.Palette.Danger),
-						s.NoShrink(true),
-					)
+					kit.InlineStatusDot(s.Palette.Danger)
 				}
 				if selected {
 					ui.Icon(kit.CheckIcon).Style(
@@ -240,31 +219,10 @@ func (a *App) modelPickerSheet() {
 		Detents: []float32{0.68, 0.90},
 		Label:   "模型与思考深度",
 	}, func() {
-		ui.Column().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
-			ui.Row().Style(
-				s.Width(s.Fill), s.Padding(kit.Space2, kit.Space4, kit.Space2, kit.Space4),
-				s.Align(s.Center), s.Justify(s.SpaceBetween), s.NoShrink(true),
-			).Children(func() {
-				ui.Text("模型与思考深度").Style(s.FontSize(mHeadingSize), s.FontWeight(s.Semibold))
-				ui.ButtonBase().Label("完成").OnClick(func() { a.modelPickerOpen.Set(false) }).Style(
-					s.Height(mCompactBtnH), s.Padding(0, kit.Space3), s.Radius(kit.RadiusMD),
-					s.Align(s.Center), s.Justify(s.Center),
-					s.Hover(s.Background(kit.TokenFillHover)),
-					s.Pressed(s.Background(kit.TokenFillPressed)),
-				).Children(func() {
-					ui.Text("完成").Style(
-						s.FontSize(mUISize), s.FontWeight(s.Medium), s.TextColor(s.Palette.Accent),
-					)
-				})
-			})
-			ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).Children(func() {
-				ui.Column().Style(
-					s.Width(s.Fill), s.Padding(kit.Space1, kit.Space4, kit.Space6, kit.Space4),
-					s.Gap(kit.Space4),
-				).Children(func() {
-					ui.DynamicOn(a.currentSig.Get, a.modelPickerBody)
-				})
-			})
+		sheetScaffold("模型与思考深度", nil, func() {
+			sheetDoneButton("完成", func() { a.modelPickerOpen.Set(false) })
+		}, func() {
+			ui.DynamicOn(a.currentSig.Get, a.modelPickerBody)
 		})
 	})
 }
@@ -279,13 +237,7 @@ func (a *App) modelPickerBody(ch *chatSession) {
 		opt, ok := ch.option(protocol.ConfigModel)
 		return ok && len(opt.Options) >= modelSearchThreshold
 	}, func() {
-		ui.SearchField(a.modelQuery).
-			Placeholder("筛选模型或服务商").
-			Label("筛选模型").
-			Style(
-				s.Width(s.Fill), s.Height(mInputHeight),
-				s.FontSize(mUISize), s.Radius(kit.RadiusMD),
-			)
+		mSearchField(a.modelQuery, "筛选模型或服务商", "筛选模型")
 	})
 	ui.Dynamic(func() {
 		ch.rev.Get()
@@ -365,33 +317,27 @@ func (a *App) modelThinkingSegmentSection(ch *chatSession) {
 func (a *App) renderModelGroups(ch *chatSession, query string) {
 	modelOpt, ok := ch.option(protocol.ConfigModel)
 	if !ok || len(modelOpt.Options) == 0 {
-		ui.Text("暂无可用模型").Style(
-			s.Padding(kit.Space4, 0), s.FontSize(mUISize),
-			s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center),
-		)
+		kit.PanelEmpty(kit.PackageIcon, "暂无可用模型", "", mIconLG, mUISize, mCaptionSize, nil)
 		return
 	}
 	curThinking := ""
 	if thinkOpt, hasThink := ch.option(protocol.ConfigThinking); hasThink {
 		curThinking = thinkOpt.CurrentValue
 	}
-	groups := filterModelGroups(modelOpt, query)
+	groups := kit.FilterModelGroups(modelOpt, query)
 	if len(groups) == 0 {
-		ui.Text("没有匹配的模型").Style(
-			s.Padding(kit.Space4, 0), s.FontSize(mUISize),
-			s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center),
-		)
+		kit.PanelEmpty(kit.SearchIcon, "没有匹配的模型", "", mIconLG, mUISize, mCaptionSize, nil)
 		return
 	}
 	disabled := ch.choosing || !ch.ready
 	for gi, grp := range groups {
-		ui.Column().Key(fmt.Sprintf("m-model-grp-%d-%s", gi, grp.title)).
+		ui.Column().Key(fmt.Sprintf("m-model-grp-%d-%s", gi, grp.Title)).
 			Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
-			if grp.title != "" {
-				ui.Text(grp.title).Style(mSectionTitleStyle)
+			if grp.Title != "" {
+				ui.Text(grp.Title).Style(mSectionTitleStyle)
 			}
 			ui.Column().Style(mCardGroupStyle).Children(func() {
-				for i, v := range grp.values {
+				for i, v := range grp.Values {
 					if i > 0 {
 						ui.Divider()
 					}
@@ -465,76 +411,29 @@ func (a *App) pickModelRow(
 	}
 }
 
-type optionValueGroup struct {
-	title  string
-	values []protocol.ConfigValue
-}
-
-func filterModelGroups(opt protocol.ConfigOption, query string) []optionValueGroup {
-	var providers []string
-	for _, v := range opt.Options {
-		if p := kit.ModelProvider(v.Value); p != "" && !slices.Contains(providers, p) {
-			providers = append(providers, p)
-		}
-	}
-	slices.Sort(providers)
-	matches := func(v protocol.ConfigValue) bool {
-		if query == "" {
-			return true
-		}
-		return strings.Contains(strings.ToLower(cmp.Or(v.Name, v.Value)), query) ||
-			strings.Contains(strings.ToLower(v.Value), query) ||
-			strings.Contains(strings.ToLower(kit.ModelProvider(v.Value)), query)
-	}
-	if len(providers) <= 1 {
-		var vals []protocol.ConfigValue
-		for _, v := range opt.Options {
-			if matches(v) {
-				vals = append(vals, v)
-			}
-		}
-		if len(vals) == 0 {
-			return nil
-		}
-		return []optionValueGroup{{title: "模型", values: vals}}
-	}
-	var groups []optionValueGroup
-	for _, prov := range providers {
-		var vals []protocol.ConfigValue
-		for _, v := range opt.Options {
-			if kit.ModelProvider(v.Value) == prov && matches(v) {
-				vals = append(vals, v)
-			}
-		}
-		if len(vals) > 0 {
-			groups = append(groups, optionValueGroup{title: prov, values: vals})
-		}
-	}
-	var others []protocol.ConfigValue
-	for _, v := range opt.Options {
-		if kit.ModelProvider(v.Value) == "" && matches(v) {
-			others = append(others, v)
-		}
-	}
-	if len(others) > 0 {
-		groups = append(groups, optionValueGroup{title: "其他", values: others})
-	}
-	return groups
-}
-
 // configPickerSheet 渲染外部会话单项配置选择或溢出「更多配置」面板。
 func (a *App) configPickerSheet() {
 	uimobile.Sheet(a.configPickerOpen, uimobile.SheetOptions{
 		Detents: []float32{0.58, 0.86},
 		Label:   "会话配置",
 	}, func() {
-		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
-			ui.Column().Style(
-				s.Width(s.Fill), s.Padding(kit.Space3, kit.Space4, kit.Space6, kit.Space4),
-				s.Gap(kit.Space4),
-			).Children(func() {
-				ui.Dynamic(a.configPickerBody)
-			})
+		titleFn := func() string {
+			a.configPickerRev.Get()
+			if a.configPickerID == "" {
+				return "更多配置"
+			}
+			if ch := a.currentSig.Get(); ch != nil {
+				ch.rev.Get()
+				if opt, ok := ch.option(a.configPickerID); ok {
+					return cmp.Or(opt.Name, opt.ID)
+				}
+			}
+			return "会话配置"
+		}
+		sheetScaffold(titleFn, nil, func() {
+			sheetDoneButton("完成", func() { a.configPickerOpen.Set(false) })
+		}, func() {
+			ui.Dynamic(a.configPickerBody)
 		})
 	})
 }
@@ -553,11 +452,9 @@ func (a *App) configPickerBody() {
 			a.configPickerEmpty("该配置项当前不可用")
 			return
 		}
-		ui.Text(cmp.Or(opt.Name, opt.ID)).Style(s.FontSize(mHeadingSize), s.FontWeight(s.Semibold))
 		a.renderExternalConfigOption(ch, opt, true)
 		return
 	}
-	ui.Text("更多配置").Style(s.FontSize(mHeadingSize), s.FontWeight(s.Semibold))
 	ordered := kit.OrderedConfigOptions(ch.options)
 	if len(ordered) <= maxInlineExternalConfigs {
 		a.configPickerEmpty("暂无更多配置项")
@@ -569,12 +466,10 @@ func (a *App) configPickerBody() {
 }
 
 func (a *App) configPickerEmpty(msg string) {
-	ui.Column().Style(
-		s.Width(s.Fill), s.Padding(kit.Space4, 0), s.Align(s.Center), s.Gap(kit.Space3),
-	).Children(func() {
-		ui.Text(msg).Style(s.FontSize(mUISize), s.TextColor(s.Palette.TextMuted))
-		ui.Button("关闭").OnClick(func() { a.configPickerOpen.Set(false) }).
-			Style(s.Height(mCompactBtnH), s.Padding(0, kit.Space4), s.FontSize(mCaptionSize))
+	kit.PanelEmpty(kit.SettingsIcon, msg, "", mIconLG, mUISize, mCaptionSize, func() {
+		mCompactButton(kit.BtnSecondary, nil, "关闭", false, func() {
+			a.configPickerOpen.Set(false)
+		})
 	})
 }
 
@@ -586,7 +481,7 @@ func (a *App) renderExternalConfigOption(
 		return
 	}
 	title := cmp.Or(opt.Name, opt.ID)
-	groups := groupOptionValues(opt)
+	groups := kit.GroupOptionValues(opt)
 	disabled := ch.choosing || !ch.ready
 	ui.Column().Key("m-ext-sel-"+opt.ID).Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
 		if !closeOnPick {
@@ -595,11 +490,11 @@ func (a *App) renderExternalConfigOption(
 		for gi, grp := range groups {
 			ui.Column().Key(fmt.Sprintf("%s-g%d", opt.ID, gi)).
 				Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
-				if grp.title != "" {
-					ui.Text(grp.title).Style(mSectionTitleStyle)
+				if grp.Title != "" {
+					ui.Text(grp.Title).Style(mSectionTitleStyle)
 				}
 				ui.Column().Style(mCardGroupStyle).Children(func() {
-					for i, v := range grp.values {
+					for i, v := range grp.Values {
 						if i > 0 {
 							ui.Divider()
 						}
@@ -620,7 +515,7 @@ func (a *App) renderExternalBoolOption(ch *chatSession, opt protocol.ConfigOptio
 	}
 	ui.Column().Key("m-ext-bool-" + opt.ID).Style(mCardGroupStyle).Children(func() {
 		ui.Row().Style(
-			s.Width(s.Fill), s.MinHeight(mRowHeight), s.Padding(kit.Space1, kit.Space3+2),
+			s.Width(s.Fill), s.MinHeight(mRowHeight), s.Padding(kit.Space1, kit.Space4),
 			s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(kit.Space3),
 		).Children(func() {
 			ui.ButtonBase().Label(title).Disabled(disabled).
@@ -633,7 +528,7 @@ func (a *App) renderExternalBoolOption(ch *chatSession, opt protocol.ConfigOptio
 					s.Grow(1), s.MinWidth(0), s.NoShrink(false), s.Shrink(1),
 					s.MinHeight(mRowHeight-kit.Space2),
 					s.Direction(s.Vertical), s.Justify(s.Center), s.Align(s.Start),
-					s.Gap(kit.Space1/2),
+					s.Gap(kit.Space1),
 				).Children(func() {
 				ui.Text(title).Style(s.FontSize(mUISize), s.SingleLine(true))
 				if opt.Description != "" {
@@ -642,12 +537,10 @@ func (a *App) renderExternalBoolOption(ch *chatSession, opt protocol.ConfigOptio
 					)
 				}
 			})
-			ui.Switch(sig, "").Label("切换 " + title).
-				Disabled(disabled).
-				OnChange(func() {
-					val := sig.Peek()
-					a.setConfigOption(ch, opt.ID, "", &val)
-				})
+			mSwitch(sig, "切换 "+title, disabled, func() {
+				val := sig.Peek()
+				a.setConfigOption(ch, opt.ID, "", &val)
+			})
 		})
 	})
 }
@@ -670,7 +563,7 @@ func (a *App) renderExternalConfigValueRow(
 				a.setConfigOption(ch, opt.ID, val, nil)
 			}
 		}).Style(mSheetRowStyle).Children(func() {
-		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(kit.Space1/2)).Children(func() {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(kit.Space1)).Children(func() {
 			ui.Text(label).Style(
 				s.FontSize(mUISize), s.TextColor(textColor), s.SingleLine(true),
 			)
@@ -686,23 +579,4 @@ func (a *App) renderExternalConfigValueRow(
 			)
 		}
 	})
-}
-
-func groupOptionValues(opt protocol.ConfigOption) []optionValueGroup {
-	var groups []optionValueGroup
-	index := make(map[string]int)
-	for _, v := range opt.Options {
-		g := v.Group
-		i, ok := index[g]
-		if !ok {
-			i = len(groups)
-			index[g] = i
-			groups = append(groups, optionValueGroup{title: g})
-		}
-		groups[i].values = append(groups[i].values, v)
-	}
-	if len(groups) == 1 && groups[0].title != "" {
-		groups[0].title = ""
-	}
-	return groups
 }

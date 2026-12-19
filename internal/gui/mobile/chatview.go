@@ -94,9 +94,9 @@ func (a *App) workspaceTopBar(ch *chatSession, isWelcome *ui.Memo[bool]) {
 				return a.connState != connConnected
 			}, func() {
 				ui.Box().Style(
-					s.Position(s.Absolute), s.Top(8), s.Right(8),
-					s.Width(kit.StatusDotSize+1), s.Height(kit.StatusDotSize+1),
-					s.Radius((kit.StatusDotSize+1)/2),
+					s.Position(s.Absolute), s.Top(kit.Space2), s.Right(kit.Space2),
+					s.Width(kit.StatusDotSize), s.Height(kit.StatusDotSize),
+					s.Radius(kit.StatusDotSize/2),
 					s.Background(func() s.Color {
 						a.connRev.Get()
 						if a.connState == connError {
@@ -139,7 +139,7 @@ func (a *App) welcomeCenter() {
 		s.Padding(0, kit.Space5, kit.Space6, kit.Space5),
 	).Children(func() {
 		ui.Text("今天想做点什么？").Style(
-			s.FontSize(mTitleSize), s.FontWeight(s.Semibold), s.TextAlign(s.Center),
+			s.FontSize(mTitleSize), s.TextAlign(s.Center),
 		)
 	})
 }
@@ -246,7 +246,7 @@ func (a *App) chatMessagesList(
 		ui.Show(func() bool {
 			return len(rows.Get()) > 0 && !list.AtEnd()
 		}, func() {
-			kit.JumpToLatestButton(mJumpBtnSize, kit.Space2+2, func() {
+			kit.JumpToLatestButton(mJumpBtnSize, kit.Space2, func() {
 				list.ScrollToEnd()
 			})
 		})
@@ -288,11 +288,11 @@ func (a *App) chatMessageRow(
 		ui.Column().Style(
 			s.Width(s.Fill), marginAttr,
 			s.Padding(func() s.Edges {
-				padTop := float32(kit.Space1 + 1)
+				padTop := float32(kit.Space1)
 				if attachedRun.Get() {
 					padTop = 0
 				}
-				return s.Pad(padTop, kit.Space4, kit.Space1+1, kit.Space4)
+				return s.Pad(padTop, kit.Space4, kit.Space1, kit.Space4)
 			}),
 		).Children(func() {
 			kit.RunStatusView(ch.runSig, &ch.lastRunText, func() bool {
@@ -305,18 +305,18 @@ func (a *App) chatMessageRow(
 	switch cb.Kind {
 	case kit.BlockReplyPart:
 		colPad = s.Padding(func() s.Edges {
-			padTop := float32(kit.Space1 + 1)
+			padTop := float32(kit.Space1)
 			if i := r.Index(); i > 0 {
 				if all := rows.Get(); i < len(all) && all[i-1].Reply == cb.Reply {
-					padTop = kit.Space2 + 2
+					padTop = kit.Space2
 				}
 			}
 			return s.Pad(padTop, kit.Space4, 0, kit.Space4)
 		})
 	case kit.BlockReplyActions:
-		colPad = s.Padding(0, kit.Space4, kit.Space1+1, kit.Space4)
+		colPad = s.Padding(0, kit.Space4, kit.Space1, kit.Space4)
 	default:
-		colPad = s.Padding(kit.Space1+1, kit.Space4)
+		colPad = s.Padding(kit.Space1, kit.Space4)
 	}
 	ui.Column().Style(s.Width(s.Fill), marginAttr, colPad).Children(func() {
 		kit.RenderBlock(cb, a.streamViewOptions(ch))
@@ -325,7 +325,7 @@ func (a *App) chatMessageRow(
 
 func (a *App) composerStack(ch *chatSession) {
 	ui.Column().Style(
-		s.Width(s.Fill), s.Padding(kit.Space2, kit.Space3, kit.Space2+2, kit.Space3),
+		s.Width(s.Fill), s.Padding(kit.Space2, kit.Space3, kit.Space2, kit.Space3),
 		s.NoShrink(true),
 	).Children(func() {
 		a.composerInner(ch)
@@ -333,7 +333,7 @@ func (a *App) composerStack(ch *chatSession) {
 }
 
 func (a *App) composerInner(ch *chatSession) {
-	ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space1+2)).Children(func() {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
 		ui.Column().Key("m-composer-stack").Style(s.Width(s.Fill)).Children(func() {
 			a.contextBanners(ch)
 			a.chatPlanCard(ch)
@@ -344,72 +344,122 @@ func (a *App) composerInner(ch *chatSession) {
 	})
 }
 
+type mobileBannerKind uint8
+
+const (
+	mBannerNone mobileBannerKind = iota
+	mBannerAuth
+	mBannerDisconnected
+	mBannerInvalidated
+	mBannerError
+	mBannerRetry
+)
+
 func (a *App) contextBanners(ch *chatSession) {
-	ui.Dynamic(func() {
+	kindFn := func() mobileBannerKind {
 		ch.rev.Get()
-		if ch.agentID != "" && ch.auth != nil {
-			a.mobileAuthBanner(ch)
-			return
+		switch {
+		case ch.agentID != "" && ch.auth != nil:
+			return mBannerAuth
+		case ch.agentID != "" && (ch.reconnecting ||
+			ch.agentStatus == protocol.AgentDisconnected || ch.agentStatus == protocol.AgentError):
+			return mBannerDisconnected
+		case ch.invalidated:
+			return mBannerInvalidated
+		case ch.err != "":
+			return mBannerError
+		case ch.retryNote != "":
+			return mBannerRetry
+		default:
+			return mBannerNone
 		}
-		if ch.agentID != "" && (ch.reconnecting ||
-			ch.agentStatus == protocol.AgentDisconnected || ch.agentStatus == protocol.AgentError) {
-			a.mobileAgentDisconnectedBanner(ch)
-			return
-		}
-		if ch.invalidated {
-			ui.Row().Style(
-				s.Width(s.Fill), s.Padding(kit.Space2, kit.Space3),
-				s.Margin(0, 0, kit.Space1, 0), s.Radius(kit.RadiusMD),
-				s.Background(kit.BannerBg(s.Palette.Warning)),
-				s.BorderWidth(1), s.BorderColor(s.Palette.Warning),
-				s.Align(s.Center), s.Gap(kit.Space2),
-			).Children(func() {
-				ui.Text("会话已被其他端修改并失效").Style(
-					s.Grow(1), s.FontSize(kit.CaptionSize),
-				)
-				ui.Button("重新加载").OnClick(func() { a.openSavedChat(ch) }).Style(
-					s.Height(mCompactBtnH), s.Padding(0, kit.Space3), s.FontSize(mCaptionSize),
-				)
+	}
+	ui.DynamicOn(kindFn, func(k mobileBannerKind) {
+		switch k {
+		case mBannerAuth:
+			ui.Dynamic(func() {
+				ch.rev.Get()
+				if ch.auth != nil {
+					a.mobileAuthBanner(ch)
+				}
 			})
-		}
-		if ch.err != "" && !ch.invalidated {
-			ui.Row().Style(
-				s.Width(s.Fill), s.Padding(kit.Space2, kit.Space3),
-				s.Margin(0, 0, kit.Space1, 0), s.Radius(kit.RadiusMD),
-				s.Background(kit.BannerBg(s.Palette.Danger)),
-				s.BorderWidth(1), s.BorderColor(s.Palette.Danger),
-				s.Align(s.Center), s.Gap(kit.Space2),
-			).Children(func() {
-				ui.Text(ch.err).Style(
-					s.Grow(1), s.FontSize(kit.CaptionSize), s.TextColor(s.Palette.Danger),
-				)
-				ui.ButtonBase().Label("关闭错误").OnClick(func() {
-					ch.err = ""
-					bump(ch.rev)
-				}).Style(
-					s.Width(mBannerCloseSize), s.Height(mBannerCloseSize),
-					s.Align(s.Center), s.Justify(s.Center),
-				).Children(func() {
-					ui.Icon(kit.CloseIcon).Style(
-						s.FontSize(kit.IconSM), s.TextColor(s.Palette.Danger),
-					)
-				})
+		case mBannerDisconnected:
+			ui.Dynamic(func() {
+				ch.rev.Get()
+				a.mobileAgentDisconnectedBanner(ch)
 			})
+		case mBannerInvalidated:
+			a.mobileInvalidatedBanner(ch)
+		case mBannerError:
+			a.mobileErrorBanner(ch)
+		case mBannerRetry:
+			a.mobileRetryBanner(ch)
 		}
-		if ch.retryNote != "" {
-			ui.Row().Style(
-				s.Width(s.Fill), s.Padding(kit.Space2, kit.Space3),
-				s.Margin(0, 0, kit.Space1, 0), s.Radius(kit.RadiusMD),
-				s.Background(kit.BannerBg(s.Palette.Warning)),
-				s.BorderWidth(1), s.BorderColor(s.Palette.Warning),
-				s.Align(s.Center), s.Gap(kit.Space2),
-			).Children(func() {
-				loading.Ring(loading.Options{
-					Size: kit.IconSM, Color: s.Palette.Warning,
-				}).Style(s.NoShrink(true))
-				ui.Text(ch.retryNote).Style(s.Grow(1), s.FontSize(kit.CaptionSize))
-			})
-		}
+	})
+}
+
+func (a *App) mobileInvalidatedBanner(ch *chatSession) {
+	ui.Row().Key("m-invalidated-banner").Style(
+		kit.BannerStyle(s.Palette.Warning, kit.Space2),
+		s.Align(s.Center), s.Gap(kit.Space2),
+	).Children(func() {
+		ui.Text("会话已被其他端修改并失效").Style(s.Grow(1), s.MinWidth(0), s.FontSize(mCaptionSize))
+		mCompactButton(kit.BtnSecondary, kit.RotateCCWIcon, "重新加载", func() bool {
+			ch.rev.Get()
+			return ch.loading
+		}, func() { a.openSavedChat(ch) }).Style(s.NoShrink(true))
+	})
+}
+
+func (a *App) mobileErrorBanner(ch *chatSession) {
+	ui.Row().Key("m-error-banner").Style(
+		kit.BannerStyle(s.Palette.Danger, kit.Space2),
+		s.Align(s.Center), s.Gap(kit.Space2),
+	).Children(func() {
+		ui.Text(func() string {
+			ch.rev.Get()
+			return ch.err
+		}).Selectable().Style(
+			s.Grow(1), s.MinWidth(0), s.FontSize(mCaptionSize), s.TextColor(s.Palette.Danger),
+		)
+		ui.Show(func() bool {
+			ch.rev.Get()
+			return ch.canRetryRun()
+		}, func() {
+			mCompactButton(kit.BtnGhost, kit.RotateCCWIcon, "重试", func() bool {
+				ch.rev.Get()
+				a.connRev.Get()
+				return !a.canSendChat(ch)
+			}, func() { a.retryFailedRun(ch) }).Style(s.NoShrink(true))
+		})
+		ui.ButtonBase().Label("关闭错误").OnClick(func() {
+			ch.err = ""
+			bump(ch.rev)
+		}).Style(
+			s.Width(mBannerCloseSize), s.Height(mBannerCloseSize), s.Radius(kit.RadiusSM),
+			s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+			s.Hover(s.Background(kit.TokenFillDangerSubtle)),
+			s.Pressed(s.Background(kit.TokenFillDangerHover)),
+		).Children(func() {
+			ui.Icon(kit.CloseIcon).Style(
+				s.FontSize(kit.IconSM), s.TextColor(s.Palette.Danger),
+			)
+		})
+	})
+}
+
+func (a *App) mobileRetryBanner(ch *chatSession) {
+	ui.Row().Key("m-retry-banner").Style(
+		kit.BannerStyle(s.Palette.Warning, kit.Space2),
+		s.Align(s.Center), s.Gap(kit.Space2),
+	).Children(func() {
+		loading.Ring(loading.Options{
+			Size: kit.IconSM, Color: s.Palette.Warning,
+		}).Style(s.NoShrink(true))
+		ui.Text(func() string {
+			ch.rev.Get()
+			return ch.retryNote
+		}).Style(s.Grow(1), s.MinWidth(0), s.FontSize(mCaptionSize))
 	})
 }
 
@@ -417,14 +467,13 @@ func (a *App) mobileAuthBanner(ch *chatSession) {
 	msg := cmp.Or(ch.auth.Message, "该外部 Agent 需要完成登录后才能继续")
 	busy := ch.authenticating || ch.reconnecting
 	ui.Column().Key("m-auth-banner").Style(
-		s.Width(s.Fill), s.Padding(kit.Space2, kit.Space3),
-		s.Margin(0, 0, kit.Space1, 0), s.Radius(kit.RadiusMD),
-		s.Background(kit.BannerBg(s.Palette.Warning)),
-		s.BorderWidth(1), s.BorderColor(s.Palette.Warning), s.Gap(kit.Space2),
+		kit.BannerStyle(s.Palette.Warning, kit.Space2), s.Gap(kit.Space2),
 	).Children(func() {
-		ui.Text(msg).Style(s.FontSize(kit.CaptionSize), s.TextColor(s.Palette.Text))
+		ui.Text(msg).Selectable().Style(s.FontSize(mCaptionSize), s.TextColor(s.Palette.Text))
 		if ch.authErr != "" {
-			ui.Text(ch.authErr).Style(s.FontSize(kit.CaptionSize), s.TextColor(s.Palette.Danger))
+			ui.Text(ch.authErr).Selectable().Style(
+				s.FontSize(mCaptionSize), s.TextColor(s.Palette.Danger),
+			)
 		}
 		hasTerminalOnly := true
 		ui.Row().Style(s.Wrap(true), s.Align(s.Center), s.Gap(kit.Space2)).Children(func() {
@@ -434,19 +483,17 @@ func (a *App) mobileAuthBanner(ch *chatSession) {
 				}
 				hasTerminalOnly = false
 				methodID := m.ID
-				ui.Button(cmp.Or(m.Name, "登录鉴权")).Disabled(busy).
-					OnClick(func() { a.authenticateAgent(ch, methodID) }).
-					Style(s.Height(mCompactBtnH), s.Padding(0, kit.Space3), s.FontSize(mCaptionSize))
+				mCompactButton(kit.BtnSecondary, nil, cmp.Or(m.Name, "登录鉴权"), busy, func() {
+					a.authenticateAgent(ch, methodID)
+				})
 			}
-			ui.Button("重试").Disabled(busy).
-				OnClick(func() { a.reconnectAgent(ch) }).
-				Style(
-					s.Height(mCompactBtnH), s.Padding(0, kit.Space3), s.FontSize(mCaptionSize),
-				)
+			mCompactButton(kit.BtnGhost, kit.RotateCCWIcon, "重试", busy, func() {
+				a.reconnectAgent(ch)
+			})
 		})
 		if hasTerminalOnly && len(ch.auth.Methods) > 0 {
 			ui.Text("请在桌面端完成终端登录后点击「重试」").Style(
-				s.FontSize(kit.CaptionSize), s.TextColor(s.Palette.TextMuted),
+				s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
 			)
 		}
 	})
@@ -458,30 +505,44 @@ func (a *App) mobileAgentDisconnectedBanner(ch *chatSession) {
 		msg = "正在重新连接外部 Agent…"
 	}
 	ui.Column().Key("m-agent-disconnect-banner").Style(
-		s.Width(s.Fill), s.Padding(kit.Space2, kit.Space3),
-		s.Margin(0, 0, kit.Space1, 0), s.Radius(kit.RadiusMD),
-		s.Background(kit.BannerBg(s.Palette.Danger)),
-		s.BorderWidth(1), s.BorderColor(s.Palette.Danger), s.Gap(kit.Space1),
+		kit.BannerStyle(s.Palette.Danger, kit.Space2), s.Gap(kit.Space2),
 	).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(kit.Space2)).Children(func() {
-			ui.Text(msg).Style(
-				s.Grow(1), s.MinWidth(0), s.FontSize(kit.CaptionSize),
+			ui.Text(msg).Selectable().Style(
+				s.Grow(1), s.MinWidth(0), s.FontSize(mCaptionSize),
 				s.TextColor(s.Palette.Danger),
 			)
-			ui.Button("重新连接").Disabled(ch.reconnecting).
-				OnClick(func() { a.reconnectAgent(ch) }).
-				Style(
-					s.Height(mCompactBtnH), s.Padding(0, kit.Space3), s.FontSize(mCaptionSize),
-				)
+			if ch.agentStderr != "" {
+				logLabel := "查看日志"
+				if ch.agentStderrOpen {
+					logLabel = "收起日志"
+				}
+				mCompactButton(kit.BtnGhost, nil, logLabel, false, func() {
+					ch.agentStderrOpen = !ch.agentStderrOpen
+					bump(ch.rev)
+				}).Style(s.NoShrink(true))
+			}
+			mCompactButton(kit.BtnSecondary, kit.RotateCCWIcon, "重新连接", ch.reconnecting, func() {
+				a.reconnectAgent(ch)
+			}).Style(s.NoShrink(true))
 		})
+		if ch.agentStderrOpen && ch.agentStderr != "" {
+			ui.ScrollView().Style(s.MaxHeight(mPreviewMinEdge)).Children(func() {
+				ui.Text(ch.agentStderr).Selectable().Style(
+					s.Font(kit.MonoFamily), s.FontSize(mCodeSize), s.TextColor(s.Palette.TextMuted),
+				)
+			})
+		}
 		if ch.authErr != "" {
-			ui.Text(ch.authErr).Style(s.FontSize(kit.CaptionSize), s.TextColor(s.Palette.Danger))
+			ui.Text(ch.authErr).Selectable().Style(
+				s.FontSize(mCaptionSize), s.TextColor(s.Palette.Danger),
+			)
 		}
 	})
 }
 
 func (a *App) chatPlanCard(ch *chatSession) {
-	kit.PlanPanel(func() []protocol.PlanState {
+	kit.PlanPanelTouch(func() []protocol.PlanState {
 		ch.rev.Get()
 		return ch.plans
 	}, ch.planOpen, func(md string) {
@@ -494,43 +555,50 @@ func (a *App) chatPlanCard(ch *chatSession) {
 func (a *App) queuedPromptsStrip(ch *chatSession) {
 	ui.Show(func() bool {
 		ch.rev.Get()
-		return len(ch.queue.Items) > 0 && !ch.invalidated
+		return (len(ch.queue.Items) > 0 && !ch.invalidated) || len(ch.failedDrafts) > 0
 	}, func() {
-		ui.Column().Key("m-prompt-queue").Style(kit.QueuePanelStyle(kit.Space3, kit.Space2)).Children(func() {
+		ui.Column().Key("m-prompt-queue").
+			Style(kit.QueuePanelStyle(kit.Space3, kit.Space2)).Children(func() {
 			ui.Show(func() bool {
 				ch.rev.Get()
-				return ch.queue.Paused && len(ch.queue.Items) > 0
+				return ch.queue.Paused && !ch.invalidated && len(ch.queue.Items) > 0
 			}, func() {
 				reason := func() string {
 					ch.rev.Get()
 					return cmp.Or(ch.queue.Error, "队列已暂停")
+				}
+				resumeDisabled := func() bool {
+					ch.rev.Get()
+					return ch.runSig.Get().Running || ch.resuming
 				}
 				ui.Row().Style(s.Align(s.Center), s.Gap(kit.Space2)).Children(func() {
 					ui.Text(reason).Style(
 						s.Grow(1), s.MinWidth(0), s.FontSize(mCaptionSize),
 						s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
 					)
-					ui.Button("继续发送").
-						Disabled(func() bool { return ch.runSig.Get().Running }).
-						OnClick(func() { a.resumePromptQueue(ch) }).
-						Style(s.Height(mPillHeight), s.Padding(0, kit.Space3), s.FontSize(mCaptionSize))
+					mCompactButton(kit.BtnSecondary, nil, "继续发送", resumeDisabled, func() {
+						a.resumePromptQueue(ch)
+					}).Style(s.NoShrink(true))
 				})
 			})
 			ui.ScrollView().Style(s.MaxHeight(mQueueMaxH)).Children(func() {
 				ui.Column().Style(s.Gap(kit.Space1)).Children(func() {
 					ui.Dynamic(func() {
 						ch.rev.Get()
-						var group protocol.PromptDelivery
-						for _, q := range ch.queue.Items {
-							if q.Delivery != group {
-								group = q.Delivery
-								ui.Text(kit.QueueGroupLabel(group)).Style(
-									s.Padding(kit.Space1/2, kit.Space1+2),
-									s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-								)
+						if !ch.invalidated {
+							var group protocol.PromptDelivery
+							for _, q := range ch.queue.Items {
+								if q.Delivery != group {
+									group = q.Delivery
+									ui.Text(kit.QueueGroupLabel(group)).Style(
+										s.Padding(kit.Space1, kit.Space2),
+										s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
+									)
+								}
+								a.queuedPromptRow(ch, q)
 							}
-							a.queuedPromptRow(ch, q)
 						}
+						a.failedDraftRows(ch)
 					})
 				})
 			})
@@ -545,7 +613,7 @@ func (a *App) queuedPromptRow(ch *chatSession, q protocol.QueuedPrompt) {
 		s.Radius(kit.RadiusSM), s.Background(kit.TokenFillSubtle),
 	).Children(func() {
 		ui.Text(cmp.Or(kit.PromptPreviewText(q.Prompt), "待发消息")).Style(
-			s.Grow(1), s.MinWidth(0), s.FontSize(mCaptionSize+1), s.SingleLine(true),
+			s.Grow(1), s.MinWidth(0), s.FontSize(mUISize), s.SingleLine(true),
 		)
 		if q.Sending {
 			ui.Text("发送中").Style(
@@ -568,17 +636,91 @@ func (a *App) queuedPromptRow(ch *chatSession, q protocol.QueuedPrompt) {
 	})
 }
 
-// composerCard 复用静默圆角输入卡视觉，按移动端触控尺寸放大按钮与字号。
+func (a *App) failedDraftRows(ch *chatSession) {
+	if len(ch.failedDrafts) == 0 {
+		return
+	}
+	ui.Text("未发送的草稿").Style(
+		s.Padding(kit.Space1, kit.Space2),
+		s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
+	)
+	for _, f := range ch.failedDrafts {
+		a.failedDraftRow(ch, f)
+	}
+}
+
+func (a *App) failedDraftRow(ch *chatSession, f failedDraft) {
+	preview := strings.TrimSpace(f.text)
+	if preview != "" {
+		preview, _, _ = strings.Cut(preview, "\n")
+	}
+	if n := len(f.attachments); n > 0 {
+		if preview != "" {
+			preview += " · "
+		}
+		preview += fmt.Sprintf("%d 张图片", n)
+	}
+	hasDraft := func() bool {
+		ch.attachRev.Get()
+		return strings.TrimSpace(ch.inputSig.Get()) != "" || len(ch.attachments) > 0
+	}
+	ui.Row().Key(f.id).Style(
+		s.MinHeight(mCompactBtnH), s.Align(s.Center), s.Gap(kit.Space1),
+		s.Padding(kit.Space1, kit.Space2),
+		s.Radius(kit.RadiusSM), s.Background(kit.TokenFillSubtle),
+	).Children(func() {
+		ui.Text(cmp.Or(preview, "未发送的草稿")).Style(
+			s.Grow(1), s.MinWidth(0), s.FontSize(mCaptionSize), s.SingleLine(true),
+		)
+		if f.text != "" {
+			ui.ButtonBase().Label("复制文字").OnClick(func() { a.copyText(f.text) }).Style(
+				s.Width(mBannerCloseSize), s.Height(mBannerCloseSize), s.Radius(kit.RadiusSM),
+				s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+				s.Hover(s.Background(kit.TokenFillHover)),
+				s.Pressed(s.Background(kit.TokenFillPressed)),
+			).Children(func() {
+				ui.Icon(kit.CopyIcon).Style(
+					s.FontSize(kit.IconSM), s.TextColor(s.Palette.TextMuted),
+				)
+			})
+		}
+		ui.Show(hasDraft, func() {
+			mCompactButton(kit.BtnGhost, nil, "追加到输入框", false, func() {
+				a.restoreFailedDraft(ch, f, true)
+			}).Style(s.NoShrink(true))
+		}, func() {
+			mCompactButton(kit.BtnGhost, nil, "替换到输入框", false, func() {
+				a.restoreFailedDraft(ch, f, false)
+			}).Style(s.NoShrink(true))
+		})
+		ui.ButtonBase().Label("移除草稿").OnClick(func() { a.removeFailedDraft(ch, f) }).Style(
+			s.Width(mBannerCloseSize), s.Height(mBannerCloseSize), s.Radius(kit.RadiusSM),
+			s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+			s.Hover(s.Background(kit.TokenFillHover)),
+			s.Pressed(s.Background(kit.TokenFillPressed)),
+		).Children(func() {
+			ui.Icon(kit.TrashIcon).Style(s.FontSize(kit.IconSM), s.TextColor(s.Palette.TextMuted))
+		})
+	})
+}
+
+// composerCard 复用桌面端静默圆角输入卡（RadiusLG），按移动端触控尺寸放大按钮与字号。
 func (a *App) composerCard(ch *chatSession) {
 	canImg := func() bool {
 		ch.rev.Get()
 		return ch.acceptsImages()
 	}
-	ui.Column().Style(s.Width(s.Fill), kit.ComposerCardStyle, s.Radius(kit.RadiusLG+4)).Children(func() {
+	placeholder := func() string {
+		if ch.runSig.Get().Running {
+			return "输入要排队发送的消息…"
+		}
+		return "输入消息…"
+	}
+	ui.Column().Style(s.Width(s.Fill), kit.ComposerCardStyle).Children(func() {
 		a.composerAttachments(ch)
 		ui.Row().Style(
 			s.Width(s.Fill), s.Align(s.Center), s.Gap(kit.Space2),
-			s.Padding(kit.Space2, kit.Space2+2),
+			s.Padding(kit.Space2, kit.Space2),
 		).Children(func() {
 			ui.ButtonBase().OnClick(func() {
 				if ch.acceptsImages() {
@@ -600,13 +742,18 @@ func (a *App) composerCard(ch *chatSession) {
 				)
 			})
 			ui.TextAreaBase(ch.inputSig).
-				Placeholder("输入消息…").
+				Placeholder(placeholder).
 				Lines(1, 6).
+				Disabled(func() bool {
+					ch.rev.Get()
+					return ch.loading
+				}).
 				FocusRing(false).
 				Style(
 					s.Grow(1), s.MinWidth(0), s.NoShrink(false), s.Shrink(1),
-					s.Padding(kit.Space1+2, 0), s.FontSize(mBodySize),
-				)
+					s.Padding(kit.Space1, 0), s.FontSize(mBodySize),
+				).
+				Ref(&ch.composerEl)
 			a.composerSendOrStop(ch)
 		})
 	})
@@ -621,7 +768,7 @@ func (a *App) composerSendOrStop(ch *chatSession) {
 		running := ch.runSig.Get().Running
 		return !running || hasContent()
 	}
-	ui.Row().Style(s.Align(s.Center), s.Gap(kit.Space1+2), s.NoShrink(true)).Children(func() {
+	ui.Row().Style(s.Align(s.Center), s.Gap(kit.Space1), s.NoShrink(true)).Children(func() {
 		ui.Show(showSend, func() {
 			canSend := func() bool {
 				ch.rev.Get()
@@ -656,9 +803,9 @@ func (a *App) composerSendOrStop(ch *chatSession) {
 			})
 		})
 		ui.Show(func() bool { return ch.runSig.Get().Running }, func() {
-			ui.ButtonBase().Key("m-stop-btn").Label("停止").OnClick(func() { a.cancelTurn(ch) }).
+			ui.ButtonBase().Key("m-stop-btn").Label("停止当前轮").OnClick(func() { a.cancelTurn(ch) }).
 				Style(mComposerStopStyle).Children(func() {
-				ui.Icon(kit.StopIcon).Style(s.FontSize(kit.IconSM), s.TextColor(s.Palette.Danger))
+				ui.Icon(kit.StopIcon).Style(s.FontSize(mIconSM), s.TextColor(s.Palette.Danger))
 			})
 		})
 	})
@@ -667,7 +814,7 @@ func (a *App) composerSendOrStop(ch *chatSession) {
 func (a *App) composerAttachments(ch *chatSession) {
 	ui.Dynamic(func() {
 		ch.attachRev.Get()
-		if len(ch.attachments) == 0 {
+		if len(ch.attachments) == 0 && ch.preparingImgs == 0 {
 			return
 		}
 		ui.Row().Style(
@@ -681,13 +828,14 @@ func (a *App) composerAttachments(ch *chatSession) {
 					s.Overflow(s.Clip),
 				).Children(func() {
 					if att.bmp != nil {
-						ui.Image(att.bmp).Style(s.Width(kit.ThumbSize), s.Height(kit.ThumbSize))
+						ui.Image(att.bmp).Fit(ui.Cover).
+							Style(s.Width(kit.ThumbSize), s.Height(kit.ThumbSize))
 					}
 					ui.ButtonBase().OnClick(func() { a.removeAttachment(ch, i) }).
 						Label("移除图片").
 						Style(
 							s.Position(s.Absolute), s.Top(kit.Space1), s.Right(kit.Space1),
-							s.Width(kit.RemoveSize), s.Height(kit.RemoveSize),
+							s.Width(kit.RemoveSize), s.Height(kit.RemoveSize), s.HitSlop(6),
 							s.Radius(kit.RemoveSize/2), s.Background(kit.OnMediaOverlayBg()),
 							s.Align(s.Center), s.Justify(s.Center),
 						).Children(func() {
@@ -695,6 +843,15 @@ func (a *App) composerAttachments(ch *chatSession) {
 							s.FontSize(kit.IconXS), s.TextColor(kit.OnMediaOverlayFg()),
 						)
 					})
+				})
+			}
+			for i := range ch.preparingImgs {
+				ui.Box().Key("prep-"+fmt.Sprint(i)).Style(
+					s.Width(kit.ThumbSize), s.Height(kit.ThumbSize),
+					s.Radius(kit.RadiusMD), s.Background(kit.TokenFillSubtle),
+					s.Align(s.Center), s.Justify(s.Center),
+				).Children(func() {
+					loading.Ring(loading.Options{Size: kit.IconMD, Color: s.Palette.TextMuted})
 				})
 			}
 		})
@@ -721,11 +878,18 @@ func (a *App) composerStatusRow(ch *chatSession) {
 }
 
 func (a *App) composerFolderPill(ch *chatSession) {
-	ui.Dynamic(func() {
+	type folderKey struct {
+		fresh bool
+		cwd   string
+	}
+	keyFn := func() folderKey {
 		ch.rev.Get()
 		a.sessionsRev.Get()
-		cwdLabel := kit.DirShortName(ch.cwd)
-		if ch.fresh() {
+		return folderKey{fresh: ch.fresh(), cwd: ch.cwd}
+	}
+	ui.DynamicOn(keyFn, func(k folderKey) {
+		cwdLabel := kit.DirShortName(k.cwd)
+		if k.fresh {
 			ui.ButtonBase().Label("工作目录").OnClick(a.openWorkspaceSheet).
 				Style(mStatusPillStyle).Children(func() {
 				ui.Icon(kit.FolderIcon).Style(
@@ -738,11 +902,10 @@ func (a *App) composerFolderPill(ch *chatSession) {
 			})
 			return
 		}
-		if ch.cwd == "" {
+		if k.cwd == "" {
 			return
 		}
-		cwd := ch.cwd
-		ui.ButtonBase().Label("复制目录路径").OnClick(func() { a.copyText(cwd) }).
+		ui.ButtonBase().Label("复制目录路径").OnClick(func() { a.copyText(k.cwd) }).
 			Style(mStatusPillStyle).Children(func() {
 			ui.Icon(kit.FolderIcon).Style(
 				s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
@@ -756,18 +919,33 @@ func (a *App) composerFolderPill(ch *chatSession) {
 }
 
 func (a *App) composerAgentPill(ch *chatSession) {
-	ui.Dynamic(func() {
+	type agentKey struct {
+		show bool
+		id   string
+		name string
+	}
+	keyFn := func() agentKey {
 		ch.rev.Get()
 		a.sessionsRev.Get()
 		if !ch.fresh() || !a.hasExternalAgents() {
+			return agentKey{}
+		}
+		return agentKey{
+			show: true,
+			id:   ch.agentID,
+			name: a.agentDisplayName(ch.agentID, ch.agentName),
+		}
+	}
+	ui.DynamicOn(keyFn, func(k agentKey) {
+		if !k.show {
 			return
 		}
 		ui.ButtonBase().Label("选择 Agent").OnClick(a.openAgentPicker).
 			Style(mStatusPillStyle).Children(func() {
-			ui.Icon(kit.AgentIcon(ch.agentID, ch.agentName)).Style(
+			ui.Icon(kit.AgentIcon(k.id, k.name)).Style(
 				s.FontSize(kit.IconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
 			)
-			ui.Text(a.agentDisplayName(ch.agentID, ch.agentName)).Style(
+			ui.Text(k.name).Style(
 				s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
 			)
 		})
@@ -776,59 +954,92 @@ func (a *App) composerAgentPill(ch *chatSession) {
 
 const maxInlineExternalConfigs = 2
 
+type composerConfigKey struct {
+	mode     uint8 // 0=empty, 1=builtin, 2=connecting, 3=external
+	summary  string
+	disabled bool
+	hasOver  bool
+}
+
+func (a *App) composerConfigPillKey(ch *chatSession) composerConfigKey {
+	ch.rev.Get()
+	disabled := ch.choosing || !ch.ready
+	if ch.agentID == "" {
+		if len(ch.options) == 0 {
+			return composerConfigKey{}
+		}
+		return composerConfigKey{
+			mode: 1, summary: kit.SummarizeSessionModel(ch.options), disabled: disabled,
+		}
+	}
+	ordered := kit.OrderedConfigOptions(ch.options)
+	if len(ordered) == 0 {
+		a.connRev.Get()
+		if ch.starting && a.client != nil && ch.err == "" && ch.auth == nil {
+			return composerConfigKey{mode: 2}
+		}
+		return composerConfigKey{}
+	}
+	var b strings.Builder
+	for i, opt := range ordered[:min(len(ordered), maxInlineExternalConfigs)] {
+		if i > 0 {
+			b.WriteByte('\x00')
+		}
+		fmt.Fprintf(&b, "%s:%s:%s:%t", opt.ID, opt.Type, opt.CurrentValue, opt.BoolValue)
+	}
+	return composerConfigKey{
+		mode: 3, summary: b.String(), disabled: disabled,
+		hasOver: len(ordered) > maxInlineExternalConfigs,
+	}
+}
+
 func (a *App) composerConfigPills(ch *chatSession) {
-	ui.Dynamic(func() {
-		ch.rev.Get()
-		if ch.agentID == "" {
-			if len(ch.options) == 0 {
-				return
-			}
+	ui.DynamicOn(func() composerConfigKey {
+		return a.composerConfigPillKey(ch)
+	}, func(k composerConfigKey) {
+		switch k.mode {
+		case 1:
 			ui.ButtonBase().Label("模型配置").
-				Disabled(ch.choosing || !ch.ready).
+				Disabled(k.disabled).
 				OnClick(a.openModelPicker).
 				Style(mStatusPillStyle).Children(func() {
-				ui.Text(kit.SummarizeSessionModel(ch.options)).Style(
+				ui.Text(k.summary).Style(
 					s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
 					s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
 				)
 			})
-			return
-		}
-		ordered := kit.OrderedConfigOptions(ch.options)
-		if len(ordered) == 0 {
-			a.connRev.Get()
-			if ch.starting && a.client != nil && ch.err == "" && ch.auth == nil {
-				ui.Row().Style(
-					s.Align(s.Center), s.Gap(kit.Space1), s.Padding(0, kit.Space2),
-				).Children(func() {
-					loading.Ring(loading.Options{Size: kit.IconXS, Color: s.Palette.TextMuted})
-					ui.Text("连接中…").Style(
-						s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-						s.SingleLine(true),
+		case 2:
+			ui.Row().Style(
+				s.Align(s.Center), s.Gap(kit.Space1), s.Padding(0, kit.Space2),
+			).Children(func() {
+				loading.Ring(loading.Options{Size: kit.IconXS, Color: s.Palette.TextMuted})
+				ui.Text("连接中…").Style(
+					s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
+					s.SingleLine(true),
+				)
+			})
+		case 3:
+			ordered := kit.OrderedConfigOptions(ch.options)
+			for _, opt := range ordered[:min(len(ordered), maxInlineExternalConfigs)] {
+				a.composerExternalConfigPill(ch, opt, k.disabled)
+			}
+			if k.hasOver {
+				ui.ButtonBase().Key("m-cfg-overflow").Label("更多配置").
+					Disabled(k.disabled).
+					OnClick(func() { a.openConfigPicker("") }).
+					Style(mUsageBtnStyle).Children(func() {
+					ui.Icon(kit.MoreIcon).Style(
+						s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted),
 					)
 				})
 			}
-			return
-		}
-		inline := ordered[:min(len(ordered), maxInlineExternalConfigs)]
-		for _, opt := range inline {
-			a.composerExternalConfigPill(ch, opt)
-		}
-		if len(ordered) > maxInlineExternalConfigs {
-			ui.ButtonBase().Key("m-cfg-overflow").Label("更多配置").
-				Disabled(ch.choosing || !ch.ready).
-				OnClick(func() { a.openConfigPicker("") }).
-				Style(mUsageBtnStyle).Children(func() {
-				ui.Icon(kit.MoreIcon).Style(
-					s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted),
-				)
-			})
 		}
 	})
 }
 
-func (a *App) composerExternalConfigPill(ch *chatSession, opt protocol.ConfigOption) {
-	disabled := ch.choosing || !ch.ready
+func (a *App) composerExternalConfigPill(
+	ch *chatSession, opt protocol.ConfigOption, disabled bool,
+) {
 	name := cmp.Or(opt.Name, opt.ID)
 	if opt.Type == protocol.ConfigTypeBoolean {
 		next := !opt.BoolValue

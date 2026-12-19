@@ -33,6 +33,8 @@ func (a *App) view() {
 		}
 	})
 
+	a.mountToastViewport()
+
 	showLanding := ui.NewMemo(func() bool {
 		a.connRev.Get()
 		return a.currentSig.Get() == nil && a.connState != connConnected
@@ -54,7 +56,6 @@ func (a *App) view() {
 			a.mermaidSheet()
 			a.clearPairingConfirmSheet()
 			a.scannerOverlay()
-			a.toastOverlay()
 		})
 }
 
@@ -85,26 +86,41 @@ func (a *App) routerView(showLanding *ui.Memo[bool]) {
 	}).Style(s.Width(s.Fill), s.Height(s.Fill))
 }
 
-// toastOverlay 放在最末层的 ui.Overlay，避免被抽屉或底部 Sheet 遮挡操作反馈。
-func (a *App) toastOverlay() {
+// mountToastViewport 使用 MyGo 原生 layerTop 承接 Toast，天然位于抽屉与底部 Sheet 之上并自带淡入淡出与读屏播报。
+func (a *App) mountToastViewport() {
 	c := ui.Current()
 	safe := c.SafeArea()
-	ui.Show(func() bool { return a.toastSig.Get() != "" }, func() {
-		ui.Overlay(func() {
-			ui.Box().PassThrough(true).IgnoreInput(true).Style(
-				s.Position(s.Absolute), s.Left(kit.Space4), s.Right(kit.Space4),
-				s.Top(func() float32 { return safe.Get().Top + mTopBarHeight + kit.Space2 }),
-				s.Align(s.Center),
+	ui.ToastViewportBase(func(v ui.Element) {
+		v.PassThrough(true).Style(
+			s.Position(s.Absolute), s.Left(kit.Space4), s.Right(kit.Space4),
+			s.Top(func() float32 { return safe.Get().Top + mTopBarHeight + kit.Space2 }),
+			s.Align(s.Center), s.Gap(kit.Space2),
+		)
+	}, func(t ui.ToastParts) {
+		bg, fg := s.Palette.Inverse, s.Palette.InverseText
+		if t.Type == "error" {
+			bg, fg = s.Palette.Danger, kit.OnMediaOverlayFg()
+		}
+		t.Root.Style(
+			s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(kit.Space3),
+			s.Padding(kit.Space2, kit.Space4), s.Radius(kit.RadiusLG),
+			s.Background(bg), kit.PopoverShadowAttr, mToastAnimAttr,
+		)
+		ui.Text(t.Title).Style(
+			s.FontSize(mCaptionSize), s.TextColor(fg), s.Shrink(1), s.MinWidth(0),
+		)
+		if t.Action != "" {
+			t.ActionButton().Style(
+				s.Height(mPillHeight), s.Padding(0, kit.Space3), s.Radius(kit.RadiusSM),
+				s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+				s.Background(fg.Alpha(0.14)),
+				s.Hover(s.Background(fg.Alpha(0.22))),
+				s.Pressed(s.Background(fg.Alpha(0.30))),
 			).Children(func() {
-				ui.Box().Style(
-					s.Padding(kit.Space2+2, kit.Space4), s.Radius(kit.RadiusLG),
-					s.Background(s.Palette.Inverse), kit.PopoverShadowAttr,
-				).Children(func() {
-					ui.Text(a.toastSig).Style(
-						s.FontSize(mCaptionSize), s.TextColor(s.Palette.InverseText),
-					)
-				})
+				ui.Text(t.Action).Style(
+					s.FontSize(mCaptionSize), s.FontWeight(s.Medium), s.TextColor(fg),
+				)
 			})
-		})
+		}
 	})
 }
