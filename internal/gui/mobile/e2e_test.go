@@ -306,9 +306,16 @@ func TestMobileRemoteConnectCreateStreamAndToolE2E(t *testing.T) {
 	}
 	tt.Advance(300 * time.Millisecond)
 	waitForUI(t, tt, "独立全屏设置页打开", func() bool {
-		_, ok := tt.Find(mobilePairPlaceholder)
 		_, hasBack := tt.Find("返回")
-		return ok && hasBack && tt.HasText("远程连接") && tt.HasText("外观")
+		return hasBack && tt.HasText("远程连接") && tt.HasText("重新配对") && tt.HasText("外观")
+	})
+	if err := tt.Click("重新配对"); err != nil {
+		t.Fatalf("展开重新配对表单失败：%v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	waitForUI(t, tt, "重新配对表单展开", func() bool {
+		_, ok := tt.Find(mobilePairPlaceholder)
+		return ok && tt.HasText("扫码配对")
 	})
 	badURI := ws.BuildPairingURI(stack2.wsURL, stack2.fp, "00000000000000000000000000000000")
 	if err := tt.Focus(mobilePairPlaceholder); err != nil {
@@ -2147,6 +2154,53 @@ func TestMobileConsistencyAndResilienceE2E(t *testing.T) {
 	}
 	waitForUI(t, tt, "收起后隐藏 stderr 内容", func() bool {
 		return !tt.HasText("stderr-trace-line-42") && tt.HasText("查看日志")
+	})
+
+	// 6. 验证设置页已配对卡片默认收起连接详情与重新配对表单，并支持原位平滑展开与收起。
+	openDrawer(t, tt)
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("进入设置页失败：%v", err)
+	}
+	tt.Advance(350 * time.Millisecond)
+	waitForUI(t, tt, "已配对设置页默认收起扫码配对与证书指纹", func() bool {
+		return tt.HasText("断开") && tt.HasText("重新配对") && tt.HasText("连接详情") &&
+			tt.HasText("清除配对…") && !tt.HasText("扫码配对") && !tt.HasText("TLS 证书指纹")
+	})
+	if err := tt.Click("连接详情"); err != nil {
+		t.Fatalf("展开连接详情失败：%v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	waitForUI(t, tt, "展开连接详情后展示连接地址与证书指纹", func() bool {
+		return tt.HasText("连接地址") && tt.HasText("TLS 证书指纹")
+	})
+	if err := tt.Click("连接详情"); err != nil {
+		t.Fatalf("收起连接详情失败：%v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	waitForUI(t, tt, "收起连接详情后隐藏证书指纹", func() bool {
+		return !tt.HasText("TLS 证书指纹")
+	})
+	if err := tt.Click("重新配对"); err != nil {
+		t.Fatalf("展开重新配对表单失败：%v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	waitForUI(t, tt, "展开重新配对后展示扫码与智能粘贴按钮", func() bool {
+		return tt.HasText("收起配对") && tt.HasText("扫码配对") && tt.HasExactText("粘贴")
+	})
+	if err := tt.Focus(mobilePairPlaceholder); err != nil {
+		t.Fatalf("聚焦配对码输入框失败：%v", err)
+	}
+	tt.Type("atlas-pair://v1/test")
+	tt.Frame()
+	waitForUI(t, tt, "输入配对码后粘贴按钮自动切换为配对", func() bool {
+		return tt.HasExactText("配对") && !tt.HasExactText("粘贴")
+	})
+	if err := tt.Click("收起配对"); err != nil {
+		t.Fatalf("收起重新配对表单失败：%v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	waitForUI(t, tt, "收起重新配对后恢复紧凑卡片", func() bool {
+		return tt.HasText("重新配对") && !tt.HasText("扫码配对")
 	})
 	assertReactiveHealth(t, tt)
 }

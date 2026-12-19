@@ -101,6 +101,8 @@ type App struct {
 	connRev          *ui.Signal[int]
 	connectGoHome    bool
 	clearPairOpen    *ui.Signal[bool]
+	connDetailsOpen  *ui.Signal[bool]
+	repairOpen       *ui.Signal[bool]
 	scannerCam       *ui.Signal[*camera.Camera]
 	scannerOpen      *ui.Signal[bool]
 	secretsMu        sync.Mutex
@@ -231,6 +233,8 @@ func newApp(persist bool) *App {
 		pairInput:           ui.NewSignal(""),
 		connRev:             ui.NewSignal(0),
 		clearPairOpen:       ui.NewSignal(false),
+		connDetailsOpen:     ui.NewSignal(false),
+		repairOpen:          ui.NewSignal(false),
 		scannerCam:          ui.NewSignal[*camera.Camera](nil),
 		scannerOpen:         ui.NewSignal(false),
 		drawerOpen:          ui.NewSignal(false),
@@ -267,10 +271,12 @@ func newApp(persist bool) *App {
 		mermaidMode:         ui.NewSignal(0),
 		mermaidZoom:         ui.NewSignal(uimobile.Zoom{Scale: 1}),
 	}
-	// 离开设置页时关闭清除配对确认弹层，防止确认框浮在主页上方。
+	// 离开设置页时关闭确认弹层并收起页内折叠区，防止浮层残留或下次进入停在展开态。
 	router.BeforeNavigate = func(ev ui.NavigationEvent) bool {
 		if ev.From == "/settings" && ev.To != "/settings" {
 			a.clearPairOpen.Set(false)
+			a.connDetailsOpen.Set(false)
+			a.repairOpen.Set(false)
 		}
 		return true
 	}

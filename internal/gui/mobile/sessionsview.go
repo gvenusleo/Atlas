@@ -38,38 +38,11 @@ func (a *App) disconnectedLanding() {
 			})
 			ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill)).Children(func() {
 				ui.Column().Style(
-					s.Width(s.Fill), s.Padding(kit.Space6+kit.Space4, kit.Space4, kit.Space6, kit.Space4),
+					s.Width(s.Fill),
+					s.Padding(kit.Space6+kit.Space4, kit.Space4, kit.Space6, kit.Space4),
 					s.Gap(kit.Space4),
 				).Children(func() {
-					ui.Column().Style(
-						s.Width(s.Fill), s.Padding(kit.Space5), s.Gap(kit.Space4),
-						s.Radius(kit.RadiusLG), s.Background(s.Palette.Surface),
-						s.BorderWidth(1), s.BorderColor(kit.TokenBorderSubtle),
-						kit.CardShadowAttr,
-					).Children(func() {
-						ui.Column().Style(s.Gap(kit.Space2)).Children(func() {
-							ui.Row().Style(s.Align(s.Center), s.Gap(kit.Space2)).Children(func() {
-								ui.Icon(kit.PlugIcon).Style(
-									s.FontSize(mIconLG), s.TextColor(s.Palette.Accent),
-								)
-								ui.Text("连接桌面端").Style(
-									s.FontSize(mHeadingSize), s.FontWeight(s.Semibold),
-								)
-							})
-							ui.Text("扫描桌面端二维码，或粘贴配对码").Style(
-								s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-							)
-						})
-						a.pairingControls()
-						ui.Dynamic(func() {
-							a.connRev.Get()
-							if a.connErr != "" {
-								ui.Text(a.connErr).Selectable().Style(
-									s.FontSize(mCaptionSize), s.TextColor(s.Palette.Danger),
-								)
-							}
-						})
-					})
+					a.remoteConnectionCard(true)
 				})
 			})
 		})

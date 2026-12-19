@@ -1,6 +1,7 @@
 package mobile
 
 import (
+	"net/url"
 	"strings"
 
 	"github.com/egoist/mygo"
@@ -62,24 +63,191 @@ func (a *App) settingsTopBar(scroll *ui.ScrollState) {
 
 func (a *App) settingsRemoteGroup() {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
-		ui.Row().Style(
-			s.Width(s.Fill), s.Padding(0, kit.Space1),
-			s.Align(s.Center), s.Justify(s.SpaceBetween),
-		).Children(func() {
-			ui.Text("远程连接").Style(
-				s.FontSize(mCaptionSize), s.FontWeight(s.Semibold),
-				s.TextColor(s.Palette.TextMuted),
+		ui.Text("远程连接").Style(mSectionTitleStyle)
+		a.remoteConnectionCard(false)
+	})
+}
+
+// remoteConnectionCard 为设置页与未连接首页提供统一的远程连接卡片：
+// 已配对时展示主机状态、等宽操作与折叠详情；未配对时展示精简配对表单（首页附带欢迎引导头）。
+func (a *App) remoteConnectionCard(showLandingHeader bool) {
+	paired := func() bool {
+		a.connRev.Get()
+		return a.serverURL != ""
+	}
+	ui.Column().Style(mCardGroupStyle).Children(func() {
+		ui.DynamicOn(paired, func(isPaired bool) {
+			if isPaired {
+				a.pairedRemoteCard()
+				return
+			}
+			a.unpairedRemoteCard(showLandingHeader)
+		})
+	})
+}
+
+func (a *App) unpairedRemoteCard(showLandingHeader bool) {
+	ui.Column().Style(s.Width(s.Fill), s.Padding(kit.Space4), s.Gap(kit.Space3)).Children(func() {
+		if showLandingHeader {
+			ui.Column().Style(s.Gap(kit.Space2)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(kit.Space2)).Children(func() {
+					ui.Icon(kit.PlugIcon).Style(
+						s.FontSize(mIconLG), s.TextColor(s.Palette.Accent),
+					)
+					ui.Text("连接桌面端").Style(
+						s.FontSize(mHeadingSize), s.FontWeight(s.Semibold),
+					)
+				})
+				ui.Text("扫描桌面端二维码，或粘贴配对码").Style(
+					s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
+				)
+			})
+		}
+		a.remoteConnErrorBanner()
+		a.pairingControls()
+	})
+}
+
+func (a *App) pairedRemoteCard() {
+	ui.Column().Style(s.Width(s.Fill), s.Padding(kit.Space4), s.Gap(kit.Space3)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(kit.Space2)).Children(func() {
+			ui.Text(func() string {
+				a.connRev.Get()
+				return remoteHostLabel(a.serverURL)
+			}).Style(
+				s.Grow(1), s.MinWidth(0), s.Font(mCodeFontFamily), s.FontSize(mBodySize),
+				s.FontWeight(s.Medium), s.SingleLine(true),
 			)
 			a.connStatusPill()
 		})
+		a.remoteConnErrorBanner()
+		a.pairedRemoteActions()
+	})
+	ui.Show(a.repairOpen, func() {
 		ui.Column().Style(
-			s.Width(s.Fill), s.Radius(kit.RadiusLG), s.Background(s.Palette.Surface),
-			s.BorderWidth(1), s.BorderColor(kit.TokenBorderSubtle),
-			s.Padding(kit.Space4), s.Gap(kit.Space3),
+			s.Width(s.Fill), s.NoShrink(true), kit.CollapsiblePanelAttr,
 		).Children(func() {
-			a.connectionStatusActions()
-			a.pairingControls()
+			ui.Divider()
+			ui.Column().Style(
+				s.Width(s.Fill), s.Padding(kit.Space4), s.Gap(kit.Space3),
+			).Children(a.pairingControls)
 		})
+	})
+	ui.Divider()
+	a.pairedRemoteDetails()
+	ui.Divider()
+	a.clearPairingActionRow()
+}
+
+func (a *App) remoteConnErrorBanner() {
+	hasErr := func() bool {
+		a.connRev.Get()
+		return a.connErr != ""
+	}
+	ui.Show(hasErr, func() {
+		ui.Box().Style(kit.BannerStyle(s.Palette.Danger, 0)).Children(func() {
+			ui.Text(func() string {
+				a.connRev.Get()
+				return a.connErr
+			}).Selectable().Style(s.FontSize(mCaptionSize), s.TextColor(s.Palette.Danger))
+		})
+	})
+}
+
+func (a *App) pairedRemoteActions() {
+	type actionMode struct {
+		active      bool
+		authRevoked bool
+	}
+	mode := func() actionMode {
+		a.connRev.Get()
+		return actionMode{
+			active:      a.connState == connConnected || a.connState == connConnecting,
+			authRevoked: a.authRevoked,
+		}
+	}
+	repairLabel := func() string {
+		if a.repairOpen.Get() {
+			return "收起配对"
+		}
+		return "重新配对"
+	}
+	toggleRepair := func() { a.repairOpen.Set(!a.repairOpen.Peek()) }
+	equalHalf := s.Of(s.Grow(1), s.NoShrink(false), s.Shrink(1))
+
+	ui.DynamicOn(mode, func(m actionMode) {
+		if m.authRevoked {
+			mSegmentButton(kit.BtnPrimary, nil, repairLabel, false, toggleRepair).
+				Style(s.Width(s.Fill))
+			return
+		}
+		ui.Row().Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
+			if m.active {
+				mSegmentButton(kit.BtnSecondary, nil, "断开", false, a.disconnect).
+					Style(equalHalf)
+			} else {
+				mSegmentButton(
+					kit.BtnPrimary, kit.RotateCCWIcon, "重新连接", false, a.connectCurrent,
+				).Style(equalHalf)
+			}
+			mSegmentButton(kit.BtnSecondary, nil, repairLabel, false, toggleRepair).
+				Style(equalHalf)
+		})
+	})
+}
+
+func (a *App) pairedRemoteDetails() {
+	co := ui.CollapsibleBase(a.connDetailsOpen)
+	co.Trigger.Label("连接详情").Style(
+		s.Width(s.Fill), s.MinHeight(mRowHeight), s.Padding(kit.Space2, kit.Space4),
+		s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(kit.Space2),
+		s.Hover(s.Background(kit.TokenFillHover)),
+		s.Pressed(s.Background(kit.TokenFillPressed)),
+	).Children(func() {
+		ui.Text("连接详情").Style(s.Grow(1), s.MinWidth(0), s.FontSize(mUISize))
+		ui.Icon(kit.ChevronIcon).Style(
+			s.FontSize(kit.IconSM), s.TextColor(s.Palette.TextMuted),
+			kit.ChevronAnimAttr,
+			s.Rotate(func() float32 {
+				if a.connDetailsOpen.Get() {
+					return 90
+				}
+				return 0
+			}),
+		)
+	})
+	co.Panel(func(panel ui.Element) {
+		panel.Style(s.Width(s.Fill), s.NoShrink(true), kit.CollapsiblePanelAttr)
+		ui.Column().Style(
+			s.Width(s.Fill), s.Padding(0, kit.Space4, kit.Space3, kit.Space4), s.Gap(kit.Space3),
+		).Children(func() {
+			ui.Dynamic(func() {
+				a.connRev.Get()
+				if a.serverURL != "" {
+					a.copyableMetaRow("连接地址", a.serverURL, a.serverURL)
+				}
+				if a.fingerprint != "" {
+					a.copyableMetaRow(
+						"TLS 证书指纹", ws.FormatFingerprint(a.fingerprint), a.fingerprint,
+					)
+				}
+			})
+		})
+	})
+}
+
+func (a *App) clearPairingActionRow() {
+	ui.ButtonBase().Label("清除配对…").OnClick(func() {
+		a.clearPairOpen.Set(true)
+	}).Style(
+		s.Width(s.Fill), s.MinHeight(mRowHeight), s.Padding(kit.Space2, kit.Space4),
+		s.Align(s.Center), s.Justify(s.Center),
+		s.Hover(s.Background(kit.TokenFillDangerHover)),
+		s.Pressed(s.Background(kit.TokenFillDangerPressed)),
+	).Children(func() {
+		ui.Text("清除配对…").Style(
+			s.FontSize(mUISize), s.FontWeight(s.Medium), s.TextColor(s.Palette.Danger),
+		)
 	})
 }
 
@@ -88,13 +256,13 @@ func (a *App) pairingControls() {
 		a.connRev.Get()
 		return a.pairing || a.connState == connConnecting
 	}
-	pairDisabled := func() bool {
-		return busyFn() || strings.TrimSpace(a.pairInput.Get()) == ""
-	}
-	pairLabel := func() string {
+	actionLabel := func() string {
 		a.connRev.Get()
 		if a.pairing {
 			return "配对中…"
+		}
+		if strings.TrimSpace(a.pairInput.Get()) == "" {
+			return "粘贴"
 		}
 		return "配对"
 	}
@@ -104,6 +272,13 @@ func (a *App) pairingControls() {
 	}
 	ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space3)).Children(func() {
 		mButton(kit.BtnPrimary, nil, "扫码配对", busyFn, a.openScanner).Style(s.Width(s.Fill))
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(kit.Space3)).Children(func() {
+			ui.Box().Style(s.Grow(1), s.Height(1), s.Background(kit.TokenBorderSubtle))
+			ui.Text("或使用配对码").Style(
+				s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted), s.NoWrap(true),
+			)
+			ui.Box().Style(s.Grow(1), s.Height(1), s.Background(kit.TokenBorderSubtle))
+		})
 		ui.Row().Style(s.Width(s.Fill), s.Gap(kit.Space2), s.Align(s.Center)).Children(func() {
 			mTextField("m-pair-input", a.pairInput, pairCodePlaceholder, hasPairErr).
 				Keyboard(ui.KeyboardURL).
@@ -112,19 +287,13 @@ func (a *App) pairingControls() {
 				ReturnKey(ui.ReturnGo).
 				OnSubmit(func() { a.pairWithURI(a.pairInput.Peek()) }).
 				Style(s.Grow(1), s.MinWidth(0))
-			mButton(kit.BtnSecondary, nil, pairLabel, pairDisabled, func() {
+			mButton(kit.BtnSecondary, nil, actionLabel, busyFn, func() {
+				if strings.TrimSpace(a.pairInput.Peek()) == "" {
+					a.pastePairingCode()
+					return
+				}
 				a.pairWithURI(a.pairInput.Peek())
 			}).Style(s.NoShrink(true))
-		})
-		ui.Row().Style(
-			s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween),
-		).Children(func() {
-			ui.Text("也可在桌面端设置中复制配对码后一键粘贴").Style(
-				s.Grow(1), s.MinWidth(0),
-				s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-			)
-			mCompactButton(kit.BtnGhost, kit.CopyIcon, "粘贴配对码", busyFn, a.pastePairingCode).
-				Style(s.NoShrink(true))
 		})
 		ui.Show(hasPairErr, func() {
 			ui.Text(func() string {
@@ -149,37 +318,11 @@ func (a *App) pastePairingCode() {
 	a.showToast("已填入剪贴板内容")
 }
 
-func (a *App) connectionStatusActions() {
-	ui.Dynamic(func() {
-		a.connRev.Get()
-		if a.connErr != "" {
-			ui.Text(a.connErr).Selectable().Style(
-				s.FontSize(mCaptionSize), s.TextColor(s.Palette.Danger),
-			)
-		}
-		if a.serverURL == "" {
-			return
-		}
-		ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space3)).Children(func() {
-			a.copyableMetaRow("连接地址", a.serverURL, a.serverURL)
-			if a.fingerprint != "" {
-				a.copyableMetaRow("TLS 证书指纹", ws.FormatFingerprint(a.fingerprint), a.fingerprint)
-			}
-			ui.Row().Style(s.Gap(kit.Space2), s.Wrap(true)).Children(func() {
-				if a.connState == connConnected || a.connState == connConnecting {
-					mSegmentButton(kit.BtnSecondary, nil, "断开", false, a.disconnect)
-				} else if !a.authRevoked {
-					mSegmentButton(
-						kit.BtnSecondary, kit.RotateCCWIcon, "重新连接", false, a.connectCurrent,
-					)
-				}
-				mSegmentButton(kit.BtnDangerGhost, nil, "清除配对…", false, func() {
-					a.clearPairOpen.Set(true)
-				})
-			})
-			ui.Divider()
-		})
-	})
+func remoteHostLabel(rawURL string) string {
+	if u, err := url.Parse(rawURL); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return rawURL
 }
 
 func (a *App) copyableMetaRow(label, display, raw string) {

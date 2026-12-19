@@ -128,6 +128,8 @@ func (a *App) finishDial(gen int, cli *ws.Client, err error) {
 	a.client = cli
 	a.connState = connConnected
 	a.connErr = ""
+	a.repairOpen.Set(false)
+	a.connDetailsOpen.Set(false)
 	goHome := a.connectGoHome
 	a.connectGoHome = false
 	if goHome {
@@ -199,6 +201,8 @@ func (a *App) pairWithURI(raw string) {
 			}
 			a.pairInput.Set("")
 			a.pairErr = ""
+			a.repairOpen.Set(false)
+			a.connDetailsOpen.Set(false)
 			a.connectGoHome = true
 			a.connectWith(payload.URL, payload.Fingerprint, resp.Token, resp.DeviceID)
 		})
@@ -208,6 +212,8 @@ func (a *App) pairWithURI(raw string) {
 // clearPairing 断开连接并清除系统安全存储中的配对令牌与证书指纹。
 func (a *App) clearPairing() {
 	a.clearPairOpen.Set(false)
+	a.repairOpen.Set(false)
+	a.connDetailsOpen.Set(false)
 	a.goHome()
 	a.disconnect()
 	a.authRevoked = false
