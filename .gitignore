@@ -3,6 +3,8 @@
 .env.*
 !.env.example
 auth.json
+*.keystore
+*.jks
 *.db
 *.db-*
 *.sqlite

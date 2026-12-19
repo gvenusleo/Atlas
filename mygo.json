@@ -31,7 +31,9 @@
   "android": {
     "minSdk": 26,
     "splash": "#FCFCFD",
-    "splashDark": "#16171A"
+    "splashDark": "#16171A",
+    "keystore": "android-release.keystore",
+    "keyAlias": "atlas"
   },
   "updates": {
     "publicKey": "cK3eKJKpvjVcNK+ym8OfCN8b7zofE7cQnFHqOIEbMZ8=",

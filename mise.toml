@@ -19,6 +19,35 @@ description = "编译安装包"
 depends = ["build-cli"]
 run = "go tool mygo build"
 
+[tasks.build-android]
+description = "编译 Android 安装包（arm64）"
+run = "go tool mygo build -platform android/arm64"
+
+[tasks.install-android]
+description = "编译并经 adb 安装 Android APK 到已连接设备"
+depends = ["build-android"]
+run = """
+adb="${ANDROID_HOME:-$HOME/Library/Android/sdk}/platform-tools/adb"
+[ -x "$adb" ] || adb="adb"
+serial="${1:-${ANDROID_SERIAL:-}}"
+if [ -z "$serial" ]; then
+  devices=$("$adb" devices | awk 'NR>1 && $2=="device" {print $1}')
+  count=$(printf '%s\n' "$devices" | awk 'NF {n++} END {print n+0}')
+  if [ "$count" -eq 0 ]; then
+    echo "未找到在线的 Android 设备：" >&2
+    "$adb" devices -l >&2
+    exit 1
+  elif [ "$count" -gt 1 ]; then
+    echo "存在多台在线设备，请通过 mise run install-android -- <序列号> 指定：" >&2
+    "$adb" devices -l >&2
+    exit 1
+  fi
+  serial="$devices"
+fi
+ver=$(sed -n 's/.*"version": *"\\([^"]*\\)".*/\\1/p' mygo.json)
+"$adb" -s "$serial" install -r "build/android/atlas-${ver}.apk"
+"""
+
 [tasks.build-cli]
 description = "编译独立命令行工具 atlas（写入按平台资源目录供 MyGo 一并打包签名）"
 run = """
