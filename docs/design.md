@@ -133,7 +133,7 @@ SendPrompt ───────────► 受理：独占会话，预检�
 
 - **订阅边界**：`SendPrompt`、`CancelTurn`、队列操作、`SetConfigOption`、`CloseSession` 仅对当前连接已订阅的会话有效；`DeleteSession`、`RenameSession`、`ListHistory`、`ListUserMessages` 可直接按会话标识调用。
 - **实时与回放同源**：后端用同一套更新结构承载流式增量与历史回放；打开会话在同一临界区订阅并记录历史边界，客户端先读历史再衔接实时更新。
-- **多 Agent 与能力声明**：`Service` 提供 `ListAgents`、`ReconnectAgent`、`AuthenticateAgent`、`ReloadAgents`、`TestAgent` 与按需查询订阅额度的 `GetAgentQuota`；`NewSessionRequest` 携带 `AgentID`（空表示内置 Atlas），`SessionInfo` 与 `SessionState` 携带 `AgentID`、`AgentName` 与 `Capabilities`（分页、重命名、删除、插队与下一轮排队、可重载、图片、压缩、订阅额度），客户端按能力降级而不硬编码判断后端种类。`Usage` 除已用与窗口总量外，可选携带自动压缩预留量与分类明细（系统提示词、技能、工具、消息），外部 Agent 未提供分类时留空。
+- **多 Agent 与能力声明**：`Service` 提供 `ListAgents`、`ReconnectAgent`、`AuthenticateAgent`、`ReloadAgents`、`TestAgent` 与按需查询订阅额度的 `GetAgentQuota`；`NewSessionRequest` 携带 `AgentID`（空表示内置 Atlas），`SessionInfo` 与 `SessionState` 携带 `AgentID`、`AgentName` 与 `Capabilities`（分页、重命名、删除、插队与下一轮排队、可重载、图片、压缩、订阅额度），`SessionInfo` 另携带当前进程内的运行态 `Running`，客户端按能力降级而不硬编码判断后端种类。`Usage` 除已用与窗口总量外，可选携带自动压缩预留量与分类明细（系统提示词、技能、工具、消息），外部 Agent 未提供分类时留空。
 - **配置项、工具与计划**：`ConfigOption` 支持通用 `Category`（如 `mode`、`model`、`thought_level`、`speed`、`model_config`）与 `Type`（`select`、`boolean`）；`ToolCallUpdate` 支持增量更新标题、类型与 `Locations`，`ToolCallContent` 支持文本/图片、`diff` 与 `terminal`；新增 `PlanUpdate`（支持条目清单、Markdown 与移除）及鉴权状态字段。`Subscriber.Receive` 由后端同步调用且必须快速返回，远程适配包需自行维护有界队列与断连恢复。
 
 ### `hub` 与 `acpclient`
@@ -230,6 +230,6 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 
 ## 已知边界与预留扩展
 
-- **会话列表与跨进程同步**：同进程内由 `hub` 经 `SessionListUpdate` 实时同步各连接（含桌面端与远程移动端）的会话列表；跨进程间无实时通道，仅在写入时通过序号发现冲突；多个 App 进程并发运行可能重复触发定时任务。
+- **会话列表与跨进程同步**：同进程内由 `core` 与 `hub` 经 `SessionListUpdate` 实时同步各连接（含桌面端与远程移动端）的会话列表与运行态，初始快照随 `ListSessions` 的 `SessionInfo.Running` 返回；跨进程间无实时通道，仅在写入时通过序号发现冲突；多个 App 进程并发运行可能重复触发定时任务。
 - **运行与资源限制**：单轮仅限制模型请求次数（200 次），没有时长或费用上限；任何订阅者均可取消当前轮；`ListHistory` 仍内联返回历史图片数据；高频定时任务产生的历史会话目前仅随删除任务清理。
 - **远程协议扩展（`acp`、`ws`）**：适配包负责向外部协议映射，不反过来污染 `protocol`。桌面端「设置 → 远程连接」默认关闭，开启后在局域网启用自签名 ECDSA TLS（`wss://`，证书持久化于 `~/.atlas/remote-tls.pem`）与单设备 Bearer 令牌鉴权（设备哈希表持久化于 `~/.atlas/remote-devices.json`）；移动端仅通过扫码或粘贴 5 分钟有效的一次性配对码（二维码或 `atlas-pair://v1` 文本串），经钉扎 TLS 的 `POST /pair` 换取设备令牌，并将令牌与证书指纹存入系统安全存储（`mygo.Secrets`），桌面端撤销设备时立即以关闭码 `4003` 断开该设备在线连接。服务端维护有界推送队列（溢出以关闭码 `4001` 断开慢客户端）与断连会话订阅清理。
