@@ -529,7 +529,7 @@ func (a *App) mobileAgentDisconnectedBanner(ch *chatSession) {
 		if ch.agentStderrOpen && ch.agentStderr != "" {
 			ui.ScrollView().Style(s.MaxHeight(mPreviewMinEdge)).Children(func() {
 				ui.Text(ch.agentStderr).Selectable().Style(
-					s.Font(kit.MonoFamily), s.FontSize(mCodeSize), s.TextColor(s.Palette.TextMuted),
+					s.Font(mCodeFontFamily), s.FontSize(mCodeSize), s.TextColor(s.Palette.TextMuted),
 				)
 			})
 		}

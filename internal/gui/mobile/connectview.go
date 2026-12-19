@@ -187,7 +187,7 @@ func (a *App) copyableMetaRow(label, display, raw string) {
 		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(kit.Space1)).Children(func() {
 			ui.Text(label).Style(s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted))
 			ui.Text(display).Selectable().Style(
-				s.Font(kit.MonoFamily), s.FontSize(mCodeSize),
+				s.Font(mCodeFontFamily), s.FontSize(mCodeSize),
 				s.TextColor(s.Palette.Text), s.MaxLines(2),
 			)
 		})

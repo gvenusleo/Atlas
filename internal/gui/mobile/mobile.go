@@ -208,6 +208,7 @@ func loadMobilePrefs(persist bool) mobilePrefs {
 }
 
 func newApp(persist bool) *App {
+	registerEmbeddedFonts()
 	p := loadMobilePrefs(persist)
 	router := ui.NewRouter("/")
 	if runtime.GOOS == "android" {
@@ -216,10 +217,13 @@ func newApp(persist bool) *App {
 		router.Transition = ui.PageSlide
 	}
 	a := &App{
-		router:              router,
-		persistPrefs:        persist,
-		prefs:               p,
-		themeCfg:            ui.NewSignal(kit.ThemeConfig{Palette: p.Palette}),
+		router:       router,
+		persistPrefs: persist,
+		prefs:        p,
+		themeCfg: ui.NewSignal(kit.ThemeConfig{
+			Palette:  p.Palette,
+			CodeFont: mCodeFontFamily,
+		}),
 		themeSrc:            ui.NewSignal(p.Theme),
 		themeIdx:            ui.NewSignal(kit.ThemeOptionIndex(p.Theme)),
 		paletteSig:          ui.NewSignal(p.Palette),

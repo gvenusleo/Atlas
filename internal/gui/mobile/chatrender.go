@@ -32,7 +32,10 @@ func (a *App) streamViewOptions(ch *chatSession) *kit.StreamViewOptions {
 			}
 		},
 		CodeTheme: func() *editor.Theme { return kit.CodeTheme(a.peekScheme()) },
-		CodeFont:  func() editor.Font { return editor.Font{Family: kit.MonoFamily, Size: mCodeSize} },
+		CodeFont: func() editor.Font {
+			return editor.Font{Family: mCodeFontFamily, Size: mCodeSize}
+		},
+		CodeFontFamily: func() string { return mCodeFontFamily },
 		RenderMarkdown: func(it *kit.Item) {
 			a.renderItemMarkdown(it)
 		},
@@ -68,7 +71,7 @@ func (a *App) renderItemMarkdown(it *kit.Item) {
 func (a *App) makeMarkdownOptions(
 	base *markdown.Options, palette string, layouts *kit.MermaidLayouts,
 ) *markdown.Options {
-	o := kit.CloneMarkdownOptions(base, palette, "")
+	o := kit.CloneMarkdownOptions(base, palette, mCodeFontFamily)
 	o.Block = func(d *parser.Document, i int) bool {
 		b := d.Block(i)
 		if b.Kind == parser.MathBlock && b.Open && base.Math != nil {
@@ -269,7 +272,7 @@ func (a *App) mermaidSheetBody(job *kit.MermaidLayout) {
 				if srcState == nil {
 					srcState = kit.ReadOnlyCode(
 						job.Source, mermaid.Language,
-						editor.Font{Family: kit.MonoFamily, Size: mCodeSize}, "Mermaid 源码",
+						editor.Font{Family: mCodeFontFamily, Size: mCodeSize}, "Mermaid 源码",
 					)
 					srcState.FitContent = false
 				}

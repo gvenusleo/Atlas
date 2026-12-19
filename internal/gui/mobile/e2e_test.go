@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1978,6 +1979,12 @@ func TestMobileConsistencyAndResilienceE2E(t *testing.T) {
 	}
 
 	_, tt := mountMobileApp(t)
+	// 验证内嵌等宽代码字体 JetBrains Mono 已成功注册且识别为等宽字体。
+	if !slices.ContainsFunc(ui.FontFamilies(), func(f ui.FontFamily) bool {
+		return f.Name == "JetBrains Mono" && f.Registered && f.Monospaced
+	}) {
+		t.Fatal("未检测到已注册的内嵌等宽字体 JetBrains Mono")
+	}
 	pairFromLanding(t, tt, ws.BuildPairingURI(st.URLs[0], st.Fingerprint, pairing.Code))
 
 	// 1. 抽屉长按「新建会话」弹出按 Agent 新建菜单，且目录组支持平滑折叠与展开。
