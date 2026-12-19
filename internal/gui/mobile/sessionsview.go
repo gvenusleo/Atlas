@@ -322,26 +322,11 @@ func (a *App) drawerFooter(safe ui.Reader[ui.Insets]) {
 }
 
 func (a *App) sessionsListContent() {
-	type listMode uint8
-	const (
-		modeLoading listMode = iota
-		modeError
-		modeEmpty
-		modeList
+	c := ui.Current()
+	mode := func() sessionsListMode { return a.currentSessionsListMode() }
+	showLoading := delayedFlag(
+		c, func() bool { return a.currentSessionsListMode() == modeLoading }, mLoadingDelay,
 	)
-	mode := func() listMode {
-		a.sessionsRev.Get()
-		switch {
-		case a.sessionsLoading && len(a.sessions) == 0:
-			return modeLoading
-		case a.sessionsErr != "" && len(a.sessions) == 0:
-			return modeError
-		case len(a.sessions) == 0:
-			return modeEmpty
-		default:
-			return modeList
-		}
-	}
 	groupsMemo := ui.NewMemoFunc(func() []workspaceGroup {
 		a.sessionsRev.Get()
 		return a.groupedSessions()
@@ -355,26 +340,63 @@ func (a *App) sessionsListContent() {
 		return keys
 	}, slices.Equal)
 
-	ui.DynamicOn(mode, func(m listMode) {
+	ui.DynamicOn(mode, func(m sessionsListMode) {
 		switch m {
 		case modeLoading:
-			kit.PanelLoadingSpinner("正在读取会话…", loading.Ring)
+			ui.Show(showLoading, func() {
+				ui.Box().Style(s.Width(s.Fill), mPageFadeAttr).Children(func() {
+					kit.PanelLoadingSpinner("正在读取会话…", loading.Ring)
+				})
+			})
 		case modeError:
-			kit.PanelError("读取会话失败", func() string {
-				a.sessionsRev.Get()
-				return a.sessionsErr
-			}, mBodySize, mCaptionSize, func() {
-				mSegmentButton(kit.BtnSecondary, kit.RotateCCWIcon, "重试", false, a.refreshSessions)
+			ui.Box().Style(s.Width(s.Fill), mPageFadeAttr).Children(func() {
+				kit.PanelError("读取会话失败", func() string {
+					a.sessionsRev.Get()
+					return a.sessionsErr
+				}, mBodySize, mCaptionSize, func() {
+					mSegmentButton(
+						kit.BtnSecondary, kit.RotateCCWIcon, "重试", false, a.refreshSessions,
+					)
+				})
 			})
 		case modeEmpty:
-			kit.PanelEmpty(nil, "没有会话", "发送消息后，会话会列在这里", mIconLG, mBodySize, mCaptionSize, nil)
-		case modeList:
-			ui.For(groupKeys, func(cwd string) string { return cwd }, func(cwd string) {
-				a.drawerWorkspaceGroup(cwd, groupsMemo)
+			ui.Box().Style(s.Width(s.Fill), mPageFadeAttr).Children(func() {
+				kit.PanelEmpty(
+					nil, "没有会话", "发送消息后，会话会列在这里", mIconLG, mBodySize, mCaptionSize, nil,
+				)
 			})
-			a.sessionsListErrorBar()
+		case modeList:
+			ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space3), mPageFadeAttr).Children(func() {
+				ui.For(groupKeys, func(cwd string) string { return cwd }, func(cwd string) {
+					a.drawerWorkspaceGroup(cwd, groupsMemo)
+				})
+				a.sessionsListErrorBar()
+			})
 		}
 	})
+}
+
+type sessionsListMode uint8
+
+const (
+	modeLoading sessionsListMode = iota
+	modeError
+	modeEmpty
+	modeList
+)
+
+func (a *App) currentSessionsListMode() sessionsListMode {
+	a.sessionsRev.Get()
+	switch {
+	case a.sessionsLoading && len(a.sessions) == 0:
+		return modeLoading
+	case a.sessionsErr != "" && len(a.sessions) == 0:
+		return modeError
+	case len(a.sessions) == 0:
+		return modeEmpty
+	default:
+		return modeList
+	}
 }
 
 func (a *App) sessionsListErrorBar() {

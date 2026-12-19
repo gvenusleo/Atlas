@@ -69,6 +69,7 @@ func (a *App) connectWith(rawURL, rawFP, rawToken, deviceID string) {
 	if err != nil {
 		a.connState = connError
 		a.connErr = err.Error()
+		a.finishBoot()
 		bump(a.connRev)
 		return
 	}
@@ -139,6 +140,7 @@ func (a *App) finishDial(gen int, cli *ws.Client, err error) {
 	mygo.Haptics.Success()
 	a.watchDisconnect(gen, cli)
 	a.onConnected()
+	a.finishBoot()
 }
 
 func (a *App) handleDialError(err error) {
@@ -152,6 +154,7 @@ func (a *App) handleDialError(err error) {
 	default:
 		a.connErr = "连接失败：" + err.Error()
 	}
+	a.finishBoot()
 	bump(a.connRev)
 }
 
@@ -286,6 +289,7 @@ func (a *App) watchDisconnect(gen int, cli *ws.Client) {
 
 // disconnect 主动断开当前桌面端连接，并标记 manualDisconnect 以防回前台立即重连。
 func (a *App) disconnect() {
+	a.finishBoot()
 	a.manualDisconnect = true
 	a.pairing = false
 	a.pairErr = ""

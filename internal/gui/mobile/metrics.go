@@ -49,11 +49,26 @@ const (
 	mQueueMaxH         = 180 // 待发队列最大滚动高度
 )
 
+const (
+	mBootGracePeriod = 250 * time.Millisecond // 冷启动读凭据与首连宽限期，避免快连时闪现引导页
+	mLoadingDelay    = 150 * time.Millisecond // 短耗时加载延迟阈值，避免局域网快响应闪现旋转环
+)
+
 var (
 	mOverlayFadeAnim = ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut}
 	mPageFadeAttr    = s.Of(
 		ui.Animate(&ui.Transition{Animation: kit.ActionFadeIn, Opacity: true}),
 		s.Enter(s.Opacity(0)),
+	)
+	mPageCrossfadeAttr = s.Of(
+		ui.Animate(&ui.Transition{
+			Animation:    mOverlayFadeAnim,
+			ExitDuration: 140 * time.Millisecond,
+			ExitEase:     ui.EaseIn,
+			Opacity:      true,
+		}),
+		s.Enter(s.Opacity(0)),
+		s.Exit(s.Opacity(0)),
 	)
 	mToastAnimAttr = s.Of(
 		ui.Animate(&ui.Transition{

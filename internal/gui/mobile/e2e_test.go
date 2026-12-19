@@ -418,7 +418,8 @@ func TestMobileRemoteConfigCancelAndReconnectCatchupE2E(t *testing.T) {
 
 	sendMobilePrompt(t, tt, "验证远程模型切换")
 	waitForUI(t, tt, "切换后模型回复送达", func() bool {
-		return tt.HasText("已使用切换后的模型回复")
+		_, hasInput := tt.Find(mobilePromptPlaceholder)
+		return tt.HasText("已使用切换后的模型回复") && hasInput
 	})
 	mu.Lock()
 	gotModel := ""
@@ -1234,6 +1235,7 @@ func TestMobileDrawerShowsDesktopRunningSessionE2E(t *testing.T) {
 	waitForUI(t, tt, "断连后展示重新连接横幅", func() bool {
 		return tt.HasText("重新连接")
 	})
+	tt.Advance(250 * time.Millisecond)
 
 	// 断连期间放行第 4 轮，随后重启服务端并重连。
 	release4()
@@ -1821,6 +1823,8 @@ type faultInjectService struct {
 	failNextSend  bool
 	failSendCh    chan struct{}
 	sendBlockCh   chan struct{}
+	histEnterCh   chan struct{}
+	histBlockCh   chan struct{}
 }
 
 func (s *faultInjectService) Close() error {
@@ -1864,6 +1868,28 @@ func (s *faultInjectService) SendPrompt(
 		return protocol.SendPromptResponse{}, errors.New("模拟发送失败")
 	}
 	return s.Service.SendPrompt(ctx, req)
+}
+
+func (s *faultInjectService) ListHistory(
+	ctx context.Context, req protocol.ListHistoryRequest,
+) (protocol.ListHistoryResponse, error) {
+	s.mu.Lock()
+	entered := s.histEnterCh
+	block := s.histBlockCh
+	s.histEnterCh = nil
+	s.histBlockCh = nil
+	s.mu.Unlock()
+	if entered != nil {
+		close(entered)
+	}
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return protocol.ListHistoryResponse{}, ctx.Err()
+		}
+	}
+	return s.Service.ListHistory(ctx, req)
 }
 
 func setupRemoteStackWithACP(
@@ -2527,4 +2553,131 @@ func TestMobileStatusRowNoOverlapOnNarrowScreenE2E(t *testing.T) {
 		t.Fatalf("思考深度标签应完整位于模型胶囊内：think=%+v model=%+v", thinkRect, modelRect)
 	}
 	assertReactiveHealth(t, tt)
+}
+
+// 冷启动宽限期防闪烁与短耗时 Loading 延迟显现黑盒 E2E 测试：
+// 1. 已配对冷启动快连（< 250ms）全程不闪现「扫码配对」或「连接中…」引导页，直接进入工作区；
+// 2. 未配对冷启动（无凭据）立即结束宽限期，不等 250ms 即展示「扫码配对」引导页；
+// 3. 慢速冷启动超过 250ms 宽限期后平滑显示连接页，避免长时间空白；
+// 4. 打开历史会话在 150ms 内不闪现「正在载入会话」，超时后才展示并在历史就绪后切换为消息列表。
+func TestMobileBootGraceAndLoadingDelayE2E(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "历史回复正文")
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	histEnterCh := make(chan struct{})
+	histBlockCh := make(chan struct{})
+	releaseHist := sync.OnceFunc(func() { close(histBlockCh) })
+	t.Cleanup(releaseHist)
+	var histHooked atomic.Bool
+	ag := newFakeMobileACPAgent(nil, "ok")
+	stack := setupRemoteStackWithACP(t, llmSrv.URL, ag, "", func(svc protocol.Service) protocol.Service {
+		if histHooked.CompareAndSwap(false, true) {
+			return &faultInjectService{
+				Service:     svc,
+				histEnterCh: histEnterCh,
+				histBlockCh: histBlockCh,
+			}
+		}
+		return svc
+	})
+	seedSessionTurns(t, stack.hub, stack.homeDir, "延迟加载回归会话", 1)
+
+	// 通过真实 /pair 接口换取已配对设备令牌，用于模拟冷启动自动建连。
+	p, err := stack.auth.CreatePairing(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairResp, err := ws.Pair(t.Context(), stack.wsURL, stack.fp, p.Code, "iPhone Test")
+	if err != nil {
+		t.Fatalf("真实配对换取令牌失败：%v", err)
+	}
+
+	// 1. 已配对冷启动快连：宽限期内不闪现扫码页与连接卡片，直接切入工作区。
+	bootApp := mobile.NewBooting()
+	tt := ui.NewTester(bootApp.View(), 390, 844)
+	tt.SetInsets(59, 0, 34, 0)
+	t.Cleanup(func() {
+		bootApp.Close()
+		tt.Close()
+	})
+	tt.Frame()
+	if tt.HasText("扫码配对") || tt.HasText("连接桌面端") || tt.HasText("连接中…") {
+		t.Fatalf("冷启动宽限期首帧不应闪现引导页或连接卡片：%q", tt.Texts())
+	}
+	bootApp.SimulateBootCredentials(stack.wsURL, stack.fp, pairResp.Token)
+	sawLandingFlash := false
+	waitForUI(t, tt, "已配对快连直接进入工作区", func() bool {
+		if tt.HasText("扫码配对") || tt.HasText("连接桌面端") {
+			sawLandingFlash = true
+		}
+		return tt.HasText("今天想做点什么？") && tt.HasExactText("Model One")
+	})
+	if sawLandingFlash {
+		t.Fatal("已配对冷启动快连期间闪现了未配对引导页")
+	}
+
+	// 4. 打开历史会话：150ms 内不闪「正在载入会话」，超过 150ms 仍在加载才显示。
+	openDrawer(t, tt)
+	waitForUI(t, tt, "抽屉列出历史会话", func() bool {
+		return tt.HasText("延迟加载回归会话-1")
+	})
+	if err := tt.Click("延迟加载回归会话-1"); err != nil {
+		t.Fatalf("点击历史会话失败：%v", err)
+	}
+	select {
+	case <-histEnterCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待进入 ListHistory 阻塞点超时")
+	}
+	tt.Advance(80 * time.Millisecond)
+	if tt.HasText("正在载入会话") {
+		t.Fatal("加载耗时不足 150ms 时不应闪现「正在载入会话」")
+	}
+	tt.Advance(120 * time.Millisecond)
+	waitForUI(t, tt, "加载超过 150ms 后显现正在载入会话", func() bool {
+		return tt.HasText("正在载入会话")
+	})
+	releaseHist()
+	waitForUI(t, tt, "历史返回后展示正文并收起加载环", func() bool {
+		return tt.HasText("历史回复正文") && !tt.HasText("正在载入会话")
+	})
+	assertReactiveHealth(t, tt)
+
+	// 2. 未配对冷启动：无凭据立即结束宽限期，直接显示扫码引导页，不白等 250ms。
+	unpairedApp := mobile.NewBooting()
+	tt2 := ui.NewTester(unpairedApp.View(), 390, 844)
+	t.Cleanup(func() {
+		unpairedApp.Close()
+		tt2.Close()
+	})
+	tt2.Frame()
+	if tt2.HasText("扫码配对") {
+		t.Fatal("读钥匙串完成前不应提前渲染扫码配对页")
+	}
+	unpairedApp.SimulateBootCredentials("", "", "")
+	tt2.Advance(50 * time.Millisecond)
+	if !tt2.HasText("扫码配对") {
+		t.Fatalf("无凭据冷启动应立即结束宽限期展示扫码配对页，当前：%q", tt2.Texts())
+	}
+	assertReactiveHealth(t, tt2)
+
+	// 3. 慢速冷启动超过 250ms 宽限期：自动退出宽限期并显示引导页，不永久白屏。
+	slowApp := mobile.NewBooting()
+	tt3 := ui.NewTester(slowApp.View(), 390, 844)
+	t.Cleanup(func() {
+		slowApp.Close()
+		tt3.Close()
+	})
+	tt3.Frame()
+	tt3.Advance(100 * time.Millisecond)
+	if tt3.HasText("扫码配对") {
+		t.Fatal("未满 250ms 宽限期前不应提前退出启动空白态")
+	}
+	tt3.Advance(200 * time.Millisecond)
+	waitForUI(t, tt3, "超过 250ms 宽限期后平滑显示引导页", func() bool {
+		return tt3.HasText("扫码配对")
+	})
+	assertReactiveHealth(t, tt3)
 }

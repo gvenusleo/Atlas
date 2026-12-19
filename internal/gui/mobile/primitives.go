@@ -10,6 +10,33 @@ import (
 	"github.com/gvenusleo/atlas/internal/gui/kit"
 )
 
+// delayedFlag 在 active 持续为真达到 delay 后才置位，避免短耗时网络请求闪现加载动画。
+func delayedFlag(c *ui.Context, active func() bool, delay time.Duration) *ui.Signal[bool] {
+	shown := ui.NewSignal(false)
+	var cancel func()
+	stop := func() {
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+	}
+	ui.OnCleanup(stop)
+	ui.Watch(active, func(on, _ bool) {
+		stop()
+		if !on {
+			if shown.Peek() {
+				shown.Set(false)
+			}
+			return
+		}
+		cancel = c.After(delay, func() {
+			cancel = nil
+			shown.Set(true)
+		})
+	})
+	return shown
+}
+
 func mButton[L ui.StringValue, D ui.BoolValue](
 	variant kit.ButtonVariant, glyph *ui.SVG, label L, disabled D, click func(),
 ) ui.Element {

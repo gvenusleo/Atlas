@@ -84,6 +84,8 @@ type App struct {
 	mermaid    *kit.MermaidRenderer
 
 	// 远程连接与配对鉴权状态。
+	booting          bool
+	bootCancel       func()
 	client           *ws.Client
 	connGen          int
 	pairGen          int
@@ -217,6 +219,7 @@ func newApp(persist bool) *App {
 		router:       router,
 		persistPrefs: persist,
 		prefs:        p,
+		booting:      persist,
 		themeCfg: ui.NewSignal(kit.ThemeConfig{
 			Palette:  p.Palette,
 			CodeFont: mCodeFontFamily,
@@ -385,6 +388,7 @@ func (a *App) bindLifecycle() {
 }
 
 func (a *App) closeAll() {
+	a.stopBootTimer()
 	a.closeScanner()
 	for _, off := range a.lifecycleOff {
 		off()
@@ -395,6 +399,34 @@ func (a *App) closeAll() {
 		a.client = nil
 		go func() { _ = cli.Close() }()
 	}
+}
+
+func (a *App) startBootGrace(c *ui.Context) {
+	if !a.booting {
+		return
+	}
+	a.stopBootTimer()
+	a.bootCancel = c.After(mBootGracePeriod, func() {
+		a.bootCancel = nil
+		a.finishBoot()
+	})
+	ui.OnCleanup(a.stopBootTimer)
+}
+
+func (a *App) stopBootTimer() {
+	if a.bootCancel != nil {
+		a.bootCancel()
+		a.bootCancel = nil
+	}
+}
+
+func (a *App) finishBoot() {
+	a.stopBootTimer()
+	if !a.booting {
+		return
+	}
+	a.booting = false
+	bump(a.connRev)
 }
 
 // post 把后台结果安全投递回主线程。
@@ -426,6 +458,7 @@ func (a *App) savePrefs() {
 
 func (a *App) loadCredentialsAndConnect() {
 	if !a.persistPrefs {
+		a.finishBoot()
 		return
 	}
 	go func() {
@@ -433,19 +466,25 @@ func (a *App) loadCredentialsAndConnect() {
 		raw, err := mygo.Secrets.Get(secretCredsKey)
 		a.secretsMu.Unlock()
 		if err != nil {
-			if !errors.Is(err, mygo.ErrSecretNotFound) && !errors.Is(err, errors.ErrUnsupported) {
-				a.post(func() { a.showToast("读取已保存配对凭据失败：" + err.Error()) })
-			}
+			a.post(func() {
+				a.finishBoot()
+				if !errors.Is(err, mygo.ErrSecretNotFound) &&
+					!errors.Is(err, errors.ErrUnsupported) {
+					a.showToast("读取已保存配对凭据失败：" + err.Error())
+				}
+			})
 			return
 		}
 		var creds remoteCredentials
 		if json.Unmarshal(raw, &creds) != nil || strings.TrimSpace(creds.ServerURL) == "" {
+			a.post(a.finishBoot)
 			return
 		}
 		a.post(func() {
 			busy := a.pairing || a.serverURL != "" ||
 				a.connState == connConnected || a.connState == connConnecting
 			if busy {
+				a.finishBoot()
 				return
 			}
 			a.applyCredentials(creds, false)

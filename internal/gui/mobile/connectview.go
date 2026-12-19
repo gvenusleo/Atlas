@@ -87,7 +87,9 @@ func (a *App) remoteConnectionCard(showLandingHeader bool) {
 }
 
 func (a *App) unpairedRemoteCard(showLandingHeader bool) {
-	ui.Column().Style(s.Width(s.Fill), s.Padding(kit.Space4), s.Gap(kit.Space3)).Children(func() {
+	ui.Column().Style(
+		s.Width(s.Fill), s.Padding(kit.Space4), s.Gap(kit.Space3), mPageFadeAttr,
+	).Children(func() {
 		if showLandingHeader {
 			ui.Column().Style(s.Gap(kit.Space2)).Children(func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(kit.Space2)).Children(func() {
@@ -109,34 +111,38 @@ func (a *App) unpairedRemoteCard(showLandingHeader bool) {
 }
 
 func (a *App) pairedRemoteCard() {
-	ui.Column().Style(s.Width(s.Fill), s.Padding(kit.Space4), s.Gap(kit.Space3)).Children(func() {
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(kit.Space2)).Children(func() {
-			ui.Text(func() string {
-				a.connRev.Get()
-				return remoteHostLabel(a.serverURL)
-			}).Style(
-				s.Grow(1), s.MinWidth(0), s.Font(mCodeFontFamily), s.FontSize(mBodySize),
-				s.FontWeight(s.Medium), s.SingleLine(true),
-			)
-			a.connStatusPill()
-		})
-		a.remoteConnErrorBanner()
-		a.pairedRemoteActions()
-	})
-	ui.Show(a.repairOpen, func() {
+	ui.Column().Style(s.Width(s.Fill), mPageFadeAttr).Children(func() {
 		ui.Column().Style(
-			s.Width(s.Fill), s.NoShrink(true), kit.CollapsiblePanelAttr,
+			s.Width(s.Fill), s.Padding(kit.Space4), s.Gap(kit.Space3),
 		).Children(func() {
-			ui.Divider()
-			ui.Column().Style(
-				s.Width(s.Fill), s.Padding(kit.Space4), s.Gap(kit.Space3),
-			).Children(a.pairingControls)
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(kit.Space2)).Children(func() {
+				ui.Text(func() string {
+					a.connRev.Get()
+					return remoteHostLabel(a.serverURL)
+				}).Style(
+					s.Grow(1), s.MinWidth(0), s.Font(mCodeFontFamily), s.FontSize(mBodySize),
+					s.FontWeight(s.Medium), s.SingleLine(true),
+				)
+				a.connStatusPill()
+			})
+			a.remoteConnErrorBanner()
+			a.pairedRemoteActions()
 		})
+		ui.Show(a.repairOpen, func() {
+			ui.Column().Style(
+				s.Width(s.Fill), s.NoShrink(true), kit.CollapsiblePanelAttr,
+			).Children(func() {
+				ui.Divider()
+				ui.Column().Style(
+					s.Width(s.Fill), s.Padding(kit.Space4), s.Gap(kit.Space3),
+				).Children(a.pairingControls)
+			})
+		})
+		ui.Divider()
+		a.pairedRemoteDetails()
+		ui.Divider()
+		a.clearPairingActionRow()
 	})
-	ui.Divider()
-	a.pairedRemoteDetails()
-	ui.Divider()
-	a.clearPairingActionRow()
 }
 
 func (a *App) remoteConnErrorBanner() {

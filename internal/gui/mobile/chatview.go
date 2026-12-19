@@ -45,7 +45,7 @@ func (a *App) workspaceView(ch *chatSession) {
 	})
 
 	ui.Column().Key(ch.key).Style(
-		s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background),
+		s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background), mPageFadeAttr,
 	).Children(func() {
 		a.workspaceTopBar(ch, isWelcome)
 		a.connStatusBannerSlot()
@@ -59,11 +59,21 @@ func (a *App) workspaceView(ch *chatSession) {
 }
 
 func (a *App) connStatusBannerSlot() {
-	ui.Dynamic(func() {
+	disconnected := func() bool {
 		a.connRev.Get()
-		if a.connState != connConnected {
-			a.reconnectBanner()
-		}
+		return a.connState != connConnected
+	}
+	ui.Show(disconnected, func() {
+		ui.Box().Style(
+			s.Width(s.Fill), s.NoShrink(true), kit.CollapsiblePanelAttr,
+		).Children(func() {
+			ui.Dynamic(func() {
+				a.connRev.Get()
+				if a.connState != connConnected {
+					a.reconnectBanner()
+				}
+			})
+		})
 	})
 }
 
@@ -139,7 +149,7 @@ func (a *App) workspaceDrawerButton() {
 func (a *App) welcomeCenter() {
 	ui.Column().Style(
 		s.Grow(1), s.Width(s.Fill), s.Justify(s.Center), s.Align(s.Center),
-		s.Padding(0, kit.Space5, kit.Space6, kit.Space5),
+		s.Padding(0, kit.Space5, kit.Space6, kit.Space5), mPageFadeAttr,
 	).Children(func() {
 		ui.Text("今天想做点什么？").Style(
 			s.FontSize(mTitleSize), s.TextAlign(s.Center),
@@ -150,6 +160,12 @@ func (a *App) welcomeCenter() {
 func (a *App) chatMessagesArea(
 	ch *chatSession, showRun *ui.Memo[bool], runAlpha *ui.Animated,
 ) {
+	c := ui.Current()
+	loadingNow := func() bool {
+		ch.rev.Get()
+		return ch.loading
+	}
+	showSpinner := delayedFlag(c, loadingNow, mLoadingDelay)
 	showOlderErr := ui.NewMemo(func() bool {
 		ch.rev.Get()
 		return !ch.paging && ch.pagingErr != ""
@@ -166,17 +182,19 @@ func (a *App) chatMessagesArea(
 	ui.Box().Style(
 		s.Grow(1), s.Width(s.Fill), s.MinHeight(0), s.Overflow(s.ClipY),
 	).Children(func() {
-		ui.Show(func() bool {
-			ch.rev.Get()
-			return ch.loading
-		}, func() {
-			kit.PanelLoadingSpinner("正在载入会话", loading.Gather)
+		ui.Show(showSpinner, func() {
+			ui.Box().Style(
+				s.Width(s.Fill), s.Height(s.Fill), mPageFadeAttr,
+			).Children(func() {
+				kit.PanelLoadingSpinner("正在载入会话", loading.Gather)
+			})
 		})
-		ui.Show(func() bool {
-			ch.rev.Get()
-			return !ch.loading
-		}, func() {
-			a.chatMessagesList(ch, rows, attachedRun, runAlpha)
+		ui.Show(func() bool { return !loadingNow() }, func() {
+			ui.Box().Style(
+				s.Width(s.Fill), s.Height(s.Fill), mPageFadeAttr,
+			).Children(func() {
+				a.chatMessagesList(ch, rows, attachedRun, runAlpha)
+			})
 		})
 	})
 }
@@ -384,27 +402,34 @@ func (a *App) contextBanners(ch *chatSession) {
 			return mBannerNone
 		}
 	}
-	ui.DynamicOn(kindFn, func(k mobileBannerKind) {
-		switch k {
-		case mBannerAuth:
-			ui.Dynamic(func() {
-				ch.rev.Get()
-				if ch.auth != nil {
-					a.mobileAuthBanner(ch)
+	kindMemo := ui.NewMemo(kindFn)
+	ui.Show(func() bool { return kindMemo.Get() != mBannerNone }, func() {
+		ui.Box().Style(
+			s.Width(s.Fill), s.NoShrink(true), kit.CollapsiblePanelAttr,
+		).Children(func() {
+			ui.DynamicOn(kindMemo.Get, func(k mobileBannerKind) {
+				switch k {
+				case mBannerAuth:
+					ui.Dynamic(func() {
+						ch.rev.Get()
+						if ch.auth != nil {
+							a.mobileAuthBanner(ch)
+						}
+					})
+				case mBannerDisconnected:
+					ui.Dynamic(func() {
+						ch.rev.Get()
+						a.mobileAgentDisconnectedBanner(ch)
+					})
+				case mBannerInvalidated:
+					a.mobileInvalidatedBanner(ch)
+				case mBannerError:
+					a.mobileErrorBanner(ch)
+				case mBannerRetry:
+					a.mobileRetryBanner(ch)
 				}
 			})
-		case mBannerDisconnected:
-			ui.Dynamic(func() {
-				ch.rev.Get()
-				a.mobileAgentDisconnectedBanner(ch)
-			})
-		case mBannerInvalidated:
-			a.mobileInvalidatedBanner(ch)
-		case mBannerError:
-			a.mobileErrorBanner(ch)
-		case mBannerRetry:
-			a.mobileRetryBanner(ch)
-		}
+		})
 	})
 }
 

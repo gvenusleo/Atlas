@@ -34,15 +34,20 @@ func (a *App) view() {
 	})
 
 	a.mountToastViewport()
+	a.startBootGrace(c)
 
 	showLanding := ui.NewMemo(func() bool {
 		a.connRev.Get()
-		return a.currentSig.Get() == nil && a.connState != connConnected
+		return !a.booting && a.currentSig.Get() == nil && a.connState != connConnected
+	})
+	showWorkspace := ui.NewMemo(func() bool {
+		a.connRev.Get()
+		return !a.booting && (a.currentSig.Get() != nil || a.connState == connConnected)
 	})
 
 	ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background)).
 		Children(func() {
-			a.routerView(showLanding)
+			a.routerView(showLanding, showWorkspace)
 			a.drawerOverlay()
 			a.workspaceSheet()
 			a.agentPickerSheet()
@@ -59,7 +64,11 @@ func (a *App) view() {
 		})
 }
 
-func (a *App) routerView(showLanding *ui.Memo[bool]) {
+func (a *App) routerView(showLanding, showWorkspace *ui.Memo[bool]) {
+	layerStyle := s.Of(
+		s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
+		mPageCrossfadeAttr,
+	)
 	a.router.View(func(r *ui.Route) {
 		switch {
 		case r.Match("/settings"):
@@ -71,15 +80,14 @@ func (a *App) routerView(showLanding *ui.Memo[bool]) {
 			a.searchPage()
 		default:
 			r.Title("Atlas")
-			ui.Show(showLanding, func() {
-				ui.Box().Style(
-					s.Width(s.Fill), s.Height(s.Fill), mPageFadeAttr,
-				).Children(a.disconnectedLanding)
-			}, func() {
-				ui.Box().Style(
-					s.Width(s.Fill), s.Height(s.Fill), mPageFadeAttr,
-				).Children(func() {
-					ui.DynamicOn(a.currentSig.Get, a.workspaceView)
+			ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+				ui.Show(showLanding, func() {
+					ui.Box().Style(layerStyle).Children(a.disconnectedLanding)
+				})
+				ui.Show(showWorkspace, func() {
+					ui.Box().Style(layerStyle).Children(func() {
+						ui.DynamicOn(a.currentSig.Get, a.workspaceView)
+					})
 				})
 			})
 		}
