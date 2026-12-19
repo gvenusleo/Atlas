@@ -417,8 +417,6 @@ func renderSkillPillTrigger(sk *Item, opts *StreamViewOptions) {
 func renderUserBubble(it *Item, maxW s.Attr, opts *StreamViewOptions) {
 	c := ui.Current()
 	bodySize := opts.bodySize()
-	toggleH := opts.actionSize()
-	capSize := opts.captionSize()
 	bubbleFill := func() s.Color {
 		t := c.Theme()
 		return t.Resolve(TokenFillSubtle).Over(t.Background)
@@ -432,49 +430,59 @@ func renderUserBubble(it *Item, maxW s.Attr, opts *StreamViewOptions) {
 		s.Radius(RadiusLG), s.Background(bubbleFill), maxW,
 	).Children(func() {
 		ui.Show(tooLong, func() {
-			display := func() string {
-				txt := it.TextSig.Get()
-				if it.OpenSig.Get() {
-					return txt
-				}
-				return FoldText(txt, userFolded, userFoldLines)
-			}
-			label := func() string {
-				if it.OpenSig.Get() {
-					return "收起"
-				}
-				return "显示更多"
-			}
-			ui.Column().Children(func() {
-				ui.Text(display).Selectable().Style(s.FontSize(bodySize))
-				ui.Show(func() bool { return !it.OpenSig.Get() }, func() {
-					ui.Box().Style(
-						s.Position(s.Absolute), s.Left(-userBubblePad), s.Right(-userBubblePad),
-						s.Bottom(0), s.Height(userFade),
-						s.Dynamic(func() s.Attr {
-							fill := bubbleFill()
-							return ui.GradientFill(ui.LinearGradient{Angle: 180, Stops: []ui.GradientStop{
-								{Color: fill.Alpha(0), At: 0},
-								{Color: fill, At: 1},
-							}})
-						}),
-					).PassThrough(true)
-				})
-			})
-			ui.ButtonBase().Label(label).OnClick(func() {
-				opts.holdPlace()
-				it.OpenSig.Set(!it.OpenSig.Peek())
-			}).Style(
-				s.AlignSelf(s.Start), s.Height(toggleH), s.Padding(0, Space1+2),
-				s.Radius(RadiusSM), s.Align(s.Center), s.Justify(s.Center),
-				s.Hover(s.Background(TokenFillHover)),
-				s.Pressed(s.Background(TokenFillPressed)),
-			).Children(func() {
-				ui.Text(label).Style(s.FontSize(capSize), s.TextColor(s.Palette.TextMuted))
-			})
+			renderFoldedUserText(it, bubbleFill, opts)
 		}, func() {
 			ui.Text(it.TextSig).Selectable().Style(s.FontSize(bodySize))
 		})
+	})
+}
+
+func renderFoldedUserText(it *Item, bubbleFill func() s.Color, opts *StreamViewOptions) {
+	bodySize := opts.bodySize()
+	toggleH := opts.actionSize()
+	capSize := opts.captionSize()
+	display := func() string {
+		txt := it.TextSig.Get()
+		if it.OpenSig.Get() {
+			return txt
+		}
+		return FoldText(txt, userFolded, userFoldLines)
+	}
+	label := func() string {
+		if it.OpenSig.Get() {
+			return "收起"
+		}
+		return "显示更多"
+	}
+	ui.Column().Children(func() {
+		ui.Text(display).Selectable().Style(s.FontSize(bodySize))
+		ui.Show(func() bool { return !it.OpenSig.Get() }, func() {
+			ui.Box().Style(
+				s.Position(s.Absolute), s.Left(-userBubblePad), s.Right(-userBubblePad),
+				s.Bottom(0), s.Height(userFade),
+				s.Dynamic(func() s.Attr {
+					fill := bubbleFill()
+					return ui.GradientFill(ui.LinearGradient{
+						Angle: 180,
+						Stops: []ui.GradientStop{
+							{Color: fill.Alpha(0), At: 0},
+							{Color: fill, At: 1},
+						},
+					})
+				}),
+			).PassThrough(true)
+		})
+	})
+	ui.ButtonBase().Label(label).OnClick(func() {
+		opts.holdPlace()
+		it.OpenSig.Set(!it.OpenSig.Peek())
+	}).Style(
+		s.AlignSelf(s.Start), s.Height(toggleH), s.Padding(0, Space1+2),
+		s.Radius(RadiusSM), s.Align(s.Center), s.Justify(s.Center),
+		s.Hover(s.Background(TokenFillHover)),
+		s.Pressed(s.Background(TokenFillPressed)),
+	).Children(func() {
+		ui.Text(label).Style(s.FontSize(capSize), s.TextColor(s.Palette.TextMuted))
 	})
 }
 
@@ -646,60 +654,15 @@ func RunStatusView(
 
 // ---- 步骤组、思考与工具卡片 ----
 
+type stepGroupSummary struct {
+	label          string
+	added, removed int
+}
+
 func renderStepGroup(itemsSig *ui.Signal[[]*Item], opts *StreamViewOptions) {
 	c := ui.Current()
 	ui.Show(func() bool { return len(itemsSig.Get()) > 1 }, func() {
-		items := itemsSig.Peek()
-		if len(items) == 0 {
-			return
-		}
-		first := items[0]
-		runningSig := stepRunState(c, opts.RunSig, itemsSig)
-		summary := ui.NewMemo(func() struct {
-			label          string
-			added, removed int
-		} {
-			cur := itemsSig.Get()
-			for _, it := range cur {
-				it.Rev.Get()
-			}
-			l, ad, rm := GroupSummary(cur, runningSig.Get())
-			return struct {
-				label          string
-				added, removed int
-			}{l, ad, rm}
-		})
-		uiFont := opts.uiSize()
-		expandable(
-			opts.holdPlace, first.ShownSig, func() string { return summary.Get().label },
-			false, opts.TouchMode, func() {
-				ui.Text(func() string { return summary.Get().label }).
-					ContentTransition(stepMorph).Style(
-					s.FontSize(uiFont), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
-				)
-				ui.Show(func() bool {
-					st := summary.Get()
-					return st.added+st.removed > 0
-				}, func() {
-					DiffPill(func() (int, int) {
-						st := summary.Get()
-						return st.added, st.removed
-					}).Style(stepPillAttr)
-				})
-			}, func() {
-				ui.Column().Style(
-					s.Margin(Space1, 0, 0, 0), s.Radius(RadiusMD),
-					s.BorderWidth(1), s.BorderColor(TokenBorderSubtle), s.Overflow(s.Clip),
-				).Children(func() {
-					ui.For(itemsSig, func(it *Item) int { return it.ID }, func(it *Item) {
-						row := ui.Column().Key(it.ID).Style(s.When(func() bool {
-							cur := itemsSig.Get()
-							return len(cur) > 0 && cur[0] != it
-						}, TopSubtleBorderStyle))
-						row.Children(func() { renderStepRow(it, true, opts) })
-					})
-				})
-			})
+		renderMultiStepGroup(c, itemsSig, opts)
 	}, func() {
 		ui.DynamicOn(func() *Item {
 			if items := itemsSig.Get(); len(items) == 1 {
@@ -712,6 +675,56 @@ func renderStepGroup(itemsSig *ui.Signal[[]*Item], opts *StreamViewOptions) {
 			}
 		})
 	})
+}
+
+func renderMultiStepGroup(
+	c *ui.Context, itemsSig *ui.Signal[[]*Item], opts *StreamViewOptions,
+) {
+	items := itemsSig.Peek()
+	if len(items) == 0 {
+		return
+	}
+	first := items[0]
+	runningSig := stepRunState(c, opts.RunSig, itemsSig)
+	summary := ui.NewMemo(func() stepGroupSummary {
+		cur := itemsSig.Get()
+		for _, it := range cur {
+			it.Rev.Get()
+		}
+		l, ad, rm := GroupSummary(cur, runningSig.Get())
+		return stepGroupSummary{label: l, added: ad, removed: rm}
+	})
+	uiFont := opts.uiSize()
+	expandable(
+		opts.holdPlace, first.ShownSig, func() string { return summary.Get().label },
+		false, opts.TouchMode, func() {
+			ui.Text(func() string { return summary.Get().label }).
+				ContentTransition(stepMorph).Style(
+				s.FontSize(uiFont), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+			)
+			ui.Show(func() bool {
+				st := summary.Get()
+				return st.added+st.removed > 0
+			}, func() {
+				DiffPill(func() (int, int) {
+					st := summary.Get()
+					return st.added, st.removed
+				}).Style(stepPillAttr)
+			})
+		}, func() {
+			ui.Column().Style(
+				s.Margin(Space1, 0, 0, 0), s.Radius(RadiusMD),
+				s.BorderWidth(1), s.BorderColor(TokenBorderSubtle), s.Overflow(s.Clip),
+			).Children(func() {
+				ui.For(itemsSig, func(it *Item) int { return it.ID }, func(it *Item) {
+					row := ui.Column().Key(it.ID).Style(s.When(func() bool {
+						cur := itemsSig.Get()
+						return len(cur) > 0 && cur[0] != it
+					}, TopSubtleBorderStyle))
+					row.Children(func() { renderStepRow(it, true, opts) })
+				})
+			})
+		})
 }
 
 func renderStepRow(it *Item, card bool, opts *StreamViewOptions) {
@@ -1233,8 +1246,12 @@ func renderDeletedRows(args ToolArgs, starts []int, opts *StreamViewOptions) {
 						s.MinHeight(deletedRowMinH), s.Gap(Space2), s.Padding(0, Space2),
 						s.Background(BannerBg(s.Palette.Danger)),
 					).Children(func() {
-						mono(strconv.Itoa(starts[i]+j),
-							s.TextColor(s.Palette.Danger), s.Width(deletedLineNumW), s.TextAlign(s.End))
+						mono(
+							strconv.Itoa(starts[i]+j),
+							s.TextColor(s.Palette.Danger),
+							s.Width(deletedLineNumW),
+							s.TextAlign(s.End),
+						)
 						mono("-", s.TextColor(s.Palette.Danger))
 						mono(line, s.Grow(1), s.MinWidth(0)).Selectable()
 					})

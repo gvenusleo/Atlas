@@ -95,6 +95,7 @@ type App struct {
 	bootCancel         func()
 	inForeground       bool
 	silentReconnecting bool
+	hapticOnConnect    bool
 	probing            bool
 	autoRetryAttempt   int
 	reconnectCancel    func()

@@ -32,11 +32,17 @@ func (s connSubscriber) Receive(n protocol.Notification) {
 }
 
 func (a *App) applyCredentials(creds remoteCredentials, persist bool) {
-	a.serverURL = strings.TrimSpace(creds.ServerURL)
-	a.fingerprint = strings.TrimSpace(creds.Fingerprint)
-	a.token = strings.TrimSpace(creds.Token)
-	a.deviceID = strings.TrimSpace(creds.DeviceID)
-	if persist {
+	url := strings.TrimSpace(creds.ServerURL)
+	fp := strings.TrimSpace(creds.Fingerprint)
+	tok := strings.TrimSpace(creds.Token)
+	devID := strings.TrimSpace(creds.DeviceID)
+	changed := a.serverURL != url || a.fingerprint != fp ||
+		a.token != tok || a.deviceID != devID
+	a.serverURL = url
+	a.fingerprint = fp
+	a.token = tok
+	a.deviceID = devID
+	if persist && changed {
 		a.saveCredentials()
 	}
 }
@@ -45,12 +51,14 @@ func (a *App) connectCurrent() {
 	a.stopReconnectTimer()
 	a.silentReconnecting = false
 	a.autoRetryAttempt = 0
+	a.hapticOnConnect = true
 	a.connectGoHome = true
 	a.connectWith(a.serverURL, a.fingerprint, a.token, a.deviceID)
 }
 
 func (a *App) connectBackground() {
 	a.stopReconnectTimer()
+	a.hapticOnConnect = false
 	a.connectGoHome = false
 	a.connectWith(a.serverURL, a.fingerprint, a.token, a.deviceID)
 }
@@ -77,6 +85,8 @@ func (a *App) connectWith(rawURL, rawFP, rawToken, deviceID string) {
 	if err != nil {
 		a.connState = connError
 		a.connErr = err.Error()
+		a.silentReconnecting = false
+		a.hapticOnConnect = false
 		a.finishBoot()
 		bump(a.connRev)
 		return
@@ -147,11 +157,15 @@ func (a *App) finishDial(gen int, cli *ws.Client, err error) {
 	a.connDetailsOpen.Set(false)
 	goHome := a.connectGoHome
 	a.connectGoHome = false
+	haptic := a.hapticOnConnect
+	a.hapticOnConnect = false
 	if goHome {
 		a.goHome()
 	}
 	bump(a.connRev)
-	mygo.Haptics.Success()
+	if haptic {
+		mygo.Haptics.Success()
+	}
 	a.watchDisconnect(gen, cli)
 	a.onConnected()
 	a.finishBoot()
@@ -160,6 +174,7 @@ func (a *App) finishDial(gen int, cli *ws.Client, err error) {
 func (a *App) handleDialError(err error) {
 	a.connState = connError
 	a.silentReconnecting = false
+	a.hapticOnConnect = false
 	a.probing = false
 	fatal := false
 	switch {
@@ -228,6 +243,7 @@ func (a *App) pairWithURI(raw string) {
 			a.pairErr = ""
 			a.repairOpen.Set(false)
 			a.connDetailsOpen.Set(false)
+			a.hapticOnConnect = true
 			a.connectGoHome = true
 			a.connectWith(payload.URL, payload.Fingerprint, resp.Token, resp.DeviceID)
 		})
@@ -307,13 +323,18 @@ func (a *App) watchDisconnect(gen int, cli *ws.Client) {
 				a.startSilentReconnect()
 				return
 			}
-			a.connState = connError
-			a.silentReconnecting = false
-			a.connErr = friendlyConnError(err, false)
-			a.resetInFlightState()
-			bump(a.connRev)
+			a.markDisconnected(err)
 		})
 	}()
+}
+
+func (a *App) markDisconnected(err error) {
+	a.connState = connError
+	a.silentReconnecting = false
+	a.hapticOnConnect = false
+	a.connErr = friendlyConnError(err, false)
+	a.resetInFlightState()
+	bump(a.connRev)
 }
 
 // disconnect 主动断开当前桌面端连接，并标记 manualDisconnect 以防回前台立即重连。
@@ -321,6 +342,7 @@ func (a *App) disconnect() {
 	a.finishBoot()
 	a.stopReconnectTimer()
 	a.silentReconnecting = false
+	a.hapticOnConnect = false
 	a.probing = false
 	a.autoRetryAttempt = 0
 	a.manualDisconnect = true
@@ -463,10 +485,7 @@ func (a *App) probeActiveConnection() {
 				return
 			}
 			a.closeActiveClient()
-			a.connState = connError
-			a.connErr = friendlyConnError(err, false)
-			a.resetInFlightState()
-			bump(a.connRev)
+			a.markDisconnected(err)
 		})
 	}()
 }

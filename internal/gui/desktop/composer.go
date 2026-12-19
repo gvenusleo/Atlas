@@ -95,47 +95,55 @@ func (a *App) contextBanner(ch *chat) {
 				a.disconnectedBanner(ch)
 			})
 		case bannerError:
-			ui.Row().Key("error-banner").Style(
-				kit.BannerStyle(s.Palette.Danger, space2),
-				s.Align(s.Center), s.Gap(space2),
-			).Children(func() {
-				ui.Text(func() string {
-					ch.stateRev.Get()
-					return ch.err
-				}).Style(
-					s.FontSize(captionSize), s.TextColor(s.Palette.Danger),
-					s.Grow(1), s.MinWidth(0),
-				).Selectable()
-				ui.Show(func() bool {
-					ch.stateRev.Get()
-					return ch.canRetryRun()
-				}, func() {
-					uiTextButton("重试", "重新发送本轮的首条用户消息", func() bool {
-						ch.stateRev.Get()
-						return !ch.canSend() || ch.loadingRetry
-					}, func() { a.retryFailedRun(ch) })
-				})
-				iconButton(closeIcon, "关闭错误提示", barButton, func() {
-					ch.err = ""
-					ch.bump()
-				})
-			})
+			a.errorBanner(ch)
 		case bannerRetry:
-			ui.Row().Key("retry-banner").Style(
-				kit.BannerStyle(s.Palette.Warning, space2),
-				s.Align(s.Center), s.Gap(space2),
-			).Children(func() {
-				loading.Ring(loading.Options{Size: iconSM, Color: s.Palette.Warning}).
-					Style(s.NoShrink(true))
-				ui.Text(func() string {
-					ch.stateRev.Get()
-					return ch.retry
-				}).Style(
-					s.FontSize(captionSize), s.TextColor(s.Palette.Text),
-					s.Grow(1), s.MinWidth(0),
-				)
-			})
+			a.retryBanner(ch)
 		}
+	})
+}
+
+func (a *App) errorBanner(ch *chat) {
+	ui.Row().Key("error-banner").Style(
+		kit.BannerStyle(s.Palette.Danger, space2),
+		s.Align(s.Center), s.Gap(space2),
+	).Children(func() {
+		ui.Text(func() string {
+			ch.stateRev.Get()
+			return ch.err
+		}).Style(
+			s.FontSize(captionSize), s.TextColor(s.Palette.Danger),
+			s.Grow(1), s.MinWidth(0),
+		).Selectable()
+		ui.Show(func() bool {
+			ch.stateRev.Get()
+			return ch.canRetryRun()
+		}, func() {
+			uiTextButton("重试", "重新发送本轮的首条用户消息", func() bool {
+				ch.stateRev.Get()
+				return !ch.canSend() || ch.loadingRetry
+			}, func() { a.retryFailedRun(ch) })
+		})
+		iconButton(closeIcon, "关闭错误提示", barButton, func() {
+			ch.err = ""
+			ch.bump()
+		})
+	})
+}
+
+func (a *App) retryBanner(ch *chat) {
+	ui.Row().Key("retry-banner").Style(
+		kit.BannerStyle(s.Palette.Warning, space2),
+		s.Align(s.Center), s.Gap(space2),
+	).Children(func() {
+		loading.Ring(loading.Options{Size: iconSM, Color: s.Palette.Warning}).
+			Style(s.NoShrink(true))
+		ui.Text(func() string {
+			ch.stateRev.Get()
+			return ch.retry
+		}).Style(
+			s.FontSize(captionSize), s.TextColor(s.Palette.Text),
+			s.Grow(1), s.MinWidth(0),
+		)
 	})
 }
 
