@@ -232,8 +232,8 @@ func (a *App) bindDrawerDrag(
 // 启用外部 Agent 时长按「新建会话」可按指定 Agent 新建。
 func (a *App) drawerEntries() {
 	ui.Column().Style(
-		s.Width(s.Fill), s.Padding(0, kit.Space2, kit.Space2, kit.Space2),
-		s.Gap(kit.Space1), s.NoShrink(true),
+		s.Width(s.Fill), s.Padding(0, kit.Space2, kit.Space1, kit.Space2),
+		s.Gap(kit.Space1/2), s.NoShrink(true),
 	).Children(func() {
 		drawerEntryButton(kit.PlusIcon, "新建会话", true, func() {
 			a.startBlankSession(a.preferredWorkspace(), "")
@@ -244,9 +244,9 @@ func (a *App) drawerEntries() {
 
 func drawerEntryButton(icon *ui.SVG, label string, primary bool, onClick func()) ui.Element {
 	return ui.ButtonBase().Label(label).OnClick(onClick).Style(
-		s.Width(s.Fill), s.MinHeight(mDrawerRowH), s.Padding(kit.Space2, kit.Space3),
+		s.Width(s.Fill), s.MinHeight(mDrawerRowH), s.Padding(kit.Space1, kit.Space2),
 		s.Radius(kit.RadiusMD), s.Direction(s.Horizontal),
-		s.Justify(s.Start), s.Align(s.Center), s.Gap(kit.Space3),
+		s.Justify(s.Start), s.Align(s.Center), s.Gap(kit.Space2),
 		s.Hover(s.Background(kit.TokenFillHover)),
 		s.Pressed(s.Background(kit.TokenFillPressed)),
 	).Children(func() {
@@ -275,7 +275,7 @@ func (a *App) drawerSessionList() {
 		Children(func() {
 			ui.Column().Style(
 				s.Width(s.Fill), s.Padding(kit.Space1, kit.Space2, kit.Space4, kit.Space2),
-				s.Gap(kit.Space3),
+				s.Gap(kit.Space2),
 			).Children(func() {
 				a.sessionsListContent()
 			})
@@ -290,9 +290,9 @@ func (a *App) drawerFooter(safe ui.Reader[ui.Insets]) {
 		)
 	})).Children(func() {
 		ui.ButtonBase().OnClick(a.openSettings).Label("设置").Style(
-			s.Width(s.Fill), s.MinHeight(mRowHeight), s.Padding(0, kit.Space3),
+			s.Width(s.Fill), s.MinHeight(mDrawerRowH), s.Padding(kit.Space1, kit.Space2),
 			s.Radius(kit.RadiusMD), s.Direction(s.Horizontal),
-			s.Align(s.Center), s.Gap(kit.Space3),
+			s.Align(s.Center), s.Gap(kit.Space2),
 			s.Hover(s.Background(kit.TokenFillHover)),
 			s.Pressed(s.Background(kit.TokenFillPressed)),
 		).Children(func() {
@@ -366,7 +366,7 @@ func (a *App) sessionsListContent() {
 				)
 			})
 		case modeList:
-			ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space3), mPageFadeAttr).Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space2), mPageFadeAttr).Children(func() {
 				ui.For(groupKeys, func(cwd string) string { return cwd }, func(cwd string) {
 					a.drawerWorkspaceGroup(cwd, groupsMemo)
 				})
@@ -438,11 +438,11 @@ func (a *App) drawerWorkspaceGroup(cwd string, groupsMemo *ui.Memo[[]workspaceGr
 			open.Set(want)
 		}
 	})
-	ui.Column().Key(cwd).Style(s.Width(s.Fill), s.Gap(kit.Space1)).Children(func() {
+	ui.Column().Key(cwd).Style(s.Width(s.Fill), s.Gap(kit.Space1/2)).Children(func() {
 		co := ui.CollapsibleBase(open)
 		a.drawerGroupTrigger(co.Trigger, cwd, open, findGroup)
 		co.Panel(func(panel ui.Element) {
-			panel.Style(s.NoShrink(true), s.Gap(kit.Space1), kit.CollapsiblePanelAttr)
+			panel.Style(s.NoShrink(true), s.Gap(kit.Space1/2), kit.CollapsiblePanelAttr)
 			a.drawerGroupRows(cwd, findGroup)
 		})
 	})
@@ -481,7 +481,7 @@ func (a *App) drawerGroupTrigger(
 			}
 		}).
 		Style(
-			s.Width(s.Fill), s.MinHeight(mGroupHeaderH), s.Padding(kit.Space1, kit.Space3),
+			s.Width(s.Fill), s.MinHeight(mGroupHeaderH), s.Padding(kit.Space1, kit.Space2),
 			s.Radius(kit.RadiusSM), s.Direction(s.Horizontal),
 			s.Align(s.Center), s.Gap(kit.Space2),
 			s.Hover(s.Background(kit.TokenFillHover)),
@@ -532,7 +532,7 @@ func (a *App) drawerGroupRows(cwd string, findGroup func() (workspaceGroup, bool
 			ui.ButtonBase().Label(label).OnClick(func() {
 				a.expandedGroups.Toggle(cwd)
 			}).Style(
-				s.Width(s.Fill), s.MinHeight(mCompactBtnH), s.Padding(kit.Space1, kit.Space3),
+				s.Width(s.Fill), s.MinHeight(mCompactBtnH), s.Padding(kit.Space1, kit.Space2),
 				s.Radius(kit.RadiusMD), s.Justify(s.Start), s.Align(s.Center),
 				s.Hover(s.Background(kit.TokenFillHover)),
 				s.Pressed(s.Background(kit.TokenFillPressed)),
@@ -554,7 +554,7 @@ func (a *App) sessionRow(info protocol.SessionInfo, showAgents bool) {
 		OnLongPress(func() { a.openSessionMenu(info) }).
 		Label(title).
 		Style(
-			s.Width(s.Fill), s.MinHeight(mDrawerRowH), s.Padding(kit.Space2, kit.Space3),
+			s.Width(s.Fill), s.MinHeight(mDrawerRowH), s.Padding(kit.Space1, kit.Space2),
 			s.Radius(kit.RadiusMD), s.Direction(s.Horizontal),
 			s.Align(s.Center), s.Gap(kit.Space2),
 			s.Hover(s.Background(kit.TokenFillHover)),

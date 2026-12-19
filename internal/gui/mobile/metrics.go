@@ -26,8 +26,8 @@ const (
 	mTopBarHeight      = 52  // 移动端顶栏高度
 	mTouchTarget       = 44  // 图标按钮触控热区边长
 	mRowHeight         = 48  // 标准列表与设置行高
-	mDrawerRowH        = 48  // 抽屉内会话与新建行高
-	mGroupHeaderH      = 36  // 抽屉目录组头最小高度
+	mDrawerRowH        = 44  // 抽屉内会话与新建行高
+	mGroupHeaderH      = 32  // 抽屉目录组头最小高度
 	mSlotIconBox       = 28  // 抽屉入口与设置行图标槽边长
 	mPillHeight        = 32  // 输入区底部环境胶囊高度
 	mComposerBtn       = 36  // 输入卡 `+` 与发送/停止圆按钮直径
