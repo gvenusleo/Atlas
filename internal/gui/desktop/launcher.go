@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/plugins/updater"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
@@ -116,10 +117,7 @@ func (a *App) sessionResults(terms []string) []result {
 	if len(terms) == 0 {
 		limit = launcherRecent
 	}
-	useAgentIcons := a.hasExternalAgents() ||
-		slices.ContainsFunc(infos, func(info protocol.SessionInfo) bool {
-			return info.AgentID != ""
-		})
+	useAgentIcons := a.hasExternalAgents() || kit.HasExternalSession(infos)
 	var first, rest []result
 	for _, info := range infos {
 		title := cmp.Or(info.Title, "新会话")

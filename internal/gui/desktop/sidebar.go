@@ -602,12 +602,7 @@ func (a *App) session(id, groupKey string, selectedSel *ui.Selector[string]) {
 }
 
 func (a *App) showSidebarAgentIcons() bool {
-	if a.hasExternalAgents() {
-		return true
-	}
-	return slices.ContainsFunc(a.nav.infos, func(info protocol.SessionInfo) bool {
-		return info.AgentID != ""
-	})
+	return a.hasExternalAgents() || kit.HasExternalSession(a.nav.infos)
 }
 
 func (a *App) sessionAgentName(info protocol.SessionInfo) string {
@@ -685,7 +680,9 @@ func (a *App) trail(id string, updatedFn func() time.Time, menu func(*ui.Menu)) 
 			ui.DynamicOn(kind, func(k sidebarTrailKind) {
 				switch k {
 				case trailRunning:
-					loading.Pulse(loading.Options{Size: runningSize, Color: s.Palette.TextMuted}).Label("运行中")
+					loading.Pulse(loading.Options{
+						Size: runningSize, Color: s.Palette.TextMuted,
+					}).Label("运行中")
 				case trailError:
 					statusDot(s.Palette.Danger)
 				case trailUnread:
@@ -695,7 +692,8 @@ func (a *App) trail(id string, updatedFn func() time.Time, menu func(*ui.Menu)) 
 						a.clockTick.Get()
 						return ago(updatedFn())
 					}).Style(
-						s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+						s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+						s.SingleLine(true),
 					)
 				}
 			})

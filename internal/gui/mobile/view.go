@@ -113,9 +113,7 @@ func (a *App) mountToastViewport() {
 			t.ActionButton().Style(
 				s.Height(mPillHeight), s.Padding(0, kit.Space3), s.Radius(kit.RadiusSM),
 				s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-				s.Background(fg.Alpha(0.14)),
-				s.Hover(s.Background(fg.Alpha(0.22))),
-				s.Pressed(s.Background(fg.Alpha(0.30))),
+				kit.ToastActionBgStyle(fg),
 			).Children(func() {
 				ui.Text(t.Action).Style(
 					s.FontSize(mCaptionSize), s.FontWeight(s.Medium), s.TextColor(fg),

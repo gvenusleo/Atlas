@@ -326,16 +326,18 @@ func ModelProviders(values []protocol.ConfigValue) []string {
 	return providers
 }
 
-// FilterModelGroups 按查询词过滤内置模型列表并按提供方分组（单提供方时归并到「模型」）。
+// FilterModelGroups 按查询词（大小写不敏感并忽略首尾空白）过滤内置模型列表并按提供方分组
+// （单提供方时归并到「模型」）。
 func FilterModelGroups(opt protocol.ConfigOption, query string) []OptionValueGroup {
+	q := strings.ToLower(strings.TrimSpace(query))
 	providers := ModelProviders(opt.Options)
 	matches := func(v protocol.ConfigValue) bool {
-		if query == "" {
+		if q == "" {
 			return true
 		}
-		return strings.Contains(strings.ToLower(cmp.Or(v.Name, v.Value)), query) ||
-			strings.Contains(strings.ToLower(v.Value), query) ||
-			strings.Contains(strings.ToLower(ModelProvider(v.Value)), query)
+		return strings.Contains(strings.ToLower(cmp.Or(v.Name, v.Value)), q) ||
+			strings.Contains(strings.ToLower(v.Value), q) ||
+			strings.Contains(strings.ToLower(ModelProvider(v.Value)), q)
 	}
 	if len(providers) <= 1 {
 		var vals []protocol.ConfigValue

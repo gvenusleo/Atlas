@@ -185,6 +185,7 @@ func (a *App) finishOpen(
 			a.dialog.reopenOpen.Set(false)
 		}
 		ch.attach(resp.ConfigOptions, resp.State)
+		a.setSessionInfoRunning(ch.id, resp.State.Run.Running)
 		if ch.agentID != "" && ch.agentStatus == protocol.AgentReady {
 			a.onAgentReadyForQuota(ch.agentID)
 		}

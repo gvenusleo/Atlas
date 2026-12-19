@@ -40,7 +40,8 @@ func (a *App) workspaceView(ch *chatSession) {
 	})
 	isWelcome := ui.NewMemo(func() bool {
 		ch.rev.Get()
-		return len(ch.stream.BlocksSig.Get()) == 0 && !ch.loading && !ch.runSig.Get().Running && !showRun.Get()
+		return len(ch.stream.BlocksSig.Get()) == 0 && !ch.loading &&
+			!ch.runSig.Get().Running && !showRun.Get()
 	})
 
 	ui.Column().Key(ch.key).Style(
@@ -82,39 +83,13 @@ func (a *App) workspaceTopBar(ch *chatSession, isWelcome *ui.Memo[bool]) {
 		s.Align(s.Center), s.Gap(kit.Space2), s.NoShrink(true),
 		s.Background(s.Palette.Background),
 	).Children(func() {
-		// 左侧抽屉入口（44×44dp 触控热区）
-		ui.ButtonBase().OnClick(func() { a.drawerOpen.Set(true) }).
-			Label("会话列表").
-			Style(mIconButtonStyle).Children(func() {
-			ui.Icon(kit.SidebarIcon).Style(
-				s.FontSize(mIconMD), s.TextColor(s.Palette.Text),
-			)
-			ui.Show(func() bool {
-				a.connRev.Get()
-				return a.connState != connConnected
-			}, func() {
-				ui.Box().Style(
-					s.Position(s.Absolute), s.Top(kit.Space2), s.Right(kit.Space2),
-					s.Width(kit.StatusDotSize), s.Height(kit.StatusDotSize),
-					s.Radius(kit.StatusDotSize/2),
-					s.Background(func() s.Color {
-						a.connRev.Get()
-						if a.connState == connError {
-							return s.Palette.Danger
-						}
-						return s.Palette.Warning
-					}),
-				)
-			})
-		})
-
+		a.workspaceDrawerButton()
 		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center)).Children(func() {
 			ui.Text(titleFn).Style(
 				s.FontSize(mHeadingSize), s.FontWeight(s.Semibold),
 				s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
 			)
 		})
-
 		showSessionMenu := func() bool {
 			if !showChatChrome() {
 				return false
@@ -129,6 +104,34 @@ func (a *App) workspaceTopBar(ch *chatSession, isWelcome *ui.Memo[bool]) {
 					s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted),
 				)
 			})
+		})
+	})
+}
+
+func (a *App) workspaceDrawerButton() {
+	// 左侧抽屉入口（44×44dp 触控热区）
+	ui.ButtonBase().OnClick(func() { a.drawerOpen.Set(true) }).
+		Label("会话列表").
+		Style(mIconButtonStyle).Children(func() {
+		ui.Icon(kit.SidebarIcon).Style(
+			s.FontSize(mIconMD), s.TextColor(s.Palette.Text),
+		)
+		ui.Show(func() bool {
+			a.connRev.Get()
+			return a.connState != connConnected
+		}, func() {
+			ui.Box().Style(
+				s.Position(s.Absolute), s.Top(kit.Space2), s.Right(kit.Space2),
+				s.Width(kit.StatusDotSize), s.Height(kit.StatusDotSize),
+				s.Radius(kit.StatusDotSize/2),
+				s.Background(func() s.Color {
+					a.connRev.Get()
+					if a.connState == connError {
+						return s.Palette.Danger
+					}
+					return s.Palette.Warning
+				}),
+			)
 		})
 	})
 }
@@ -160,7 +163,9 @@ func (a *App) chatMessagesArea(
 	})
 	rows := buildChatRowsMemo(ch, showOlderErr, showRun, attachedRun)
 
-	ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0), s.Overflow(s.ClipY)).Children(func() {
+	ui.Box().Style(
+		s.Grow(1), s.Width(s.Fill), s.MinHeight(0), s.Overflow(s.ClipY),
+	).Children(func() {
 		ui.Show(func() bool {
 			ch.rev.Get()
 			return ch.loading
@@ -301,10 +306,18 @@ func (a *App) chatMessageRow(
 		})
 		return
 	}
-	var colPad s.Attr
+	colPad := chatRowPadding(cb, r, rows)
+	ui.Column().Style(s.Width(s.Fill), marginAttr, colPad).Children(func() {
+		kit.RenderBlock(cb, a.streamViewOptions(ch))
+	})
+}
+
+func chatRowPadding(
+	cb *kit.ChatBlock, r ui.ListRow, rows *ui.Memo[[]*kit.ChatBlock],
+) s.Attr {
 	switch cb.Kind {
 	case kit.BlockReplyPart:
-		colPad = s.Padding(func() s.Edges {
+		return s.Padding(func() s.Edges {
 			padTop := float32(kit.Space1)
 			if i := r.Index(); i > 0 {
 				if all := rows.Get(); i < len(all) && all[i-1].Reply == cb.Reply {
@@ -314,13 +327,10 @@ func (a *App) chatMessageRow(
 			return s.Pad(padTop, kit.Space4, 0, kit.Space4)
 		})
 	case kit.BlockReplyActions:
-		colPad = s.Padding(0, kit.Space4, kit.Space1, kit.Space4)
+		return s.Padding(0, kit.Space4, kit.Space1, kit.Space4)
 	default:
-		colPad = s.Padding(kit.Space1, kit.Space4)
+		return s.Padding(kit.Space1, kit.Space4)
 	}
-	ui.Column().Style(s.Width(s.Fill), marginAttr, colPad).Children(func() {
-		kit.RenderBlock(cb, a.streamViewOptions(ch))
-	})
 }
 
 func (a *App) composerStack(ch *chatSession) {
@@ -529,7 +539,8 @@ func (a *App) mobileAgentDisconnectedBanner(ch *chatSession) {
 		if ch.agentStderrOpen && ch.agentStderr != "" {
 			ui.ScrollView().Style(s.MaxHeight(mPreviewMinEdge)).Children(func() {
 				ui.Text(ch.agentStderr).Selectable().Style(
-					s.Font(mCodeFontFamily), s.FontSize(mCodeSize), s.TextColor(s.Palette.TextMuted),
+					s.Font(mCodeFontFamily), s.FontSize(mCodeSize),
+					s.TextColor(s.Palette.TextMuted),
 				)
 			})
 		}

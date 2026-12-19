@@ -301,11 +301,14 @@ func (a *App) startDraftSession(ch *chatSession) {
 		})
 		cancel()
 		a.post(func() {
-			if a.connGen != cgen || ch.starts != gen || a.current != ch || ch.id != "" || ch.sending {
+			stale := a.connGen != cgen || ch.starts != gen ||
+				a.current != ch || ch.id != "" || ch.sending
+			if stale {
 				if err == nil && resp.SessionID != "" {
 					go func() {
 						cctx, cc := withTimeout()
-						_ = cli.CloseSession(cctx, protocol.CloseSessionRequest{SessionID: resp.SessionID})
+						req := protocol.CloseSessionRequest{SessionID: resp.SessionID}
+						_ = cli.CloseSession(cctx, req)
 						cc()
 					}()
 				}
@@ -455,6 +458,7 @@ func (a *App) openSavedChat(ch *chatSession) {
 				ch.err = "打开会话失败：" + openErr.Error()
 			} else {
 				ch.attach(openResp.ConfigOptions, openResp.State)
+				a.setSessionInfoRunning(ch.id, openResp.State.Run.Running)
 				if ag, ok := a.agentInfo(ch.agentID); ok && ag.Stderr != "" {
 					ch.agentStderr = ag.Stderr
 				}
@@ -744,34 +748,7 @@ func (a *App) applyUpdate(ch *chatSession, u protocol.Update) {
 	case protocol.UsageUpdate:
 		ch.usage = u.Usage
 	case protocol.RunStateUpdate:
-		if !kit.AcceptsRunState(ch.run, u) {
-			return
-		}
-		wasRunning := ch.run.Running
-		ch.setRun(u)
-		a.setSessionInfoRunning(ch.id, u.Running)
-		if !u.Running || u.PreviousRunID != 0 {
-			ch.retryNote = ""
-			ch.stream.Settle("已中断")
-			if u.Error != "" {
-				ch.err = u.Error
-			}
-			if wasRunning && !u.Running {
-				if a.current != ch {
-					ch.unread = true
-				}
-				if ch.agentID != "" {
-					a.markAgentQuotaDirty(ch.agentID)
-				}
-			}
-		}
-		if u.Invalidated {
-			ch.invalidated = true
-			ch.ready = false
-		}
-		if wasRunning != u.Running || u.Error != "" {
-			bump(a.sessionsRev)
-		}
+		a.applyRunStateUpdate(ch, u)
 	case protocol.PromptQueueUpdate:
 		if u.Version > ch.queue.Version || (u.Version == 0 && ch.queue.Version == 0) {
 			ch.queue = u.PromptQueue
@@ -780,6 +757,37 @@ func (a *App) applyUpdate(ch *chatSession, u protocol.Update) {
 		ch.applyPlan(u)
 	}
 	bump(ch.rev)
+}
+
+func (a *App) applyRunStateUpdate(ch *chatSession, u protocol.RunStateUpdate) {
+	if !kit.AcceptsRunState(ch.run, u) {
+		return
+	}
+	wasRunning := ch.run.Running
+	ch.setRun(u)
+	a.setSessionInfoRunning(ch.id, u.Running)
+	if !u.Running || u.PreviousRunID != 0 {
+		ch.retryNote = ""
+		ch.stream.Settle("已中断")
+		if u.Error != "" {
+			ch.err = u.Error
+		}
+		if wasRunning && !u.Running {
+			if a.current != ch {
+				ch.unread = true
+			}
+			if ch.agentID != "" {
+				a.markAgentQuotaDirty(ch.agentID)
+			}
+		}
+	}
+	if u.Invalidated {
+		ch.invalidated = true
+		ch.ready = false
+	}
+	if wasRunning != u.Running || u.Error != "" {
+		bump(a.sessionsRev)
+	}
 }
 
 func (ch *chatSession) applyPlan(u protocol.PlanUpdate) {
@@ -859,47 +867,54 @@ func (a *App) sendPrompt(ch *chatSession) {
 		ch.starting = false
 	}
 	cwd, agentID := ch.cwd, ch.agentID
-	go func() {
-		ctx, cancel := withTimeout()
-		defer cancel()
-		var created *protocol.NewSessionResponse
-		if needCreate {
-			resp, err := cli.NewSession(ctx, protocol.NewSessionRequest{
-				Cwd:     cwd,
-				AgentID: agentID,
-			})
-			if err != nil {
-				a.post(func() { a.finishSendError(cgen, ch, text, atts, "创建会话失败："+err.Error()) })
-				return
-			}
-			created = &resp
-			req.SessionID = resp.SessionID
+	go a.dispatchSendPrompt(cli, cgen, ch, req, needCreate, cwd, agentID, text, atts)
+}
+
+func (a *App) dispatchSendPrompt(
+	cli protocol.Service, cgen int, ch *chatSession, req protocol.SendPromptRequest,
+	needCreate bool, cwd, agentID, text string, atts []pendingAttachment,
+) {
+	ctx, cancel := withTimeout()
+	defer cancel()
+	var created *protocol.NewSessionResponse
+	if needCreate {
+		resp, err := cli.NewSession(ctx, protocol.NewSessionRequest{
+			Cwd:     cwd,
+			AgentID: agentID,
+		})
+		if err != nil {
 			a.post(func() {
-				if a.connGen != cgen {
-					return
-				}
-				ch.id = resp.SessionID
-				a.chats[ch.id] = ch
-				ch.attach(resp.ConfigOptions, resp.State)
-				ch.ready = true
-				bump(ch.rev)
+				a.finishSendError(cgen, ch, text, atts, "创建会话失败："+err.Error())
 			})
+			return
 		}
-		_, err := cli.SendPrompt(ctx, req)
+		created = &resp
+		req.SessionID = resp.SessionID
 		a.post(func() {
-			if a.connGen != cgen ||
-				(created == nil && a.chats[req.SessionID] != ch && a.current != ch) {
+			if a.connGen != cgen {
 				return
 			}
-			ch.sending = false
-			if err != nil {
-				a.restoreDraftOnError(ch, text, atts, "发送失败："+err.Error())
-			} else {
-				mygo.Haptics.Light()
-			}
+			ch.id = resp.SessionID
+			a.chats[ch.id] = ch
+			ch.attach(resp.ConfigOptions, resp.State)
+			ch.ready = true
 			bump(ch.rev)
 		})
-	}()
+	}
+	_, err := cli.SendPrompt(ctx, req)
+	a.post(func() {
+		if a.connGen != cgen ||
+			(created == nil && a.chats[req.SessionID] != ch && a.current != ch) {
+			return
+		}
+		ch.sending = false
+		if err != nil {
+			a.restoreDraftOnError(ch, text, atts, "发送失败："+err.Error())
+		} else {
+			mygo.Haptics.Light()
+		}
+		bump(ch.rev)
+	})
 }
 
 func (a *App) finishSendError(
@@ -1240,26 +1255,7 @@ func (a *App) pickImages(ch *chatSession) {
 			})
 			return
 		}
-		var added []pendingAttachment
-		var firstErr error
-		for _, p := range paths {
-			raw, rerr := os.ReadFile(p)
-			if rerr != nil {
-				firstErr = cmp.Or(firstErr, rerr)
-				continue
-			}
-			img, perr := imaging.PrepareBytes(raw)
-			if perr != nil {
-				firstErr = cmp.Or(firstErr, perr)
-				continue
-			}
-			bmp, _ := kit.DecodePicture(protocol.Image(img.Data, img.MIMEType), 256)
-			added = append(added, pendingAttachment{
-				data:     img.Data,
-				mimeType: img.MIMEType,
-				bmp:      bmp,
-			})
-		}
+		added, firstErr := loadPendingAttachments(paths)
 		a.post(func() {
 			if a.connGen != cgen {
 				return
@@ -1277,6 +1273,30 @@ func (a *App) pickImages(ch *chatSession) {
 			}
 		})
 	}()
+}
+
+func loadPendingAttachments(paths []string) ([]pendingAttachment, error) {
+	var added []pendingAttachment
+	var firstErr error
+	for _, p := range paths {
+		raw, rerr := os.ReadFile(p)
+		if rerr != nil {
+			firstErr = cmp.Or(firstErr, rerr)
+			continue
+		}
+		img, perr := imaging.PrepareBytes(raw)
+		if perr != nil {
+			firstErr = cmp.Or(firstErr, perr)
+			continue
+		}
+		bmp, _ := kit.DecodePicture(protocol.Image(img.Data, img.MIMEType), 256)
+		added = append(added, pendingAttachment{
+			data:     img.Data,
+			mimeType: img.MIMEType,
+			bmp:      bmp,
+		})
+	}
+	return added, firstErr
 }
 
 func (a *App) removeAttachment(ch *chatSession, idx int) {

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	uimobile "github.com/egoist/mygo/ui/mobile"
@@ -241,8 +242,7 @@ func (a *App) modelPickerBody(ch *chatSession) {
 	})
 	ui.Dynamic(func() {
 		ch.rev.Get()
-		q := strings.ToLower(strings.TrimSpace(a.modelQuery.Get()))
-		a.renderModelGroups(ch, q)
+		a.renderModelGroups(ch, a.modelQuery.Get())
 	})
 }
 
@@ -252,65 +252,72 @@ type thinkingSegmentKey struct {
 }
 
 func (a *App) modelThinkingSegmentSection(ch *chatSession) {
-	keyFn := func() thinkingSegmentKey {
-		ch.rev.Get()
-		modelOpt, _ := ch.option(protocol.ConfigModel)
-		thinkOpt, ok := ch.option(protocol.ConfigThinking)
-		if !ok || len(thinkOpt.Options) == 0 {
-			return thinkingSegmentKey{}
-		}
-		var b strings.Builder
-		for i, v := range thinkOpt.Options {
-			if i > 0 {
-				b.WriteByte('\x00')
-			}
-			b.WriteString(v.Value)
-		}
-		return thinkingSegmentKey{model: modelOpt.CurrentValue, values: b.String()}
-	}
-	ui.DynamicOn(keyFn, func(k thinkingSegmentKey) {
+	ui.DynamicOn(func() thinkingSegmentKey {
+		return modelThinkingKey(ch)
+	}, func(k thinkingSegmentKey) {
 		if k.values == "" {
 			return
 		}
-		thinkOpt, ok := ch.option(protocol.ConfigThinking)
-		if !ok || len(thinkOpt.Options) == 0 {
-			return
+		a.renderModelThinkingSegment(ch)
+	})
+}
+
+func modelThinkingKey(ch *chatSession) thinkingSegmentKey {
+	ch.rev.Get()
+	modelOpt, _ := ch.option(protocol.ConfigModel)
+	thinkOpt, ok := ch.option(protocol.ConfigThinking)
+	if !ok || len(thinkOpt.Options) == 0 {
+		return thinkingSegmentKey{}
+	}
+	var b strings.Builder
+	for i, v := range thinkOpt.Options {
+		if i > 0 {
+			b.WriteByte('\x00')
 		}
-		choices := kit.ProtocolModelThinking(thinkOpt.Options)
-		disabled := func() bool {
-			ch.rev.Get()
-			a.connRev.Get()
-			return ch.choosing || !ch.ready || a.client == nil
+		b.WriteString(v.Value)
+	}
+	return thinkingSegmentKey{model: modelOpt.CurrentValue, values: b.String()}
+}
+
+func (a *App) renderModelThinkingSegment(ch *chatSession) {
+	thinkOpt, ok := ch.option(protocol.ConfigThinking)
+	if !ok || len(thinkOpt.Options) == 0 {
+		return
+	}
+	choices := kit.ProtocolModelThinking(thinkOpt.Options)
+	disabled := func() bool {
+		ch.rev.Get()
+		a.connRev.Get()
+		return ch.choosing || !ch.ready || a.client == nil
+	}
+	onChange := func() {
+		i := ch.thinkingIdx.Peek()
+		cur, _ := ch.option(protocol.ConfigThinking)
+		if i >= 0 && i < len(choices) && choices[i].Value != cur.CurrentValue {
+			a.setConfigOption(ch, protocol.ConfigThinking, choices[i].Value, nil)
 		}
-		onChange := func() {
-			i := ch.thinkingIdx.Peek()
-			cur, _ := ch.option(protocol.ConfigThinking)
-			if i >= 0 && i < len(choices) && choices[i].Value != cur.CurrentValue {
-				a.setConfigOption(ch, protocol.ConfigThinking, choices[i].Value, nil)
-			}
+	}
+	ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
+		ui.Text(cmp.Or(thinkOpt.Name, "思考深度")).Style(mSectionTitleStyle)
+		segWidth := kit.SegmentedFill
+		renderSeg := func() {
+			kit.SegmentedDisabled(
+				"m-thinking-seg", "思考深度", ch.thinkingIdx, len(choices),
+				segWidth, mSegmentHeight, disabled, onChange,
+				func(i int) {
+					ui.Text(choices[i].Label).Style(
+						s.FontSize(mUISize), s.FontWeight(s.Medium), s.SingleLine(true),
+					)
+				},
+				func(i int) string { return choices[i].Label },
+			)
 		}
-		ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
-			ui.Text(cmp.Or(thinkOpt.Name, "思考深度")).Style(mSectionTitleStyle)
-			segWidth := kit.SegmentedFill
-			renderSeg := func() {
-				kit.SegmentedDisabled(
-					"m-thinking-seg", "思考深度", ch.thinkingIdx, len(choices),
-					segWidth, mSegmentHeight, disabled, onChange,
-					func(i int) {
-						ui.Text(choices[i].Label).Style(
-							s.FontSize(mUISize), s.FontWeight(s.Medium), s.SingleLine(true),
-						)
-					},
-					func(i int) string { return choices[i].Label },
-				)
-			}
-			if len(choices) > 4 {
-				segWidth = 0
-				ui.ScrollView().Style(s.Width(s.Fill), s.Overflow(s.ScrollX)).Children(renderSeg)
-			} else {
-				renderSeg()
-			}
-		})
+		if len(choices) > 4 {
+			segWidth = 0
+			ui.ScrollView().Style(s.Width(s.Fill), s.Overflow(s.ScrollX)).Children(renderSeg)
+		} else {
+			renderSeg()
+		}
 	})
 }
 
@@ -520,9 +527,10 @@ func (a *App) renderExternalBoolOption(ch *chatSession, opt protocol.ConfigOptio
 		).Children(func() {
 			ui.ButtonBase().Label(title).Disabled(disabled).
 				OnClick(func() {
+					mygo.Haptics.Light()
 					val := !sig.Peek()
 					sig.Set(val)
-					a.setConfigOption(ch, opt.ID, "", &val)
+					a.setConfigOption(ch, opt.ID, "", new(val))
 				}).
 				Style(
 					s.Grow(1), s.MinWidth(0), s.NoShrink(false), s.Shrink(1),
@@ -538,8 +546,7 @@ func (a *App) renderExternalBoolOption(ch *chatSession, opt protocol.ConfigOptio
 				}
 			})
 			mSwitch(sig, "切换 "+title, disabled, func() {
-				val := sig.Peek()
-				a.setConfigOption(ch, opt.ID, "", &val)
+				a.setConfigOption(ch, opt.ID, "", new(sig.Peek()))
 			})
 		})
 	})

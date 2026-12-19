@@ -418,22 +418,11 @@ func (s *session) finishTurn(runID uint64, reason protocol.StopReason, errText s
 		s.emitMu.Unlock()
 		return
 	}
-	s.turnCancel = nil
-	cancelRequested := s.cancelSent
-	s.cancelSent = false
-	if s.cancelTimer != nil {
-		s.cancelTimer.Stop()
-		s.cancelTimer = nil
-	}
-	s.activeUserMsg, s.activeAgentMsg = "", ""
+	cancelRequested := s.clearTurnRuntimeLocked()
 
 	if errText == "" && reason == protocol.StopEndTurn && !cancelRequested &&
 		len(s.queue.Items) > 0 && !s.queue.Paused {
-		next := s.queue.Items[0]
-		s.queue.Items = s.queue.Items[1:]
-		s.queue.Version++
-		qSnap := s.queueSnapshotLocked()
-		launch := s.beginTurnLocked(next.Prompt, runID)
+		next, qSnap, launch := s.dequeueNextTurnLocked(runID)
 		s.mu.Unlock()
 
 		s.client.invalidateQuota()
@@ -443,14 +432,48 @@ func (s *session) finishTurn(runID uint64, reason protocol.StopReason, errText s
 		return
 	}
 
-	var updates []protocol.Update
+	items := s.buildFinishUpdatesLocked(runID, reason, errText, cancelRequested)
+	s.mu.Unlock()
+
+	s.client.invalidateQuota()
+	s.client.emitSeqLocked(s, items...)
+	s.client.touchSessionWithRunning(s, false, false)
+	s.emitMu.Unlock()
+	s.client.unloadIfClosed(s)
+}
+
+func (s *session) clearTurnRuntimeLocked() bool {
+	s.turnCancel = nil
+	cancelRequested := s.cancelSent
+	s.cancelSent = false
+	if s.cancelTimer != nil {
+		s.cancelTimer.Stop()
+		s.cancelTimer = nil
+	}
+	s.activeUserMsg, s.activeAgentMsg = "", ""
+	return cancelRequested
+}
+
+func (s *session) dequeueNextTurnLocked(
+	runID uint64,
+) (protocol.QueuedPrompt, protocol.PromptQueue, turnLaunch) {
+	next := s.queue.Items[0]
+	s.queue.Items = s.queue.Items[1:]
+	s.queue.Version++
+	return next, s.queueSnapshotLocked(), s.beginTurnLocked(next.Prompt, runID)
+}
+
+func (s *session) buildFinishUpdatesLocked(
+	runID uint64, reason protocol.StopReason, errText string, cancelRequested bool,
+) []seqUpdate {
+	items := make([]seqUpdate, 0, 2)
 	if len(s.queue.Items) > 0 &&
 		(errText != "" || reason != protocol.StopEndTurn || cancelRequested) {
 		s.queue.Paused = true
 		s.queue.Error = errText
 		s.queue.Version++
-		updates = append(updates, protocol.PromptQueueUpdate{
-			PromptQueue: s.queueSnapshotLocked(),
+		items = append(items, seqUpdate{
+			update: protocol.PromptQueueUpdate{PromptQueue: s.queueSnapshotLocked()},
 		})
 	}
 	s.runState = protocol.RunStateUpdate{
@@ -461,18 +484,7 @@ func (s *session) finishTurn(runID uint64, reason protocol.StopReason, errText s
 		StopReason: reason,
 		Error:      errText,
 	}
-	updates = append(updates, s.runState)
-	s.mu.Unlock()
-
-	s.client.invalidateQuota()
-	items := make([]seqUpdate, len(updates))
-	for i, u := range updates {
-		items[i] = seqUpdate{update: u}
-	}
-	s.client.emitSeqLocked(s, items...)
-	s.client.touchSessionWithRunning(s, false, false)
-	s.emitMu.Unlock()
-	s.client.unloadIfClosed(s)
+	return append(items, seqUpdate{update: s.runState})
 }
 
 func (s *session) abortDisconnected(errText string) {

@@ -43,31 +43,7 @@ func (a *App) refreshSessions() {
 	bump(a.sessionsRev)
 
 	go func() {
-		ctx, cancel := withTimeout()
-		defer cancel()
-
-		var (
-			wg       sync.WaitGroup
-			sessResp protocol.ListSessionsResponse
-			sessErr  error
-			wsResp   ws.ListWorkspacesResponse
-			wsErr    error
-			agResp   protocol.ListAgentsResponse
-			agErr    error
-		)
-		wg.Go(func() {
-			sessResp, sessErr = cli.ListSessions(ctx, protocol.ListSessionsRequest{All: true})
-		})
-		wg.Go(func() {
-			agResp, agErr = cli.ListAgents(ctx, protocol.ListAgentsRequest{})
-		})
-		if needDefault {
-			wg.Go(func() {
-				wsResp, wsErr = cli.ListWorkspaces(ctx)
-			})
-		}
-		wg.Wait()
-
+		sessResp, sessErr, agResp, agErr, wsResp, wsErr := fetchSessionsSnapshot(cli, needDefault)
 		a.post(func() {
 			if a.connGen != cgen || a.sessionsReqGen != reqGen {
 				return
@@ -75,7 +51,7 @@ func (a *App) refreshSessions() {
 			a.sessionsLoading = false
 			a.sessionsRefreshing.Set(false)
 			if sessErr != nil {
-				a.sessionsErr = "读取会话列表失败：" + sessErr.Error()
+				a.sessionsErr = sessErr.Error()
 			} else {
 				a.sessions = sessResp.Sessions
 				a.sessionsErr = ""
@@ -91,6 +67,38 @@ func (a *App) refreshSessions() {
 			bump(a.sessionsRev)
 		})
 	}()
+}
+
+func fetchSessionsSnapshot(cli *ws.Client, needDefault bool) (
+	sessResp protocol.ListSessionsResponse, sessErr error,
+	agResp protocol.ListAgentsResponse, agErr error,
+	wsResp ws.ListWorkspacesResponse, wsErr error,
+) {
+	ctx, cancel := withTimeout()
+	defer cancel()
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		sessResp, sessErr = cli.ListSessions(ctx, protocol.ListSessionsRequest{All: true})
+	})
+	wg.Go(func() {
+		agResp, agErr = cli.ListAgents(ctx, protocol.ListAgentsRequest{})
+	})
+	if needDefault {
+		wg.Go(func() {
+			wsResp, wsErr = cli.ListWorkspaces(ctx)
+		})
+	}
+	wg.Wait()
+	return sessResp, sessErr, agResp, agErr, wsResp, wsErr
+}
+
+func (a *App) findSessionInfo(id string) (protocol.SessionInfo, bool) {
+	for _, info := range a.sessions {
+		if info.SessionID == id {
+			return info, true
+		}
+	}
+	return protocol.SessionInfo{}, false
 }
 
 func deriveWorkspaces(sessions []protocol.SessionInfo, def string) []string {

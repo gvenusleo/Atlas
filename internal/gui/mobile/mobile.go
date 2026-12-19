@@ -212,12 +212,7 @@ func loadMobilePrefs(persist bool) mobilePrefs {
 func newApp(persist bool) *App {
 	registerEmbeddedFonts()
 	p := loadMobilePrefs(persist)
-	router := ui.NewRouter("/")
-	if runtime.GOOS == "android" {
-		router.Transition = ui.PageSlideFade
-	} else {
-		router.Transition = ui.PageSlide
-	}
+	router := newMobileRouter()
 	a := &App{
 		router:       router,
 		persistPrefs: persist,
@@ -226,51 +221,35 @@ func newApp(persist bool) *App {
 			Palette:  p.Palette,
 			CodeFont: mCodeFontFamily,
 		}),
-		themeSrc:            ui.NewSignal(p.Theme),
-		themeIdx:            ui.NewSignal(kit.ThemeOptionIndex(p.Theme)),
-		paletteSig:          ui.NewSignal(p.Palette),
-		clockTick:           ui.NewSignal(0),
-		pairInput:           ui.NewSignal(""),
-		connRev:             ui.NewSignal(0),
-		clearPairOpen:       ui.NewSignal(false),
-		connDetailsOpen:     ui.NewSignal(false),
-		repairOpen:          ui.NewSignal(false),
-		scannerCam:          ui.NewSignal[*camera.Camera](nil),
-		scannerOpen:         ui.NewSignal(false),
-		drawerOpen:          ui.NewSignal(false),
-		collapsedGroups:     ui.NewSet[string](),
-		expandedGroups:      ui.NewSet[string](),
-		sessionsRefreshing:  ui.NewSignal(false),
-		sessionsRev:         ui.NewSignal(0),
-		searchQuery:         ui.NewSignal(""),
-		workspaceOpen:       ui.NewSignal(false),
-		workspaceQuery:      ui.NewSignal(""),
-		workspaceInput:      ui.NewSignal(""),
-		workspaceCustomOpen: ui.NewSignal(false),
-		agentPickerOpen:     ui.NewSignal(false),
-		modelPickerOpen:     ui.NewSignal(false),
-		modelQuery:          ui.NewSignal(""),
-		configPickerOpen:    ui.NewSignal(false),
-		configPickerRev:     ui.NewSignal(0),
-		menuOpen:            ui.NewSignal(false),
-		menuRev:             ui.NewSignal(0),
-		renameOpen:          ui.NewSignal(false),
-		renameInput:         ui.NewSignal(""),
-		renameBusy:          ui.NewSignal(false),
-		renameErr:           ui.NewSignal(""),
-		deleteConfirmOpen:   ui.NewSignal(false),
-		deleteConfirmRev:    ui.NewSignal(0),
-		chats:               make(map[string]*chatSession),
-		currentSig:          ui.NewSignal[*chatSession](nil),
-		usageOpen:           ui.NewSignal(false),
-		quotas:              kit.NewQuotaStore(),
-		lightboxSig:         ui.NewSignal[*ui.Bitmap](nil),
-		lightboxZoom:        ui.NewSignal(uimobile.Zoom{Scale: 1}),
-		mermaidOpen:         ui.NewSignal(false),
-		mermaidJob:          ui.NewSignal[*kit.MermaidLayout](nil),
-		mermaidMode:         ui.NewSignal(0),
-		mermaidZoom:         ui.NewSignal(uimobile.Zoom{Scale: 1}),
+		themeSrc:           ui.NewSignal(p.Theme),
+		themeIdx:           ui.NewSignal(kit.ThemeOptionIndex(p.Theme)),
+		paletteSig:         ui.NewSignal(p.Palette),
+		clockTick:          ui.NewSignal(0),
+		pairInput:          ui.NewSignal(""),
+		connRev:            ui.NewSignal(0),
+		clearPairOpen:      ui.NewSignal(false),
+		connDetailsOpen:    ui.NewSignal(false),
+		repairOpen:         ui.NewSignal(false),
+		scannerCam:         ui.NewSignal[*camera.Camera](nil),
+		scannerOpen:        ui.NewSignal(false),
+		drawerOpen:         ui.NewSignal(false),
+		collapsedGroups:    ui.NewSet[string](),
+		expandedGroups:     ui.NewSet[string](),
+		sessionsRefreshing: ui.NewSignal(false),
+		sessionsRev:        ui.NewSignal(0),
+		searchQuery:        ui.NewSignal(""),
+		chats:              make(map[string]*chatSession),
+		currentSig:         ui.NewSignal[*chatSession](nil),
+		usageOpen:          ui.NewSignal(false),
+		quotas:             kit.NewQuotaStore(),
+		lightboxSig:        ui.NewSignal[*ui.Bitmap](nil),
+		lightboxZoom:       ui.NewSignal(uimobile.Zoom{Scale: 1}),
+		mermaidOpen:        ui.NewSignal(false),
+		mermaidJob:         ui.NewSignal[*kit.MermaidLayout](nil),
+		mermaidMode:        ui.NewSignal(0),
+		mermaidZoom:        ui.NewSignal(uimobile.Zoom{Scale: 1}),
 	}
+	a.initPickerSignals()
 	// 离开设置页时关闭确认弹层并收起页内折叠区，防止浮层残留或下次进入停在展开态。
 	router.BeforeNavigate = func(ev ui.NavigationEvent) bool {
 		if ev.From == "/settings" && ev.To != "/settings" {
@@ -282,6 +261,36 @@ func newApp(persist bool) *App {
 	}
 	a.initRenderers()
 	return a
+}
+
+func newMobileRouter() *ui.Router {
+	router := ui.NewRouter("/")
+	if runtime.GOOS == "android" {
+		router.Transition = ui.PageSlideFade
+	} else {
+		router.Transition = ui.PageSlide
+	}
+	return router
+}
+
+func (a *App) initPickerSignals() {
+	a.workspaceOpen = ui.NewSignal(false)
+	a.workspaceQuery = ui.NewSignal("")
+	a.workspaceInput = ui.NewSignal("")
+	a.workspaceCustomOpen = ui.NewSignal(false)
+	a.agentPickerOpen = ui.NewSignal(false)
+	a.modelPickerOpen = ui.NewSignal(false)
+	a.modelQuery = ui.NewSignal("")
+	a.configPickerOpen = ui.NewSignal(false)
+	a.configPickerRev = ui.NewSignal(0)
+	a.menuOpen = ui.NewSignal(false)
+	a.menuRev = ui.NewSignal(0)
+	a.renameOpen = ui.NewSignal(false)
+	a.renameInput = ui.NewSignal("")
+	a.renameBusy = ui.NewSignal(false)
+	a.renameErr = ui.NewSignal("")
+	a.deleteConfirmOpen = ui.NewSignal(false)
+	a.deleteConfirmRev = ui.NewSignal(0)
 }
 
 func (a *App) openSettings() {
@@ -434,7 +443,9 @@ func (a *App) loadCredentialsAndConnect() {
 			return
 		}
 		a.post(func() {
-			if a.pairing || a.serverURL != "" || a.connState == connConnected || a.connState == connConnecting {
+			busy := a.pairing || a.serverURL != "" ||
+				a.connState == connConnected || a.connState == connConnecting
+			if busy {
 				return
 			}
 			a.applyCredentials(creds, false)

@@ -69,7 +69,6 @@ var (
 		s.Pressed(s.Background(tokenFillPressed)),
 	)
 	textFieldStyle            = kit.TextFieldStyle(radiusSM, space1+1, space2)
-	textAreaStyle             = kit.TextFieldStyle(radiusSM, space2, space3)
 	selectTriggerCompactStyle = s.Of(
 		s.Justify(s.Start), s.Align(s.Center), s.Gap(space1),
 		s.Height(controlHeightSM), s.Padding(0, space2), s.Radius(radiusSM),
@@ -167,18 +166,14 @@ func uiTextButton[L, T ui.StringValue, D ui.BoolValue](
 func uiTextField[E ui.BoolValue](
 	key string, value *ui.Signal[string], hint string, hasErr E,
 ) *ui.TextInputElement {
-	in := ui.TextInputBase(value).Placeholder(hint)
-	in.Key(key).FocusRing(false).Invalid(hasErr).Style(textFieldStyle)
-	return in
+	return kit.TextField(key, value, hint, radiusSM, space1+1, space2, hasErr)
 }
 
 // uiTextArea 构建多行输入框，统一边框、聚焦态与错误态，返回具体类型以便调用 Lines。
 func uiTextArea[E ui.BoolValue](
 	key string, value *ui.Signal[string], hint string, hasErr E,
 ) *ui.TextAreaElement {
-	in := ui.TextAreaBase(value).Placeholder(hint)
-	in.Key(key).FocusRing(false).Invalid(hasErr).Style(textAreaStyle)
-	return in
+	return kit.TextArea(key, value, hint, radiusSM, space2, space3, hasErr)
 }
 
 // uiFormRow 构建左定宽标签列、右控件列的单行表单项。

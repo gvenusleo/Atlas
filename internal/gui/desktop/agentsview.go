@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/config"
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
@@ -308,10 +309,7 @@ func (a *App) drawAgentStatusTag(id string, enabled bool) {
 			return
 		}
 		ui.Row().Style(s.Align(s.Center), s.Gap(space1), s.NoShrink(true)).Children(func() {
-			ui.Row().Style(
-				s.Width(statusDotSize), s.Height(statusDotSize),
-				s.Radius(statusDotSize/2), s.Background(color),
-			)
+			kit.InlineStatusDot(color)
 			ui.Text(text).Style(
 				s.FontSize(captionSize), s.TextColor(color), s.SingleLine(true),
 			)

@@ -16,6 +16,7 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 
 	"github.com/gvenusleo/atlas/internal/config"
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/tools"
 )
 
@@ -25,25 +26,17 @@ const (
 	instructionsSaveGap = 400 * time.Millisecond
 )
 
-// themeChoice 是外观模式分段控件的一项，跟随系统对应空主题源。
-type themeChoice struct {
-	label  string
-	icon   *ui.SVG
-	source mygo.ThemeSource
-}
-
-// 空主题源由 MyGo 解析为系统当前的外观。
-var themeChoices = []themeChoice{
-	{"跟随系统", monitorIcon, ""},
-	{"浅色", sunIcon, mygo.ThemeLight},
-	{"深色", moonIcon, mygo.ThemeDark},
-}
-
-// themeIndex 是主题 source 在 themeChoices 里的位置，找不到时退回首项。
+// themeIndex 是主题 source 在 kit.ThemeChoices 里的位置，空串与 ThemeSystem 均映射至首项。
 func themeIndex(source mygo.ThemeSource) int {
-	return max(slices.IndexFunc(themeChoices, func(c themeChoice) bool {
-		return c.source == source
-	}), 0)
+	return kit.ThemeOptionIndex(source)
+}
+
+// desktopThemeSource 将共享主题选项映射回桌面端 gui.json 约定（跟随系统存为空串）。
+func desktopThemeSource(i int) mygo.ThemeSource {
+	if src := kit.ThemeChoices[i].Source; src != mygo.ThemeSystem {
+		return src
+	}
+	return ""
 }
 
 // loadAppPrefs 读取配置目录下的偏好；找不到配置目录时用默认值。
@@ -73,7 +66,7 @@ func (a *App) setPrefs(p prefs) {
 // cycleTheme 在浅色、深色、跟随系统之间循环切换主题。
 func (a *App) cycleTheme() {
 	idx := themeIndex(a.prefs.Theme)
-	next := themeChoices[(idx+1)%len(themeChoices)].source
+	next := desktopThemeSource((idx + 1) % len(kit.ThemeChoices))
 	p := a.prefs
 	p.Theme = next
 	a.setPrefs(p)
@@ -546,7 +539,7 @@ func fontPref(label string) string {
 
 func (a *App) chooseTheme(i int) {
 	p := a.prefs
-	p.Theme = themeChoices[i].source
+	p.Theme = desktopThemeSource(i)
 	a.setPrefs(p)
 }
 

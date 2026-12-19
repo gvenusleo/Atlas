@@ -14,7 +14,6 @@ import (
 	uimobile "github.com/egoist/mygo/ui/mobile"
 
 	"github.com/gvenusleo/atlas/internal/gui/kit"
-	"github.com/gvenusleo/atlas/internal/limuui/mermaid"
 )
 
 func (a *App) streamViewOptions(ch *chatSession) *kit.StreamViewOptions {
@@ -270,11 +269,10 @@ func (a *App) mermaidSheetBody(job *kit.MermaidLayout) {
 				a.mermaidPreviewCanvas(job)
 			}, func() {
 				if srcState == nil {
-					srcState = kit.ReadOnlyCode(
-						job.Source, mermaid.Language,
-						editor.Font{Family: mCodeFontFamily, Size: mCodeSize}, "Mermaid 源码",
+					srcState = kit.ReadOnlyMermaidSource(
+						job.Source,
+						editor.Font{Family: mCodeFontFamily, Size: mCodeSize},
 					)
-					srcState.FitContent = false
 				}
 				srcState.Theme = kit.CodeTheme(a.peekScheme())
 				ui.Column().Style(

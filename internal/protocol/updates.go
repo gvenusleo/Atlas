@@ -269,7 +269,7 @@ type AgentStateUpdate struct {
 type SessionListUpdate struct {
 	SessionID string `json:"sessionId,omitempty"`
 	Deleted   bool   `json:"deleted,omitzero"`
-	Running   *bool  `json:"running,omitempty"`
+	Running   *bool  `json:"running,omitzero"`
 }
 
 func (UserMessageChunk) Type() string        { return "user_message_chunk" }

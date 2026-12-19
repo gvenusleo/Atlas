@@ -173,7 +173,7 @@ func (a *App) pairedRemoteActions() {
 		return "重新配对"
 	}
 	toggleRepair := func() { a.repairOpen.Set(!a.repairOpen.Peek()) }
-	equalHalf := s.Of(s.Grow(1), s.NoShrink(false), s.Shrink(1))
+	equalHalf := s.Of(s.Grow(1), s.Basis(0), s.MinWidth(0), s.NoShrink(false), s.Shrink(1))
 
 	ui.DynamicOn(mode, func(m actionMode) {
 		if m.authRevoked {
@@ -357,11 +357,14 @@ func (a *App) clearPairingConfirmSheet() {
 				s.FontSize(mBodySize), s.TextColor(s.Palette.TextMuted),
 			)
 			ui.Row().Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
+				equalHalf := s.Of(
+					s.Grow(1), s.Basis(0), s.MinWidth(0), s.NoShrink(false), s.Shrink(1),
+				)
 				mButton(kit.BtnSecondary, nil, "取消", false, func() {
 					a.clearPairOpen.Set(false)
-				}).AutoFocus().Style(s.Grow(1), s.NoShrink(false), s.Shrink(1))
+				}).AutoFocus().Style(equalHalf)
 				mButton(kit.BtnDanger, nil, "确认清除", false, a.clearPairing).
-					Style(s.Grow(1), s.NoShrink(false), s.Shrink(1))
+					Style(equalHalf)
 			})
 		})
 	})

@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/config"
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/tools"
 )
 
@@ -728,13 +729,15 @@ func (a *App) appearance() {
 		settingCard(
 			func() {
 				settingItem("外观模式", "", func() {
-					segmented("settings-theme", "外观模式", st.theme, len(themeChoices), 0,
+					segmented("settings-theme", "外观模式", st.theme, len(kit.ThemeChoices), 0,
 						func() { a.chooseTheme(st.theme.Peek()) },
 						func(i int) {
-							ui.Icon(themeChoices[i].icon).Style(s.FontSize(iconSM))
-							ui.Text(themeChoices[i].label).Style(s.FontSize(uiSize), s.SingleLine(true))
+							ui.Icon(kit.ThemeChoices[i].Icon).Style(s.FontSize(iconSM))
+							ui.Text(kit.ThemeChoices[i].Label).Style(
+								s.FontSize(uiSize), s.SingleLine(true),
+							)
 						},
-						func(i int) string { return themeChoices[i].label })
+						func(i int) string { return kit.ThemeChoices[i].Label })
 				})
 			},
 			func() {

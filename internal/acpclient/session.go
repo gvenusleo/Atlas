@@ -672,6 +672,9 @@ func (c *Client) touchSession(s *session, titleExplicit bool) {
 	c.touchSessionWithRunning(s, titleExplicit, running)
 }
 
+// touchSessionWithRunning 同步刷新路由层本地索引并向未订阅连接广播列表与运行态变化。
+// 轮次启停时在持有 s.emitMu 期间调用，以保证运行态广播与流式状态通知严格有序；
+// 该路径只做单条索引更新与轻量转发，不回调会话锁。
 func (c *Client) touchSessionWithRunning(s *session, titleExplicit, running bool) {
 	if c.opts.OnSessionTouched == nil {
 		return

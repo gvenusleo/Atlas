@@ -129,29 +129,37 @@ func (a *App) drawerOverlayLayer(
 				}))
 
 			// 左侧抽屉面板（Overlay 占全屏，显式适配上下 SafeArea）。
-			panel := ui.Column().Style(s.Dynamic(func() s.Attr {
-				w := drawerW()
-				x := dragX.Get()
-				if !in.Get() {
-					x = -w
-				}
-				return s.Of(
-					s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Left(0),
-					s.Width(w), s.Background(s.Palette.Surface),
-					s.BorderWidth(0, 1, 0, 0), s.BorderColor(kit.TokenBorderSubtle),
-					kit.PopoverShadowAttr, s.X(x), s.Scale(1), ui.Animate(transition()),
-				)
-			}))
-			a.bindDrawerDrag(c, panel, drawerW, dragX, dragging)
-			panel.Children(func() {
-				ui.Box().Style(s.Dynamic(func() s.Attr {
-					return s.Of(s.Height(safe.Get().Top+kit.Space2), s.NoShrink(true))
-				}))
-				a.drawerEntries()
-				a.drawerSessionList()
-				a.drawerFooter(safe)
-			})
+			a.drawerPanel(c, safe, in, dragX, dragging, drawerW, transition)
 		})
+	})
+}
+
+func (a *App) drawerPanel(
+	c *ui.Context, safe ui.Reader[ui.Insets],
+	in *ui.Signal[bool], dragX *ui.Signal[float32], dragging *ui.Signal[bool],
+	drawerW func() float32, transition func() *ui.Transition,
+) {
+	panel := ui.Column().Style(s.Dynamic(func() s.Attr {
+		w := drawerW()
+		x := dragX.Get()
+		if !in.Get() {
+			x = -w
+		}
+		return s.Of(
+			s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Left(0),
+			s.Width(w), s.Background(s.Palette.Surface),
+			s.BorderWidth(0, 1, 0, 0), s.BorderColor(kit.TokenBorderSubtle),
+			kit.PopoverShadowAttr, s.X(x), s.Scale(1), ui.Animate(transition()),
+		)
+	}))
+	a.bindDrawerDrag(c, panel, drawerW, dragX, dragging)
+	panel.Children(func() {
+		ui.Box().Style(s.Dynamic(func() s.Attr {
+			return s.Of(s.Height(safe.Get().Top+kit.Space2), s.NoShrink(true))
+		}))
+		a.drawerEntries()
+		a.drawerSessionList()
+		a.drawerFooter(safe)
 	})
 }
 
@@ -300,7 +308,9 @@ func (a *App) drawerFooter(safe ui.Reader[ui.Insets]) {
 			ui.Dynamic(func() {
 				a.connRev.Get()
 				dotColor := a.connStatusDotColor()
-				ui.Row().Style(s.Align(s.Center), s.Gap(kit.Space2), s.NoShrink(true)).Children(func() {
+				ui.Row().Style(
+					s.Align(s.Center), s.Gap(kit.Space2), s.NoShrink(true),
+				).Children(func() {
 					kit.InlineStatusDot(dotColor)
 					ui.Text(a.connStatusText()).Style(
 						s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted), s.NoWrap(true),
@@ -378,7 +388,7 @@ func (a *App) sessionsListErrorBar() {
 		).Children(func() {
 			ui.Text(func() string {
 				a.sessionsRev.Get()
-				return a.sessionsErr
+				return "读取会话列表失败：" + a.sessionsErr
 			}).Style(
 				s.Grow(1), s.MinWidth(0),
 				s.FontSize(mCaptionSize), s.TextColor(s.Palette.Danger),
@@ -538,11 +548,11 @@ func (a *App) sessionRow(info protocol.SessionInfo, showAgents bool) {
 		ui.Text(title).Style(
 			s.Grow(1), s.MinWidth(0), s.FontSize(mUISize), s.SingleLine(true),
 		)
-		a.drawerSessionTrail(info)
+		a.drawerSessionTrail(info.SessionID)
 	})
 }
 
-func (a *App) drawerSessionTrail(info protocol.SessionInfo) {
+func (a *App) drawerSessionTrail(id string) {
 	type trailKind uint8
 	const (
 		trailTime trailKind = iota
@@ -552,14 +562,14 @@ func (a *App) drawerSessionTrail(info protocol.SessionInfo) {
 	)
 	kind := func() trailKind {
 		a.sessionsRev.Get()
-		if ch := a.chats[info.SessionID]; ch != nil {
+		if ch := a.chats[id]; ch != nil {
 			ch.runSig.Get()
 			ch.rev.Get()
 			if ch.ready {
 				if ch.run.Running {
 					return trailRunning
 				}
-			} else if info.Running {
+			} else if info, ok := a.findSessionInfo(id); ok && info.Running {
 				return trailRunning
 			}
 			if ch.err != "" {
@@ -570,7 +580,7 @@ func (a *App) drawerSessionTrail(info protocol.SessionInfo) {
 			}
 			return trailTime
 		}
-		if info.Running {
+		if info, ok := a.findSessionInfo(id); ok && info.Running {
 			return trailRunning
 		}
 		return trailTime
@@ -578,21 +588,25 @@ func (a *App) drawerSessionTrail(info protocol.SessionInfo) {
 	ui.DynamicOn(kind, func(k trailKind) {
 		switch k {
 		case trailRunning:
-			loading.Pulse(loading.Options{Size: mRunningSize, Color: s.Palette.TextMuted}).Label("运行中")
+			loading.Pulse(loading.Options{
+				Size: mRunningSize, Color: s.Palette.TextMuted,
+			}).Label("运行中")
 		case trailError:
 			kit.StatusDot(mRunningSize, s.Palette.Danger)
 		case trailUnread:
 			kit.StatusDot(mRunningSize, s.Palette.Accent)
 		default:
-			if !info.UpdatedAt.IsZero() {
-				ui.Text(func() string {
-					a.clockTick.Get()
+			ui.Text(func() string {
+				a.sessionsRev.Get()
+				a.clockTick.Get()
+				if info, ok := a.findSessionInfo(id); ok && !info.UpdatedAt.IsZero() {
 					return kit.Ago(info.UpdatedAt)
-				}).Style(
-					s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-					s.SingleLine(true), s.NoShrink(true),
-				)
-			}
+				}
+				return ""
+			}).Style(
+				s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
+				s.SingleLine(true), s.NoShrink(true),
+			)
 		}
 	})
 }
@@ -752,14 +766,17 @@ func (a *App) deleteConfirmSheet() {
 				ui.Text(title).Style(s.FontSize(mHeadingSize), s.FontWeight(s.Semibold))
 				ui.Text(desc).Style(s.FontSize(mBodySize), s.TextColor(s.Palette.TextMuted))
 				ui.Row().Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
+					equalHalf := s.Of(
+						s.Grow(1), s.Basis(0), s.MinWidth(0), s.NoShrink(false), s.Shrink(1),
+					)
 					mButton(kit.BtnSecondary, nil, "取消", false, func() {
 						a.deleteConfirmOpen.Set(false)
-					}).AutoFocus().Style(s.Grow(1), s.NoShrink(false), s.Shrink(1))
+					}).AutoFocus().Style(equalHalf)
 					mButton(kit.BtnDanger, nil, action, false, func() {
 						id := a.deleteConfirmID
 						a.deleteConfirmOpen.Set(false)
 						a.deleteSession(id, removeOnly)
-					}).Style(s.Grow(1), s.NoShrink(false), s.Shrink(1))
+					}).Style(equalHalf)
 				})
 			})
 		})

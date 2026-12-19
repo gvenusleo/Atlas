@@ -77,44 +77,57 @@ func planPanel(
 			s.BorderColor(TokenBorderSubtle), s.Overflow(s.Clip),
 		).Children(func() {
 			p := ui.CollapsibleBase(open)
-			p.Trigger.Style(trigStyle).Label(summary).Children(func() {
-				ui.Icon(ListIcon).Style(
-					s.FontSize(IconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
-				)
-				ui.Text(summary).Style(
-					s.FontSize(fontSize), s.TextColor(s.Palette.Text),
-					s.SingleLine(true), s.Grow(1), s.MinWidth(0),
-				)
-				ui.Icon(ChevronIcon).Style(
-					s.FontSize(IconSM), s.TextColor(s.Palette.TextMuted),
-					s.NoShrink(true), ChevronAnimAttr,
-					s.Rotate(func() float32 {
-						if open.Get() {
-							return 90
-						}
-						return 0
-					}),
-				)
-			})
+			drawPlanTrigger(p.Trigger, open, trigStyle, summary, fontSize)
 			p.Panel(func(panel ui.Element) {
 				panel.Style(CollapsiblePanelAttr)
-				ui.ScrollView().Style(s.MaxHeight(planScrollHeight)).Children(func() {
-					ui.Column().Style(
-						s.Padding(0, Space3, Space2, Space3), s.Gap(Space2),
-					).Children(func() {
-						ui.Dynamic(func() {
-							for i, pl := range plansMemo.Get() {
-								key := cmp.Or(pl.ID, "plan-"+strconv.Itoa(i))
-								if i > 0 {
-									ui.Divider().Key("div-" + key)
-								}
-								ui.Column().Key(key).Style(s.Gap(Space1)).Children(func() {
-									drawPlanState(pl, fontSize, renderMarkdown)
-								})
-							}
-						})
+				drawPlanPanelBody(plansMemo, fontSize, renderMarkdown)
+			})
+		})
+	})
+}
+
+func drawPlanTrigger(
+	trigger ui.Element, open *ui.Signal[bool], trigStyle s.Attr,
+	summary func() string, fontSize float32,
+) {
+	trigger.Style(trigStyle).Label(summary).Children(func() {
+		ui.Icon(ListIcon).Style(
+			s.FontSize(IconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+		)
+		ui.Text(summary).Style(
+			s.FontSize(fontSize), s.TextColor(s.Palette.Text),
+			s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+		)
+		ui.Icon(ChevronIcon).Style(
+			s.FontSize(IconSM), s.TextColor(s.Palette.TextMuted),
+			s.NoShrink(true), ChevronAnimAttr,
+			s.Rotate(func() float32 {
+				if open.Get() {
+					return 90
+				}
+				return 0
+			}),
+		)
+	})
+}
+
+func drawPlanPanelBody(
+	plansMemo *ui.Memo[[]protocol.PlanState], fontSize float32, renderMarkdown func(md string),
+) {
+	ui.ScrollView().Style(s.MaxHeight(planScrollHeight)).Children(func() {
+		ui.Column().Style(
+			s.Padding(0, Space3, Space2, Space3), s.Gap(Space2),
+		).Children(func() {
+			ui.Dynamic(func() {
+				for i, pl := range plansMemo.Get() {
+					key := cmp.Or(pl.ID, "plan-"+strconv.Itoa(i))
+					if i > 0 {
+						ui.Divider().Key("div-" + key)
+					}
+					ui.Column().Key(key).Style(s.Gap(Space1)).Children(func() {
+						drawPlanState(pl, fontSize, renderMarkdown)
 					})
-				})
+				}
 			})
 		})
 	})
@@ -157,7 +170,9 @@ func drawPlanState(pl protocol.PlanState, fontSize float32, renderMarkdown func(
 					case protocol.PlanInProgress:
 						loading.Ring(loading.Options{Size: IconXS, Color: s.Palette.Accent})
 					default:
-						ui.Icon(CircleIcon).Style(s.FontSize(IconXS), s.TextColor(s.Palette.TextMuted))
+						ui.Icon(CircleIcon).Style(
+							s.FontSize(IconXS), s.TextColor(s.Palette.TextMuted),
+						)
 					}
 				})
 				color := s.Palette.Text

@@ -96,10 +96,8 @@ func (a *App) contextBanner(ch *chat) {
 			})
 		case bannerError:
 			ui.Row().Key("error-banner").Style(
-				s.Align(s.Center), s.Gap(space2), s.Padding(space2, space3),
-				s.Margin(0, 0, space2, 0), s.Radius(radiusMD),
-				s.Background(bannerBg(s.Palette.Danger)),
-				s.BorderWidth(1), s.BorderColor(s.Palette.Danger),
+				kit.BannerStyle(s.Palette.Danger, space2),
+				s.Align(s.Center), s.Gap(space2),
 			).Children(func() {
 				ui.Text(func() string {
 					ch.stateRev.Get()
@@ -124,10 +122,8 @@ func (a *App) contextBanner(ch *chat) {
 			})
 		case bannerRetry:
 			ui.Row().Key("retry-banner").Style(
-				s.Align(s.Center), s.Gap(space2), s.Padding(space2, space3),
-				s.Margin(0, 0, space2, 0), s.Radius(radiusMD),
-				s.Background(bannerBg(s.Palette.Warning)),
-				s.BorderWidth(1), s.BorderColor(s.Palette.Warning),
+				kit.BannerStyle(s.Palette.Warning, space2),
+				s.Align(s.Center), s.Gap(space2),
 			).Children(func() {
 				loading.Ring(loading.Options{Size: iconSM, Color: s.Palette.Warning}).
 					Style(s.NoShrink(true))
@@ -150,9 +146,7 @@ func (a *App) authBanner(ch *chat) {
 	}
 	busy := ch.authenticating || ch.reconnecting
 	ui.Column().Key("auth-banner").Style(
-		s.Gap(space2), s.Padding(space2, space3), s.Margin(0, 0, space2, 0),
-		s.Radius(radiusMD), s.Background(bannerBg(s.Palette.Warning)),
-		s.BorderWidth(1), s.BorderColor(s.Palette.Warning),
+		kit.BannerStyle(s.Palette.Warning, space2), s.Gap(space2),
 	).Children(func() {
 		ui.Text(msg).Style(s.FontSize(captionSize), s.TextColor(s.Palette.Text)).Selectable()
 		if ch.authErr != "" {
@@ -184,9 +178,7 @@ func (a *App) disconnectedBanner(ch *chat) {
 		msg = "外部 Agent 进程已断开连接"
 	}
 	ui.Column().Key("disconnect-banner").Style(
-		s.Gap(space2), s.Padding(space2, space3), s.Margin(0, 0, space2, 0),
-		s.Radius(radiusMD), s.Background(bannerBg(s.Palette.Danger)),
-		s.BorderWidth(1), s.BorderColor(s.Palette.Danger),
+		kit.BannerStyle(s.Palette.Danger, space2), s.Gap(space2),
 	).Children(func() {
 		ui.Row().Style(s.Align(s.Center), s.Gap(space2)).Children(func() {
 			ui.Text(msg).Style(

@@ -214,7 +214,6 @@ func (a *App) clearPairing() {
 	a.clearPairOpen.Set(false)
 	a.repairOpen.Set(false)
 	a.connDetailsOpen.Set(false)
-	a.goHome()
 	a.disconnect()
 	a.authRevoked = false
 	a.applyCredentials(remoteCredentials{}, false)

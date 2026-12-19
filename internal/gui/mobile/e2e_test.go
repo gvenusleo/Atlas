@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,8 +18,11 @@ import (
 	"testing"
 	"time"
 
+	acp "github.com/coder/acp-go-sdk"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/gvenusleo/atlas/internal/acpclient"
+	"github.com/gvenusleo/atlas/internal/config"
 	"github.com/gvenusleo/atlas/internal/core"
 	"github.com/gvenusleo/atlas/internal/gui/mobile"
 	"github.com/gvenusleo/atlas/internal/hub"
@@ -1508,267 +1512,511 @@ func TestMobileUXLongPressSearchAndPickersE2E(t *testing.T) {
 	assertReactiveHealth(t, tt)
 }
 
-type externalConfigSpyService struct {
-	protocol.Service
-	mu              sync.Mutex
-	sub             protocol.Subscriber
-	sessions        []protocol.SessionInfo
-	options         []protocol.ConfigOption
-	builtinOptions  []protocol.ConfigOption
-	failNextThink   bool
-	setReqs         []protocol.SetConfigOptionRequest
-	newSessionCount int
+type fakeMobileACPAgent struct {
+	mu           sync.Mutex
+	conn         *acp.AgentSideConnection
+	closePipe    func()
+	waitCh       chan error
+	stderrText   string
+	nextSeq      int
+	modeVal      string
+	modelVal     string
+	fastVal      bool
+	listSessions []acp.SessionInfo
+	cwdByID      map[acp.SessionId]string
+	history      map[acp.SessionId][]acp.SessionUpdate
+	replyText    string
+	setReqs      []acp.SetSessionConfigOptionRequest
 }
 
-func newExternalConfigSpyService() *externalConfigSpyService {
-	return &externalConfigSpyService{
-		sessions: []protocol.SessionInfo{
-			{
-				SessionID: "ext-saved-1",
-				AgentID:   "ext",
-				AgentName: "ExtCoder",
-				Cwd:       "/tmp/workspace",
-				Title:     "已存外部会话",
-			},
-			{
-				SessionID: "ext-saved-2",
-				AgentID:   "ext",
-				AgentName: "ExtCoder",
-				Cwd:       "/tmp/other-ws",
-				Title:     "待远程删除会话",
-			},
-		},
-		builtinOptions: []protocol.ConfigOption{
-			{
-				ID:           protocol.ConfigModel,
-				Name:         "模型",
-				Category:     protocol.ConfigCategoryModel,
-				Type:         protocol.ConfigTypeSelect,
-				CurrentValue: "p/m1",
-				Options: []protocol.ConfigValue{{
-					Value: "p/m1",
-					Name:  "Model One",
-					Thinking: []protocol.ConfigValue{
-						{Value: "low", Name: "Low"},
-						{Value: "high", Name: "High"},
+func newFakeMobileACPAgent(sessions []acp.SessionInfo, replyText string) *fakeMobileACPAgent {
+	return &fakeMobileACPAgent{
+		modeVal:      "code",
+		modelVal:     "sonnet",
+		listSessions: sessions,
+		cwdByID:      make(map[acp.SessionId]string),
+		history:      make(map[acp.SessionId][]acp.SessionUpdate),
+		replyText:    replyText,
+	}
+}
+
+func (a *fakeMobileACPAgent) configOptionsLocked() []acp.SessionConfigOption {
+	modeCat := acp.SessionConfigOptionCategory("mode")
+	modelCat := acp.SessionConfigOptionCategory("model")
+	speedCat := acp.SessionConfigOptionCategory("speed")
+	return []acp.SessionConfigOption{
+		{
+			Select: &acp.SessionConfigOptionSelect{
+				Id: "mode", Name: "模式", Type: "select",
+				Category:     &modeCat,
+				CurrentValue: acp.SessionConfigValueId(a.modeVal),
+				Options: acp.SessionConfigSelectOptions{
+					Ungrouped: &acp.SessionConfigSelectOptionsUngrouped{
+						{Value: "code", Name: "编程"},
+						{Value: "plan", Name: "规划"},
 					},
-				}},
-			},
-			{
-				ID:           protocol.ConfigThinking,
-				Name:         "思考深度",
-				Category:     protocol.ConfigCategoryThoughtLevel,
-				Type:         protocol.ConfigTypeSelect,
-				CurrentValue: "high",
-				Options: []protocol.ConfigValue{
-					{Value: "low", Name: "Low"},
-					{Value: "high", Name: "High"},
 				},
 			},
 		},
-		failNextThink: true,
-		options: []protocol.ConfigOption{
-			{
-				ID:           "mode",
-				Name:         "模式",
-				Category:     protocol.ConfigCategoryMode,
-				Type:         protocol.ConfigTypeSelect,
-				CurrentValue: "code",
-				Options: []protocol.ConfigValue{
-					{Value: "code", Name: "编程"},
-					{Value: "plan", Name: "规划"},
+		{
+			Select: &acp.SessionConfigOptionSelect{
+				Id: "ext-model", Name: "模型", Type: "select",
+				Category:     &modelCat,
+				CurrentValue: acp.SessionConfigValueId(a.modelVal),
+				Options: acp.SessionConfigSelectOptions{
+					Ungrouped: &acp.SessionConfigSelectOptionsUngrouped{
+						{Value: "sonnet", Name: "Sonnet"},
+						{Value: "opus", Name: "Opus"},
+					},
 				},
 			},
-			{
-				ID:           "ext-model",
-				Name:         "模型",
-				Category:     protocol.ConfigCategoryModel,
-				Type:         protocol.ConfigTypeSelect,
-				CurrentValue: "sonnet",
-				Options: []protocol.ConfigValue{
-					{Value: "sonnet", Name: "Sonnet"},
-					{Value: "opus", Name: "Opus"},
-				},
-			},
-			{
-				ID:        "fast",
-				Name:      "极速模式",
-				Category:  protocol.ConfigCategorySpeed,
-				Type:      protocol.ConfigTypeBoolean,
-				BoolValue: false,
+		},
+		{
+			Boolean: &acp.SessionConfigOptionBoolean{
+				Id: "fast", Name: "极速模式", Type: "boolean",
+				Category:     &speedCat,
+				CurrentValue: a.fastVal,
 			},
 		},
 	}
 }
 
-func (s *externalConfigSpyService) ListSessions(
-	_ context.Context, _ protocol.ListSessionsRequest,
-) (protocol.ListSessionsResponse, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return protocol.ListSessionsResponse{
-		Sessions: append([]protocol.SessionInfo(nil), s.sessions...),
-	}, nil
-}
-
-func (s *externalConfigSpyService) ListAgents(
-	_ context.Context, _ protocol.ListAgentsRequest,
-) (protocol.ListAgentsResponse, error) {
-	return protocol.ListAgentsResponse{
-		Agents: []protocol.AgentInfo{
-			{ID: "", Name: "Atlas", Kind: protocol.AgentBuiltin, Status: protocol.AgentReady},
-			{ID: "ext", Name: "ExtCoder", Kind: protocol.AgentACP, Status: protocol.AgentReady},
+func (a *fakeMobileACPAgent) Initialize(
+	_ context.Context, _ acp.InitializeRequest,
+) (acp.InitializeResponse, error) {
+	return acp.InitializeResponse{
+		ProtocolVersion: acp.ProtocolVersionNumber,
+		AgentInfo:       &acp.Implementation{Name: "ExtCoder", Version: "1.0.0"},
+		AgentCapabilities: acp.AgentCapabilities{
+			LoadSession: true,
+			SessionCapabilities: acp.SessionCapabilities{
+				List:   &acp.SessionListCapabilities{},
+				Delete: &acp.SessionDeleteCapabilities{},
+			},
 		},
 	}, nil
 }
 
-func (s *externalConfigSpyService) NewSession(
-	_ context.Context, req protocol.NewSessionRequest,
-) (protocol.NewSessionResponse, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.newSessionCount++
-	if req.AgentID == "ext" {
-		return protocol.NewSessionResponse{
-			SessionID:     fmt.Sprintf("ext-draft-%d", s.newSessionCount),
-			ConfigOptions: append([]protocol.ConfigOption(nil), s.options...),
-			State: protocol.SessionState{
-				AgentID:     "ext",
-				AgentName:   "ExtCoder",
-				AgentStatus: protocol.AgentReady,
-				Cwd:         req.Cwd,
-			},
-		}, nil
-	}
-	return protocol.NewSessionResponse{
-		SessionID:     fmt.Sprintf("builtin-draft-%d", s.newSessionCount),
-		ConfigOptions: append([]protocol.ConfigOption(nil), s.builtinOptions...),
-		State:         protocol.SessionState{Cwd: req.Cwd},
+func (a *fakeMobileACPAgent) Authenticate(
+	_ context.Context, _ acp.AuthenticateRequest,
+) (acp.AuthenticateResponse, error) {
+	return acp.AuthenticateResponse{}, nil
+}
+
+func (a *fakeMobileACPAgent) Logout(
+	_ context.Context, _ acp.LogoutRequest,
+) (acp.LogoutResponse, error) {
+	return acp.LogoutResponse{}, nil
+}
+
+func (a *fakeMobileACPAgent) NewSession(
+	_ context.Context, params acp.NewSessionRequest,
+) (acp.NewSessionResponse, error) {
+	a.mu.Lock()
+	a.nextSeq++
+	id := acp.SessionId(fmt.Sprintf("ext-draft-%d", a.nextSeq))
+	a.cwdByID[id] = params.Cwd
+	opts := a.configOptionsLocked()
+	a.mu.Unlock()
+	return acp.NewSessionResponse{
+		SessionId:     id,
+		ConfigOptions: opts,
 	}, nil
 }
 
-func (s *externalConfigSpyService) CloseSession(
-	_ context.Context, _ protocol.CloseSessionRequest,
-) error {
+func (a *fakeMobileACPAgent) LoadSession(
+	ctx context.Context, params acp.LoadSessionRequest,
+) (acp.LoadSessionResponse, error) {
+	a.mu.Lock()
+	opts := a.configOptionsLocked()
+	updates := slices.Clone(a.history[params.SessionId])
+	conn := a.conn
+	a.mu.Unlock()
+	if conn != nil {
+		for _, u := range updates {
+			_ = conn.SessionUpdate(ctx, acp.SessionNotification{
+				SessionId: params.SessionId,
+				Update:    u,
+			})
+		}
+	}
+	return acp.LoadSessionResponse{ConfigOptions: opts}, nil
+}
+
+func (a *fakeMobileACPAgent) ResumeSession(
+	_ context.Context, _ acp.ResumeSessionRequest,
+) (acp.ResumeSessionResponse, error) {
+	a.mu.Lock()
+	opts := a.configOptionsLocked()
+	a.mu.Unlock()
+	return acp.ResumeSessionResponse{ConfigOptions: opts}, nil
+}
+
+func (a *fakeMobileACPAgent) ListSessions(
+	_ context.Context, _ acp.ListSessionsRequest,
+) (acp.ListSessionsResponse, error) {
+	a.mu.Lock()
+	out := slices.Clone(a.listSessions)
+	a.mu.Unlock()
+	return acp.ListSessionsResponse{Sessions: out}, nil
+}
+
+func (a *fakeMobileACPAgent) CloseSession(
+	_ context.Context, _ acp.CloseSessionRequest,
+) (acp.CloseSessionResponse, error) {
+	return acp.CloseSessionResponse{}, nil
+}
+
+func (a *fakeMobileACPAgent) DeleteSession(
+	_ context.Context, params acp.DeleteSessionRequest,
+) (acp.DeleteSessionResponse, error) {
+	a.mu.Lock()
+	a.listSessions = slices.DeleteFunc(a.listSessions, func(s acp.SessionInfo) bool {
+		return s.SessionId == params.SessionId
+	})
+	a.mu.Unlock()
+	return acp.DeleteSessionResponse{}, nil
+}
+
+func (a *fakeMobileACPAgent) SetSessionConfigOption(
+	_ context.Context, params acp.SetSessionConfigOptionRequest,
+) (acp.SetSessionConfigOptionResponse, error) {
+	a.mu.Lock()
+	a.setReqs = append(a.setReqs, params)
+	if params.ValueId != nil {
+		switch string(params.ValueId.ConfigId) {
+		case "mode":
+			a.modeVal = string(params.ValueId.Value)
+		case "ext-model":
+			a.modelVal = string(params.ValueId.Value)
+		}
+	}
+	if params.Boolean != nil && string(params.Boolean.ConfigId) == "fast" {
+		a.fastVal = params.Boolean.Value
+	}
+	opts := a.configOptionsLocked()
+	a.mu.Unlock()
+	return acp.SetSessionConfigOptionResponse{ConfigOptions: opts}, nil
+}
+
+func (a *fakeMobileACPAgent) SetSessionMode(
+	_ context.Context, _ acp.SetSessionModeRequest,
+) (acp.SetSessionModeResponse, error) {
+	return acp.SetSessionModeResponse{}, nil
+}
+
+func (a *fakeMobileACPAgent) Cancel(_ context.Context, _ acp.CancelNotification) error {
 	return nil
 }
 
-func (s *externalConfigSpyService) OpenSession(
-	_ context.Context, _ protocol.OpenSessionRequest,
-) (protocol.OpenSessionResponse, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return protocol.OpenSessionResponse{
-		ConfigOptions: append([]protocol.ConfigOption(nil), s.options...),
-		State: protocol.SessionState{
-			AgentID:     "ext",
-			AgentName:   "ExtCoder",
-			AgentStatus: protocol.AgentReady,
-			Cwd:         "/tmp/other-ws",
+func (a *fakeMobileACPAgent) Prompt(
+	ctx context.Context, params acp.PromptRequest,
+) (acp.PromptResponse, error) {
+	var userText string
+	for _, b := range params.Prompt {
+		if b.Text != nil && b.Text.Text != "" {
+			userText = b.Text.Text
+			break
+		}
+	}
+	a.mu.Lock()
+	reply := a.replyText
+	conn := a.conn
+	if userText != "" {
+		a.history[params.SessionId] = append(a.history[params.SessionId], acp.SessionUpdate{
+			UserMessageChunk: &acp.SessionUpdateUserMessageChunk{
+				SessionUpdate: "user_message_chunk",
+				Content:       acp.TextBlock(userText),
+			},
+		})
+	}
+	if reply != "" {
+		a.history[params.SessionId] = append(a.history[params.SessionId], acp.SessionUpdate{
+			AgentMessageChunk: &acp.SessionUpdateAgentMessageChunk{
+				SessionUpdate: "agent_message_chunk",
+				Content:       acp.TextBlock(reply),
+			},
+		})
+	}
+	if !slices.ContainsFunc(a.listSessions, func(s acp.SessionInfo) bool {
+		return s.SessionId == params.SessionId
+	}) {
+		title := userText
+		a.listSessions = append(a.listSessions, acp.SessionInfo{
+			SessionId: params.SessionId,
+			Cwd:       a.cwdByID[params.SessionId],
+			Title:     &title,
+		})
+	}
+	a.mu.Unlock()
+	if reply != "" && conn != nil {
+		_ = conn.SessionUpdate(ctx, acp.SessionNotification{
+			SessionId: params.SessionId,
+			Update: acp.SessionUpdate{
+				AgentMessageChunk: &acp.SessionUpdateAgentMessageChunk{
+					SessionUpdate: "agent_message_chunk",
+					Content:       acp.TextBlock(reply),
+				},
+			},
+		})
+	}
+	return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
+}
+
+func (a *fakeMobileACPAgent) crash(stderr string, exitErr error) {
+	a.mu.Lock()
+	a.stderrText = stderr
+	closeFn := a.closePipe
+	waitCh := a.waitCh
+	a.mu.Unlock()
+	if closeFn != nil {
+		closeFn()
+	}
+	if waitCh != nil {
+		select {
+		case waitCh <- exitErr:
+		default:
+		}
+	}
+}
+
+func (a *fakeMobileACPAgent) dial(
+	_ context.Context, _ config.AgentConfig,
+) (*acpclient.Transport, error) {
+	c2aR, c2aW := io.Pipe()
+	a2cR, a2cW := io.Pipe()
+	waitCh := make(chan error, 1)
+	closePipe := sync.OnceFunc(func() {
+		_ = c2aW.Close()
+		_ = a2cW.Close()
+		select {
+		case waitCh <- nil:
+		default:
+		}
+	})
+	a.mu.Lock()
+	a.conn = acp.NewAgentSideConnection(a, a2cW, c2aR)
+	a.closePipe = closePipe
+	a.waitCh = waitCh
+	a.mu.Unlock()
+	return &acpclient.Transport{
+		Stdin:  c2aW,
+		Stdout: a2cR,
+		Stderr: func() string {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			return a.stderrText
 		},
+		Wait:  func() error { return <-waitCh },
+		Close: func() error { closePipe(); return nil },
 	}, nil
 }
 
-func (s *externalConfigSpyService) ListHistory(
-	_ context.Context, _ protocol.ListHistoryRequest,
-) (protocol.ListHistoryResponse, error) {
-	return protocol.ListHistoryResponse{Oldest: 1}, nil
+// faultInjectService 包装真实 hub 连接，仅在最外层连接边界按需注入单次 RPC 故障，
+// 其余所有会话、历史、外部 ACP 协议与通知路径均走真实装配。
+type faultInjectService struct {
+	protocol.Service
+	mu            sync.Mutex
+	failNextThink bool
+	failNextSend  bool
+	failSendCh    chan struct{}
+	sendBlockCh   chan struct{}
 }
 
-func (s *externalConfigSpyService) SetConfigOption(
-	_ context.Context, req protocol.SetConfigOptionRequest,
+func (s *faultInjectService) Close() error {
+	if c, ok := s.Service.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
+}
+
+func (s *faultInjectService) SetConfigOption(
+	ctx context.Context, req protocol.SetConfigOptionRequest,
 ) (protocol.SetConfigOptionResponse, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.setReqs = append(s.setReqs, req)
 	if req.ConfigID == protocol.ConfigThinking {
-		if s.failNextThink {
-			s.failNextThink = false
-			return protocol.SetConfigOptionResponse{}, fmt.Errorf("thinking temporarily failed")
-		}
-		for i := range s.builtinOptions {
-			if s.builtinOptions[i].ID == protocol.ConfigThinking {
-				s.builtinOptions[i].CurrentValue = req.Value
-			}
-		}
-		return protocol.SetConfigOptionResponse{
-			ConfigOptions: append([]protocol.ConfigOption(nil), s.builtinOptions...),
-		}, nil
-	}
-	for i := range s.options {
-		if s.options[i].ID == req.ConfigID {
-			if req.BoolValue != nil {
-				s.options[i].BoolValue = *req.BoolValue
-			} else {
-				s.options[i].CurrentValue = req.Value
-			}
+		s.mu.Lock()
+		fail := s.failNextThink
+		s.failNextThink = false
+		s.mu.Unlock()
+		if fail {
+			return protocol.SetConfigOptionResponse{}, errors.New("thinking temporarily failed")
 		}
 	}
-	return protocol.SetConfigOptionResponse{
-		ConfigOptions: append([]protocol.ConfigOption(nil), s.options...),
-	}, nil
+	return s.Service.SetConfigOption(ctx, req)
 }
 
-// 外部 Agent 独立选择器、多配置项底栏（2 个内联胶囊 + 溢出「更多配置」），
-// 以及思考深度失败回滚可重试、分组长按建外部会话不卡加载、远程删会话关闭长按菜单与后台重连不抢页回归测试。
-func TestMobileExternalAgentAndConfigPickersE2E(t *testing.T) {
-	dir := t.TempDir()
-	auth, err := ws.OpenAuthStore(dir)
+func (s *faultInjectService) SendPrompt(
+	ctx context.Context, req protocol.SendPromptRequest,
+) (protocol.SendPromptResponse, error) {
+	s.mu.Lock()
+	fail := s.failNextSend
+	s.failNextSend = false
+	entered := s.failSendCh
+	block := s.sendBlockCh
+	s.mu.Unlock()
+	if fail {
+		if entered != nil {
+			close(entered)
+		}
+		if block != nil {
+			<-block
+		}
+		return protocol.SendPromptResponse{}, errors.New("模拟发送失败")
+	}
+	return s.Service.SendPrompt(ctx, req)
+}
+
+func setupRemoteStackWithACP(
+	t *testing.T, llmURL string, ag *fakeMobileACPAgent, defaultCwd string,
+	wrap func(protocol.Service) protocol.Service,
+) *remoteStack {
+	t.Helper()
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	atlasDir := filepath.Join(homeDir, ".atlas")
+	if err := os.MkdirAll(atlasDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	settings := fmt.Sprintf(`{
+		"default_model": "p/m1",
+		"default_thinking": "high",
+		"providers": {
+			"p": {
+				"api": "openai-responses",
+				"base_url": %q,
+				"models": {
+					"m1": {"name": "Model One", "context_window": 64000, "reasoning_options": [{"type": "effort", "values": ["low", "high"]}]},
+					"m2": {"name": "Model Two", "context_window": 128000},
+					"m3": {"name": "Model Three", "context_window": 64000},
+					"m4": {"name": "Model Four", "context_window": 64000},
+					"m5": {"name": "Model Five", "context_window": 64000},
+					"m6": {"name": "Model Six", "context_window": 64000},
+					"m7": {"name": "Model Seven", "context_window": 64000},
+					"m8": {"name": "Model Eight", "context_window": 64000}
+				}
+			}
+		}
+	}`, llmURL)
+	for name, content := range map[string]string{
+		"settings.json": settings,
+		"auth.json":     `{"p":"test-key"}`,
+	} {
+		if err := os.WriteFile(filepath.Join(atlasDir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := &config.AgentsConfig{
+		Agents: []config.AgentConfig{{
+			ID: "ext", Name: "ExtCoder", Command: "ext-stub", Enabled: true,
+		}},
+	}
+	if _, err := config.SaveAgents(atlasDir, cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(t.Context(), filepath.Join(atlasDir, "atlas.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	spy := newExternalConfigSpyService()
-	srv := ws.NewServer(func(sub protocol.Subscriber) protocol.Service {
-		spy.mu.Lock()
-		spy.sub = sub
-		spy.mu.Unlock()
-		return spy
-	}, ws.ServerOptions{
-		CertDir:    dir,
+	c := core.New(db, core.Options{})
+	h := hub.New(c.Connect, hub.Options{ConfigDir: atlasDir, Dial: ag.dial})
+	auth, err := ws.OpenAuthStore(atlasDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	connect := h.Connect
+	if wrap != nil {
+		connect = func(sub protocol.Subscriber) protocol.Service {
+			return wrap(h.Connect(sub))
+		}
+	}
+	if defaultCwd == "" {
+		defaultCwd = homeDir
+	}
+	srv := ws.NewServer(connect, ws.ServerOptions{
+		CertDir:    atlasDir,
 		Auth:       auth,
-		DefaultCwd: func() string { return "/tmp/workspace" },
+		DefaultCwd: func() string { return defaultCwd },
 	})
 	st, err := srv.Start("127.0.0.1:0")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("启动 ws.Server 失败：%v", err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = srv.Close(ctx)
+		_ = srv.Close(context.Background())
+		_ = h.Close(context.Background())
+		_ = c.Close(context.Background())
 	})
+	return &remoteStack{
+		homeDir:  homeDir,
+		atlasDir: atlasDir,
+		hub:      h,
+		wsServer: srv,
+		auth:     auth,
+		addr:     st.Addr,
+		wsURL:    st.URLs[0],
+		fp:       st.Fingerprint,
+	}
+}
 
-	p, err := auth.CreatePairing(time.Minute)
-	if err != nil {
+// 外部 Agent 独立选择器、多配置项底栏（2 个内联胶囊 + 溢出「更多配置」），
+// 以及模型搜索大小写不敏感、思考深度失败回滚可重试、分组长按建外部会话不卡加载、
+// 远程删会话关闭长按菜单与后台重连不抢页回归测试（全链路真实装配 core/hub/acpclient/ws）。
+func TestMobileExternalAgentAndConfigPickersE2E(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "ok")
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	root := t.TempDir()
+	ws1 := filepath.Join(root, "workspace")
+	ws2 := filepath.Join(root, "other-ws")
+	if err := os.MkdirAll(ws1, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	uri := ws.BuildPairingURI(st.URLs[0], st.Fingerprint, p.Code)
+	if err := os.MkdirAll(ws2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	title1, title2 := "已存外部会话", "待远程删除会话"
+	ag := newFakeMobileACPAgent([]acp.SessionInfo{
+		{SessionId: "ext-saved-1", Cwd: ws1, Title: &title1},
+		{SessionId: "ext-saved-2", Cwd: ws2, Title: &title2},
+	}, "ok")
+
+	var thinkFaulted atomic.Bool
+	stack := setupRemoteStackWithACP(t, llmSrv.URL, ag, ws1, func(svc protocol.Service) protocol.Service {
+		return &faultInjectService{
+			Service:       svc,
+			failNextThink: thinkFaulted.CompareAndSwap(false, true),
+		}
+	})
+	desktop := stack.hub.Connect(nil)
+	if err := desktop.ReconnectAgent(t.Context(), protocol.ReconnectAgentRequest{AgentID: "ext"}); err != nil {
+		t.Fatalf("预连接外部 Agent 失败：%v", err)
+	}
 
 	app, tt := mountMobileApp(t)
-	waitForUI(t, tt, "配对引导页就绪", func() bool {
-		_, ok := tt.Find(mobilePairPlaceholder)
-		return ok
-	})
-	if err := tt.Focus(mobilePairPlaceholder); err != nil {
-		t.Fatalf("聚焦配对码输入框失败：%v", err)
-	}
-	tt.Type(uri)
-	tt.Frame()
-	if err := tt.Click("配对"); err != nil {
-		t.Fatalf("点击配对失败：%v", err)
-	}
+	pairFromLanding(t, tt, stack.newPairingURI(t))
 	waitForUI(t, tt, "空白主页出现独立 Agent 胶囊与内置模型", func() bool {
 		_, hasAgent := tt.Find("选择 Agent")
 		return tt.HasText("今天想做点什么？") && hasAgent && tt.HasText("Model One High")
 	})
 
-	// 0. 回归验证：思考深度切换 RPC 失败时分段条自动回滚，再次点击同一档位可重试成功。
+	// 0. 回归验证：模型搜索大小写与空白规范化 + 思考深度切换失败回滚后可重试成功。
 	if err := tt.Click("模型配置"); err != nil {
 		t.Fatalf("打开模型与思考深度面板失败：%v", err)
 	}
 	tt.Advance(300 * time.Millisecond)
-	waitForUI(t, tt, "思考深度分段条就绪", func() bool {
-		return tt.HasText("Low") && tt.HasText("High")
+	waitForUI(t, tt, "思考深度分段条与模型筛选框就绪", func() bool {
+		_, hasFilter := tt.Find("筛选模型")
+		return hasFilter && tt.HasText("Low") && tt.HasText("High")
+	})
+	if err := tt.Focus("筛选模型"); err != nil {
+		t.Fatalf("聚焦模型筛选框失败：%v", err)
+	}
+	tt.Type(" MODEL TWO ")
+	tt.Frame()
+	waitForUI(t, tt, "大写含空白关键词正常命中 Model Two", func() bool {
+		return tt.HasExactText("Model Two") && !tt.HasExactText("Model One")
 	})
 	if err := tt.Click("Low"); err != nil {
 		t.Fatalf("首次点击 Low 失败：%v", err)
@@ -1810,7 +2058,7 @@ func TestMobileExternalAgentAndConfigPickersE2E(t *testing.T) {
 		t.Fatalf("打开工作目录面板失败：%v", err)
 	}
 	tt.Advance(300 * time.Millisecond)
-	if err := tt.Click("/tmp/other-ws"); err != nil {
+	if err := tt.Click(ws2); err != nil {
 		t.Fatalf("切换外部会话工作目录失败：%v", err)
 	}
 	tt.Advance(450 * time.Millisecond)
@@ -1845,20 +2093,11 @@ func TestMobileExternalAgentAndConfigPickersE2E(t *testing.T) {
 	if err := tt.Click("极速模式"); err != nil {
 		t.Fatalf("切换极速模式开关失败：%v", err)
 	}
-	waitForUI(t, tt, "服务端收到模式与极速模式配置变更", func() bool {
-		spy.mu.Lock()
-		defer spy.mu.Unlock()
-		return len(spy.setReqs) >= 4
+	waitForUI(t, tt, "外部 ACP 对端收到模式与极速模式配置变更", func() bool {
+		ag.mu.Lock()
+		defer ag.mu.Unlock()
+		return len(ag.setReqs) >= 2 && ag.modeVal == "plan" && ag.fastVal
 	})
-	spy.mu.Lock()
-	reqs := append([]protocol.SetConfigOptionRequest(nil), spy.setReqs...)
-	spy.mu.Unlock()
-	if reqs[2].ConfigID != "mode" || reqs[2].Value != "plan" {
-		t.Fatalf("外部模式配置请求异常：%+v", reqs[2])
-	}
-	if reqs[3].ConfigID != "fast" || reqs[3].BoolValue == nil || !*reqs[3].BoolValue {
-		t.Fatalf("外部布尔配置请求异常：%+v", reqs[3])
-	}
 	tt.FingerDown(ui.Point{X: 195, Y: 30})
 	tt.FingerUp(ui.Point{X: 195, Y: 30})
 	tt.Advance(450 * time.Millisecond)
@@ -1869,13 +2108,21 @@ func TestMobileExternalAgentAndConfigPickersE2E(t *testing.T) {
 	waitForUI(t, tt, "非当前会话操作菜单打开", func() bool {
 		return tt.HasText("复制目录路径")
 	})
-	spy.mu.Lock()
-	spy.sessions = spy.sessions[:1]
-	sub := spy.sub
-	spy.mu.Unlock()
-	sub.Receive(protocol.Notification{
-		Update: protocol.SessionListUpdate{SessionID: "ext-saved-2", Deleted: true},
+	listed, err := desktop.ListSessions(t.Context(), protocol.ListSessionsRequest{All: true})
+	if err != nil {
+		t.Fatalf("桌面端查询会话列表失败：%v", err)
+	}
+	delIdx := slices.IndexFunc(listed.Sessions, func(s protocol.SessionInfo) bool {
+		return s.Title == "待远程删除会话"
 	})
+	if delIdx < 0 {
+		t.Fatalf("未在桌面端会话列表找到待删除会话：%+v", listed.Sessions)
+	}
+	if err := desktop.DeleteSession(t.Context(), protocol.DeleteSessionRequest{
+		SessionID: listed.Sessions[delIdx].SessionID,
+	}); err != nil {
+		t.Fatalf("桌面端删除外部会话失败：%v", err)
+	}
 	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "远程删会话后操作菜单自动关闭", func() bool {
 		return !tt.HasText("复制目录路径")
@@ -1891,12 +2138,12 @@ func TestMobileExternalAgentAndConfigPickersE2E(t *testing.T) {
 		return hasBack && tt.HasText("外观")
 	})
 	stopCtx, cancelStop := context.WithTimeout(context.Background(), 2*time.Second)
-	_ = srv.Stop(stopCtx)
+	_ = stack.wsServer.Stop(stopCtx)
 	cancelStop()
 	waitForUI(t, tt, "设置页感知断连", func() bool {
 		return tt.HasText("已断开")
 	})
-	if _, err := srv.Start(st.Addr); err != nil {
+	if _, err := stack.wsServer.Start(stack.addr); err != nil {
 		t.Fatalf("重启 ws.Server 失败：%v", err)
 	}
 	app.SimulateForeground()
@@ -1907,82 +2154,62 @@ func TestMobileExternalAgentAndConfigPickersE2E(t *testing.T) {
 	assertReactiveHealth(t, tt)
 }
 
-type resilienceSpyService struct {
-	*externalConfigSpyService
-	failSendCh   chan struct{}
-	sendBlockCh  chan struct{}
-	failNextSend bool
-}
-
-func (s *resilienceSpyService) SendPrompt(
-	_ context.Context, _ protocol.SendPromptRequest,
-) (protocol.SendPromptResponse, error) {
-	s.mu.Lock()
-	fail := s.failNextSend
-	s.failNextSend = false
-	block := s.sendBlockCh
-	entered := s.failSendCh
-	s.mu.Unlock()
-	if fail {
-		if entered != nil {
-			close(entered)
-		}
-		if block != nil {
-			<-block
-		}
-		return protocol.SendPromptResponse{}, errors.New("模拟发送失败")
-	}
-	return protocol.SendPromptResponse{}, nil
-}
-
-// 移动端黑盒端到端测试：验证移动端与桌面端一致性优化项：
+// 移动端黑盒端到端测试（全链路真实装配 core/hub/acpclient/ws）：
 // 1. 用户消息「填入输入框」与 Mermaid 触屏常显展开按钮 + 「预览 / 源码」分段切换；
 // 2. 抽屉目录分组平滑折叠展开与长按「新建会话」按 Agent 新建菜单；
-// 3. 外部 Agent 断连横幅展开 stderr 日志；
-// 4. 发送失败时保留「未发送的草稿」并支持 Toast「撤销」与「追加到输入框」。
+// 3. 外部 Agent 断连横幅展开真实 stderr 日志；
+// 4. 发送失败时保留「未发送的草稿」并支持 Toast「撤销」与「追加到输入框」；
+// 5. 设置页已配对卡片默认收起详情与重配、50/50 等宽按钮与智能粘贴按钮。
 func TestMobileConsistencyAndResilienceE2E(t *testing.T) {
-	base := newExternalConfigSpyService()
-	base.sessions = []protocol.SessionInfo{
-		{
-			SessionID: "ext-saved-1",
-			AgentID:   "ext",
-			Cwd:       "/tmp/workspace",
-			Title:     "图表演示会话",
-		},
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "ok")
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	root := t.TempDir()
+	wsDir := filepath.Join(root, "workspace")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	spy := &resilienceSpyService{
-		externalConfigSpyService: base,
-		failSendCh:               make(chan struct{}),
-		sendBlockCh:              make(chan struct{}),
-		failNextSend:             true,
-	}
-	dir := t.TempDir()
-	auth, err := ws.OpenAuthStore(dir)
-	if err != nil {
-		t.Fatalf("创建远程认证存储失败：%v", err)
-	}
-	srv := ws.NewServer(func(sub protocol.Subscriber) protocol.Service {
-		spy.mu.Lock()
-		spy.sub = sub
-		spy.mu.Unlock()
-		return spy
-	}, ws.ServerOptions{
-		CertDir:    dir,
-		Auth:       auth,
-		DefaultCwd: func() string { return "/tmp/workspace" },
+	mermaidReply := "```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n```\n"
+	ag := newFakeMobileACPAgent(nil, mermaidReply)
+
+	failSendCh := make(chan struct{})
+	sendBlockCh := make(chan struct{})
+	var sendFaulted atomic.Bool
+	stack := setupRemoteStackWithACP(t, llmSrv.URL, ag, wsDir, func(svc protocol.Service) protocol.Service {
+		return &faultInjectService{
+			Service:      svc,
+			failNextSend: sendFaulted.CompareAndSwap(false, true),
+			failSendCh:   failSendCh,
+			sendBlockCh:  sendBlockCh,
+		}
 	})
-	st, err := srv.Start("127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("启动 ws.Server 失败：%v", err)
-	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = srv.Close(ctx)
+
+	// 通过桌面端真实发起一轮外部 ACP 对话，使会话入索引并携带真实 Mermaid 回复历史。
+	doneCh := make(chan struct{}, 2)
+	desktop := stack.hub.Connect(subFunc(func(n protocol.Notification) {
+		if rs, ok := n.Update.(protocol.RunStateUpdate); ok && !rs.Running {
+			doneCh <- struct{}{}
+		}
+	}))
+	created, err := desktop.NewSession(t.Context(), protocol.NewSessionRequest{
+		Cwd:     wsDir,
+		AgentID: "ext",
 	})
-	pairing, err := auth.CreatePairing(time.Minute)
 	if err != nil {
-		t.Fatalf("生成配对码失败：%v", err)
+		t.Fatalf("桌面端新建外部会话失败：%v", err)
+	}
+	if _, err := desktop.SendPrompt(t.Context(), protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("画出流程")},
+	}); err != nil {
+		t.Fatalf("桌面端发送外部消息失败：%v", err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待外部 Mermaid 首轮完成超时")
 	}
 
 	_, tt := mountMobileApp(t)
@@ -1992,26 +2219,26 @@ func TestMobileConsistencyAndResilienceE2E(t *testing.T) {
 	}) {
 		t.Fatal("未检测到已注册的内嵌等宽字体 JetBrains Mono")
 	}
-	pairFromLanding(t, tt, ws.BuildPairingURI(st.URLs[0], st.Fingerprint, pairing.Code))
+	pairFromLanding(t, tt, stack.newPairingURI(t))
 
 	// 1. 抽屉长按「新建会话」弹出按 Agent 新建菜单，且目录组支持平滑折叠与展开。
 	openDrawer(t, tt)
 	waitForUI(t, tt, "抽屉列出外部会话", func() bool {
-		return tt.HasText("图表演示会话") && tt.HasText("workspace")
+		return tt.HasText("画出流程") && tt.HasText("workspace")
 	})
 	if err := tt.Click("切换分组 workspace"); err != nil {
 		t.Fatalf("折叠目录组失败：%v", err)
 	}
 	tt.Advance(300 * time.Millisecond)
 	waitForUI(t, tt, "目录组折叠并显示计数", func() bool {
-		return tt.HasText("workspace · 1") && !tt.HasText("图表演示会话")
+		return tt.HasText("workspace · 1") && !tt.HasText("画出流程")
 	})
 	if err := tt.Click("切换分组 workspace"); err != nil {
 		t.Fatalf("展开目录组失败：%v", err)
 	}
 	tt.Advance(300 * time.Millisecond)
 	waitForUI(t, tt, "目录组重新展开", func() bool {
-		return tt.HasText("图表演示会话")
+		return tt.HasText("画出流程")
 	})
 	longPressLabel(t, tt, "新建会话")
 	waitForUI(t, tt, "长按新建会话弹出按 Agent 新建菜单", func() bool {
@@ -2029,41 +2256,14 @@ func TestMobileConsistencyAndResilienceE2E(t *testing.T) {
 	tt.Type("ExtCoder")
 	tt.Frame()
 	waitForUI(t, tt, "按解析后的外部 Agent 名称命中会话并展示副文本", func() bool {
-		return tt.HasText("图表演示会话") && tt.HasText("ExtCoder · workspace")
+		return tt.HasText("画出流程") && tt.HasText("ExtCoder · workspace")
 	})
-	if err := tt.Click("图表演示会话"); err != nil {
+	if err := tt.Click("画出流程"); err != nil {
 		t.Fatalf("从搜索页打开会话失败：%v", err)
 	}
 	tt.Advance(350 * time.Millisecond)
 
-	// 3. 推送含 Mermaid 图表的助手回复，验证「填入输入框」及触屏 Mermaid 展开与「预览 / 源码」切换。
-	spy.mu.Lock()
-	sub := spy.sub
-	spy.mu.Unlock()
-	sub.Receive(protocol.Notification{
-		SessionID: "ext-saved-1",
-		Seq:       1,
-		Update: protocol.UserMessageChunk{
-			Content: protocol.Text("画出流程"),
-			At:      time.Now(),
-		},
-	})
-	sub.Receive(protocol.Notification{
-		SessionID: "ext-saved-1",
-		Seq:       2,
-		Update: protocol.AgentMessageChunk{
-			Content: protocol.Text("```mermaid\nflowchart LR\n  A[Start] --> B[Done]\n```\n"),
-		},
-	})
-	sub.Receive(protocol.Notification{
-		SessionID: "ext-saved-1",
-		Seq:       3,
-		Update: protocol.RunStateUpdate{
-			RunID:   1,
-			Version: 1,
-			Running: false,
-		},
-	})
+	// 3. 验证真实历史回放后的「填入输入框」与 Mermaid 触屏展开 + 「预览 / 源码」切换。
 	waitForUI(t, tt, "显示填入输入框与 Mermaid 触屏展开按钮", func() bool {
 		_, hasRefill := tt.Find("填入输入框")
 		_, hasExpand := tt.Find("展开图表")
@@ -2099,7 +2299,7 @@ func TestMobileConsistencyAndResilienceE2E(t *testing.T) {
 		t.Fatalf("发送失败测试消息时点击发送失败：%v", err)
 	}
 	select {
-	case <-spy.failSendCh:
+	case <-failSendCh:
 	case <-time.After(5 * time.Second):
 		t.Fatal("等待进入模拟失败的 SendPrompt 超时")
 	}
@@ -2107,7 +2307,7 @@ func TestMobileConsistencyAndResilienceE2E(t *testing.T) {
 		t.Fatalf("发送期间聚焦输入框失败：%v", err)
 	}
 	tt.Type("新输入内容")
-	close(spy.sendBlockCh)
+	close(sendBlockCh)
 	waitForUI(t, tt, "展示未发送的草稿与追加按钮", func() bool {
 		return tt.HasText("未发送的草稿") && tt.HasText("追加到输入框")
 	})
@@ -2131,17 +2331,10 @@ func TestMobileConsistencyAndResilienceE2E(t *testing.T) {
 		return !tt.HasText("未发送的草稿")
 	})
 
-	// 5. 验证外部 Agent 断连横幅支持展开与收起 stderr 日志。
-	sub.Receive(protocol.Notification{
-		Update: protocol.AgentStateUpdate{
-			AgentID: "ext",
-			Status:  protocol.AgentDisconnected,
-			Error:   "外部进程已退出",
-			Stderr:  "stderr-trace-line-42",
-		},
-	})
+	// 5. 模拟真实外部 Agent 进程异常退出，验证断连横幅支持展开与收起 stderr 日志。
+	ag.crash("stderr-trace-line-42", errors.New("exit status 1"))
 	waitForUI(t, tt, "断连横幅显示查看日志按钮", func() bool {
-		return tt.HasText("外部进程已退出") && tt.HasText("查看日志")
+		return tt.HasText("查看日志")
 	})
 	if err := tt.Click("查看日志"); err != nil {
 		t.Fatalf("展开 stderr 日志失败：%v", err)
@@ -2156,7 +2349,7 @@ func TestMobileConsistencyAndResilienceE2E(t *testing.T) {
 		return !tt.HasText("stderr-trace-line-42") && tt.HasText("查看日志")
 	})
 
-	// 6. 验证设置页已配对卡片默认收起连接详情与重新配对表单，并支持原位平滑展开与收起。
+	// 6. 验证设置页已配对卡片默认收起连接详情与重新配对表单、50/50 等宽按钮及智能粘贴按钮。
 	openDrawer(t, tt)
 	if err := tt.Click("设置"); err != nil {
 		t.Fatalf("进入设置页失败：%v", err)
@@ -2166,6 +2359,11 @@ func TestMobileConsistencyAndResilienceE2E(t *testing.T) {
 		return tt.HasText("断开") && tt.HasText("重新配对") && tt.HasText("连接详情") &&
 			tt.HasText("清除配对…") && !tt.HasText("扫码配对") && !tt.HasText("TLS 证书指纹")
 	})
+	disRect, ok1 := tt.Find("断开")
+	repRect, ok2 := tt.Find("重新配对")
+	if !ok1 || !ok2 || math.Abs(float64(disRect.W-repRect.W)) > 1 {
+		t.Fatalf("期望「断开」与「重新配对」等宽（50/50），实际：断开=%+v 重新配对=%+v", disRect, repRect)
+	}
 	if err := tt.Click("连接详情"); err != nil {
 		t.Fatalf("展开连接详情失败：%v", err)
 	}

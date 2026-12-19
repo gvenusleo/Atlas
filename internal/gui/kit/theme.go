@@ -173,6 +173,15 @@ func MaskOpaqueColor() s.Color       { return s.RGB(0, 0, 0) }
 func BannerBg(color s.Color) s.Color { return color.Alpha(0.12) }
 func PillBg(color s.Color) s.Color   { return color.Alpha(0.15) }
 
+// ToastActionBgStyle 返回 Toast 内操作按钮的默认、悬停与按下背景语义样式。
+func ToastActionBgStyle(fg s.Color) s.Attr {
+	return s.Of(
+		s.Background(fg.Alpha(0.14)),
+		s.Hover(s.Background(fg.Alpha(0.22))),
+		s.Pressed(s.Background(fg.Alpha(0.30))),
+	)
+}
+
 func UsageColor(used float32) s.Color {
 	switch {
 	case used >= 0.95:

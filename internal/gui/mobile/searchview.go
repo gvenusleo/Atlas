@@ -130,6 +130,6 @@ func (a *App) searchSessionRow(info protocol.SessionInfo, showAgents bool) {
 				)
 			}
 		})
-		a.drawerSessionTrail(info)
+		a.drawerSessionTrail(info.SessionID)
 	})
 }
