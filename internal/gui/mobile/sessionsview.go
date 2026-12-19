@@ -27,7 +27,7 @@ func (a *App) disconnectedLanding() {
 				s.Align(s.Center), s.Justify(s.SpaceBetween), s.NoShrink(true),
 			).Children(func() {
 				ui.Text("Atlas").Style(s.FontSize(mHeadingSize+1), s.FontWeight(s.Bold))
-				ui.ButtonBase().Label("设置").OnClick(func() { a.connectOpen.Set(true) }).
+				ui.ButtonBase().Label("设置").OnClick(a.openSettings).
 					Style(mIconButtonStyle).Children(func() {
 					ui.Icon(kit.SettingsIcon).Style(
 						s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted),
@@ -73,19 +73,38 @@ func (a *App) disconnectedLanding() {
 		})
 }
 
-// drawerOverlay 渲染从左边缘滑出的会话抽屉栏，视觉结构与桌面端左侧边栏保持一致：
-// 顶部「新建会话 / 搜索」入口、按目录分组的会话列表（每组 8 条+显示更多）与底部设置入口。
+// drawerOverlay 渲染从左边缘滑出的会话抽屉栏，支持手指左滑跟手拖关、Esc 与点遮罩关闭，
+// 视觉结构与桌面端左侧边栏保持一致：顶部「新建会话 / 搜索」、按目录分组列表与底部设置入口。
 func (a *App) drawerOverlay() {
 	c := ui.Current()
 	safe := c.SafeArea()
-	progress := ui.AnimateTo(func() float32 {
-		if a.drawerOpen.Get() {
-			return 1
+	in := ui.NewSignal(false)
+	shown := ui.NewSignal(false)
+	dragX := ui.NewSignal[float32](0)
+	dragging := ui.NewSignal(false)
+	stopTimer := func() {}
+	ui.OnCleanup(func() { stopTimer() })
+	ui.Watch(a.drawerOpen.Get, func(open, _ bool) {
+		stopTimer()
+		if open {
+			shown.Set(true)
+			stopTimer = c.After(0, func() {
+				if a.drawerOpen.Peek() {
+					in.Set(true)
+				}
+			})
+			return
 		}
-		return 0
-	}, ui.Animation{Duration: 200 * time.Millisecond, Ease: ui.EaseOut})
-	visible := ui.NewMemo(func() bool {
-		return a.drawerOpen.Get() || progress.Get() > 0
+		dragging.Set(false)
+		dragX.Set(0)
+		in.Set(false)
+		if shown.Peek() {
+			stopTimer = c.After(350*time.Millisecond, func() {
+				if !a.drawerOpen.Peek() {
+					shown.Set(false)
+				}
+			})
+		}
 	})
 	drawerW := func() float32 {
 		if w := c.Size().Get().Width; w > 0 {
@@ -93,41 +112,140 @@ func (a *App) drawerOverlay() {
 		}
 		return drawerMaxW
 	}
+	ui.Show(shown, func() {
+		a.drawerOverlayLayer(c, safe, in, dragX, dragging, drawerW)
+	})
+}
 
-	ui.Show(visible, func() {
-		ui.Overlay(func() {
-			ui.Box().IgnoreInput(func() bool { return !a.drawerOpen.Get() }).Style(
+func (a *App) drawerOverlayLayer(
+	c *ui.Context, safe ui.Reader[ui.Insets],
+	in *ui.Signal[bool], dragX *ui.Signal[float32], dragging *ui.Signal[bool],
+	drawerW func() float32,
+) {
+	transition := func() *ui.Transition {
+		if dragging.Get() {
+			return nil
+		}
+		return &ui.Transition{Animation: ui.Snappy, Pose: true, Opacity: true}
+	}
+	ui.Overlay(func() {
+		ui.Box().
+			IgnoreInput(func() bool { return !a.drawerOpen.Get() }).
+			AccessHidden(func() bool { return !a.drawerOpen.Get() }).
+			OverlayShortcut(0, ui.KeyEscape, func() { a.drawerOpen.Set(false) }).
+			Style(
 				s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
 			).Children(func() {
-				ui.ButtonBase().Label("关闭会话列表").
-					OnClick(func() { a.drawerOpen.Set(false) }).
-					Style(
+			// 关闭瞬间通过 Hidden 立即解除 layerModal，让退场动画不阻塞底层点击与焦点。
+			ui.Box().Hidden(func() bool { return !a.drawerOpen.Get() }).Modal()
+			ui.ButtonBase().Label("关闭会话列表").
+				OnClick(func() { a.drawerOpen.Set(false) }).
+				Style(s.Dynamic(func() s.Attr {
+					w := max(drawerW(), 1)
+					alpha := float32(0)
+					if in.Get() {
+						alpha = max(0, 1+dragX.Get()/w)
+					}
+					return s.Of(
 						s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
-						s.Background(kit.TokenOverlayBackdrop),
-						ui.LiveOpacity(progress),
+						s.Background(kit.TokenOverlayBackdrop), s.Opacity(alpha),
+						ui.Animate(transition()),
 					)
+				}))
 
-				// 左侧抽屉面板（Overlay 占全屏，显式适配上下 SafeArea）。
-				ui.Column().Style(
-					s.Position(s.Absolute), s.Top(0), s.Bottom(0),
-					s.Left(func() float32 { return -drawerW() * (1 - progress.Get()) }),
-					s.Width(drawerW), s.Background(s.Palette.Surface),
+			// 左侧抽屉面板（Overlay 占全屏，显式适配上下 SafeArea）。
+			panel := ui.Column().Style(s.Dynamic(func() s.Attr {
+				w := drawerW()
+				x := dragX.Get()
+				if !in.Get() {
+					x = -w
+				}
+				return s.Of(
+					s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Left(0),
+					s.Width(w), s.Background(s.Palette.Surface),
 					s.BorderWidth(0, 1, 0, 0), s.BorderColor(kit.TokenBorderSubtle),
-					kit.PopoverShadowAttr,
-				).Children(func() {
-					ui.Box().Style(s.Dynamic(func() s.Attr {
-						return s.Of(s.Height(safe.Get().Top+kit.Space2), s.NoShrink(true))
-					}))
-					a.drawerEntries()
-					a.drawerSessionList()
-					a.drawerFooter(safe)
-				})
+					kit.PopoverShadowAttr, s.X(x), s.Scale(1), ui.Animate(transition()),
+				)
+			}))
+			a.bindDrawerDrag(c, panel, drawerW, dragX, dragging)
+			panel.Children(func() {
+				ui.Box().Style(s.Dynamic(func() s.Attr {
+					return s.Of(s.Height(safe.Get().Top+kit.Space2), s.NoShrink(true))
+				}))
+				a.drawerEntries()
+				a.drawerSessionList()
+				a.drawerFooter(safe)
 			})
 		})
 	})
 }
 
-// drawerEntries 复刻桌面端侧栏顶部固定入口：图标与下方会话行左缘对齐，搜索按需展开。
+type drawerDragSample struct {
+	t time.Time
+	x float32
+}
+
+func (a *App) bindDrawerDrag(
+	c *ui.Context, panel ui.Element, drawerW func() float32,
+	dragX *ui.Signal[float32], dragging *ui.Signal[bool],
+) {
+	var startX float32
+	var samples [4]drawerDragSample
+	var n int
+	record := func(now time.Time, x float32) {
+		copy(samples[1:], samples[:len(samples)-1])
+		samples[0] = drawerDragSample{t: now, x: x}
+		n = min(n+1, len(samples))
+	}
+	velocity := func(now time.Time) float32 {
+		if n < 2 || now.Sub(samples[0].t) > 80*time.Millisecond {
+			return 0
+		}
+		last, first := samples[0], samples[0]
+		for i := 1; i < n; i++ {
+			if now.Sub(samples[i].t) > 100*time.Millisecond {
+				break
+			}
+			first = samples[i]
+		}
+		if dt := float32(last.t.Sub(first.t).Seconds()); dt > 0 {
+			return (last.x - first.x) / dt
+		}
+		return 0
+	}
+	panel.DragAxis(s.Horizontal).OnPointer(func(ev ui.PointerEvent) {
+		now := c.Now()
+		w := drawerW()
+		switch ev.Kind {
+		case ui.PointerPress:
+			if ev.Button != 0 {
+				return
+			}
+			startX, n = ev.Window.X-dragX.Peek(), 0
+			record(now, ev.Window.X)
+			dragging.Set(true)
+		case ui.PointerMove:
+			if !dragging.Peek() {
+				return
+			}
+			record(now, ev.Window.X)
+			dragX.Set(min(float32(0), max(-w, ev.Window.X-startX)))
+		case ui.PointerRelease, ui.PointerCancel:
+			if !dragging.Peek() {
+				return
+			}
+			dx := dragX.Peek()
+			v := velocity(now)
+			dragging.Set(false)
+			dragX.Set(0)
+			if ev.Kind == ui.PointerRelease && (dx < -w*0.32 || v < -420) {
+				a.drawerOpen.Set(false)
+			}
+		}
+	})
+}
+
+// drawerEntries 复刻桌面端侧栏顶部固定入口：图标与下方会话行左缘对齐，搜索跳转独立全屏页。
 func (a *App) drawerEntries() {
 	ui.Column().Style(
 		s.Width(s.Fill), s.Padding(0, kit.Space2, kit.Space2, kit.Space2),
@@ -136,31 +254,7 @@ func (a *App) drawerEntries() {
 		drawerEntryButton(kit.PlusIcon, "新建会话", true, func() {
 			a.startBlankSession(a.preferredWorkspace(), "")
 		})
-		ui.Show(a.searchOpen, func() {
-			ui.Row().Style(
-				s.Width(s.Fill), s.Padding(kit.Space1, kit.Space1),
-				s.Align(s.Center), s.Gap(kit.Space2),
-			).Children(func() {
-				ui.TextInput(a.searchQuery).
-					Placeholder("搜索会话…").
-					Style(s.Grow(1), s.MinWidth(0), s.Height(mInputHeight), s.FontSize(mUISize))
-				ui.ButtonBase().Label("取消搜索").OnClick(func() {
-					a.searchQuery.Set("")
-					a.searchOpen.Set(false)
-				}).Style(
-					s.Height(mInputHeight), s.Padding(0, kit.Space2), s.Radius(kit.RadiusSM),
-					s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-					s.Hover(s.Background(kit.TokenFillHover)),
-					s.Pressed(s.Background(kit.TokenFillPressed)),
-				).Children(func() {
-					ui.Text("取消").Style(s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted))
-				})
-			})
-		}, func() {
-			drawerEntryButton(kit.SearchIcon, "搜索", false, func() {
-				a.searchOpen.Set(true)
-			})
-		})
+		drawerEntryButton(kit.SearchIcon, "搜索", false, a.openSearch)
 	})
 }
 
@@ -211,10 +305,7 @@ func (a *App) drawerFooter(safe ui.Reader[ui.Insets]) {
 			s.Padding(kit.Space2, kit.Space2, max(kit.Space2, safe.Get().Bottom), kit.Space2),
 		)
 	})).Children(func() {
-		ui.ButtonBase().OnClick(func() {
-			a.drawerOpen.Set(false)
-			a.connectOpen.Set(true)
-		}).Label("设置").Style(
+		ui.ButtonBase().OnClick(a.openSettings).Label("设置").Style(
 			s.Width(s.Fill), s.MinHeight(mRowHeight), s.Padding(0, kit.Space3),
 			s.Radius(kit.RadiusMD), s.Direction(s.Horizontal),
 			s.Align(s.Center), s.Gap(kit.Space2+2),
@@ -250,7 +341,6 @@ func (a *App) drawerFooter(safe ui.Reader[ui.Insets]) {
 func (a *App) sessionsListContent() {
 	ui.Dynamic(func() {
 		a.sessionsRev.Get()
-		q := a.searchQuery.Get()
 		if a.sessionsLoading && len(a.sessions) == 0 {
 			ui.Column().Style(
 				s.Width(s.Fill), s.Padding(kit.Space6), s.Align(s.Center), s.Gap(kit.Space2),
@@ -274,30 +364,25 @@ func (a *App) sessionsListContent() {
 			})
 			return
 		}
-		groups := a.filteredGroups(q)
+		groups := a.groupedSessions()
 		if len(groups) == 0 {
-			msg := "暂无会话"
-			if strings.TrimSpace(q) != "" {
-				msg = "没有匹配的会话"
-			}
 			ui.Column().Style(
 				s.Width(s.Fill), s.Padding(kit.Space6, kit.Space3),
 				s.Align(s.Center),
 			).Children(func() {
-				ui.Text(msg).Style(s.FontSize(mUISize), s.TextColor(s.Palette.TextMuted))
+				ui.Text("暂无会话").Style(s.FontSize(mUISize), s.TextColor(s.Palette.TextMuted))
 			})
 			return
 		}
 		showAgents := a.hasExternalAgents() || hasExternalSession(a.sessions)
-		searching := strings.TrimSpace(q) != ""
 		selectedID := ""
 		if ch := a.currentSig.Get(); ch != nil {
 			selectedID = ch.id
 		}
 		for _, g := range groups {
-			collapsed := !searching && a.collapsedGroups.Has(g.cwd)
-			expanded := searching || a.expandedGroups.Has(g.cwd)
-			a.drawerWorkspaceGroup(g, showAgents, searching, collapsed, expanded, selectedID)
+			collapsed := a.collapsedGroups.Has(g.cwd)
+			expanded := a.expandedGroups.Has(g.cwd)
+			a.drawerWorkspaceGroup(g, showAgents, collapsed, expanded, selectedID)
 		}
 	})
 }
@@ -312,7 +397,7 @@ func hasExternalSession(list []protocol.SessionInfo) bool {
 }
 
 func (a *App) drawerWorkspaceGroup(
-	g workspaceGroup, showAgents, searching, collapsed, expanded bool, selectedID string,
+	g workspaceGroup, showAgents, collapsed, expanded bool, selectedID string,
 ) {
 	cwd := g.cwd
 	groupTitle := cmp.Or(g.title, kit.DirShortName(cwd))
@@ -323,11 +408,13 @@ func (a *App) drawerWorkspaceGroup(
 	ui.Column().Key(cwd).Style(s.Width(s.Fill), s.Gap(kit.Space1/2)).Children(func() {
 		ui.ButtonBase().Label("切换分组 "+groupTitle).
 			OnClick(func() { a.collapsedGroups.Toggle(cwd) }).
+			OnLongPress(func() { a.openGroupMenu(g, collapsed) }).
 			Style(
 				s.Width(s.Fill), s.MinHeight(mGroupHeaderH), s.Padding(kit.Space1, kit.Space3),
 				s.Radius(kit.RadiusSM), s.Direction(s.Horizontal),
 				s.Align(s.Center), s.Gap(kit.Space2),
 				s.Hover(s.Background(kit.TokenFillHover)),
+				s.Pressed(s.Background(kit.TokenFillPressed)),
 			).Children(func() {
 			ui.Text(title).Style(
 				s.FontSize(mCaptionSize), s.FontWeight(s.Bold),
@@ -352,7 +439,7 @@ func (a *App) drawerWorkspaceGroup(
 		for _, info := range list {
 			a.sessionRow(info, showAgents)
 		}
-		if !searching && len(g.sessions) > kit.GroupSessionLimit {
+		if len(g.sessions) > kit.GroupSessionLimit {
 			hidden := len(g.sessions) - len(list)
 			label := "收起"
 			if !expanded && hidden > 0 {
@@ -374,58 +461,32 @@ func (a *App) drawerWorkspaceGroup(
 
 func (a *App) sessionRow(info protocol.SessionInfo, showAgents bool) {
 	title := cmp.Or(strings.TrimSpace(info.Title), "新会话")
-	removeOnly := info.AgentID != "" && !info.Capabilities.Delete
-	delLabel := "删除"
-	if removeOnly {
-		delLabel = "移除"
+	isActive := func() bool {
+		ch := a.currentSig.Get()
+		return ch != nil && ch.id == info.SessionID
 	}
-	actions := make([]uimobile.SwipeAction, 0, 2)
-	if info.AgentID == "" || info.Capabilities.Rename {
-		actions = append(actions, uimobile.SwipeAction{
-			Label: "重命名",
-			Icon:  kit.PencilIcon,
-			Color: s.Palette.Accent,
-			OnTap: func() { a.openRenameSheet(info.SessionID, info.Title) },
-		})
-	}
-	actions = append(actions, uimobile.SwipeAction{
-		Label:       delLabel,
-		Icon:        kit.TrashIcon,
-		Color:       s.Palette.Danger,
-		Destructive: true,
-		OnTap:       func() { a.askDeleteSession(info.SessionID, removeOnly) },
-	})
-	rowContent := func() {
-		isActive := func() bool {
-			ch := a.currentSig.Get()
-			return ch != nil && ch.id == info.SessionID
+	ui.ButtonBase().Key(info.SessionID).
+		OnClick(func() { a.openSessionInfo(info) }).
+		OnLongPress(func() { a.openSessionMenu(info) }).
+		Label(title).
+		Style(
+			s.Width(s.Fill), s.MinHeight(mDrawerRowH), s.Padding(kit.Space2, kit.Space3),
+			s.Radius(kit.RadiusMD), s.Direction(s.Horizontal),
+			s.Align(s.Center), s.Gap(kit.Space2),
+			s.Hover(s.Background(kit.TokenFillHover)),
+			s.Pressed(s.Background(kit.TokenFillPressed)),
+			s.When(isActive, kit.SelectedFillStyle),
+		).Children(func() {
+		if showAgents {
+			ui.Icon(kit.AgentIcon(info.AgentID, info.AgentName)).Style(
+				s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+			)
 		}
-		// uimobile.SwipeRow 默认以 Palette.Background 填充行底色；用全宽 Surface 容器覆盖，
-		// 保证内置会话与外部会话在浅灰抽屉中底色一致，不出现白底块。
-		ui.Box().Style(s.Width(s.Fill), s.Background(s.Palette.Surface)).Children(func() {
-			ui.ButtonBase().OnClick(func() { a.openSessionInfo(info) }).
-				Label(title).
-				Style(
-					s.Width(s.Fill), s.MinHeight(mDrawerRowH), s.Padding(kit.Space2, kit.Space3),
-					s.Radius(kit.RadiusMD), s.Direction(s.Horizontal),
-					s.Align(s.Center), s.Gap(kit.Space2),
-					s.Hover(s.Background(kit.TokenFillHover)),
-					s.Pressed(s.Background(kit.TokenFillPressed)),
-					s.When(isActive, kit.SelectedFillStyle),
-				).Children(func() {
-				if showAgents {
-					ui.Icon(kit.AgentIcon(info.AgentID, info.AgentName)).Style(
-						s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
-					)
-				}
-				ui.Text(title).Style(
-					s.Grow(1), s.MinWidth(0), s.FontSize(mUISize), s.SingleLine(true),
-				)
-				a.drawerSessionTrail(info)
-			})
-		})
-	}
-	uimobile.SwipeRow(nil, uimobile.SwipeOptions{Trailing: actions}, rowContent).Key(info.SessionID)
+		ui.Text(title).Style(
+			s.Grow(1), s.MinWidth(0), s.FontSize(mUISize), s.SingleLine(true),
+		)
+		a.drawerSessionTrail(info)
+	})
 }
 
 func (a *App) drawerSessionTrail(info protocol.SessionInfo) {
@@ -489,7 +550,7 @@ func (a *App) reconnectBanner() {
 	action := a.connectCurrent
 	if a.authRevoked {
 		actionLabel = "重新配对"
-		action = func() { a.connectOpen.Set(true) }
+		action = a.openSettings
 	}
 	ui.Row().Style(
 		s.Width(s.Fill), s.Padding(kit.Space2+2, kit.Space4),
@@ -502,6 +563,83 @@ func (a *App) reconnectBanner() {
 		)
 		ui.Button(actionLabel).OnClick(action).
 			Style(s.Height(mCompactBtnH), s.Padding(0, kit.Space3), s.FontSize(mCaptionSize))
+	})
+}
+
+// actionMenuSheet 以 Atlas 统一卡片风格展示长按菜单与顶栏会话操作菜单。
+func (a *App) actionMenuSheet() {
+	uimobile.Sheet(a.menuOpen, uimobile.SheetOptions{
+		DetentsFunc: func() []float32 {
+			a.menuRev.Get()
+			h := float32(0.24) + float32(len(a.menuActions))*0.075
+			if a.menuSubtitle != "" {
+				h += 0.03
+			}
+			return []float32{min(max(h, 0.30), 0.72)}
+		},
+		Label: "操作菜单",
+	}, func() {
+		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
+			ui.Column().Style(
+				s.Width(s.Fill), s.Padding(kit.Space3, kit.Space4, kit.Space6, kit.Space4),
+				s.Gap(kit.Space3),
+			).Children(func() {
+				ui.Dynamic(func() {
+					a.menuRev.Get()
+					ui.Column().Style(
+						s.Width(s.Fill), s.Gap(kit.Space1/2), s.Padding(0, kit.Space1),
+					).Children(func() {
+						if a.menuTitle != "" {
+							ui.Text(a.menuTitle).Style(
+								s.FontSize(mHeadingSize), s.FontWeight(s.Semibold),
+								s.SingleLine(true),
+							)
+						}
+						if a.menuSubtitle != "" {
+							ui.Text(a.menuSubtitle).Style(
+								s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
+								s.SingleLine(true),
+							)
+						}
+					})
+					ui.Column().Style(mCardGroupStyle).Children(func() {
+						for i, act := range a.menuActions {
+							if i > 0 {
+								ui.Divider()
+							}
+							a.renderMenuActionRow(i, act)
+						}
+					})
+				})
+			})
+		})
+	})
+}
+
+func (a *App) renderMenuActionRow(idx int, act menuAction) {
+	iconColor := s.Palette.TextMuted
+	textColor := s.Palette.Text
+	if act.danger {
+		iconColor = s.Palette.Danger
+		textColor = s.Palette.Danger
+	}
+	ui.ButtonBase().Key(fmt.Sprintf("menu-%d-%s", idx, act.label)).
+		Label(act.label).
+		OnClick(func() {
+			a.menuOpen.Set(false)
+			if act.onTap != nil {
+				act.onTap()
+			}
+		}).Style(mSheetRowStyle).Children(func() {
+		if act.icon != nil {
+			ui.Icon(act.icon).Style(
+				s.FontSize(mIconMD), s.TextColor(iconColor), s.NoShrink(true),
+			)
+		}
+		ui.Text(act.label).Style(
+			s.Grow(1), s.MinWidth(0), s.FontSize(mUISize),
+			s.TextColor(textColor), s.SingleLine(true),
+		)
 	})
 }
 

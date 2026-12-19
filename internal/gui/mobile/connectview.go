@@ -20,33 +20,19 @@ var themeOptions = []struct {
 	{"深色", mygo.ThemeDark},
 }
 
-// settingsPageOverlay 渲染移动端独立全屏设置页，包含「远程连接」与「外观」两大分组。
-func (a *App) settingsPageOverlay() {
-	c := ui.Current()
-	safe := c.SafeArea()
-	ui.Show(a.connectOpen, func() {
-		ui.Overlay(func() {
+// settingsPage 渲染移动端独立全屏设置页，由 ui.Router 承载滑入滑出与返回手势。
+func (a *App) settingsPage() {
+	ui.Column().Style(
+		s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background),
+	).Children(func() {
+		a.settingsTopBar()
+		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
 			ui.Column().Style(
-				s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
-				s.Background(s.Palette.Background),
+				s.Width(s.Fill), s.Gap(kit.Space5),
+				s.Padding(kit.Space3, kit.Space4, kit.Space6, kit.Space4),
 			).Children(func() {
-				ui.Box().Style(s.Dynamic(func() s.Attr {
-					return s.Of(s.Height(safe.Get().Top), s.NoShrink(true))
-				}))
-				a.settingsTopBar()
-				ui.Divider()
-				ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
-					ui.Column().Style(s.Dynamic(func() s.Attr {
-						bottom := max(float32(kit.Space6), safe.Get().Bottom+kit.Space4)
-						return s.Of(
-							s.Width(s.Fill), s.Gap(kit.Space5),
-							s.Padding(kit.Space4, kit.Space4, bottom, kit.Space4),
-						)
-					})).Children(func() {
-						a.settingsRemoteGroup()
-						a.settingsAppearanceGroup()
-					})
-				})
+				a.settingsRemoteGroup()
+				a.settingsAppearanceGroup()
 			})
 		})
 	})
@@ -58,7 +44,7 @@ func (a *App) settingsTopBar() {
 		s.Align(s.Center), s.Gap(kit.Space1), s.NoShrink(true),
 		s.Background(s.Palette.Background),
 	).Children(func() {
-		ui.ButtonBase().Label("返回").OnClick(func() { a.connectOpen.Set(false) }).
+		ui.ButtonBase().Label("返回").OnClick(a.closeSettings).
 			Style(mIconButtonStyle).Children(func() {
 			ui.Icon(kit.ChevronLeftIcon).Style(
 				s.FontSize(mIconLG), s.TextColor(s.Palette.Text),
@@ -202,12 +188,26 @@ func (a *App) clearPairingConfirmSheet() {
 func (a *App) scannerOverlay() {
 	c := ui.Current()
 	safe := c.SafeArea()
-	ui.Show(a.scannerOpen, func() {
+	alpha := ui.AnimateTo(func() float32 {
+		if a.scannerOpen.Get() {
+			return 1
+		}
+		return 0
+	}, mOverlayFadeAnim)
+	visible := ui.NewMemo(func() bool {
+		return a.scannerOpen.Get() || alpha.Get() > 0
+	})
+	ui.Show(visible, func() {
 		ui.Overlay(func() {
-			ui.Box().Style(
-				s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
-				s.Background(kit.MaskOpaqueColor()),
-			).Children(func() {
+			ui.Box().
+				IgnoreInput(func() bool { return !a.scannerOpen.Get() }).
+				AccessHidden(func() bool { return !a.scannerOpen.Get() }).
+				OverlayShortcut(0, ui.KeyEscape, a.closeScanner).
+				Style(
+					s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
+					s.Background(kit.MaskOpaqueColor()), ui.LiveOpacity(alpha),
+				).Children(func() {
+				ui.Box().Hidden(func() bool { return !a.scannerOpen.Get() }).Modal()
 				ui.Dynamic(func() {
 					if cam := a.scannerCam.Get(); cam != nil {
 						ui.WebView(cam).Style(s.Width(s.Fill), s.Height(s.Fill))

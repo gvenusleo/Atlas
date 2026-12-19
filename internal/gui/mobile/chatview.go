@@ -9,7 +9,6 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
-	uimobile "github.com/egoist/mygo/ui/mobile"
 
 	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/protocol"
@@ -48,9 +47,6 @@ func (a *App) workspaceView(ch *chatSession) {
 		s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background),
 	).Children(func() {
 		a.workspaceTopBar(ch, isWelcome)
-		ui.Show(func() bool { return !isWelcome.Get() }, func() {
-			ui.Divider()
-		})
 		a.connStatusBannerSlot()
 		ui.Show(isWelcome, func() {
 			a.welcomeCenter()
@@ -112,69 +108,28 @@ func (a *App) workspaceTopBar(ch *chatSession, isWelcome *ui.Memo[bool]) {
 			})
 		})
 
-		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(kit.Space2)).Children(func() {
+		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center)).Children(func() {
 			ui.Text(titleFn).Style(
 				s.FontSize(mHeadingSize), s.FontWeight(s.Semibold),
 				s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
 			)
-			ui.Show(func() bool {
-				if !showChatChrome() {
-					return false
-				}
-				ch.rev.Get()
-				return ch.agentID != ""
-			}, func() {
-				a.topBarAgentPill(ch)
-			})
 		})
 
-		ui.Show(showChatChrome, func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(kit.Space1/2), s.NoShrink(true)).Children(func() {
-				ui.ButtonBase().OnClick(func() {
-					a.startBlankSession(a.preferredWorkspace(), "")
-				}).Label("新建会话").Style(mIconButtonStyle).Children(func() {
-					ui.Icon(kit.PlusIcon).Style(
-						s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted),
-					)
-				})
-				ui.ButtonBase().OnClick(func() { a.optionsOpen.Set(true) }).
-					Label("会话设置").Style(mIconButtonStyle).Children(func() {
-					ui.Icon(kit.MoreIcon).Style(
-						s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted),
-					)
-				})
+		showSessionMenu := func() bool {
+			if !showChatChrome() {
+				return false
+			}
+			ch.rev.Get()
+			return ch.id != "" && (ch.saved || len(ch.stream.Items) > 0)
+		}
+		ui.Show(showSessionMenu, func() {
+			ui.ButtonBase().OnClick(func() { a.openCurrentSessionMenu(ch) }).
+				Label("会话操作").Style(mIconButtonStyle).Children(func() {
+				ui.Icon(kit.MoreIcon).Style(
+					s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted),
+				)
 			})
 		})
-	})
-}
-
-func (a *App) topBarAgentPill(ch *chatSession) {
-	info := func() (string, *ui.SVG, bool) {
-		ch.rev.Get()
-		a.sessionsRev.Get()
-		ag, _ := a.agentInfo(ch.agentID)
-		name := cmp.Or(ch.agentName, ag.Name, ch.agentID)
-		disconnected := ag.Status == protocol.AgentDisconnected || ag.Status == protocol.AgentError
-		return name, kit.AgentIcon(ch.agentID, name), disconnected
-	}
-	ui.Row().Key("m-title-agent-pill").Style(mAgentTitlePillStyle).Children(func() {
-		ui.Show(func() bool {
-			_, _, dis := info()
-			return dis
-		}, func() {
-			ui.Box().Style(
-				s.Width(kit.StatusDotSize), s.Height(kit.StatusDotSize),
-				s.Radius(kit.StatusDotSize/2), s.Background(s.Palette.Danger),
-			)
-		})
-		ui.Icon(func() *ui.SVG {
-			_, icon, _ := info()
-			return icon
-		}).Style(s.FontSize(kit.IconXS), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
-		ui.Text(func() string {
-			name, _, _ := info()
-			return name
-		}).Style(s.FontSize(kit.CaptionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 	})
 }
 
@@ -746,71 +701,160 @@ func (a *App) composerAttachments(ch *chatSession) {
 	})
 }
 
-// composerStatusRow 渲染输入区下方的触控环境胶囊：左置工作目录，右置 Agent、模型+思考深度与上下文圆环。
+// composerStatusRow 渲染输入区下方的触控环境胶囊，对齐桌面端 statusRow：
+// 左置工作目录，右置条件出现的 Agent 选择器、模型/外部配置触发器与上下文圆环。
 func (a *App) composerStatusRow(ch *chatSession) {
 	ui.Row().Style(
 		s.Width(s.Fill), s.Align(s.Center), s.Gap(kit.Space1), s.Padding(0, kit.Space1),
 	).Children(func() {
 		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center)).Children(func() {
-			ui.Dynamic(func() {
-				ch.rev.Get()
-				a.sessionsRev.Get()
-				cwdLabel := kit.DirShortName(ch.cwd)
-				if ch.fresh() {
-					ui.ButtonBase().Label("工作目录").OnClick(a.openWorkspaceSheet).
-						Style(mStatusPillStyle).Children(func() {
-						ui.Icon(kit.FolderIcon).Style(
-							s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
-						)
-						ui.Text(cwdLabel).Style(
-							s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-							s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
-						)
-					})
-				} else {
-					ui.Row().Style(
-						s.Height(mPillHeight), s.Gap(kit.Space1+2), s.Align(s.Center),
-						s.Padding(0, kit.Space2), s.MinWidth(0), s.Shrink(1),
-					).Children(func() {
-						ui.Icon(kit.FolderIcon).Style(
-							s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
-						)
-						ui.Text(cwdLabel).Style(
-							s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-							s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
-						)
-					})
-				}
-			})
+			a.composerFolderPill(ch)
 		})
-
-		ui.Row().Style(s.Align(s.Center), s.Gap(kit.Space1), s.MinWidth(0), s.Shrink(1)).Children(func() {
-			ui.Dynamic(func() {
-				ch.rev.Get()
-				a.sessionsRev.Get()
-				if ch.fresh() && a.hasExternalAgents() {
-					ui.ButtonBase().Label("切换 Agent").OnClick(a.openWorkspaceSheet).
-						Style(mStatusPillStyle).Children(func() {
-						ui.Icon(kit.AgentIcon(ch.agentID, ch.agentName)).Style(
-							s.FontSize(kit.IconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
-						)
-						ui.Text(a.agentDisplayName(ch.agentID, ch.agentName)).Style(
-							s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
-						)
-					})
-				}
-				if len(ch.options) > 0 {
-					ui.ButtonBase().Label("模型配置").OnClick(func() { a.optionsOpen.Set(true) }).
-						Style(mStatusPillStyle).Children(func() {
-						ui.Text(kit.SummarizeSessionModel(ch.options)).Style(
-							s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-							s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
-						)
-					})
-				}
-			})
+		ui.Row().Style(
+			s.Align(s.Center), s.Gap(kit.Space1), s.MinWidth(0), s.Shrink(1),
+		).Children(func() {
+			a.composerAgentPill(ch)
+			a.composerConfigPills(ch)
 			a.contextUsageRingButton(ch)
 		})
+	})
+}
+
+func (a *App) composerFolderPill(ch *chatSession) {
+	ui.Dynamic(func() {
+		ch.rev.Get()
+		a.sessionsRev.Get()
+		cwdLabel := kit.DirShortName(ch.cwd)
+		if ch.fresh() {
+			ui.ButtonBase().Label("工作目录").OnClick(a.openWorkspaceSheet).
+				Style(mStatusPillStyle).Children(func() {
+				ui.Icon(kit.FolderIcon).Style(
+					s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+				)
+				ui.Text(cwdLabel).Style(
+					s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
+					s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+				)
+			})
+			return
+		}
+		if ch.cwd == "" {
+			return
+		}
+		cwd := ch.cwd
+		ui.ButtonBase().Label("复制目录路径").OnClick(func() { a.copyText(cwd) }).
+			Style(mStatusPillStyle).Children(func() {
+			ui.Icon(kit.FolderIcon).Style(
+				s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+			)
+			ui.Text(cwdLabel).Style(
+				s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
+				s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+			)
+		})
+	})
+}
+
+func (a *App) composerAgentPill(ch *chatSession) {
+	ui.Dynamic(func() {
+		ch.rev.Get()
+		a.sessionsRev.Get()
+		if !ch.fresh() || !a.hasExternalAgents() {
+			return
+		}
+		ui.ButtonBase().Label("选择 Agent").OnClick(a.openAgentPicker).
+			Style(mStatusPillStyle).Children(func() {
+			ui.Icon(kit.AgentIcon(ch.agentID, ch.agentName)).Style(
+				s.FontSize(kit.IconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+			)
+			ui.Text(a.agentDisplayName(ch.agentID, ch.agentName)).Style(
+				s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+			)
+		})
+	})
+}
+
+const maxInlineExternalConfigs = 2
+
+func (a *App) composerConfigPills(ch *chatSession) {
+	ui.Dynamic(func() {
+		ch.rev.Get()
+		if ch.agentID == "" {
+			if len(ch.options) == 0 {
+				return
+			}
+			ui.ButtonBase().Label("模型配置").
+				Disabled(ch.choosing || !ch.ready).
+				OnClick(a.openModelPicker).
+				Style(mStatusPillStyle).Children(func() {
+				ui.Text(kit.SummarizeSessionModel(ch.options)).Style(
+					s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
+					s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+				)
+			})
+			return
+		}
+		ordered := kit.OrderedConfigOptions(ch.options)
+		if len(ordered) == 0 {
+			a.connRev.Get()
+			if ch.starting && a.client != nil && ch.err == "" && ch.auth == nil {
+				ui.Row().Style(
+					s.Align(s.Center), s.Gap(kit.Space1), s.Padding(0, kit.Space2),
+				).Children(func() {
+					loading.Ring(loading.Options{Size: kit.IconXS, Color: s.Palette.TextMuted})
+					ui.Text("连接中…").Style(
+						s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
+						s.SingleLine(true),
+					)
+				})
+			}
+			return
+		}
+		inline := ordered[:min(len(ordered), maxInlineExternalConfigs)]
+		for _, opt := range inline {
+			a.composerExternalConfigPill(ch, opt)
+		}
+		if len(ordered) > maxInlineExternalConfigs {
+			ui.ButtonBase().Key("m-cfg-overflow").Label("更多配置").
+				Disabled(ch.choosing || !ch.ready).
+				OnClick(func() { a.openConfigPicker("") }).
+				Style(mUsageBtnStyle).Children(func() {
+				ui.Icon(kit.MoreIcon).Style(
+					s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted),
+				)
+			})
+		}
+	})
+}
+
+func (a *App) composerExternalConfigPill(ch *chatSession, opt protocol.ConfigOption) {
+	disabled := ch.choosing || !ch.ready
+	name := cmp.Or(opt.Name, opt.ID)
+	if opt.Type == protocol.ConfigTypeBoolean {
+		next := !opt.BoolValue
+		st := mStatusPillStyle
+		textColor := s.Palette.TextMuted
+		if opt.BoolValue && !disabled {
+			st = s.Of(st, kit.ActiveFillStyle)
+			textColor = s.Palette.Accent
+		}
+		ui.ButtonBase().Key("m-cfg-bool-" + opt.ID).Label(name).Disabled(disabled).
+			OnClick(func() { a.setConfigOption(ch, opt.ID, "", new(next)) }).
+			Style(st).Children(func() {
+			ui.Text(name).Style(
+				s.FontSize(mCaptionSize), s.TextColor(textColor), s.SingleLine(true),
+			)
+		})
+		return
+	}
+	id := opt.ID
+	ui.ButtonBase().Key("m-cfg-sel-" + id).Label(name).Disabled(disabled).
+		OnClick(func() { a.openConfigPicker(id) }).
+		Style(mStatusPillStyle).Children(func() {
+		ui.Text(kit.CurrentOptionLabel(opt)).Style(
+			s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
+			s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+		)
 	})
 }
 
@@ -837,279 +881,4 @@ func (a *App) contextUsageRingButton(ch *chatSession) {
 			}, a.themeCfg)
 		})
 	})
-}
-
-func (a *App) workspaceSheet() {
-	uimobile.Sheet(a.workspaceOpen, uimobile.SheetOptions{
-		Detents: []float32{0.62, 0.88},
-	}, func() {
-		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
-			ui.Column().Style(
-				s.Width(s.Fill), s.Padding(kit.Space4, kit.Space4, kit.Space6, kit.Space4),
-				s.Gap(kit.Space4),
-			).Children(func() {
-				ui.Text("工作目录").Style(s.FontSize(mHeadingSize), s.FontWeight(s.Semibold))
-				ui.Dynamic(a.workspaceSheetOptions)
-				a.workspaceCustomPathBlock()
-			})
-		})
-	})
-}
-
-func (a *App) workspaceSheetOptions() {
-	a.sessionsRev.Get()
-	ch := a.currentSig.Get()
-	curCwd := ""
-	curAgent := ""
-	if ch != nil {
-		ch.rev.Get()
-		curCwd = ch.cwd
-		curAgent = ch.agentID
-	}
-	if len(a.workspaces) > 0 {
-		a.workspaceListCard(curCwd)
-	}
-	if a.hasExternalAgents() {
-		a.workspaceAgentChips(curAgent)
-	}
-}
-
-func (a *App) workspaceListCard(curCwd string) {
-	ui.Column().Style(
-		s.Width(s.Fill), s.Radius(kit.RadiusLG), s.Background(s.Palette.Surface),
-		s.BorderWidth(1), s.BorderColor(kit.TokenBorderSubtle), s.Overflow(s.Clip),
-	).Children(func() {
-		for i, wsPath := range a.workspaces {
-			if i > 0 {
-				ui.Divider()
-			}
-			selected := wsPath == curCwd
-			ui.ButtonBase().Key(wsPath).OnClick(func() {
-				a.selectWorkspace(wsPath)
-			}).Label(wsPath).Style(
-				s.Width(s.Fill), s.MinHeight(mRowHeight+kit.Space1),
-				s.Padding(kit.Space2+2, kit.Space3+2),
-				s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(kit.Space3),
-				s.Hover(s.Background(kit.TokenFillHover)),
-				s.Pressed(s.Background(kit.TokenFillPressed)),
-			).Children(func() {
-				ui.Icon(kit.FolderIcon).Style(
-					s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
-				)
-				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(kit.Space1/2)).Children(func() {
-					ui.Text(kit.DirShortName(wsPath)).Style(
-						s.FontSize(mUISize), s.FontWeight(s.Medium), s.SingleLine(true),
-					)
-					ui.Text(wsPath).Style(
-						s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
-					)
-				})
-				if selected {
-					ui.Icon(kit.CheckIcon).Style(
-						s.FontSize(mIconMD), s.TextColor(s.Palette.Accent), s.NoShrink(true),
-					)
-				}
-			})
-		}
-	})
-}
-
-func (a *App) workspaceAgentChips(curAgent string) {
-	ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
-		ui.Text("Agent").Style(
-			s.FontSize(mCaptionSize), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted),
-		)
-		ui.Row().Style(s.Wrap(true), s.Gap(kit.Space2)).Children(func() {
-			for _, ag := range a.agents {
-				id, name := ag.ID, ag.Name
-				if ag.Kind == protocol.AgentBuiltin {
-					name = "Atlas"
-				}
-				st := s.Of(
-					s.Height(mChipHeight), s.Padding(0, kit.Space3+2), s.Radius(kit.RadiusMD),
-					s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(kit.Space2),
-					s.BorderWidth(1), s.BorderColor(kit.TokenBorderSubtle),
-					s.Background(kit.TokenFillSubtle),
-				)
-				if curAgent == id {
-					st = s.Of(st, s.Background(kit.TokenFillActive), s.BorderColor(s.Palette.Accent))
-				}
-				ui.ButtonBase().Key("ag-" + cmp.Or(id, "builtin")).
-					OnClick(func() { a.selectAgent(id) }).
-					Label(name).Style(st).Children(func() {
-					ui.Icon(kit.AgentIcon(id, ag.Name)).Style(
-						s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted),
-					)
-					ui.Text(name).Style(s.FontSize(mUISize))
-				})
-			}
-		})
-	})
-}
-
-func (a *App) workspaceCustomPathBlock() {
-	ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
-		ui.Text("自定义路径").Style(
-			s.FontSize(mCaptionSize), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted),
-		)
-		ui.Row().Style(s.Gap(kit.Space2), s.Align(s.Center)).Children(func() {
-			ui.TextInput(a.workspaceInput).
-				Placeholder("输入绝对路径").
-				Style(s.Grow(1), s.MinWidth(0), s.Height(mButtonHeight), s.FontSize(mUISize))
-			ui.Button("应用").OnClick(func() {
-				a.selectWorkspace(a.workspaceInput.Peek())
-			}).Style(s.Height(mButtonHeight), s.Padding(0, kit.Space4), s.FontSize(mUISize))
-		})
-	})
-}
-
-func (a *App) chatOptionsSheet() {
-	uimobile.Sheet(a.optionsOpen, uimobile.SheetOptions{
-		Detents: []float32{0.6, 0.88},
-	}, func() {
-		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
-			ui.Column().Style(
-				s.Width(s.Fill), s.Padding(kit.Space4, kit.Space4, kit.Space6, kit.Space4),
-				s.Gap(kit.Space4),
-			).Children(func() {
-				ui.Text("会话设置").Style(s.FontSize(mHeadingSize), s.FontWeight(s.Semibold))
-				ui.Dynamic(func() {
-					ch := a.currentSig.Get()
-					if ch == nil {
-						return
-					}
-					ch.rev.Get()
-					ui.Column().Style(s.Gap(kit.Space1)).Children(func() {
-						if ch.cwd != "" {
-							ui.Text("目录："+ch.cwd).Style(
-								s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-							)
-						}
-					})
-					for _, opt := range kit.OrderedConfigOptions(ch.options) {
-						a.renderConfigOption(ch, opt)
-					}
-					if ch.id != "" && (ch.saved || len(ch.stream.Items) > 0) {
-						ui.Divider()
-						canRename := ch.agentID == "" || ch.caps.Rename
-						removeOnly := ch.agentID != "" && !ch.caps.Delete
-						delLabel := "删除会话"
-						if removeOnly {
-							delLabel = "从列表移除"
-						}
-						ui.Row().Style(s.Gap(kit.Space2)).Children(func() {
-							if canRename {
-								ui.Button("重命名").OnClick(func() {
-									a.optionsOpen.Set(false)
-									a.openRenameSheet(ch.id, ch.title)
-								}).Style(s.Height(mSegmentHeight), s.Padding(0, kit.Space4), s.FontSize(mUISize))
-							}
-							ui.Button(delLabel).OnClick(func() {
-								id := ch.id
-								a.optionsOpen.Set(false)
-								a.askDeleteSession(id, removeOnly)
-							}).Style(
-								s.Height(mSegmentHeight), s.Padding(0, kit.Space4),
-								s.FontSize(mUISize), s.TextColor(s.Palette.Danger),
-							)
-						})
-					}
-				})
-			})
-		})
-	})
-}
-
-func (a *App) renderConfigOption(ch *chatSession, opt protocol.ConfigOption) {
-	ui.Column().Key(opt.ID).Style(s.Gap(kit.Space2)).Children(func() {
-		title := cmp.Or(opt.Name, opt.ID)
-		if opt.Type == protocol.ConfigTypeBoolean {
-			sig := ch.boolOptionSignal(opt.ID, opt.BoolValue)
-			ui.Row().Style(
-				s.MinHeight(mRowHeight), s.Align(s.Center), s.Justify(s.SpaceBetween),
-			).Children(func() {
-				ui.Text(title).Style(s.FontSize(mUISize))
-				ui.Switch(sig, "").Label(title).
-					Disabled(func() bool {
-						ch.rev.Get()
-						return ch.choosing || !ch.ready
-					}).
-					OnChange(func() {
-						val := sig.Peek()
-						a.setConfigOption(ch, opt.ID, "", &val)
-					})
-			})
-			return
-		}
-		ui.Text(title).Style(
-			s.FontSize(mCaptionSize), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted),
-		)
-		groups := groupOptionValues(opt)
-		for gi, grp := range groups {
-			ui.Column().Key(fmt.Sprintf("%s-g%d", opt.ID, gi)).Style(s.Gap(kit.Space1 + 2)).Children(func() {
-				if grp.title != "" {
-					ui.Text(grp.title).Style(
-						s.FontSize(kit.CaptionSize), s.TextColor(s.Palette.TextMuted),
-					)
-				}
-				ui.Row().Style(s.Wrap(true), s.Gap(kit.Space2)).Children(func() {
-					for _, v := range grp.values {
-						val, label := v.Value, cmp.Or(v.Name, v.Value)
-						active := opt.CurrentValue == val
-						st := s.Of(
-							s.MinHeight(mChipHeight), s.Padding(kit.Space2, kit.Space3+2),
-							s.Radius(kit.RadiusMD),
-							s.Align(s.Center), s.Justify(s.Center),
-							s.BorderWidth(1), s.BorderColor(kit.TokenBorderSubtle),
-							s.Background(kit.TokenFillSubtle),
-						)
-						if active {
-							st = s.Of(st, s.Background(kit.TokenFillActive),
-								s.BorderColor(s.Palette.Accent))
-						}
-						ui.ButtonBase().Key(opt.ID + "-" + val).
-							Disabled(ch.choosing || !ch.ready).
-							OnClick(func() { a.setConfigOption(ch, opt.ID, val, nil) }).
-							Label(label).Style(st).Children(func() {
-							ui.Text(label).Style(s.FontSize(mUISize))
-						})
-					}
-				})
-			})
-		}
-	})
-}
-
-type optionValueGroup struct {
-	title  string
-	values []protocol.ConfigValue
-}
-
-func groupOptionValues(opt protocol.ConfigOption) []optionValueGroup {
-	isModel := opt.ID == protocol.ConfigModel || opt.Category == protocol.ConfigCategoryModel
-	groupOf := func(v protocol.ConfigValue) string {
-		if v.Group != "" {
-			return v.Group
-		}
-		if isModel {
-			return kit.ModelProvider(v.Value)
-		}
-		return ""
-	}
-	var groups []optionValueGroup
-	index := make(map[string]int)
-	for _, v := range opt.Options {
-		g := groupOf(v)
-		i, ok := index[g]
-		if !ok {
-			i = len(groups)
-			index[g] = i
-			groups = append(groups, optionValueGroup{title: g})
-		}
-		groups[i].values = append(groups[i].values, v)
-	}
-	if len(groups) == 1 && groups[0].title != "" && !isModel {
-		groups[0].title = ""
-	}
-	return groups
 }

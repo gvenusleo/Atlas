@@ -173,7 +173,7 @@ func pairFromLanding(t *testing.T, tt *ui.Tester, pairingURI string) {
 	}
 	waitForUI(t, tt, "TLS 配对建连成功并直达底部输入栏的空白主页", func() bool {
 		inputRect, hasInput := tt.Find(mobilePromptPlaceholder)
-		_, hasTopMore := tt.Find("会话设置")
+		_, hasTopMore := tt.Find("会话操作")
 		return tt.HasText("今天想做点什么？") && hasInput && inputRect.Y > 600 &&
 			tt.HasText("Model One") && !hasTopMore && !tt.HasText("上下文 0%")
 	})
@@ -275,21 +275,22 @@ func TestMobileRemoteConnectCreateStreamAndToolE2E(t *testing.T) {
 		t.Fatalf("桌面端工作目录写入结果异常：%q（%v）", data, err)
 	}
 
-	// 验证自由文本选择弹窗可用。
-	if err := tt.Click("选择文本"); err != nil {
-		t.Fatalf("点击选择文本失败：%v", err)
+	// 验证精简会话区：无「选择文本」按钮、复制按钮仅纯图标（方形热区且无文本子节点）、顶栏无新建会话入口。
+	if _, hasSelect := tt.Find("选择文本"); hasSelect {
+		t.Fatal("会话区不应保留「选择文本」按钮")
 	}
-	waitForUI(t, tt, "选择文本面板显示", func() bool {
-		return tt.HasText("复制全部")
-	})
-	if err := tt.Click("完成"); err != nil {
-		t.Fatalf("关闭选择文本面板失败：%v", err)
+	copyRect, hasCopyBtn := tt.Find("复制")
+	if !hasCopyBtn {
+		t.Fatal("消息操作栏应保留纯图标复制按钮")
 	}
-	waitForUI(t, tt, "选择文本面板收起", func() bool {
-		return !tt.HasText("复制全部")
-	})
+	if copyRect.W != copyRect.H || copyRect.W > 36 {
+		t.Fatalf("复制按钮应为紧凑方形纯图标按钮，实际尺寸 %.1fx%.1f", copyRect.W, copyRect.H)
+	}
+	if _, hasTopNew := tt.Find("新建会话"); hasTopNew {
+		t.Fatal("会话顶栏不应保留新建会话按钮")
+	}
 
-	// 打开左侧会话抽屉，确认新会话已出现在桌面端列表中，并支持回到空白主页。
+	// 打开左侧会话抽屉，确认新会话已出现在桌面端列表中，并支持进入设置页。
 	openDrawer(t, tt)
 	waitForUI(t, tt, "抽屉列出新建会话", func() bool {
 		return tt.HasText("请在桌面工作目录创建文件")
@@ -301,6 +302,7 @@ func TestMobileRemoteConnectCreateStreamAndToolE2E(t *testing.T) {
 	if err := tt.Click("设置"); err != nil {
 		t.Fatalf("打开独立设置页失败：%v", err)
 	}
+	tt.Advance(300 * time.Millisecond)
 	waitForUI(t, tt, "独立全屏设置页打开", func() bool {
 		_, ok := tt.Find(mobilePairPlaceholder)
 		_, hasBack := tt.Find("返回")
@@ -385,18 +387,20 @@ func TestMobileRemoteConfigCancelAndReconnectCatchupE2E(t *testing.T) {
 
 	pairFromLanding(t, tt, stack.newPairingURI(t))
 
-	// 1. 点击底部模型配置胶囊打开选项面板并将模型从 m1 切换为 m2。
+	// 1. 点击底部模型配置胶囊打开「模型与思考深度」面板，选中无思考选项的 Model Two 后自动收起。
 	if err := tt.Click("模型配置"); err != nil {
 		t.Fatalf("打开模型配置失败：%v", err)
 	}
-	waitForUI(t, tt, "模型列表呈现", func() bool { return tt.HasText("Model Two") })
+	tt.Advance(300 * time.Millisecond)
+	waitForUI(t, tt, "模型列表呈现", func() bool {
+		return tt.HasText("模型与思考深度") && tt.HasText("Model Two")
+	})
 	if err := tt.Click("Model Two"); err != nil {
 		t.Fatalf("切换模型失败：%v", err)
 	}
-	tt.FingerDown(ui.Point{X: 195, Y: 30})
-	tt.FingerUp(ui.Point{X: 195, Y: 30})
-	waitForUI(t, tt, "会话设置面板收起", func() bool {
-		return !tt.HasText("目录：") && tt.HasText("Model Two")
+	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "无思考选项模型选中后自动收起面板", func() bool {
+		return !tt.HasText("模型与思考深度") && tt.HasText("Model Two")
 	})
 
 	sendMobilePrompt(t, tt, "验证远程模型切换")
@@ -498,10 +502,11 @@ func TestMobileSafeAreaNoDoubleInsetE2E(t *testing.T) {
 	if settingsBtn.Y >= 95 {
 		t.Fatalf("引导页 TopBar 顶部位置 = %.1f，存在 SafeArea.Top 重复留白", settingsBtn.Y)
 	}
-	// 验证独立全屏设置页（Overlay）正确避让顶部安全区并可返回。
+	// 验证独立全屏设置页（Router 推入）正确避让顶部安全区并可平滑返回。
 	if err := tt.Click("设置"); err != nil {
 		t.Fatalf("打开独立设置页失败：%v", err)
 	}
+	tt.Advance(300 * time.Millisecond)
 	waitForUI(t, tt, "独立设置页就绪", func() bool {
 		_, hasBack := tt.Find("返回")
 		return hasBack && tt.HasText("外观")
@@ -513,6 +518,7 @@ func TestMobileSafeAreaNoDoubleInsetE2E(t *testing.T) {
 	if err := tt.Click("返回"); err != nil {
 		t.Fatalf("从独立设置页返回失败：%v", err)
 	}
+	tt.Advance(300 * time.Millisecond)
 	waitForUI(t, tt, "返回引导页", func() bool {
 		_, hasBack := tt.Find("返回")
 		return !hasBack
@@ -655,7 +661,8 @@ func TestMobileDesktopParityAndAutoHistoryE2E(t *testing.T) {
 			}
 		}
 	}`, llmSrv.URL)
-	if err := os.WriteFile(filepath.Join(stack.atlasDir, "settings.json"), []byte(settings), 0o600); err != nil {
+	settingsPath := filepath.Join(stack.atlasDir, "settings.json")
+	if err := os.WriteFile(settingsPath, []byte(settings), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -686,6 +693,7 @@ func TestMobileDesktopParityAndAutoHistoryE2E(t *testing.T) {
 	if err := tt.Click("设置"); err != nil {
 		t.Fatalf("打开独立设置页失败：%v", err)
 	}
+	tt.Advance(350 * time.Millisecond)
 	waitForUI(t, tt, "设置页展示外观分段与配色卡片", func() bool {
 		return tt.HasText("深色") && tt.HasText("Flexoki")
 	})
@@ -698,7 +706,7 @@ func TestMobileDesktopParityAndAutoHistoryE2E(t *testing.T) {
 	if err := tt.Click("返回"); err != nil {
 		t.Fatalf("返回主页失败：%v", err)
 	}
-	tt.Advance(250 * time.Millisecond)
+	tt.Advance(350 * time.Millisecond)
 	waitForUI(t, tt, "设置页关闭回到主页", func() bool {
 		_, hasBack := tt.Find("返回")
 		return !hasBack
@@ -769,36 +777,42 @@ func TestMobileDesktopParityAndAutoHistoryE2E(t *testing.T) {
 		return !hasStop
 	})
 
-	// 6. 验证删除会话走二次确认：点取消保留会话，再点确认删除并回到空白主页。
-	if err := tt.Click("会话设置"); err != nil {
-		t.Fatalf("打开会话设置失败：%v", err)
+	// 6. 验证删除会话走二次确认：经顶栏「会话操作」菜单点删除，取消保留会话、再确认删除回空白主页。
+	if err := tt.Click("会话操作"); err != nil {
+		t.Fatalf("打开会话操作菜单失败：%v", err)
 	}
-	waitForUI(t, tt, "会话设置展示删除会话入口", func() bool {
-		return tt.HasText("删除会话")
+	tt.Advance(300 * time.Millisecond)
+	waitForUI(t, tt, "会话操作菜单展示删除会话入口", func() bool {
+		return tt.HasText("删除会话…")
 	})
-	if err := tt.Click("删除会话"); err != nil {
+	if err := tt.Click("删除会话…"); err != nil {
 		t.Fatalf("点击删除会话失败：%v", err)
 	}
+	tt.Advance(300 * time.Millisecond)
 	waitForUI(t, tt, "弹出删除二次确认 Sheet", func() bool {
 		return tt.HasText("删除这个会话？") && tt.HasText("删除后无法恢复")
 	})
 	if err := tt.Click("取消"); err != nil {
 		t.Fatalf("点击取消删除失败：%v", err)
 	}
+	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "取消后保留原会话", func() bool {
 		return !tt.HasText("删除这个会话？") && !tt.HasText("今天想做点什么？")
 	})
-	if err := tt.Click("会话设置"); err != nil {
-		t.Fatalf("再次打开会话设置失败：%v", err)
+	if err := tt.Click("会话操作"); err != nil {
+		t.Fatalf("再次打开会话操作菜单失败：%v", err)
 	}
-	waitForUI(t, tt, "会话设置就绪", func() bool { return tt.HasText("删除会话") })
-	if err := tt.Click("删除会话"); err != nil {
+	tt.Advance(300 * time.Millisecond)
+	waitForUI(t, tt, "会话操作菜单就绪", func() bool { return tt.HasText("删除会话…") })
+	if err := tt.Click("删除会话…"); err != nil {
 		t.Fatalf("点击删除会话失败：%v", err)
 	}
+	tt.Advance(300 * time.Millisecond)
 	waitForUI(t, tt, "确认弹窗再次出现", func() bool { return tt.HasText("删除这个会话？") })
 	if err := tt.Click("删除会话"); err != nil {
 		t.Fatalf("确认删除失败：%v", err)
 	}
+	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "确认删除后回到空白主页", func() bool {
 		return tt.HasText("今天想做点什么？")
 	})
@@ -944,24 +958,27 @@ func TestMobileConnRevPreservesFocusClearPairingConfirmAndLocalOnlyE2E(t *testin
 	if err := tt.Click("外部只读会话"); err != nil {
 		t.Fatalf("点击外部只读会话失败：%v", err)
 	}
-	waitForUI(t, tt, "进入外部只读会话", func() bool {
-		return tt.HasText("外部提问")
+	waitForUI(t, tt, "进入外部只读会话且顶栏不显示 Agent 徽章", func() bool {
+		return tt.HasText("外部提问") && !tt.HasText("ExtAgent")
 	})
-	if err := tt.Click("会话设置"); err != nil {
-		t.Fatalf("打开会话设置失败：%v", err)
+	if err := tt.Click("会话操作"); err != nil {
+		t.Fatalf("打开会话操作菜单失败：%v", err)
 	}
+	tt.Advance(300 * time.Millisecond)
 	waitForUI(t, tt, "展示从列表移除入口", func() bool {
-		return tt.HasText("从列表移除")
+		return tt.HasText("从列表移除…")
 	})
-	if err := tt.Click("从列表移除"); err != nil {
+	if err := tt.Click("从列表移除…"); err != nil {
 		t.Fatalf("点击从列表移除失败：%v", err)
 	}
+	tt.Advance(300 * time.Millisecond)
 	waitForUI(t, tt, "弹出移除确认框", func() bool {
 		return tt.HasText("从列表移除这个会话？")
 	})
 	if err := tt.Click("从列表移除"); err != nil {
 		t.Fatalf("确认从列表移除失败：%v", err)
 	}
+	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "移除后返回空白主页", func() bool {
 		return tt.HasText("今天想做点什么？")
 	})
@@ -998,26 +1015,31 @@ func TestMobileConnRevPreservesFocusClearPairingConfirmAndLocalOnlyE2E(t *testin
 	if err := tt.Click("设置"); err != nil {
 		t.Fatalf("打开设置页失败：%v", err)
 	}
+	tt.Advance(350 * time.Millisecond)
 	waitForUI(t, tt, "设置页展示清除配对", func() bool { return tt.HasText("清除配对") })
 	if err := tt.Click("清除配对"); err != nil {
 		t.Fatalf("点击清除配对失败：%v", err)
 	}
+	tt.Advance(300 * time.Millisecond)
 	waitForUI(t, tt, "弹出清除配对二次确认", func() bool {
 		return tt.HasText("清除配对信息？")
 	})
 	if err := tt.Click("取消"); err != nil {
 		t.Fatalf("点击取消清除配对失败：%v", err)
 	}
+	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "取消后保留配对状态", func() bool {
 		return !tt.HasText("清除配对信息？") && tt.HasText("清除配对")
 	})
 	if err := tt.Click("清除配对"); err != nil {
 		t.Fatalf("再次点击清除配对失败：%v", err)
 	}
+	tt.Advance(300 * time.Millisecond)
 	waitForUI(t, tt, "二次确认再次出现", func() bool { return tt.HasText("清除配对信息？") })
 	if err := tt.Click("确认清除"); err != nil {
 		t.Fatalf("确认清除配对失败：%v", err)
 	}
+	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "清除后回到连接桌面端引导页", func() bool {
 		return tt.HasText("连接桌面端")
 	})
@@ -1248,5 +1270,626 @@ func TestMobileDrawerShowsDesktopRunningSessionE2E(t *testing.T) {
 		return !hasRunning
 	})
 
+	assertReactiveHealth(t, tt)
+}
+
+func longPressLabel(t *testing.T, tt *ui.Tester, label string) {
+	t.Helper()
+	r, ok := tt.Find(label)
+	if !ok {
+		t.Fatalf("长按目标 %q 未找到，当前可见文本：%q", label, tt.Texts())
+	}
+	pt := ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2}
+	tt.FingerDown(pt)
+	tt.Advance(600 * time.Millisecond)
+	tt.FingerUp(pt)
+	tt.Advance(300 * time.Millisecond)
+}
+
+// 移动端交互升级黑盒端到端测试：
+// 1. 左侧抽屉会话行长按弹出紧凑操作菜单并完成重命名，目录分组头长按支持在该目录新建会话；
+// 2. 抽屉支持手指左滑跟手拖关；
+// 3. 独立全屏搜索页自动聚焦、展示最近会话、支持多词过滤、选后回主页并复位查询词；
+// 4. 独立工作目录选择器与内置「模型与思考深度」分段条联动。
+func TestMobileUXLongPressSearchAndPickersE2E(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		seenEffort  string
+		seenModelID string
+	)
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var payload struct {
+			Model     string `json:"model"`
+			Reasoning struct {
+				Effort string `json:"effort"`
+			} `json:"reasoning"`
+		}
+		_ = json.Unmarshal(body, &payload)
+		mu.Lock()
+		seenModelID = payload.Model
+		seenEffort = payload.Reasoning.Effort
+		mu.Unlock()
+		writeSSEText(w, "ok")
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	stack := setupRemoteStack(t, llmSrv.URL)
+	settings := fmt.Sprintf(`{
+		"default_model": "p/m1",
+		"default_thinking": "high",
+		"providers": {
+			"p": {
+				"api": "openai-responses",
+				"base_url": %q,
+				"models": {
+					"m1": {
+						"name": "Model One",
+						"context_window": 64000,
+						"reasoning_options": [{"type": "effort", "values": ["low", "medium", "high"]}]
+					},
+					"m2": {"name": "Model Two", "context_window": 128000}
+				}
+			}
+		}
+	}`, llmSrv.URL)
+	settingsPath := filepath.Join(stack.atlasDir, "settings.json")
+	if err := os.WriteFile(settingsPath, []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dirAlpha := filepath.Join(stack.homeDir, "alpha-repo")
+	dirBeta := filepath.Join(stack.homeDir, "beta-repo")
+	for _, d := range []string{dirAlpha, dirBeta} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedSessionTurns(t, stack.hub, dirAlpha, "架构梳理任务", 1)
+	seedSessionTurns(t, stack.hub, dirBeta, "发布脚本排查", 1)
+
+	_, tt := mountMobileApp(t)
+	pairFromLanding(t, tt, stack.newPairingURI(t))
+
+	// 1. 抽屉长按会话行弹出紧凑菜单并重命名。
+	openDrawer(t, tt)
+	waitForUI(t, tt, "抽屉列出预置会话", func() bool {
+		return tt.HasText("架构梳理任务-1") && tt.HasText("发布脚本排查-1")
+	})
+	longPressLabel(t, tt, "架构梳理任务-1")
+	waitForUI(t, tt, "长按会话行弹出操作菜单", func() bool {
+		return tt.HasText("重命名…") && tt.HasText("复制目录路径") && tt.HasText("删除会话…")
+	})
+	if err := tt.Click("重命名…"); err != nil {
+		t.Fatalf("点击重命名失败：%v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	waitForUI(t, tt, "重命名 Sheet 展开", func() bool {
+		return tt.HasText("重命名会话")
+	})
+	if err := tt.Focus("输入新标题"); err != nil {
+		t.Fatalf("聚焦重命名输入框失败：%v", err)
+	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Key(0, ui.KeyBackspace)
+	tt.Type("移动端架构设计")
+	tt.Frame()
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("提交重命名失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "抽屉刷新为重命名后的标题", func() bool {
+		return tt.HasText("移动端架构设计") && !tt.HasText("重命名会话")
+	})
+
+	// 2. 长按目录分组头弹出分组菜单，点击「在此目录新建会话」直接切换到 beta-repo 目录空白页。
+	longPressLabel(t, tt, "切换分组 beta-repo")
+	waitForUI(t, tt, "长按目录分组头弹出分组菜单", func() bool {
+		return tt.HasText("在此目录新建会话") && tt.HasText("收起分组")
+	})
+	if err := tt.Click("在此目录新建会话"); err != nil {
+		t.Fatalf("点击在此目录新建会话失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "在指定目录进入空白新建页", func() bool {
+		return tt.HasText("今天想做点什么？") && tt.HasText("beta-repo")
+	})
+
+	// 3. 验证抽屉手指左滑跟手拖关。
+	openDrawer(t, tt)
+	tt.FingerDown(ui.Point{X: 240, Y: 400})
+	tt.FingerMove(ui.Point{X: 40, Y: 400})
+	tt.FingerUp(ui.Point{X: 40, Y: 400})
+	tt.Advance(400 * time.Millisecond)
+	waitForUI(t, tt, "左滑拖拽关闭抽屉", func() bool {
+		_, hasClose := tt.Find("关闭会话列表")
+		return !hasClose
+	})
+
+	// 4. 验证独立全屏搜索页：自动聚焦、展示最近会话、多词过滤、打开会话并清空搜索词。
+	openDrawer(t, tt)
+	if err := tt.Click("搜索"); err != nil {
+		t.Fatalf("进入独立搜索页失败：%v", err)
+	}
+	tt.Advance(350 * time.Millisecond)
+	waitForUI(t, tt, "独立全屏搜索页展示最近会话", func() bool {
+		_, hasField := tt.Find("搜索会话")
+		return hasField && tt.HasText("最近会话") && tt.HasText("移动端架构设计")
+	})
+	tt.Type("alpha 架构")
+	tt.Frame()
+	waitForUI(t, tt, "多词搜索仅命中匹配会话", func() bool {
+		return tt.HasText("匹配会话（1）") && tt.HasText("移动端架构设计") && !tt.HasText("发布脚本排查-1")
+	})
+	if err := tt.Click("移动端架构设计"); err != nil {
+		t.Fatalf("点击搜索结果失败：%v", err)
+	}
+	tt.Advance(350 * time.Millisecond)
+	waitForUI(t, tt, "从搜索页直达会话并收起搜索页", func() bool {
+		_, hasCancel := tt.Find("取消")
+		return !hasCancel && tt.HasText("架构梳理任务-1")
+	})
+	openDrawer(t, tt)
+	if err := tt.Click("搜索"); err != nil {
+		t.Fatalf("再次进入搜索页失败：%v", err)
+	}
+	tt.Advance(350 * time.Millisecond)
+	waitForUI(t, tt, "再次进入搜索页已自动清空上次查询词", func() bool {
+		return tt.HasText("最近会话") && tt.HasText("发布脚本排查-1")
+	})
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("取消搜索返回失败：%v", err)
+	}
+	tt.Advance(350 * time.Millisecond)
+
+	// 5. 切回空白主页，验证独立工作目录 Sheet 与内置「模型与思考深度」分段条联动。
+	openDrawer(t, tt)
+	if err := tt.Click("新建会话"); err != nil {
+		t.Fatalf("新建空白会话失败：%v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	if err := tt.Click("工作目录"); err != nil {
+		t.Fatalf("打开工作目录选择面板失败：%v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	waitForUI(t, tt, "独立工作目录面板展开且不含 Agent 选择", func() bool {
+		return tt.HasText("alpha-repo") && tt.HasText("输入其他路径…") && !tt.HasText("选择 Agent")
+	})
+	if err := tt.Click(dirAlpha); err != nil {
+		t.Fatalf("切换工作目录失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "工作目录切换生效", func() bool {
+		return tt.HasText("alpha-repo") && !tt.HasText("输入其他路径…")
+	})
+
+	if err := tt.Click("模型配置"); err != nil {
+		t.Fatalf("打开模型与思考深度面板失败：%v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	waitForUI(t, tt, "思考深度分段条与模型列表均可见", func() bool {
+		return tt.HasText("思考深度") && tt.HasText("Low") &&
+			tt.HasText("High") && tt.HasText("Model One")
+	})
+	if err := tt.Click("Low"); err != nil {
+		t.Fatalf("切换思考深度为 Low 失败：%v", err)
+	}
+	waitForUI(t, tt, "底栏与面板同步更新思考深度为 Low", func() bool {
+		return tt.HasText("Model One Low")
+	})
+	if err := tt.Click("完成"); err != nil {
+		t.Fatalf("关闭模型面板失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+
+	sendMobilePrompt(t, tt, "验证低思考深度发送")
+	waitForUI(t, tt, "低思考深度回复完成", func() bool {
+		return tt.HasText("ok")
+	})
+	mu.Lock()
+	gotModel, gotEffort := seenModelID, seenEffort
+	mu.Unlock()
+	if gotModel != "m1" || gotEffort != "low" {
+		t.Fatalf("期望使用 m1 + low，实际收到 model=%q effort=%q", gotModel, gotEffort)
+	}
+	assertReactiveHealth(t, tt)
+}
+
+type externalConfigSpyService struct {
+	protocol.Service
+	mu              sync.Mutex
+	sub             protocol.Subscriber
+	sessions        []protocol.SessionInfo
+	options         []protocol.ConfigOption
+	builtinOptions  []protocol.ConfigOption
+	failNextThink   bool
+	setReqs         []protocol.SetConfigOptionRequest
+	newSessionCount int
+}
+
+func newExternalConfigSpyService() *externalConfigSpyService {
+	return &externalConfigSpyService{
+		sessions: []protocol.SessionInfo{
+			{
+				SessionID: "ext-saved-1",
+				AgentID:   "ext",
+				AgentName: "ExtCoder",
+				Cwd:       "/tmp/workspace",
+				Title:     "已存外部会话",
+			},
+			{
+				SessionID: "ext-saved-2",
+				AgentID:   "ext",
+				AgentName: "ExtCoder",
+				Cwd:       "/tmp/other-ws",
+				Title:     "待远程删除会话",
+			},
+		},
+		builtinOptions: []protocol.ConfigOption{
+			{
+				ID:           protocol.ConfigModel,
+				Name:         "模型",
+				Category:     protocol.ConfigCategoryModel,
+				Type:         protocol.ConfigTypeSelect,
+				CurrentValue: "p/m1",
+				Options: []protocol.ConfigValue{{
+					Value: "p/m1",
+					Name:  "Model One",
+					Thinking: []protocol.ConfigValue{
+						{Value: "low", Name: "Low"},
+						{Value: "high", Name: "High"},
+					},
+				}},
+			},
+			{
+				ID:           protocol.ConfigThinking,
+				Name:         "思考深度",
+				Category:     protocol.ConfigCategoryThoughtLevel,
+				Type:         protocol.ConfigTypeSelect,
+				CurrentValue: "high",
+				Options: []protocol.ConfigValue{
+					{Value: "low", Name: "Low"},
+					{Value: "high", Name: "High"},
+				},
+			},
+		},
+		failNextThink: true,
+		options: []protocol.ConfigOption{
+			{
+				ID:           "mode",
+				Name:         "模式",
+				Category:     protocol.ConfigCategoryMode,
+				Type:         protocol.ConfigTypeSelect,
+				CurrentValue: "code",
+				Options: []protocol.ConfigValue{
+					{Value: "code", Name: "编程"},
+					{Value: "plan", Name: "规划"},
+				},
+			},
+			{
+				ID:           "ext-model",
+				Name:         "模型",
+				Category:     protocol.ConfigCategoryModel,
+				Type:         protocol.ConfigTypeSelect,
+				CurrentValue: "sonnet",
+				Options: []protocol.ConfigValue{
+					{Value: "sonnet", Name: "Sonnet"},
+					{Value: "opus", Name: "Opus"},
+				},
+			},
+			{
+				ID:        "fast",
+				Name:      "极速模式",
+				Category:  protocol.ConfigCategorySpeed,
+				Type:      protocol.ConfigTypeBoolean,
+				BoolValue: false,
+			},
+		},
+	}
+}
+
+func (s *externalConfigSpyService) ListSessions(
+	_ context.Context, _ protocol.ListSessionsRequest,
+) (protocol.ListSessionsResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return protocol.ListSessionsResponse{
+		Sessions: append([]protocol.SessionInfo(nil), s.sessions...),
+	}, nil
+}
+
+func (s *externalConfigSpyService) ListAgents(
+	_ context.Context, _ protocol.ListAgentsRequest,
+) (protocol.ListAgentsResponse, error) {
+	return protocol.ListAgentsResponse{
+		Agents: []protocol.AgentInfo{
+			{ID: "", Name: "Atlas", Kind: protocol.AgentBuiltin, Status: protocol.AgentReady},
+			{ID: "ext", Name: "ExtCoder", Kind: protocol.AgentACP, Status: protocol.AgentReady},
+		},
+	}, nil
+}
+
+func (s *externalConfigSpyService) NewSession(
+	_ context.Context, req protocol.NewSessionRequest,
+) (protocol.NewSessionResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.newSessionCount++
+	if req.AgentID == "ext" {
+		return protocol.NewSessionResponse{
+			SessionID:     fmt.Sprintf("ext-draft-%d", s.newSessionCount),
+			ConfigOptions: append([]protocol.ConfigOption(nil), s.options...),
+			State: protocol.SessionState{
+				AgentID:     "ext",
+				AgentName:   "ExtCoder",
+				AgentStatus: protocol.AgentReady,
+				Cwd:         req.Cwd,
+			},
+		}, nil
+	}
+	return protocol.NewSessionResponse{
+		SessionID:     fmt.Sprintf("builtin-draft-%d", s.newSessionCount),
+		ConfigOptions: append([]protocol.ConfigOption(nil), s.builtinOptions...),
+		State:         protocol.SessionState{Cwd: req.Cwd},
+	}, nil
+}
+
+func (s *externalConfigSpyService) CloseSession(
+	_ context.Context, _ protocol.CloseSessionRequest,
+) error {
+	return nil
+}
+
+func (s *externalConfigSpyService) OpenSession(
+	_ context.Context, _ protocol.OpenSessionRequest,
+) (protocol.OpenSessionResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return protocol.OpenSessionResponse{
+		ConfigOptions: append([]protocol.ConfigOption(nil), s.options...),
+		State: protocol.SessionState{
+			AgentID:     "ext",
+			AgentName:   "ExtCoder",
+			AgentStatus: protocol.AgentReady,
+			Cwd:         "/tmp/other-ws",
+		},
+	}, nil
+}
+
+func (s *externalConfigSpyService) ListHistory(
+	_ context.Context, _ protocol.ListHistoryRequest,
+) (protocol.ListHistoryResponse, error) {
+	return protocol.ListHistoryResponse{Oldest: 1}, nil
+}
+
+func (s *externalConfigSpyService) SetConfigOption(
+	_ context.Context, req protocol.SetConfigOptionRequest,
+) (protocol.SetConfigOptionResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setReqs = append(s.setReqs, req)
+	if req.ConfigID == protocol.ConfigThinking {
+		if s.failNextThink {
+			s.failNextThink = false
+			return protocol.SetConfigOptionResponse{}, fmt.Errorf("thinking temporarily failed")
+		}
+		for i := range s.builtinOptions {
+			if s.builtinOptions[i].ID == protocol.ConfigThinking {
+				s.builtinOptions[i].CurrentValue = req.Value
+			}
+		}
+		return protocol.SetConfigOptionResponse{
+			ConfigOptions: append([]protocol.ConfigOption(nil), s.builtinOptions...),
+		}, nil
+	}
+	for i := range s.options {
+		if s.options[i].ID == req.ConfigID {
+			if req.BoolValue != nil {
+				s.options[i].BoolValue = *req.BoolValue
+			} else {
+				s.options[i].CurrentValue = req.Value
+			}
+		}
+	}
+	return protocol.SetConfigOptionResponse{
+		ConfigOptions: append([]protocol.ConfigOption(nil), s.options...),
+	}, nil
+}
+
+// 外部 Agent 独立选择器、多配置项底栏（2 个内联胶囊 + 溢出「更多配置」），
+// 以及思考深度失败回滚可重试、分组长按建外部会话不卡加载、远程删会话关闭长按菜单与后台重连不抢页回归测试。
+func TestMobileExternalAgentAndConfigPickersE2E(t *testing.T) {
+	dir := t.TempDir()
+	auth, err := ws.OpenAuthStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spy := newExternalConfigSpyService()
+	srv := ws.NewServer(func(sub protocol.Subscriber) protocol.Service {
+		spy.mu.Lock()
+		spy.sub = sub
+		spy.mu.Unlock()
+		return spy
+	}, ws.ServerOptions{
+		CertDir:    dir,
+		Auth:       auth,
+		DefaultCwd: func() string { return "/tmp/workspace" },
+	})
+	st, err := srv.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Close(ctx)
+	})
+
+	p, err := auth.CreatePairing(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uri := ws.BuildPairingURI(st.URLs[0], st.Fingerprint, p.Code)
+
+	app, tt := mountMobileApp(t)
+	waitForUI(t, tt, "配对引导页就绪", func() bool {
+		_, ok := tt.Find(mobilePairPlaceholder)
+		return ok
+	})
+	if err := tt.Focus(mobilePairPlaceholder); err != nil {
+		t.Fatalf("聚焦配对码输入框失败：%v", err)
+	}
+	tt.Type(uri)
+	tt.Frame()
+	if err := tt.Click("配对"); err != nil {
+		t.Fatalf("点击配对失败：%v", err)
+	}
+	waitForUI(t, tt, "空白主页出现独立 Agent 胶囊与内置模型", func() bool {
+		_, hasAgent := tt.Find("选择 Agent")
+		return tt.HasText("今天想做点什么？") && hasAgent && tt.HasText("Model One High")
+	})
+
+	// 0. 回归验证：思考深度切换 RPC 失败时分段条自动回滚，再次点击同一档位可重试成功。
+	if err := tt.Click("模型配置"); err != nil {
+		t.Fatalf("打开模型与思考深度面板失败：%v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	waitForUI(t, tt, "思考深度分段条就绪", func() bool {
+		return tt.HasText("Low") && tt.HasText("High")
+	})
+	if err := tt.Click("Low"); err != nil {
+		t.Fatalf("首次点击 Low 失败：%v", err)
+	}
+	waitForUI(t, tt, "失败后提示错误且仍保留 High", func() bool {
+		return tt.HasText("thinking temporarily failed") && tt.HasText("Model One High")
+	})
+	if err := tt.Click("Low"); err != nil {
+		t.Fatalf("失败回滚后再次点击 Low 重试失败：%v", err)
+	}
+	waitForUI(t, tt, "再次点击 Low 重试成功", func() bool {
+		return tt.HasText("Model One Low")
+	})
+	if err := tt.Click("完成"); err != nil {
+		t.Fatalf("关闭模型面板失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+
+	// 1. 回归验证：抽屉长按目录分组头用外部 Agent 新建会话不卡「连接中…」且直接加载外部配置。
+	openDrawer(t, tt)
+	waitForUI(t, tt, "抽屉列出预置外部会话分组", func() bool {
+		return tt.HasText("workspace") && tt.HasText("other-ws")
+	})
+	longPressLabel(t, tt, "切换分组 workspace")
+	waitForUI(t, tt, "分组长按菜单列出外部 Agent 快捷新建", func() bool {
+		return tt.HasText("使用 ExtCoder 新建会话")
+	})
+	if err := tt.Click("使用 ExtCoder 新建会话"); err != nil {
+		t.Fatalf("点击使用 ExtCoder 新建会话失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "外部 Agent 空白页加载配置且不卡在连接中", func() bool {
+		_, hasMore := tt.Find("更多配置")
+		return tt.HasText("编程") && tt.HasText("Sonnet") && hasMore && !tt.HasText("连接中…")
+	})
+
+	// 1b. 回归验证：外部 Agent 空白页切换工作目录后仍正常加载配置，不卡「连接中…」。
+	if err := tt.Click("工作目录"); err != nil {
+		t.Fatalf("打开工作目录面板失败：%v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	if err := tt.Click("/tmp/other-ws"); err != nil {
+		t.Fatalf("切换外部会话工作目录失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "外部会话切换工作目录后配置就绪", func() bool {
+		return tt.HasText("other-ws") && tt.HasText("编程") && !tt.HasText("连接中…")
+	})
+
+	// 2. 点击「模式」胶囊只打开模式单项列表，选中「规划」后自动关闭。
+	if err := tt.Click("模式"); err != nil {
+		t.Fatalf("打开模式配置失败：%v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	waitForUI(t, tt, "模式单项列表仅展示模式选项", func() bool {
+		return tt.HasText("规划") && !tt.HasText("Opus")
+	})
+	if err := tt.Click("规划"); err != nil {
+		t.Fatalf("切换模式为规划失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "模式切换生效并自动收起面板", func() bool {
+		return tt.HasText("规划") && !tt.HasText("编程")
+	})
+
+	// 3. 点击「更多配置」打开溢出面板并切换布尔项「极速模式」。
+	if err := tt.Click("更多配置"); err != nil {
+		t.Fatalf("打开更多配置失败：%v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	waitForUI(t, tt, "更多配置面板展示溢出布尔项", func() bool {
+		return tt.HasText("极速模式")
+	})
+	if err := tt.Click("极速模式"); err != nil {
+		t.Fatalf("切换极速模式开关失败：%v", err)
+	}
+	waitForUI(t, tt, "服务端收到模式与极速模式配置变更", func() bool {
+		spy.mu.Lock()
+		defer spy.mu.Unlock()
+		return len(spy.setReqs) >= 4
+	})
+	spy.mu.Lock()
+	reqs := append([]protocol.SetConfigOptionRequest(nil), spy.setReqs...)
+	spy.mu.Unlock()
+	if reqs[2].ConfigID != "mode" || reqs[2].Value != "plan" {
+		t.Fatalf("外部模式配置请求异常：%+v", reqs[2])
+	}
+	if reqs[3].ConfigID != "fast" || reqs[3].BoolValue == nil || !*reqs[3].BoolValue {
+		t.Fatalf("外部布尔配置请求异常：%+v", reqs[3])
+	}
+	tt.FingerDown(ui.Point{X: 195, Y: 30})
+	tt.FingerUp(ui.Point{X: 195, Y: 30})
+	tt.Advance(450 * time.Millisecond)
+
+	// 4. 回归验证：长按非当前会话弹出操作菜单期间桌面端删除该会话，操作菜单应自动关闭。
+	openDrawer(t, tt)
+	longPressLabel(t, tt, "待远程删除会话")
+	waitForUI(t, tt, "非当前会话操作菜单打开", func() bool {
+		return tt.HasText("复制目录路径")
+	})
+	spy.mu.Lock()
+	spy.sessions = spy.sessions[:1]
+	sub := spy.sub
+	spy.mu.Unlock()
+	sub.Receive(protocol.Notification{
+		Update: protocol.SessionListUpdate{SessionID: "ext-saved-2", Deleted: true},
+	})
+	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "远程删会话后操作菜单自动关闭", func() bool {
+		return !tt.HasText("复制目录路径")
+	})
+
+	// 5. 回归验证：在设置页时发生断连并触发回前台后台重连，重连成功后停留在设置页不被踢回主页。
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("打开设置页失败：%v", err)
+	}
+	tt.Advance(350 * time.Millisecond)
+	waitForUI(t, tt, "位于设置页", func() bool {
+		_, hasBack := tt.Find("返回")
+		return hasBack && tt.HasText("外观")
+	})
+	stopCtx, cancelStop := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = srv.Stop(stopCtx)
+	cancelStop()
+	waitForUI(t, tt, "设置页感知断连", func() bool {
+		return tt.HasText("已断开")
+	})
+	if _, err := srv.Start(st.Addr); err != nil {
+		t.Fatalf("重启 ws.Server 失败：%v", err)
+	}
+	app.SimulateForeground()
+	waitForUI(t, tt, "后台重连成功且停留在设置页", func() bool {
+		_, hasBack := tt.Find("返回")
+		return tt.HasText("已连接") && hasBack && tt.HasText("外观")
+	})
 	assertReactiveHealth(t, tt)
 }

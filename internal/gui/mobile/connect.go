@@ -38,6 +38,12 @@ func (a *App) applyCredentials(creds remoteCredentials, persist bool) {
 }
 
 func (a *App) connectCurrent() {
+	a.connectGoHome = true
+	a.connectWith(a.serverURL, a.fingerprint, a.token, a.deviceID)
+}
+
+func (a *App) connectBackground() {
+	a.connectGoHome = false
 	a.connectWith(a.serverURL, a.fingerprint, a.token, a.deviceID)
 }
 
@@ -122,7 +128,11 @@ func (a *App) finishDial(gen int, cli *ws.Client, err error) {
 	a.client = cli
 	a.connState = connConnected
 	a.connErr = ""
-	a.connectOpen.Set(false)
+	goHome := a.connectGoHome
+	a.connectGoHome = false
+	if goHome {
+		a.goHome()
+	}
 	bump(a.connRev)
 	mygo.Haptics.Success()
 	a.watchDisconnect(gen, cli)
@@ -189,6 +199,7 @@ func (a *App) pairWithURI(raw string) {
 			}
 			a.pairInput.Set("")
 			a.pairErr = ""
+			a.connectGoHome = true
 			a.connectWith(payload.URL, payload.Fingerprint, resp.Token, resp.DeviceID)
 		})
 	}()
@@ -197,7 +208,7 @@ func (a *App) pairWithURI(raw string) {
 // clearPairing 断开连接并清除系统安全存储中的配对令牌与证书指纹。
 func (a *App) clearPairing() {
 	a.clearPairOpen.Set(false)
-	a.connectOpen.Set(false)
+	a.goHome()
 	a.disconnect()
 	a.authRevoked = false
 	a.applyCredentials(remoteCredentials{}, false)
@@ -310,22 +321,19 @@ func (a *App) clearServerState() {
 	a.restored.SessionID = ""
 	a.currentSig.Set(nil)
 	a.drawerOpen.Set(false)
-	a.searchOpen.Set(false)
 	a.searchQuery.Set("")
 	a.collapsedGroups.Clear()
 	a.expandedGroups.Clear()
-	a.workspaceOpen.Set(false)
-	a.optionsOpen.Set(false)
-	a.usageOpen.Set(false)
+	a.closeAllPickers()
 	a.renameOpen.Set(false)
 	a.renameID = ""
 	a.renameGen++
 	a.deleteConfirmOpen.Set(false)
 	a.deleteConfirmID = ""
 	a.clearPairOpen.Set(false)
-	a.selectOpen.Set(false)
 	a.lightboxSig.Set(nil)
 	a.mermaidOpen.Set(false)
+	a.goHome()
 	bump(a.sessionsRev)
 }
 
@@ -337,7 +345,7 @@ func (a *App) ensureConnected() {
 	if a.connState == connConnected || a.connState == connConnecting {
 		return
 	}
-	a.connectCurrent()
+	a.connectBackground()
 }
 
 func (a *App) onConnected() {

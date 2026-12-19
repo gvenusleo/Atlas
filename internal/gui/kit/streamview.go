@@ -80,7 +80,7 @@ var (
 
 // StreamViewOptions 配置共享对话流渲染器在桌面端与移动端之间的少量交互差异。
 type StreamViewOptions struct {
-	TouchMode      bool // true：移动端常显紧凑操作栏并支持自由选词；false：桌面端悬停淡入
+	TouchMode      bool // true：移动端常显紧凑操作栏；false：桌面端悬停淡入
 	Cwd            string
 	RunSig         *ui.Signal[protocol.RunStateUpdate]
 	ClockTick      *ui.Signal[int]
@@ -93,7 +93,6 @@ type StreamViewOptions struct {
 	RenderPictures func(pics []*Picture, user bool)
 	OnOpenFile     func(path string, line int)
 	OnRefillInput  func(text string)
-	OnSelectText   func(text string)
 }
 
 func (o *StreamViewOptions) holdPlace() {
@@ -443,7 +442,7 @@ func renderUserActions(it *Item, opts *StreamViewOptions) {
 				).Tooltip(it.At.Local().Format("2006-01-02 15:04:05"))
 			}
 			ui.Show(func() bool { return it.TextSig.Get() != "" }, func() {
-				CopyActionButton(func() string { return it.TextSig.Peek() }, btnSize, opts.TouchMode)
+				CopyActionButton(func() string { return it.TextSig.Peek() }, btnSize)
 				if opts.OnRefillInput != nil {
 					ui.ButtonBase().Key("refill-input").Label("填入输入框").Tooltip("填入输入框").
 						OnClick(func() { opts.OnRefillInput(it.TextSig.Peek()) }).
@@ -455,9 +454,6 @@ func renderUserActions(it *Item, opts *StreamViewOptions) {
 						).Children(func() {
 						ui.Icon(PencilIcon).Style(s.FontSize(IconSM), s.TextColor(s.Palette.TextMuted))
 					})
-				}
-				if opts.OnSelectText != nil {
-					touchTextActionButton("选择文本", btnSize, func() { opts.OnSelectText(it.TextSig.Peek()) })
 				}
 			})
 		})
@@ -505,22 +501,8 @@ func renderAssistantActions(rg *ReplyGroup, opts *StreamViewOptions) {
 				text, _ := ReplyText(rg.ItemsSig.Peek())
 				return text
 			}
-			CopyActionButton(getText, btnSize, opts.TouchMode)
-			if opts.OnSelectText != nil {
-				touchTextActionButton("选择文本", btnSize, func() { opts.OnSelectText(getText()) })
-			}
+			CopyActionButton(getText, btnSize)
 		})
-	})
-}
-
-func touchTextActionButton(label string, height float32, onClick func()) {
-	ui.ButtonBase().Label(label).OnClick(onClick).Style(
-		s.Height(height), s.Padding(0, Space2), s.Radius(RadiusSM),
-		s.Align(s.Center), s.Justify(s.Center),
-		s.Hover(s.Background(TokenFillHover)),
-		s.Pressed(s.Background(TokenFillPressed)),
-	).Children(func() {
-		ui.Text(label).Style(s.FontSize(CaptionSize), s.TextColor(s.Palette.TextMuted))
 	})
 }
 

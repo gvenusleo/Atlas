@@ -1,7 +1,10 @@
 package mobile
 
 import (
+	"time"
+
 	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/gui/kit"
 )
@@ -26,7 +29,6 @@ const (
 	mDrawerRowH        = 48  // 抽屉内会话与新建行高
 	mGroupHeaderH      = 36  // 抽屉目录组头最小高度
 	mSlotIconBox       = 28  // 抽屉入口与设置行图标槽边长
-	mAgentPillH        = 28  // 顶栏外部 Agent 胶囊高度
 	mPillHeight        = 32  // 输入区底部环境胶囊高度
 	mComposerBtn       = 36  // 输入卡 `+` 与发送/停止圆按钮直径
 	mSegmentHeight     = 40  // 分段选择与次级操作按钮高度
@@ -34,17 +36,21 @@ const (
 	mInputHeight       = 40  // 搜索框与紧凑表单按钮高度
 	mCompactBtnH       = 36  // 横幅、浮层顶栏与待发队列紧凑按钮高度
 	mBannerCloseSize   = 32  // 横幅关闭与队列移除小按钮边长
-	mChipHeight        = 40  // Agent 与配置项选择胶囊高度
 	mJumpBtnSize       = 40  // 回到最新浮动圆按钮直径
 	mListFadeH         = 16  // 对话列表上下边缘渐隐高度
 	mRunningSize       = 20  // 抽屉行尾脉动环与状态点槽位边长
 	mThumbPlaceholderW = 100 // 图片加载占位宽
 	mThumbPlaceholderH = 76  // 图片加载占位高
 	mQueueMaxH         = 180 // 待发队列最大滚动高度
-	mSelectAreaMinH    = 180 // 自由选词文本框最小高度
 )
 
 var (
+	mOverlayFadeAnim = ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut}
+	mPageFadeAttr    = s.Of(
+		ui.Animate(&ui.Transition{Animation: kit.ActionFadeIn, Opacity: true}),
+		s.Enter(s.Opacity(0)),
+	)
+
 	mIconButtonStyle = s.Of(
 		s.Width(mTouchTarget), s.Height(mTouchTarget), s.Radius(kit.RadiusMD),
 		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
@@ -74,9 +80,20 @@ var (
 		s.Pressed(s.Background(kit.TokenFillPressed)),
 	)
 
-	mAgentTitlePillStyle = s.Of(
-		s.Height(mAgentPillH), s.Padding(0, kit.Space2), s.Radius(kit.RadiusSM),
-		s.Align(s.Center), s.Gap(kit.Space1), s.NoShrink(true),
-		s.Background(kit.TokenFillSubtle),
+	mCardGroupStyle = s.Of(
+		s.Width(s.Fill), s.Radius(kit.RadiusLG), s.Background(s.Palette.Surface),
+		s.BorderWidth(1), s.BorderColor(kit.TokenBorderSubtle), s.Overflow(s.Clip),
+	)
+
+	mSheetRowStyle = s.Of(
+		s.Width(s.Fill), s.MinHeight(mRowHeight), s.Padding(kit.Space2+2, kit.Space3+2),
+		s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(kit.Space3),
+		s.Hover(s.Background(kit.TokenFillHover)),
+		s.Pressed(s.Background(kit.TokenFillPressed)),
+	)
+
+	mSectionTitleStyle = s.Of(
+		s.Padding(0, kit.Space1), s.FontSize(mCaptionSize),
+		s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted),
 	)
 )

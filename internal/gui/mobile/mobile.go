@@ -69,6 +69,7 @@ type savedRoute struct {
 type App struct {
 	win          *mygo.Window
 	mainCtx      *ui.Context
+	router       *ui.Router
 	persistPrefs bool
 	prefs        mobilePrefs
 	restored     savedRoute
@@ -98,14 +99,14 @@ type App struct {
 	connState        connState
 	connErr          string
 	connRev          *ui.Signal[int]
-	connectOpen      *ui.Signal[bool]
+	connectGoHome    bool
 	clearPairOpen    *ui.Signal[bool]
 	scannerCam       *ui.Signal[*camera.Camera]
 	scannerOpen      *ui.Signal[bool]
 	secretsMu        sync.Mutex
 	secretsGen       atomic.Uint64
 
-	// 左侧会话抽屉、工作目录与 Agent 状态。
+	// 左侧会话抽屉、搜索、工作目录与 Agent 状态。
 	drawerOpen         *ui.Signal[bool]
 	collapsedGroups    *ui.Set[string]
 	expandedGroups     *ui.Set[string]
@@ -117,12 +118,25 @@ type App struct {
 	sessionsErr        string
 	sessionsRefreshing *ui.Signal[bool]
 	sessionsRev        *ui.Signal[int]
-	searchOpen         *ui.Signal[bool]
 	searchQuery        *ui.Signal[string]
 
-	// 工作目录、重命名与删除确认弹窗状态。
+	// 独立配置选择器、操作菜单、重命名与删除确认弹窗状态。
 	workspaceOpen           *ui.Signal[bool]
+	workspaceQuery          *ui.Signal[string]
 	workspaceInput          *ui.Signal[string]
+	workspaceCustomOpen     *ui.Signal[bool]
+	agentPickerOpen         *ui.Signal[bool]
+	modelPickerOpen         *ui.Signal[bool]
+	modelQuery              *ui.Signal[string]
+	configPickerOpen        *ui.Signal[bool]
+	configPickerID          string
+	configPickerRev         *ui.Signal[int]
+	menuOpen                *ui.Signal[bool]
+	menuSessionID           string
+	menuTitle               string
+	menuSubtitle            string
+	menuActions             []menuAction
+	menuRev                 *ui.Signal[int]
 	renameOpen              *ui.Signal[bool]
 	renameGen               int
 	renameID                string
@@ -142,11 +156,8 @@ type App struct {
 	current        *chatSession
 	currentSig     *ui.Signal[*chatSession]
 	nextChatKey    int
-	optionsOpen    *ui.Signal[bool]
 	usageOpen      *ui.Signal[bool]
 	quotas         *kit.QuotaStore
-	selectOpen     *ui.Signal[bool]
-	selectTextSig  *ui.Signal[string]
 	lightboxSig    *ui.Signal[*ui.Bitmap]
 	lightboxZoom   *ui.Signal[uimobile.Zoom]
 	mermaidOpen    *ui.Signal[bool]
@@ -199,51 +210,125 @@ func loadMobilePrefs(persist bool) mobilePrefs {
 
 func newApp(persist bool) *App {
 	p := loadMobilePrefs(persist)
+	router := ui.NewRouter("/")
+	router.Transition = ui.PageSlide
 	a := &App{
-		persistPrefs:       persist,
-		prefs:              p,
-		themeCfg:           ui.NewSignal(kit.ThemeConfig{Palette: p.Palette}),
-		themeSrc:           ui.NewSignal(p.Theme),
-		themeIdx:           ui.NewSignal(themeOptionIndex(p.Theme)),
-		paletteSig:         ui.NewSignal(p.Palette),
-		clockTick:          ui.NewSignal(0),
-		pairInput:          ui.NewSignal(""),
-		connRev:            ui.NewSignal(0),
-		connectOpen:        ui.NewSignal(false),
-		clearPairOpen:      ui.NewSignal(false),
-		scannerCam:         ui.NewSignal[*camera.Camera](nil),
-		scannerOpen:        ui.NewSignal(false),
-		drawerOpen:         ui.NewSignal(false),
-		collapsedGroups:    ui.NewSet[string](),
-		expandedGroups:     ui.NewSet[string](),
-		sessionsRefreshing: ui.NewSignal(false),
-		sessionsRev:        ui.NewSignal(0),
-		searchOpen:         ui.NewSignal(false),
-		searchQuery:        ui.NewSignal(""),
-		workspaceOpen:      ui.NewSignal(false),
-		workspaceInput:     ui.NewSignal(""),
-		renameOpen:         ui.NewSignal(false),
-		renameInput:        ui.NewSignal(""),
-		renameBusy:         ui.NewSignal(false),
-		renameErr:          ui.NewSignal(""),
-		deleteConfirmOpen:  ui.NewSignal(false),
-		deleteConfirmRev:   ui.NewSignal(0),
-		chats:              make(map[string]*chatSession),
-		currentSig:         ui.NewSignal[*chatSession](nil),
-		optionsOpen:        ui.NewSignal(false),
-		usageOpen:          ui.NewSignal(false),
-		quotas:             kit.NewQuotaStore(),
-		selectOpen:         ui.NewSignal(false),
-		selectTextSig:      ui.NewSignal(""),
-		lightboxSig:        ui.NewSignal[*ui.Bitmap](nil),
-		lightboxZoom:       ui.NewSignal(uimobile.Zoom{Scale: 1}),
-		mermaidOpen:        ui.NewSignal(false),
-		mermaidJob:         ui.NewSignal[*kit.MermaidLayout](nil),
-		mermaidZoom:        ui.NewSignal(uimobile.Zoom{Scale: 1}),
-		toastSig:           ui.NewSignal(""),
+		router:              router,
+		persistPrefs:        persist,
+		prefs:               p,
+		themeCfg:            ui.NewSignal(kit.ThemeConfig{Palette: p.Palette}),
+		themeSrc:            ui.NewSignal(p.Theme),
+		themeIdx:            ui.NewSignal(themeOptionIndex(p.Theme)),
+		paletteSig:          ui.NewSignal(p.Palette),
+		clockTick:           ui.NewSignal(0),
+		pairInput:           ui.NewSignal(""),
+		connRev:             ui.NewSignal(0),
+		clearPairOpen:       ui.NewSignal(false),
+		scannerCam:          ui.NewSignal[*camera.Camera](nil),
+		scannerOpen:         ui.NewSignal(false),
+		drawerOpen:          ui.NewSignal(false),
+		collapsedGroups:     ui.NewSet[string](),
+		expandedGroups:      ui.NewSet[string](),
+		sessionsRefreshing:  ui.NewSignal(false),
+		sessionsRev:         ui.NewSignal(0),
+		searchQuery:         ui.NewSignal(""),
+		workspaceOpen:       ui.NewSignal(false),
+		workspaceQuery:      ui.NewSignal(""),
+		workspaceInput:      ui.NewSignal(""),
+		workspaceCustomOpen: ui.NewSignal(false),
+		agentPickerOpen:     ui.NewSignal(false),
+		modelPickerOpen:     ui.NewSignal(false),
+		modelQuery:          ui.NewSignal(""),
+		configPickerOpen:    ui.NewSignal(false),
+		configPickerRev:     ui.NewSignal(0),
+		menuOpen:            ui.NewSignal(false),
+		menuRev:             ui.NewSignal(0),
+		renameOpen:          ui.NewSignal(false),
+		renameInput:         ui.NewSignal(""),
+		renameBusy:          ui.NewSignal(false),
+		renameErr:           ui.NewSignal(""),
+		deleteConfirmOpen:   ui.NewSignal(false),
+		deleteConfirmRev:    ui.NewSignal(0),
+		chats:               make(map[string]*chatSession),
+		currentSig:          ui.NewSignal[*chatSession](nil),
+		usageOpen:           ui.NewSignal(false),
+		quotas:              kit.NewQuotaStore(),
+		lightboxSig:         ui.NewSignal[*ui.Bitmap](nil),
+		lightboxZoom:        ui.NewSignal(uimobile.Zoom{Scale: 1}),
+		mermaidOpen:         ui.NewSignal(false),
+		mermaidJob:          ui.NewSignal[*kit.MermaidLayout](nil),
+		mermaidZoom:         ui.NewSignal(uimobile.Zoom{Scale: 1}),
+		toastSig:            ui.NewSignal(""),
+	}
+	// 离开设置页时关闭清除配对确认弹层，防止确认框浮在主页上方。
+	router.BeforeNavigate = func(ev ui.NavigationEvent) bool {
+		if ev.From == "/settings" && ev.To != "/settings" {
+			a.clearPairOpen.Set(false)
+		}
+		return true
 	}
 	a.initRenderers()
 	return a
+}
+
+func (a *App) openSettings() {
+	a.drawerOpen.Set(false)
+	a.closeAllPickers()
+	if a.router.Path() != "/settings" {
+		a.router.Push("/settings")
+	}
+}
+
+func (a *App) closeSettings() {
+	if a.router.Path() == "/settings" {
+		a.navigateBack()
+	}
+}
+
+func (a *App) openSearch() {
+	a.drawerOpen.Set(false)
+	a.closeAllPickers()
+	a.searchQuery.Set("")
+	if a.router.Path() != "/search" {
+		a.router.Push("/search")
+	}
+}
+
+func (a *App) closeSearch() {
+	if a.router.Path() == "/search" {
+		a.navigateBack()
+	}
+}
+
+func (a *App) navigateBack() {
+	if a.router.CanGoBack() {
+		a.router.Back()
+		return
+	}
+	if a.router.Path() != "/" {
+		a.router.Replace("/")
+	}
+}
+
+func (a *App) goHome() {
+	for a.router.CanGoBack() && a.router.Path() != "/" {
+		a.router.Back()
+	}
+	if a.router.Path() != "/" {
+		a.router.Replace("/")
+	}
+}
+
+func (a *App) closeAllPickers() {
+	a.workspaceOpen.Set(false)
+	a.agentPickerOpen.Set(false)
+	a.modelPickerOpen.Set(false)
+	a.configPickerOpen.Set(false)
+	a.usageOpen.Set(false)
+	a.menuOpen.Set(false)
+	a.menuSessionID = ""
+	a.lightboxSig.Set(nil)
+	a.mermaidOpen.Set(false)
 }
 
 func (a *App) initRenderers() {

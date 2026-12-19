@@ -1,11 +1,13 @@
 package mobile
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 	"sync"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/protocol"
@@ -16,6 +18,13 @@ type workspaceGroup struct {
 	cwd      string
 	title    string
 	sessions []protocol.SessionInfo
+}
+
+type menuAction struct {
+	icon   *ui.SVG
+	label  string
+	danger bool
+	onTap  func()
 }
 
 // refreshSessions 并行拉取桌面端会话列表与可用 Agent；仅在默认目录未知时请求 ListWorkspaces，
@@ -99,14 +108,10 @@ func deriveWorkspaces(sessions []protocol.SessionInfo, def string) []string {
 	return out
 }
 
-func (a *App) filteredGroups(query string) []workspaceGroup {
-	q := strings.ToLower(strings.TrimSpace(query))
+func (a *App) groupedSessions() []workspaceGroup {
 	order := make([]string, 0)
 	byCwd := make(map[string][]protocol.SessionInfo)
 	for _, info := range a.sessions {
-		if q != "" && !matchesSession(info, q) {
-			continue
-		}
 		if _, ok := byCwd[info.Cwd]; !ok {
 			order = append(order, info.Cwd)
 		}
@@ -120,10 +125,146 @@ func (a *App) filteredGroups(query string) []workspaceGroup {
 	return out
 }
 
+const recentSearchLimit = 8
+
+// searchSessions 返回全屏搜索页的扁平会话列表：空输入展示最近会话，
+// 有关键词时按空格分词要求全部命中标题、目录或 Agent 名称。
+func (a *App) searchSessions(query string) []protocol.SessionInfo {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		n := min(len(a.sessions), recentSearchLimit)
+		return slices.Clone(a.sessions[:n])
+	}
+	var out []protocol.SessionInfo
+	for _, info := range a.sessions {
+		if matchesSession(info, q) {
+			out = append(out, info)
+		}
+	}
+	return out
+}
+
 func matchesSession(info protocol.SessionInfo, q string) bool {
-	return strings.Contains(strings.ToLower(info.Title), q) ||
-		strings.Contains(strings.ToLower(info.Cwd), q) ||
-		strings.Contains(strings.ToLower(info.AgentName), q)
+	title := strings.ToLower(info.Title)
+	cwd := strings.ToLower(info.Cwd)
+	agent := strings.ToLower(info.AgentName)
+	for term := range strings.FieldsSeq(q) {
+		if !strings.Contains(title, term) &&
+			!strings.Contains(cwd, term) &&
+			!strings.Contains(agent, term) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *App) openActionMenu(sessionID, title, subtitle string, actions []menuAction) {
+	if len(actions) == 0 {
+		return
+	}
+	a.menuSessionID = sessionID
+	a.menuTitle = title
+	a.menuSubtitle = subtitle
+	a.menuActions = actions
+	bump(a.menuRev)
+	a.menuOpen.Set(true)
+}
+
+func (a *App) openSessionMenu(info protocol.SessionInfo) {
+	title := cmp.Or(strings.TrimSpace(info.Title), "新会话")
+	subtitle := kit.DirShortName(info.Cwd)
+	if info.AgentID != "" {
+		agName := a.agentDisplayName(info.AgentID, info.AgentName)
+		if subtitle != "" {
+			subtitle += " · " + agName
+		} else {
+			subtitle = agName
+		}
+	}
+	actions := make([]menuAction, 0, 3)
+	if info.AgentID == "" || info.Capabilities.Rename {
+		actions = append(actions, menuAction{
+			icon:  kit.PencilIcon,
+			label: "重命名…",
+			onTap: func() { a.openRenameSheet(info.SessionID, info.Title) },
+		})
+	}
+	if info.Cwd != "" {
+		cwd := info.Cwd
+		actions = append(actions, menuAction{
+			icon:  kit.CopyIcon,
+			label: "复制目录路径",
+			onTap: func() { a.copyText(cwd) },
+		})
+	}
+	removeOnly := info.AgentID != "" && !info.Capabilities.Delete
+	delLabel := "删除会话…"
+	if removeOnly {
+		delLabel = "从列表移除…"
+	}
+	actions = append(actions, menuAction{
+		icon:   kit.TrashIcon,
+		label:  delLabel,
+		danger: true,
+		onTap:  func() { a.askDeleteSession(info.SessionID, removeOnly) },
+	})
+	a.openActionMenu(info.SessionID, title, subtitle, actions)
+}
+
+func (a *App) openCurrentSessionMenu(ch *chatSession) {
+	if ch == nil || ch.id == "" {
+		return
+	}
+	a.openSessionMenu(protocol.SessionInfo{
+		SessionID:    ch.id,
+		Title:        ch.title,
+		Cwd:          ch.cwd,
+		AgentID:      ch.agentID,
+		AgentName:    ch.agentName,
+		Capabilities: ch.caps,
+	})
+}
+
+func (a *App) openGroupMenu(g workspaceGroup, collapsed bool) {
+	cwd := g.cwd
+	title := cmp.Or(g.title, kit.DirShortName(cwd))
+	actions := make([]menuAction, 0, len(a.agents)+3)
+	if a.hasExternalAgents() {
+		for _, ag := range a.agents {
+			id, name := ag.ID, ag.Name
+			if ag.Kind == protocol.AgentBuiltin {
+				name = "Atlas"
+			}
+			actions = append(actions, menuAction{
+				icon:  kit.AgentIcon(id, ag.Name),
+				label: "使用 " + name + " 新建会话",
+				onTap: func() { a.startBlankSession(cwd, id) },
+			})
+		}
+	} else {
+		actions = append(actions, menuAction{
+			icon:  kit.PlusIcon,
+			label: "在此目录新建会话",
+			onTap: func() { a.startBlankSession(cwd, "") },
+		})
+	}
+	toggleLabel := "收起分组"
+	if collapsed {
+		toggleLabel = "展开分组"
+	}
+	actions = append(actions, menuAction{
+		icon:  kit.ChevronIcon,
+		label: toggleLabel,
+		onTap: func() { a.collapsedGroups.Toggle(cwd) },
+	})
+	if cwd != "" {
+		actions = append(actions, menuAction{
+			icon:  kit.CopyIcon,
+			label: "复制目录路径",
+			onTap: func() { a.copyText(cwd) },
+		})
+	}
+	a.openActionMenu("", title, cwd, actions)
 }
 
 func (a *App) preferredWorkspace() string {
@@ -150,15 +291,44 @@ func (a *App) hasExternalAgents() bool {
 
 func (a *App) openWorkspaceSheet() {
 	if a.client == nil {
-		a.connectOpen.Set(true)
+		a.openSettings()
 		return
 	}
 	cwd := a.preferredWorkspace()
 	if a.current != nil && a.current.cwd != "" {
 		cwd = a.current.cwd
 	}
+	a.workspaceQuery.Set("")
 	a.workspaceInput.Set(cwd)
+	a.workspaceCustomOpen.Set(false)
 	a.workspaceOpen.Set(true)
+}
+
+func (a *App) openAgentPicker() {
+	if a.client == nil {
+		a.openSettings()
+		return
+	}
+	a.agentPickerOpen.Set(true)
+}
+
+func (a *App) openModelPicker() {
+	if a.client == nil {
+		a.openSettings()
+		return
+	}
+	a.modelQuery.Set("")
+	a.modelPickerOpen.Set(true)
+}
+
+func (a *App) openConfigPicker(configID string) {
+	if a.client == nil {
+		a.openSettings()
+		return
+	}
+	a.configPickerID = configID
+	bump(a.configPickerRev)
+	a.configPickerOpen.Set(true)
 }
 
 func (a *App) openRenameSheet(id, currentTitle string) {
@@ -255,8 +425,7 @@ func (a *App) deleteSession(id string, removeOnly bool) {
 			})
 			bump(a.sessionsRev)
 			if a.current != nil && a.current.id == id {
-				a.optionsOpen.Set(false)
-				a.usageOpen.Set(false)
+				a.closeAllPickers()
 				a.startBlankSession(a.preferredWorkspace(), "")
 			}
 			mygo.Haptics.Medium()

@@ -45,6 +45,7 @@ type chatSession struct {
 	historyEnd  int64
 	starts      int
 	saved       bool
+	starting    bool
 	loading     bool
 	paging      bool
 	pagingErr   string
@@ -57,14 +58,15 @@ type chatSession struct {
 	retryNote   string
 	lastRunText string
 
-	caps     protocol.SessionCapabilities
-	options  []protocol.ConfigOption
-	boolOpts map[string]*ui.Signal[bool]
-	usage    protocol.Usage
-	run      protocol.RunStateUpdate
-	runSig   *ui.Signal[protocol.RunStateUpdate]
-	queue    protocol.PromptQueue
-	plans    []protocol.PlanState
+	caps        protocol.SessionCapabilities
+	options     []protocol.ConfigOption
+	boolOpts    map[string]*ui.Signal[bool]
+	thinkingIdx *ui.Signal[int]
+	usage       protocol.Usage
+	run         protocol.RunStateUpdate
+	runSig      *ui.Signal[protocol.RunStateUpdate]
+	queue       protocol.PromptQueue
+	plans       []protocol.PlanState
 
 	stream  *kit.Stream
 	pending []protocol.Notification // 历史加载期间到达的实时通知
@@ -82,26 +84,28 @@ func (a *App) newChatSession(id string, info protocol.SessionInfo) *chatSession 
 	st := kit.NewStream()
 	st.External = info.AgentID != ""
 	return &chatSession{
-		key:        a.nextLocalChatKey(),
-		id:         id,
-		cwd:        info.Cwd,
-		title:      info.Title,
-		agentID:    info.AgentID,
-		agentName:  a.agentDisplayName(info.AgentID, info.AgentName),
-		caps:       info.Capabilities,
-		boolOpts:   make(map[string]*ui.Signal[bool]),
-		runSig:     ui.NewSignal(protocol.RunStateUpdate{}),
-		stream:     st,
-		rev:        ui.NewSignal(0),
-		inputSig:   ui.NewSignal(""),
-		attachRev:  ui.NewSignal(0),
-		planOpen:   ui.NewSignal(false),
-		listScroll: ui.NewScrollState(),
+		key:         a.nextLocalChatKey(),
+		id:          id,
+		cwd:         info.Cwd,
+		title:       info.Title,
+		agentID:     info.AgentID,
+		agentName:   a.agentDisplayName(info.AgentID, info.AgentName),
+		caps:        info.Capabilities,
+		boolOpts:    make(map[string]*ui.Signal[bool]),
+		thinkingIdx: ui.NewSignal(0),
+		runSig:      ui.NewSignal(protocol.RunStateUpdate{}),
+		stream:      st,
+		rev:         ui.NewSignal(0),
+		inputSig:    ui.NewSignal(""),
+		attachRev:   ui.NewSignal(0),
+		planOpen:    ui.NewSignal(false),
+		listScroll:  ui.NewScrollState(),
 	}
 }
 
 func (ch *chatSession) resetInFlight() {
 	ch.ready = false
+	ch.starting = false
 	ch.loading = false
 	ch.paging = false
 	ch.pagingErr = ""
@@ -132,6 +136,15 @@ func (ch *chatSession) fresh() bool {
 func (ch *chatSession) setRun(u protocol.RunStateUpdate) {
 	ch.run = u
 	ch.runSig.Set(u)
+}
+
+func (ch *chatSession) option(id string) (protocol.ConfigOption, bool) {
+	for _, opt := range ch.options {
+		if opt.ID == id {
+			return opt, true
+		}
+	}
+	return protocol.ConfigOption{}, false
 }
 
 func (a *App) ensureChat(id string, info protocol.SessionInfo) *chatSession {
@@ -203,9 +216,9 @@ func (a *App) startBlankSession(cwd, agentID string) {
 	a.restored.SessionID = ""
 	a.currentSig.Set(ch)
 	a.drawerOpen.Set(false)
-	a.optionsOpen.Set(false)
+	a.closeAllPickers()
 	a.evictIdleChats()
-	if cwd != "" && a.client != nil && agentID == "" {
+	if cwd != "" && a.client != nil {
 		a.startDraftSession(ch)
 	}
 }
@@ -238,12 +251,12 @@ func (a *App) fillBlankWorkspace() {
 	}
 	ch.cwd = def
 	bump(ch.rev)
-	if ch.agentID == "" && a.client != nil {
+	if a.client != nil {
 		a.startDraftSession(ch)
 	}
 }
 
-// startDraftSession 为空白内置主页调用 NewSession（不写 SQLite）以获取实时模型与思考深度配置项。
+// startDraftSession 为空白主页调用 NewSession（不写 SQLite）以获取实时模型与配置项。
 func (a *App) startDraftSession(ch *chatSession) {
 	cli := a.client
 	if cli == nil || ch.cwd == "" {
@@ -251,6 +264,7 @@ func (a *App) startDraftSession(ch *chatSession) {
 	}
 	ch.starts++
 	gen, cgen, cwd, agentID := ch.starts, a.connGen, ch.cwd, ch.agentID
+	ch.starting = true
 	ch.ready = false
 	ch.err = ""
 	bump(ch.rev)
@@ -273,6 +287,7 @@ func (a *App) startDraftSession(ch *chatSession) {
 				}
 				return
 			}
+			ch.starting = false
 			if err != nil {
 				ch.err = "准备会话失败：" + err.Error()
 				bump(ch.rev)
@@ -307,17 +322,18 @@ func (a *App) selectWorkspace(cwd string) {
 	ch.options = nil
 	clear(ch.boolOpts)
 	ch.choosing = false
+	ch.starting = false
 	ch.ready = false
 	ch.err = ""
 	bump(ch.rev)
-	if ch.agentID == "" && a.client != nil {
+	if a.client != nil {
 		a.startDraftSession(ch)
 	}
 }
 
 // selectAgent 在空白主页切换内置 Atlas 或外部 Agent。
 func (a *App) selectAgent(agentID string) {
-	a.workspaceOpen.Set(false)
+	a.agentPickerOpen.Set(false)
 	ch := a.current
 	if ch == nil || !ch.fresh() {
 		a.startBlankSession(a.preferredWorkspace(), agentID)
@@ -333,6 +349,7 @@ func (a *App) selectAgent(agentID string) {
 	ch.options = nil
 	clear(ch.boolOpts)
 	ch.choosing = false
+	ch.starting = false
 	ch.ready = false
 	ch.err = ""
 	bump(ch.rev)
@@ -351,15 +368,17 @@ func (a *App) openSessionInfo(info protocol.SessionInfo) {
 		ch.unread = false
 		bump(a.sessionsRev)
 	}
+	alreadyOpen := a.current == ch && ch.ready && !ch.loading && !ch.invalidated
 	a.current = ch
 	a.touchChat(ch)
 	a.restored.SessionID = ch.id
 	a.currentSig.Set(ch)
 	a.drawerOpen.Set(false)
-	a.optionsOpen.Set(false)
-	a.usageOpen.Set(false)
+	a.closeAllPickers()
 	a.evictIdleChats()
-	a.openSavedChat(ch)
+	if !alreadyOpen {
+		a.openSavedChat(ch)
+	}
 }
 
 func (a *App) openChatByID(id string) {
@@ -524,6 +543,20 @@ func (ch *chatSession) syncOptionSignals() {
 			ch.boolOpts[opt.ID] = ui.NewSignal(opt.BoolValue)
 		}
 	}
+	if ch.thinkingIdx == nil {
+		ch.thinkingIdx = ui.NewSignal(0)
+	}
+	if thinkOpt, ok := ch.option(protocol.ConfigThinking); ok && len(thinkOpt.Options) > 0 {
+		idx := slices.IndexFunc(thinkOpt.Options, func(v protocol.ConfigValue) bool {
+			return v.Value == thinkOpt.CurrentValue
+		})
+		if idx < 0 {
+			idx = 0
+		}
+		if ch.thinkingIdx.Peek() != idx {
+			ch.thinkingIdx.Set(idx)
+		}
+	}
 }
 
 func (ch *chatSession) boolOptionSignal(id string, initial bool) *ui.Signal[bool] {
@@ -609,6 +642,10 @@ func (a *App) applyAgentStateUpdate(u protocol.AgentStateUpdate) {
 func (a *App) applySessionListUpdate(u protocol.SessionListUpdate) {
 	if u.Deleted && u.SessionID != "" {
 		delete(a.chats, u.SessionID)
+		if a.menuSessionID == u.SessionID {
+			a.menuOpen.Set(false)
+			a.menuSessionID = ""
+		}
 		if a.renameID == u.SessionID {
 			a.renameOpen.Set(false)
 			a.renameID = ""
@@ -619,8 +656,7 @@ func (a *App) applySessionListUpdate(u protocol.SessionListUpdate) {
 			a.deleteConfirmID = ""
 		}
 		if a.current != nil && a.current.id == u.SessionID {
-			a.optionsOpen.Set(false)
-			a.usageOpen.Set(false)
+			a.closeAllPickers()
 			a.startBlankSession(a.preferredWorkspace(), "")
 		}
 		a.refreshSessions()
@@ -788,6 +824,7 @@ func (a *App) sendPrompt(ch *chatSession) {
 	if needCreate {
 		// 递增 starts 使任何在途的 startDraftSession 回调作废并关闭草稿，避免双重 NewSession 竞态。
 		ch.starts++
+		ch.starting = false
 	}
 	cwd, agentID := ch.cwd, ch.agentID
 	go func() {
@@ -945,6 +982,24 @@ func (a *App) cancelTurn(ch *chatSession) {
 }
 
 func (a *App) setConfigOption(ch *chatSession, configID, value string, boolVal *bool) {
+	a.sendConfigOption(ch, protocol.SetConfigOptionRequest{
+		SessionID: ch.id,
+		ConfigID:  configID,
+		Value:     value,
+		BoolValue: boolVal,
+	})
+}
+
+func (a *App) setModelOption(ch *chatSession, model, thinking string) {
+	a.sendConfigOption(ch, protocol.SetConfigOptionRequest{
+		SessionID: ch.id,
+		ConfigID:  protocol.ConfigModel,
+		Value:     model,
+		Thinking:  thinking,
+	})
+}
+
+func (a *App) sendConfigOption(ch *chatSession, req protocol.SetConfigOptionRequest) {
 	cli := a.client
 	if cli == nil || ch.choosing || ch.id == "" {
 		ch.syncOptionSignals()
@@ -956,12 +1011,7 @@ func (a *App) setConfigOption(ch *chatSession, configID, value string, boolVal *
 
 	go func() {
 		ctx, cancel := withTimeout()
-		resp, err := cli.SetConfigOption(ctx, protocol.SetConfigOptionRequest{
-			SessionID: id,
-			ConfigID:  configID,
-			Value:     value,
-			BoolValue: boolVal,
-		})
+		resp, err := cli.SetConfigOption(ctx, req)
 		cancel()
 		a.post(func() {
 			if a.connGen != cgen || ch.starts != gen || a.chats[id] != ch {
@@ -1100,12 +1150,4 @@ func (a *App) copyText(text string) {
 	mygo.Clipboard.WriteText(text)
 	mygo.Haptics.Light()
 	a.showToast("已复制到剪贴板")
-}
-
-func (a *App) openSelectText(text string) {
-	if strings.TrimSpace(text) == "" {
-		return
-	}
-	a.selectTextSig.Set(text)
-	a.selectOpen.Set(true)
 }
