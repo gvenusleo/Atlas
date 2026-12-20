@@ -23,7 +23,8 @@ func (a *App) searchPage() {
 		s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background),
 	).Children(func() {
 		a.searchTopBar()
-		ui.ScrollView().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+		ui.ScrollView().KeyboardDismiss().
+			Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
 			ui.Column().Style(
 				s.Width(s.Fill), s.Padding(kit.Space1, kit.Space4, kit.Space6, kit.Space4),
 				s.Gap(kit.Space2),

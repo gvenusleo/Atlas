@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"strings"
 
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/loading"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -78,11 +77,6 @@ func (a *App) makeMarkdownOptions(
 			return true
 		}
 		return false
-	}
-	o.OnLink = func(dest string) {
-		if kit.IsSafeExternalURL(dest) {
-			_ = mygo.Shell.OpenExternal(dest)
-		}
 	}
 	if layouts != nil {
 		a.mermaid.UseCodeBlocks(o, layouts, nil, nil)

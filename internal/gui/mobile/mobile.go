@@ -105,6 +105,9 @@ type App struct {
 	manualDisconnect   bool
 	authRevoked        bool
 	pairing            bool
+	readingQR          bool
+	qrReadGen          int
+	pickQRImage        func(context.Context) ([]string, error)
 	pairErr            string
 	serverURL          string
 	fingerprint        string
@@ -544,7 +547,9 @@ func (a *App) saveCredentials() {
 		if a.secretsGen.Load() != gen {
 			return
 		}
-		if err := mygo.Secrets.Set(secretCredsKey, raw); err != nil &&
+		if err := mygo.Secrets.Set(
+			secretCredsKey, raw, mygo.SecretOptions{ThisDeviceOnly: true},
+		); err != nil &&
 			!errors.Is(err, errors.ErrUnsupported) {
 			a.post(func() { a.showToast("保存配对凭据失败：" + err.Error()) })
 		}

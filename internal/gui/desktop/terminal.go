@@ -20,6 +20,7 @@ type shell struct {
 	customCmd   bool // 直接执行一次性命令（如外部 Agent 登录），未套交互式 shell
 	titleSig    *ui.Signal[string]
 	dirSig      *ui.Signal[string]
+	statusSig   *ui.Signal[terminal.ProgramState]
 	findOpen    *ui.Signal[bool]
 	findQuery   *ui.Signal[string]
 	findCurrent *ui.Signal[int]
@@ -41,7 +42,36 @@ func (sh *shell) isRunning() bool {
 	if sh.customCmd {
 		return true
 	}
-	return sh.term.ShellStatus().Phase == terminal.ShellRunning
+	if sh.term.ShellStatus().Phase == terminal.ShellRunning {
+		return true
+	}
+	st := dominantProgramState(sh.term.ProgramStatuses())
+	return st == terminal.ProgramWorking || st == terminal.ProgramBlocked
+}
+
+// dominantProgramState 按紧急程度归并 OSC 7501 程序状态，供标签指示与关闭前确认使用。
+func dominantProgramState(statuses []terminal.ProgramStatus) terminal.ProgramState {
+	var best terminal.ProgramState
+	rank := func(s terminal.ProgramState) int {
+		switch s {
+		case terminal.ProgramBlocked:
+			return 4
+		case terminal.ProgramError:
+			return 3
+		case terminal.ProgramWorking:
+			return 2
+		case terminal.ProgramDone:
+			return 1
+		default:
+			return 0
+		}
+	}
+	for _, item := range statuses {
+		if rank(item.State) > rank(best) {
+			best = item.State
+		}
+	}
+	return best
 }
 
 // termCloseAsk 记录待确认关闭的终端标签集合。
@@ -78,6 +108,7 @@ func (a *App) newTerminalWith(ch *chat, command []string, extraEnv map[string]st
 		id:          a.shells,
 		titleSig:    ui.NewSignal(""),
 		dirSig:      ui.NewSignal(ch.cwd),
+		statusSig:   ui.NewSignal(terminal.ProgramState(0)),
 		findOpen:    ui.NewSignal(false),
 		findQuery:   ui.NewSignal(""),
 		findCurrent: ui.NewSignal(0),
@@ -99,6 +130,14 @@ func (a *App) newTerminalWith(ch *chat, command []string, extraEnv map[string]st
 		},
 		// 注册空回调以开启任意 shell 的 OSC 133 追踪，供关闭标签前查询 ShellStatus。
 		OnShellStatus: func(terminal.ShellStatus) {},
+		// 开启 OSC 7501 程序状态追踪与查询应答，便于感知终端内 Agent/构建任务的运行与阻塞。
+		OnProgramStatus: func(statuses []terminal.ProgramStatus) {
+			st := dominantProgramState(statuses)
+			a.post(func() { setSig(sh.statusSig, st) })
+		},
+		ContextMenu: func(m *ui.Menu) {
+			a.buildTerminalContextMenu(m, ch, sh)
+		},
 		OnSearch: func(st terminal.SearchStatus) {
 			a.post(func() {
 				sh.findTotal.Set(st.Total)

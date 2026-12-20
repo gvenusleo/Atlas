@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1758,6 +1759,104 @@ func TestGUIHeadlessRemoteRunningSessionIndicatorE2E(t *testing.T) {
 	waitForUI(t, tt, "第二轮结束后侧栏再次清除运行中指示", func() bool {
 		_, hasRunning := tt.Find("运行中")
 		return !hasRunning
+	})
+	assertUIReactiveHealth(t, tt)
+}
+
+// TestGUIHeadlessMarkdownSelectionQuoteAndLinksE2E 验证 Markdown 选区右键「引用到对话」、
+// 页内锚点交回 MyGo 原生滚动、本地文件链接在文件面板打开及不安全协议拦截提示。
+func TestGUIHeadlessMarkdownSelectionQuoteAndLinksE2E(t *testing.T) {
+	reply := strings.Join([]string{
+		"## 目标章节",
+		"",
+		"重点引用内容",
+		"",
+		"[跳回章节](#目标章节)",
+		"",
+		"[查看说明](guide.txt)",
+		"",
+		"[危险链接](javascript:alert(1))",
+	}, "\n")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEText(w, reply)
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	guidePath := filepath.Join(homeDir, "guide.txt")
+	if err := os.WriteFile(guidePath, []byte("本地说明文件正文"), 0o600); err != nil {
+		t.Fatalf("写入本地说明文件失败：%v", err)
+	}
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "输入框就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok
+	})
+
+	sendComposerPrompt(t, tt, "请输出测试 Markdown")
+	waitForUI(t, tt, "助手 Markdown 回复渲染完成", func() bool {
+		return tt.HasText("重点引用内容") && tt.HasText("查看说明") && tt.HasText("危险链接")
+	})
+
+	// 1. 拖选助手 Markdown 正文并右键选择「引用到对话」，应把引用块写入输入框并聚焦。
+	paraRect, ok := tt.Find("重点引用内容")
+	if !ok {
+		t.Fatalf("未找到待拖选的 Markdown 段落，当前文本：%q", tt.Texts())
+	}
+	midY := paraRect.Y + paraRect.H/2
+	tt.Drag(ui.Point{X: paraRect.X + 2, Y: midY}, ui.Point{X: paraRect.X + paraRect.W - 2, Y: midY})
+	tt.RightClickAt(ui.Point{X: paraRect.X + paraRect.W/2, Y: midY})
+	menu := tt.Menu()
+	if !slices.Contains(menu, "引用到对话") {
+		t.Fatalf("选中 Markdown 后右键菜单应包含「引用到对话」，实际：%v", menu)
+	}
+	if err := tt.ChooseMenuItem("引用到对话"); err != nil {
+		t.Fatalf("点击「引用到对话」失败：%v", err)
+	}
+	waitForUI(t, tt, "输入框已填入 Markdown 引用块并获得焦点", func() bool {
+		for _, info := range tt.AccessAll() {
+			if info.Placeholder == composerPlaceholder {
+				return strings.Contains(info.Value, "> 重点引用内容") && info.Focused
+			}
+		}
+		return false
+	})
+	tt.Type("补充说明")
+	waitForUI(t, tt, "引用后继续输入应追加在末尾", func() bool {
+		for _, info := range tt.AccessAll() {
+			if info.Placeholder == composerPlaceholder {
+				return info.Value == "> 重点引用内容\n\n补充说明"
+			}
+		}
+		return false
+	})
+
+	clickLink := func(text string) {
+		t.Helper()
+		r, found := tt.Find(text)
+		if !found {
+			t.Fatalf("未找到链接 %q，当前文本：%q", text, tt.Texts())
+		}
+		tt.ClickAt(ui.Point{X: r.X + 12, Y: r.Y + r.H/2})
+	}
+
+	// 2. 点击 #锚点 交回 MyGo 默认处理，不弹错误提示也不误打开文件面板。
+	clickLink("跳回章节")
+	tt.Advance(100 * time.Millisecond)
+	if tt.HasText("不支持打开这类链接") || tt.HasText("文件不存在") {
+		t.Fatalf("页内锚点不应触发错误提示，当前文本：%q", tt.Texts())
+	}
+
+	// 3. 点击不安全协议链接仍由 OnLink 拦截并提示。
+	clickLink("危险链接")
+	waitForUI(t, tt, "不安全链接弹出拦截提示", func() bool {
+		return tt.HasText("不支持打开这类链接：javascript:alert(1)")
+	})
+
+	// 4. 点击本地相对路径链接在文件面板打开。
+	clickLink("查看说明")
+	waitForUI(t, tt, "点击本地文件链接后打开对应文件", func() bool {
+		return tt.HasText("guide.txt")
 	})
 	assertUIReactiveHealth(t, tt)
 }

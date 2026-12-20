@@ -194,16 +194,16 @@ func Run(
 		mygo.Power.KeepRunning("运行会话与定时任务")
 		a.syncTray()
 		a.win = mygo.NewWindow(mygo.WindowOptions{
-			Hidden:               mygo.App.WasOpenedAtLogin(), // 登录时启动不弹窗口
-			Title:                "Atlas",
-			Width:                1160,
-			Height:               780,
-			MinWidth:             820,
-			MinHeight:            460,
-			StateKey:             "main",
-			TitleBarStyle:        mygo.TitleBarHidden,
-			TrafficLightPosition: &mygo.Point{X: 16, Y: 16},
-			Content:              ui.View(a.view),
+			Hidden:         mygo.App.WasOpenedAtLogin(), // 登录时启动不弹窗口
+			Title:          "Atlas",
+			Width:          1160,
+			Height:         780,
+			MinWidth:       820,
+			MinHeight:      460,
+			StateKey:       "main",
+			TitleBarStyle:  mygo.TitleBarHidden,
+			TitleBarHeight: titleBarMin,
+			Content:        ui.View(a.view),
 		})
 		a.installAppMenu()
 		a.mermaid.Update = a.post

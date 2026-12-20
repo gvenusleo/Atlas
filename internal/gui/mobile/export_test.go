@@ -1,7 +1,14 @@
 package mobile
 
+import "context"
+
 // New 创建不读写本机偏好文件的无头移动端界面实例，仅在 go test 期间编译，供 mobile_test 使用。
 func New() *App { return newApp(false) }
+
+// SetPickQRImage 注入系统相册选择接缝，供端到端测试提供本地生成的二维码图片路径。
+func (a *App) SetPickQRImage(fn func(context.Context) ([]string, error)) {
+	a.pickQRImage = fn
+}
 
 // View 返回移动端根视图函数，供挂载到 ui.NewTester。
 func (a *App) View() func() { return a.view }

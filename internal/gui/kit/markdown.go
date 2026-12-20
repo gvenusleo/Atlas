@@ -65,14 +65,6 @@ func CloneMarkdownOptions(
 	return o
 }
 
-// IsSafeExternalURL 判断链接是否为允许交由系统打开的安全协议（http/https/mailto）。
-func IsSafeExternalURL(dest string) bool {
-	lower := strings.ToLower(strings.TrimSpace(dest))
-	return strings.HasPrefix(lower, "http://") ||
-		strings.HasPrefix(lower, "https://") ||
-		strings.HasPrefix(lower, "mailto:")
-}
-
 // IsImageParagraph 沿用 MyGo 对纯图片段落的判定，混有文字的段落交给默认渲染器。
 func IsImageParagraph(in []parser.Inline) bool {
 	hasImage := false

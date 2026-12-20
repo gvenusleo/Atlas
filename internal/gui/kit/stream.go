@@ -40,12 +40,11 @@ const (
 type Item struct {
 	ID             int
 	Kind           ItemKind
-	Msg            string             // 所属消息 ID；重试时同条消息内容一起作废
-	Text           string             // 用户、助手、思考的文本，或系统通知
-	Done           bool               // 文本已定稿
-	StreamRendered bool               // 至少渲染过一次，再次滚入视口时不再重播逐字显现
-	Skill          string             // 技能名称
-	AnchorSig      *ui.Signal[string] // 正文 Markdown 内点击的 #标题 锚点
+	Msg            string // 所属消息 ID；重试时同条消息内容一起作废
+	Text           string // 用户、助手、思考的文本，或系统通知
+	Done           bool   // 文本已定稿
+	StreamRendered bool   // 至少渲染过一次，再次滚入视口时不再重播逐字显现
+	Skill          string // 技能名称
 
 	TextSig  *ui.Signal[string]
 	DoneSig  *ui.Signal[bool]
@@ -356,7 +355,7 @@ func (st *Stream) add(kind ItemKind, text string) *Item {
 		ID: st.next, Kind: kind, Text: text, Done: true,
 		TextSig: ui.NewSignal(text), DoneSig: ui.NewSignal(true),
 		OpenSig: ui.NewSignal(false), ShownSig: ui.NewSignal(false),
-		AnchorSig: ui.NewSignal(""), Rev: ui.NewSignal(0),
+		Rev: ui.NewSignal(0),
 	}
 	st.Items = append(st.Items, it)
 	return it
@@ -556,9 +555,6 @@ func (st *Stream) finishAssistant(u protocol.AssistantMessageSaved) {
 		}
 		if old.ShownSig != nil {
 			it.ShownSig = old.ShownSig
-		}
-		if old.AnchorSig != nil {
-			it.AnchorSig = old.AnchorSig
 		}
 		if it.StartedAt.IsZero() {
 			it.StartedAt = old.StartedAt

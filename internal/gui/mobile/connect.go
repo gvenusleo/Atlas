@@ -5,12 +5,14 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/camera"
+	"github.com/egoist/mygo/plugins/imagepicker"
 
 	"github.com/gvenusleo/atlas/internal/protocol"
 	"github.com/gvenusleo/atlas/internal/ws"
@@ -213,6 +215,7 @@ func (a *App) pairWithURI(raw string) {
 	if a.pairing {
 		return
 	}
+	a.cancelPairingQRRead()
 	payload, err := ws.ParsePairingURI(raw)
 	if err != nil {
 		a.pairErr = err.Error()
@@ -252,6 +255,7 @@ func (a *App) pairWithURI(raw string) {
 
 // clearPairing 断开连接并清除系统安全存储中的配对令牌与证书指纹。
 func (a *App) clearPairing() {
+	a.cancelPairingQRRead()
 	a.clearPairOpen.Set(false)
 	a.repairOpen.Set(false)
 	a.connDetailsOpen.Set(false)
@@ -293,11 +297,106 @@ func (a *App) openScanner() {
 }
 
 func (a *App) closeScanner() {
+	a.cancelPairingQRRead()
 	a.scannerOpen.Set(false)
 	if cam := a.scannerCam.Peek(); cam != nil {
 		a.scannerCam.Set(nil)
 		cam.Destroy()
 	}
+}
+
+func (a *App) cancelPairingQRRead() {
+	a.qrReadGen++
+	if a.readingQR {
+		a.readingQR = false
+		bump(a.connRev)
+	}
+}
+
+// pickPairingQRImage 从系统相册选取一张图片，通过 camera.ReadCodes 离线识别配对二维码并配对。
+func (a *App) pickPairingQRImage() {
+	if a.pairing || a.readingQR {
+		return
+	}
+	a.qrReadGen++
+	qgen := a.qrReadGen
+	a.readingQR = true
+	a.pairErr = ""
+	bump(a.connRev)
+
+	pick := a.pickQRImage
+	if pick == nil {
+		pick = func(ctx context.Context) ([]string, error) {
+			return imagepicker.Pick(ctx, imagepicker.Options{
+				Kind:  imagepicker.Images,
+				Limit: 1,
+			})
+		}
+	}
+
+	go func() {
+		paths, err := pick(context.Background())
+		if err != nil {
+			a.finishPairingQRRead(qgen, "", err, true)
+			return
+		}
+		if len(paths) == 0 {
+			a.finishPairingQRRead(qgen, "", nil, false)
+			return
+		}
+		data, err := os.ReadFile(paths[0])
+		if err != nil {
+			a.finishPairingQRRead(qgen, "", err, false)
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
+		codes, err := camera.ReadCodes(ctx, data)
+		cancel()
+		if err != nil {
+			a.finishPairingQRRead(qgen, "", err, false)
+			return
+		}
+		for _, code := range codes {
+			if _, perr := ws.ParsePairingURI(code.Text); perr == nil {
+				a.finishPairingQRRead(qgen, code.Text, nil, false)
+				return
+			}
+		}
+		a.finishPairingQRRead(qgen, "", errNoPairingQRCode, false)
+	}()
+}
+
+var errNoPairingQRCode = errors.New("未识别到 Atlas 配对二维码")
+
+func (a *App) finishPairingQRRead(qgen int, uri string, err error, fromPicker bool) {
+	a.post(func() {
+		if a.qrReadGen != qgen {
+			return
+		}
+		a.readingQR = false
+		bump(a.connRev)
+		if err != nil {
+			switch {
+			case fromPicker && errors.Is(err, errors.ErrUnsupported):
+				a.showToast("当前平台不支持系统相册选择")
+			case errors.Is(err, errors.ErrUnsupported):
+				a.showToast("当前设备不支持从图片识别二维码，请粘贴配对码")
+			case errors.Is(err, camera.ErrBadImage):
+				a.showToast("无法读取所选图片，请换一张清晰的二维码图片")
+			case errors.Is(err, errNoPairingQRCode):
+				a.showToast("图片中未识别到 Atlas 配对二维码")
+			default:
+				a.showToast("识别二维码失败：" + err.Error())
+			}
+			return
+		}
+		if uri == "" {
+			return
+		}
+		mygo.Haptics.Light()
+		a.closeScanner()
+		a.pairWithURI(uri)
+	})
 }
 
 func (a *App) watchDisconnect(gen int, cli *ws.Client) {

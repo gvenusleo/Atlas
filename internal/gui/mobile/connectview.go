@@ -260,7 +260,7 @@ func (a *App) clearPairingActionRow() {
 func (a *App) pairingControls() {
 	busyFn := func() bool {
 		a.connRev.Get()
-		return a.pairing || a.connState == connConnecting
+		return a.pairing || a.readingQR || a.connState == connConnecting
 	}
 	actionLabel := func() string {
 		a.connRev.Get()
@@ -276,8 +276,13 @@ func (a *App) pairingControls() {
 		a.connRev.Get()
 		return a.pairErr != ""
 	}
+	equalHalf := s.Of(s.Grow(1), s.Basis(0), s.MinWidth(0), s.NoShrink(false), s.Shrink(1))
 	ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space3)).Children(func() {
-		mButton(kit.BtnPrimary, nil, "扫码配对", busyFn, a.openScanner).Style(s.Width(s.Fill))
+		ui.Row().Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
+			mButton(kit.BtnPrimary, nil, "扫码配对", busyFn, a.openScanner).Style(equalHalf)
+			mButton(kit.BtnSecondary, nil, "相册识别", busyFn, a.pickPairingQRImage).
+				Style(equalHalf)
+		})
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(kit.Space3)).Children(func() {
 			ui.Box().Style(s.Grow(1), s.Height(1), s.Background(kit.TokenBorderSubtle))
 			ui.Text("或使用配对码").Style(
@@ -416,7 +421,10 @@ func (a *App) scannerOverlay() {
 						s.FontSize(mHeadingSize), s.FontWeight(s.Semibold),
 						s.TextColor(kit.OnMediaOverlayFg()),
 					)
-					mMediaButton("取消", a.closeScanner)
+					ui.Row().Style(s.Align(s.Center), s.Gap(kit.Space2)).Children(func() {
+						mMediaButton("相册", a.pickPairingQRImage)
+						mMediaButton("取消", a.closeScanner)
+					})
 				})
 			})
 		})

@@ -24,7 +24,6 @@ func (a *App) initMarkdown() {
 func (a *App) makeMarkdownOptions(
 	base *markdown.Options, images *markdownImages, anchor *ui.Signal[string], baseDir string,
 	layouts *mermaidLayouts, scroll *ui.ScrollState, scrollEl *ui.Element,
-	getView func() *markdown.ViewElement,
 ) *markdown.Options {
 	k := a.peekCodeThemeKey()
 	o := kit.CloneMarkdownOptions(base, k.Palette, k.CodeFont)
@@ -55,7 +54,7 @@ func (a *App) makeMarkdownOptions(
 		return true
 	}
 	a.mermaid.UseCodeBlocks(o, layouts, scroll, scrollEl)
-	a.useLinks(o, anchor, baseDir, getView)
+	a.useLinks(o, anchor, baseDir)
 	return o
 }
 

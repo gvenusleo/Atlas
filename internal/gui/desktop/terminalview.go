@@ -125,6 +125,7 @@ func (a *App) drawTerminalTabs(ch *chat) {
 		tabStrip("term", ch.termTabsSig, ch.termActiveSig, tabSpec[*shell]{
 			id:         func(sh *shell) int { return sh.id },
 			label:      func(sh *shell) string { return termTabLabel(ch, sh) },
+			statusDot:  termStatusColor,
 			closeLabel: "关闭终端",
 			onPick: func(idx int) {
 				ch.termTab = idx
@@ -146,6 +147,35 @@ func (a *App) drawTerminalTabs(ch *chat) {
 		}).Key("new-term")
 		ui.Box().Style(s.Grow(1), s.MinWidth(0))
 		a.inspectorActions(ch)
+	})
+}
+
+func termStatusColor(sh *shell) (s.Color, bool) {
+	if sh == nil || sh.statusSig == nil {
+		return s.Color{}, false
+	}
+	switch sh.statusSig.Get() {
+	case terminal.ProgramBlocked:
+		return s.Palette.Warning, true
+	case terminal.ProgramError:
+		return s.Palette.Danger, true
+	case terminal.ProgramWorking:
+		return s.Palette.Accent, true
+	default:
+		return s.Color{}, false
+	}
+}
+
+func (a *App) buildTerminalContextMenu(m *ui.Menu, ch *chat, sh *shell) {
+	m.Separator()
+	m.Item("查找…").Shortcut(ui.Cmd, ui.KeyF).OnClick(func() {
+		sh.findOpen.Set(true)
+	})
+	m.Item("新建终端").Shortcut(ui.Cmd, ui.KeyT).OnClick(func() {
+		a.newTerminal(ch)
+	})
+	m.Item("关闭终端").Shortcut(ui.Cmd, ui.KeyW).OnClick(func() {
+		a.requestCloseTerms(ch, []*shell{sh})
 	})
 }
 

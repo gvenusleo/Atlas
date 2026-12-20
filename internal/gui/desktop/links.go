@@ -14,8 +14,8 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 )
 
-// Markdown 里的链接：#标题 滚到本篇的标题，文件路径在文件面板里打开，网址只把 ui.SafeToOpen
-// 认可的交给系统。设了 OnLink 之后 MyGo 不再自己处理任何链接，所以都在这里接。
+// Markdown 里的链接：#标题 返回 false 交回 MyGo 仅滚动当前视图，文件路径在文件面板里
+// 打开，网址只把 ui.SafeToOpen 认可的交给系统，其余返回 true 拦下并提示。
 
 // 链接里指向文件中某一行的两种写法，模型与 GitHub 都常用。
 var (
@@ -23,49 +23,46 @@ var (
 	lineSuffix   = regexp.MustCompile(`:(\d+)(?::(\d+))?$`)  // a.go:12、a.go:12:3
 )
 
-// useLinks 为 Markdown 选项填入链接与锚点处理。
-func (a *App) useLinks(
-	o *markdown.Options, anchor *ui.Signal[string], base string, getView func() *markdown.ViewElement,
-) {
-	o.OnLink = func(dest string) { a.followLink(anchor, base, dest, getView) }
+// useLinks 为 Markdown 选项填入链接、锚点与选区右键菜单处理。
+func (a *App) useLinks(o *markdown.Options, anchor *ui.Signal[string], base string) {
+	o.OnLink = func(dest string) bool { return a.followLink(base, dest) }
 	o.LinkMenu = func(m *ui.Menu, dest string) { a.linkMenu(m, base, dest) }
+	o.Menu = func(m *ui.Menu, selection string) {
+		if strings.TrimSpace(selection) == "" {
+			return
+		}
+		m.Separator()
+		m.Item("引用到对话").OnClick(func() {
+			a.quoteMarkdownToComposer(a.current, selection)
+		})
+	}
 	o.CodeLink = codeLink
 	if anchor != nil {
 		o.Anchor = anchor.Get
 	}
 }
 
-// followLink 处理点击。路径不交给系统程序打开，网址也只打开 ui.SafeToOpen 认可的，免得
-// 模型写的链接运行了程序。
-func (a *App) followLink(
-	anchor *ui.Signal[string], base, dest string, getView func() *markdown.ViewElement,
-) {
+// followLink 处理点击。页内 #标题 返回 false 交回 MyGo 原生滚动当前视图；路径不交给系统
+// 程序打开，网址也只打开 ui.SafeToOpen 认可的，免得模型写的链接运行了程序。
+func (a *App) followLink(base, dest string) bool {
 	if dest == "" {
-		return // [文字]() 这样的空链接，按路径解析会落到 base 目录本身
+		return true // [文字]() 这样的空链接，按路径解析会落到 base 目录本身
 	}
 	if strings.HasPrefix(dest, "#") {
-		if getView != nil {
-			if view := getView(); view != nil {
-				view.ScrollToAnchor(strings.TrimPrefix(dest, "#"))
-				return
-			}
-		}
-		if anchor != nil {
-			anchor.Set(strings.TrimPrefix(dest, "#"))
-		}
-		return
+		return false
 	}
 	if p, line, col, heading, ok := linkTarget(base, dest); ok {
 		a.openLinkPath(p, line, col, heading)
-		return
+		return true
 	}
 	if !ui.SafeToOpen(dest) {
 		a.showToast("不支持打开这类链接：" + dest)
-		return
+		return true
 	}
 	if err := mygo.Shell.OpenExternal(dest); err != nil {
 		a.showToast("打开链接失败：" + err.Error())
 	}
+	return true
 }
 
 // openLinkPath 在文件面板打开链接指向的文件，定位到源码或预览。目录在文件管理器中显示。
