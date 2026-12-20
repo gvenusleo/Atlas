@@ -294,17 +294,17 @@ func (a *App) openSettings() {
 		s.setCategory(categoryModels)
 	}
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:                "设置",
-		Width:                780,
-		Height:               560,
-		MinWidth:             680,
-		MinHeight:            460,
-		StateKey:             "settings",
-		TitleBarStyle:        mygo.TitleBarHidden,
-		TrafficLightPosition: &mygo.Point{X: 16, Y: 16},
-		DisableMaximize:      true,
-		DisableFullScreen:    true,
-		Content:              ui.View(a.settingsView),
+		Title:             "设置",
+		Width:             780,
+		Height:            560,
+		MinWidth:          680,
+		MinHeight:         460,
+		StateKey:          "settings",
+		TitleBarStyle:     mygo.TitleBarHidden,
+		TitleBarHeight:    titleBarMin,
+		DisableMaximize:   true,
+		DisableFullScreen: true,
+		Content:           ui.View(a.settingsView),
 	})
 	a.settingsWin = win
 	win.OnClose(a.confirmSettingsClose)

@@ -448,9 +448,10 @@ func (tb *fileTab) load(content tabContent) {
 	render := isMarkdown(tb.path) || isCSV(tb.path) || isSVG(tb.path)
 	tb.setRender(render)
 	tb.ed = &editor.State{
-		Buffer:   buf,
-		SoftWrap: (render && isMarkdown(tb.path)) || extOf(tb.path) == ".txt",
-		Font:     codeFont, Label: filepath.Base(tb.path),
+		Buffer:      buf,
+		SoftWrap:    (render && isMarkdown(tb.path)) || extOf(tb.path) == ".txt",
+		SmoothCaret: true,
+		Font:        codeFont, Label: filepath.Base(tb.path),
 		// 释放 ⌘K，避免编辑器和弦前缀拦截全局启动器快捷键。
 		Bindings: []editor.Binding{{Mods: ui.Cmd, Key: ui.KeyK, Command: editor.NoCommand}},
 		OnInput: func(ev editor.InputEvent) bool {

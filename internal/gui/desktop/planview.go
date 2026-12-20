@@ -15,12 +15,10 @@ func (a *App) planPanel(ch *chat) {
 		return ch.plans
 	}, ch.planOpen, func(md string) {
 		ui.DynamicOn(a.codeThemeKey, func(codeThemeKey) {
-			var view *markdown.ViewElement
 			opts := a.makeMarkdownOptions(
-				&a.mdNote, &ch.mdImages, ch.planAnchorSig, ch.cwd, &ch.planMermaid, nil, nil,
-				func() *markdown.ViewElement { return view },
+				&a.mdNote, &ch.mdImages, nil, ch.cwd, &ch.planMermaid, nil, nil,
 			)
-			view = markdown.View(md, opts)
+			markdown.View(md, opts)
 		})
 	})
 }

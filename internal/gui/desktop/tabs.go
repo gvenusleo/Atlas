@@ -49,6 +49,9 @@ var (
 		s.Width(space1+2), s.Height(space1+2), s.Radius(radiusXS),
 		s.GroupHover(s.Opacity(0)),
 	)
+	tabStatusDotStyle = s.Of(
+		s.Width(space1+2), s.Height(space1+2), s.Radius(radiusXS), s.NoShrink(true),
+	)
 	tabDirtyCloseWrapStyle = s.Of(
 		s.Position(s.Absolute), s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
 		s.Align(s.Center), s.Justify(s.Center),
@@ -60,6 +63,7 @@ var (
 type tabSpec[T any] struct {
 	id         func(T) int
 	icon       func(T) *ui.SVG
+	statusDot  func(T) (s.Color, bool)
 	label      func(T) string
 	dirty      func(T) bool
 	preview    func(T) bool
@@ -190,6 +194,17 @@ func tabStrip[T any](
 				ui.Row().Style(s.Align(s.Center), s.Gap(space1+2)).Children(func() {
 					if spec.icon != nil {
 						ui.DynamicOn(func() *ui.SVG { return spec.icon(item) }, renderFileIcon)
+					}
+					if spec.statusDot != nil {
+						ui.Show(func() bool {
+							_, ok := spec.statusDot(item)
+							return ok
+						}, func() {
+							ui.Box().Style(tabStatusDotStyle, s.Background(func() s.Color {
+								c, _ := spec.statusDot(item)
+								return c
+							}))
+						})
 					}
 					lbl := ui.Text(func() string { return spec.label(item) }).Style(
 						s.FontSize(uiSize), s.SingleLine(true),

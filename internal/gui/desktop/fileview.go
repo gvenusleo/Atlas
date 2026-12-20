@@ -489,17 +489,15 @@ func (a *App) markdownFileView(
 			ui.DynamicOn(func() markdownFileKey {
 				return markdownFileKey{canEdit: editable(), code: a.codeThemeKey()}
 			}, func(k markdownFileKey) {
-				var view *markdown.ViewElement
 				opts := a.makeMarkdownOptions(
 					&a.mdFile, &tb.mdImages, tb.anchorSig, filepath.Dir(tb.path),
 					&tb.diagrams, tb.scroll, scrollEl,
-					func() *markdown.ViewElement { return view },
 				)
 				attachHeadingTracker(opts, tracker)
 				if k.canEdit {
 					opts.OnTask = a.markdownTaskHandler(ch, tb, opts)
 				}
-				view = markdown.View(func() string {
+				view := markdown.View(func() string {
 					return docMemo.Get().text
 				}, opts)
 				view.HighlightText(found)

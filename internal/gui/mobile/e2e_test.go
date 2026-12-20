@@ -5,6 +5,9 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"math"
 	"net"
@@ -12,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -21,6 +25,7 @@ import (
 
 	acp "github.com/coder/acp-go-sdk"
 	"github.com/egoist/mygo/ui"
+	"rsc.io/qr"
 
 	"github.com/gvenusleo/atlas/internal/acpclient"
 	"github.com/gvenusleo/atlas/internal/config"
@@ -2932,5 +2937,190 @@ func TestMobileForegroundAutoReconnectProbeAndFriendlyErrorE2E(t *testing.T) {
 	waitForUI(t, tt, "桌面端恢复后前台退避自动重连成功", func() bool {
 		return !tt.HasText("重新连接") && tt.HasText("第 2 轮远程同步回复")
 	})
+	assertReactiveHealth(t, tt)
+}
+
+func writeTestQRPNG(t *testing.T, content string) string {
+	t.Helper()
+	code, err := qr.Encode(content, qr.M)
+	if err != nil {
+		t.Fatalf("生成二维码失败：%v", err)
+	}
+	const (
+		scale  = 8
+		margin = 4
+	)
+	side := (code.Size + 2*margin) * scale
+	img := image.NewGray(image.Rect(0, 0, side, side))
+	for y := range side {
+		for x := range side {
+			img.SetGray(x, y, color.Gray{Y: 255})
+		}
+	}
+	for y := range code.Size {
+		for x := range code.Size {
+			if !code.Black(x, y) {
+				continue
+			}
+			for dy := range scale {
+				for dx := range scale {
+					img.SetGray((x+margin)*scale+dx, (y+margin)*scale+dy, color.Gray{Y: 0})
+				}
+			}
+		}
+	}
+	p := filepath.Join(t.TempDir(), "pair-qr.png")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatalf("创建二维码图片文件失败：%v", err)
+	}
+	if err := png.Encode(f, img); err != nil {
+		_ = f.Close()
+		t.Fatalf("编码二维码 PNG 失败：%v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("关闭二维码 PNG 失败：%v", err)
+	}
+	return p
+}
+
+func writeBlankPNG(t *testing.T) string {
+	t.Helper()
+	img := image.NewGray(image.Rect(0, 0, 128, 128))
+	for y := range 128 {
+		for x := range 128 {
+			img.SetGray(x, y, color.Gray{Y: 255})
+		}
+	}
+	p := filepath.Join(t.TempDir(), "blank.png")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatalf("创建空白图片失败：%v", err)
+	}
+	if err := png.Encode(f, img); err != nil {
+		_ = f.Close()
+		t.Fatalf("编码空白 PNG 失败：%v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("关闭空白 PNG 失败：%v", err)
+	}
+	return p
+}
+
+// TestMobileAlbumQRPairingAndKeyboardDismissE2E 验证移动端相册选图离线识别配对二维码
+// （camera.ReadCodes）以及对话列表手指拖动自动失焦收起软键盘（Element.KeyboardDismiss）。
+func TestMobileAlbumQRPairingAndKeyboardDismissE2E(t *testing.T) {
+	llmServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "这是一段用于测试滑动失焦的助手回复正文")
+	}))
+	t.Cleanup(llmServer.Close)
+	stack := setupRemoteStack(t, llmServer.URL)
+
+	app := mobile.New()
+	var nextPath atomic.Value
+	app.SetPickQRImage(func(context.Context) ([]string, error) {
+		p, _ := nextPath.Load().(string)
+		if p == "" {
+			return nil, nil
+		}
+		return []string{p}, nil
+	})
+	tt := ui.NewTester(app.View(), 390, 844)
+	t.Cleanup(func() {
+		app.Close()
+		tt.Close()
+	})
+	waitForUI(t, tt, "未配对引导页展示扫码配对与相册识别", func() bool {
+		return tt.HasText("扫码配对") && tt.HasText("相册识别")
+	})
+
+	pairURI := stack.newPairingURI(t)
+	if runtime.GOOS == "darwin" {
+		// 1. 损坏图片：提示无法读取。
+		badPath := filepath.Join(t.TempDir(), "corrupt.png")
+		if err := os.WriteFile(badPath, []byte("not-a-png"), 0o600); err != nil {
+			t.Fatalf("写入损坏图片失败：%v", err)
+		}
+		nextPath.Store(badPath)
+		if err := tt.Click("相册识别"); err != nil {
+			t.Fatalf("点击相册识别失败：%v", err)
+		}
+		waitForUI(t, tt, "损坏图片提示无法读取", func() bool {
+			return tt.HasText("无法读取所选图片，请换一张清晰的二维码图片")
+		})
+
+		// 2. 空白图片：提示未识别到 Atlas 配对二维码。
+		nextPath.Store(writeBlankPNG(t))
+		if err := tt.Click("相册识别"); err != nil {
+			t.Fatalf("点击相册识别失败：%v", err)
+		}
+		waitForUI(t, tt, "空白图片提示未识别到配对二维码", func() bool {
+			return tt.HasText("图片中未识别到 Atlas 配对二维码")
+		})
+
+		// 3. 合法配对二维码 PNG：通过 Vision 识别并完成真实握手连接进入工作区。
+		nextPath.Store(writeTestQRPNG(t, pairURI))
+		if err := tt.Click("相册识别"); err != nil {
+			t.Fatalf("点击相册识别失败：%v", err)
+		}
+		waitForUI(t, tt, "相册识别配对二维码后自动进入主工作区", func() bool {
+			_, ok := tt.Find(mobilePromptPlaceholder)
+			return ok
+		})
+	} else {
+		// 非 macOS/移动端宿主下 camera.ReadCodes 返回 ErrUnsupported，应提示改用粘贴配对码。
+		nextPath.Store(writeBlankPNG(t))
+		if err := tt.Click("相册识别"); err != nil {
+			t.Fatalf("点击相册识别失败：%v", err)
+		}
+		waitForUI(t, tt, "不支持图片识别平台展示回退提示", func() bool {
+			return tt.HasText("当前设备不支持从图片识别二维码，请粘贴配对码")
+		})
+		if err := tt.Focus(mobilePairPlaceholder); err != nil {
+			t.Fatalf("聚焦配对码输入框失败：%v", err)
+		}
+		tt.Type(pairURI)
+		tt.Frame()
+		if err := tt.Click("配对"); err != nil {
+			t.Fatalf("点击配对失败：%v", err)
+		}
+		waitForUI(t, tt, "粘贴配对码后进入主工作区", func() bool {
+			_, ok := tt.Find(mobilePromptPlaceholder)
+			return ok
+		})
+	}
+
+	// 4. 发一轮消息使对话列表渲染，随后聚焦输入框并在列表区域手指拖动，验证 KeyboardDismiss 失焦。
+	if err := tt.Focus(mobilePromptPlaceholder); err != nil {
+		t.Fatalf("聚焦消息输入框失败：%v", err)
+	}
+	tt.Type("验证滑动收起键盘")
+	tt.Frame()
+	if err := tt.Click("发送"); err != nil {
+		t.Fatalf("点击发送失败：%v", err)
+	}
+	waitForUI(t, tt, "助手回复渲染完成", func() bool {
+		return tt.HasText("这是一段用于测试滑动失焦的助手回复正文")
+	})
+	if err := tt.Focus(mobilePromptPlaceholder); err != nil {
+		t.Fatalf("再次聚焦输入框失败：%v", err)
+	}
+	if !tt.Focused(mobilePromptPlaceholder) {
+		t.Fatal("拖动列表前消息输入框应处于聚焦态")
+	}
+	replyRect, ok := tt.Find("这是一段用于测试滑动失焦的助手回复正文")
+	if !ok {
+		t.Fatalf("未找到对话列表中的助手回复，当前文本：%q", tt.Texts())
+	}
+	startX := replyRect.X + replyRect.W/2
+	startY := replyRect.Y + replyRect.H + 40
+	tt.FingerDown(ui.Point{X: startX, Y: startY})
+	tt.FingerMove(ui.Point{X: startX, Y: startY - 24})
+	tt.FingerMove(ui.Point{X: startX, Y: startY - 56})
+	// KeyboardDismiss 应在手指开始拖动时立即清除焦点并收起软键盘，而不是等到抬手才失焦。
+	if tt.Focused(mobilePromptPlaceholder) {
+		t.Fatal("手指在对话列表开始拖动后输入框应立即失焦（KeyboardDismiss）")
+	}
+	tt.FingerUp(ui.Point{X: startX, Y: startY - 56})
 	assertReactiveHealth(t, tt)
 }

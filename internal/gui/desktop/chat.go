@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"time"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 
@@ -41,7 +42,6 @@ type chat struct {
 	caps            protocol.SessionCapabilities
 	plans           []protocol.PlanState
 	planOpen        *ui.Signal[bool]
-	planAnchorSig   *ui.Signal[string]
 	planMermaid     mermaidLayouts
 	starting        bool // 正在启动或连接外部 Agent 会话
 	lastPrompt      []protocol.ContentBlock
@@ -153,7 +153,6 @@ func newChat(key, id, cwd, agentID, agentName string) *chat {
 		diagnosticsOpen:      ui.NewSignal(false),
 		usageOpen:            ui.NewSignal(false),
 		planOpen:             ui.NewSignal(false),
-		planAnchorSig:        ui.NewSignal(""),
 		termTabsSig:          ui.NewSignalFunc([]*shell(nil), nil),
 		termActiveSig:        ui.NewSignal(0),
 		termErrSig:           ui.NewSignal(""),
@@ -184,6 +183,13 @@ func (ch *chat) setInspectorTab(tab sidePanel) {
 func (ch *chat) focusComposerNow() {
 	if ch.composerEl != nil && !ch.loading {
 		ch.composerEl.Focus()
+	}
+}
+
+func (ch *chat) focusComposerEnd() {
+	if ch.composerEl != nil && !ch.loading {
+		end := utf8.RuneCountInString(ch.inputText())
+		ch.composerEl.SetTextSelection(end, end).Focus()
 	}
 }
 

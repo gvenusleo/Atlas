@@ -288,6 +288,47 @@ func (a *App) appendComposerRef(ch *chat, ref string) bool {
 	ch.setInput(cur + ref + " ")
 	setSig(ch.inspectorExpandedSig, false)
 	ui.Flush()
-	ch.focusComposerNow()
+	ch.focusComposerEnd()
+	return true
+}
+
+// quoteMarkdownToComposer 将选中的 Markdown 片段格式化为引用块追加到输入框并聚焦。
+func (a *App) quoteMarkdownToComposer(ch *chat, selection string) bool {
+	if ch == nil || ch.loading || (ch.queueEditing != nil && ch.queueEditing.saving) {
+		a.showToast("当前无法插入引用，请稍后再试")
+		return false
+	}
+	trimmed := strings.Trim(selection, "\r\n")
+	if strings.TrimSpace(trimmed) == "" {
+		return false
+	}
+	var b strings.Builder
+	for line := range strings.SplitSeq(strings.ReplaceAll(trimmed, "\r\n", "\n"), "\n") {
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		if line == "" {
+			b.WriteByte('>')
+		} else {
+			b.WriteString("> ")
+			b.WriteString(line)
+		}
+	}
+	cur := ch.inputText()
+	var next string
+	switch {
+	case cur == "":
+		next = b.String() + "\n\n"
+	case strings.HasSuffix(cur, "\n\n"):
+		next = cur + b.String() + "\n\n"
+	case strings.HasSuffix(cur, "\n"):
+		next = cur + "\n" + b.String() + "\n\n"
+	default:
+		next = cur + "\n\n" + b.String() + "\n\n"
+	}
+	ch.setInput(next)
+	setSig(ch.inspectorExpandedSig, false)
+	ui.Flush()
+	ch.focusComposerEnd()
 	return true
 }

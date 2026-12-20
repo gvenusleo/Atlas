@@ -78,10 +78,8 @@ func (a *App) showItemMarkdown(ch *chat, it *item) {
 	}
 	// MyGo markdown.build 挂载时按值拷贝主题并缓存代码块 spans，仅在配色或代码字体变化时重建。
 	ui.DynamicOn(a.codeThemeKey, func(codeThemeKey) {
-		var view *markdown.ViewElement
 		opts := a.makeMarkdownOptions(
-			base, &ch.mdImages, it.AnchorSig, ch.cwd, &it.Mermaid, nil, nil,
-			func() *markdown.ViewElement { return view },
+			base, &ch.mdImages, nil, ch.cwd, &it.Mermaid, nil, nil,
 		)
 		if it.Kind == kit.ItemAssistant && !it.DoneSig.Peek() {
 			if it.StreamRendered {
@@ -89,7 +87,7 @@ func (a *App) showItemMarkdown(ch *chat, it *item) {
 			}
 			it.StreamRendered = true
 		}
-		view = markdown.Stream(it.TextSig, it.DoneSig, opts)
+		markdown.Stream(it.TextSig, it.DoneSig, opts)
 	})
 }
 

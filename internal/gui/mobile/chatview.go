@@ -243,7 +243,8 @@ func (a *App) chatMessagesList(
 		list := ui.List(rows, func(cb *kit.ChatBlock) int { return cb.ID },
 			func(cb *kit.ChatBlock, r ui.ListRow) {
 				a.chatMessageRow(ch, cb, r, rows, attachedRun, runAlpha)
-			}).FollowEnd().FollowAnimation(ui.Smooth).Style(s.Width(s.Fill), s.Height(s.Fill))
+			}).FollowEnd().FollowAnimation(ui.Smooth)
+		list.KeyboardDismiss().Style(s.Width(s.Fill), s.Height(s.Fill))
 		ch.listEl = list
 		ui.OnCleanup(func() {
 			if ch.listEl == list {
