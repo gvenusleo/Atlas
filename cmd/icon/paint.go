@@ -138,19 +138,11 @@ func ramp(y0, y1 float64, a, b color.RGBA) image.Image {
 	return pixels(func(_, y int) color.Color { return lerp(a, b, (float64(y)-y0)/(y1-y0)) })
 }
 
-// plate 画底板：落在背景上的软影与发丝边、自左上到右下的渐变，再叠上顶部的柔光
-// 与沿内缘的一圈高光。底板是 824 见方，四周各留 100 像素，是 macOS 图标的规格。
-func (c *canvas) plate(a, b color.RGBA) {
+// plate 画底板：落在背景上的软影与发丝边，再铺一层纯白。底板是 824 见方，
+// 四周各留 100 像素，是 macOS 图标的规格。
+func (c *canvas) plate() {
 	body := []poly{squircle(size/2, size/2, 412)}
 	c.shade(color.NRGBA{10, 18, 32, 77}, 0, 14, 8, nil, body...)
 	c.fill(image.NewUniform(color.NRGBA{0, 0, 0, 26}), []poly{squircle(size/2, size/2, 413.2)})
-	c.fill(pixels(func(x, y int) color.Color {
-		return lerp(a, b, float64(x+y-200)/1648)
-	}), body)
-	c.fill(pixels(func(_, y int) color.Color { // 顶部的柔光，到六成高度消失
-		return color.NRGBA{255, 255, 255, uint8(76 * max(0, 1-float64(y-100)/494))}
-	}), body)
-	c.fill(pixels(func(_, y int) color.Color { // 内缘的高光，到半高消失
-		return color.NRGBA{255, 255, 255, uint8(166 * max(0, 1-float64(y-100)/412))}
-	}), body, squircle(size/2, size/2, 409))
+	c.fill(image.NewUniform(rgb(0xFFFFFF)), body)
 }
