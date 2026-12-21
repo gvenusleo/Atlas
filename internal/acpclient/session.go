@@ -854,10 +854,18 @@ func (s *session) appendHistoryLocked(up protocol.Update) int64 {
 }
 
 func (s *session) applyACPUpdateLocked(u acp.SessionUpdate) ([]protocol.Update, bool) {
+	// 尚未发出首条用户消息的新会话只保留命令、配置与用量等准备态元信息，
+	// 防止外部 Agent 在 session/new 后主动推送启动消息把空白页提前拉进会话。
+	if !s.saved && !s.replaying {
+		return s.applyReadyMetaUpdateLocked(u), false
+	}
 	if updates, ok := s.applyContentUpdateLocked(u); ok {
 		return updates, false
 	}
 	if updates, ok := s.applyToolOrPlanUpdateLocked(u); ok {
+		return updates, false
+	}
+	if updates := s.applyReadyMetaUpdateLocked(u); len(updates) > 0 {
 		return updates, false
 	}
 	return s.applyMetaUpdateLocked(u)
@@ -944,17 +952,17 @@ func (s *session) applyToolOrPlanUpdateLocked(u acp.SessionUpdate) ([]protocol.U
 	return nil, false
 }
 
-func (s *session) applyMetaUpdateLocked(u acp.SessionUpdate) ([]protocol.Update, bool) {
+func (s *session) applyReadyMetaUpdateLocked(u acp.SessionUpdate) []protocol.Update {
 	switch {
 	case u.AvailableCommandsUpdate != nil:
 		cmds := translateCommands(u.AvailableCommandsUpdate.AvailableCommands)
 		s.commands = cmds
-		return []protocol.Update{protocol.AvailableCommandsUpdate{Commands: cmds}}, false
+		return []protocol.Update{protocol.AvailableCommandsUpdate{Commands: cmds}}
 	case u.ConfigOptionUpdate != nil:
 		s.options = translateConfigOptions(u.ConfigOptionUpdate.ConfigOptions, nil)
 		return []protocol.Update{protocol.ConfigOptionUpdate{
 			ConfigOptions: slices.Clone(s.options),
-		}}, false
+		}}
 	case u.CurrentModeUpdate != nil:
 		modeID := string(u.CurrentModeUpdate.CurrentModeId)
 		changed := false
@@ -966,22 +974,28 @@ func (s *session) applyMetaUpdateLocked(u acp.SessionUpdate) ([]protocol.Update,
 			}
 		}
 		if !changed {
-			return nil, false
+			return nil
 		}
 		return []protocol.Update{protocol.ConfigOptionUpdate{
 			ConfigOptions: slices.Clone(s.options),
-		}}, false
-	case u.SessionInfoUpdate != nil:
-		if title, ok := u.SessionInfoUpdate.Title.Value(); ok && title != "" {
-			s.title, s.saved = title, true
-			return []protocol.Update{protocol.SessionInfoUpdate{Title: title}}, true
-		}
+		}}
 	case u.UsageUpdate != nil:
 		s.usage = protocol.Usage{
 			Used:          int64(u.UsageUpdate.Used),
 			ContextWindow: int64(u.UsageUpdate.Size),
 		}
-		return []protocol.Update{protocol.UsageUpdate{Usage: s.usage}}, false
+		return []protocol.Update{protocol.UsageUpdate{Usage: s.usage}}
+	}
+	return nil
+}
+
+func (s *session) applyMetaUpdateLocked(u acp.SessionUpdate) ([]protocol.Update, bool) {
+	switch {
+	case u.SessionInfoUpdate != nil:
+		if title, ok := u.SessionInfoUpdate.Title.Value(); ok && title != "" {
+			s.title, s.saved = title, true
+			return []protocol.Update{protocol.SessionInfoUpdate{Title: title}}, true
+		}
 	case u.Notice != nil:
 		title := u.Notice.Title
 		if desc := deref(u.Notice.Description); desc != "" {
