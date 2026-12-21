@@ -1988,3 +1988,171 @@ func TestGUIHeadlessPDFFilePanelE2E(t *testing.T) {
 	})
 	assertUIReactiveHealth(t, tt)
 }
+
+// TestGUIHeadlessDragThresholdAndReorderE2E 验证侧栏目录分组与文件标签条的 8 DIP 起拖阈值及重排：
+// 按下后轻微移动 6 DIP 仍按点击处理（折叠分组 / 切换标签），拖拽越过阈值并释放后正常完成重排。
+func TestGUIHeadlessDragThresholdAndReorderE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEText(w, "完成")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	dirA := filepath.Join(homeDir, "proj-alpha")
+	dirB := filepath.Join(homeDir, "proj-beta")
+	for _, dir := range []string{dirA, dirB} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"alpha.txt", "beta.txt"} {
+		if err := os.WriteFile(filepath.Join(homeDir, name), []byte(name+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	_, tt, h := mountHeadlessGUI(t, atlasDir, dbPath)
+	seedCompletedSessions(t, h, dirA, dirB)
+
+	assertSidebarGroupDragThresholdAndReorder(t, tt)
+	assertFileTabDragThresholdAndReorder(t, tt)
+	assertUIReactiveHealth(t, tt)
+}
+
+func seedCompletedSessions(t *testing.T, h *hub.Hub, dirs ...string) {
+	t.Helper()
+	ctx := t.Context()
+	doneCh := make(chan struct{}, len(dirs))
+	peer := h.Connect(&guiSubBox{fn: func(n protocol.Notification) {
+		if u, ok := n.Update.(protocol.RunStateUpdate); ok && !u.Running {
+			select {
+			case doneCh <- struct{}{}:
+			default:
+			}
+		}
+	}})
+	for _, dir := range dirs {
+		created, err := peer.NewSession(ctx, protocol.NewSessionRequest{Cwd: dir})
+		if err != nil {
+			t.Fatalf("创建会话 %s 失败：%v", dir, err)
+		}
+		if _, err := peer.SendPrompt(ctx, protocol.SendPromptRequest{
+			SessionID: created.SessionID,
+			Prompt:    []protocol.ContentBlock{{Type: protocol.ContentText, Text: "你好"}},
+		}); err != nil {
+			t.Fatalf("发送消息失败：%v", err)
+		}
+	}
+	for range len(dirs) {
+		select {
+		case <-doneCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("等待测试会话完成超时")
+		}
+	}
+}
+
+func assertSidebarGroupDragThresholdAndReorder(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	waitForUI(t, tt, "侧栏显示两个目录分组", func() bool {
+		_, okA := tt.Find("proj-alpha")
+		_, okB := tt.Find("proj-beta")
+		return okA && okB
+	})
+
+	// 移动 6 DIP（< 8 DIP）应视为点击折叠，而不是起拖。
+	headA, ok := tt.Find("proj-alpha")
+	if !ok {
+		t.Fatal("未找到侧栏目录分组 proj-alpha")
+	}
+	startA := headA.Center()
+	tt.Press(startA, 0)
+	tt.MoveTo(ui.Point{X: startA.X + 6, Y: startA.Y})
+	tt.Release(ui.Point{X: startA.X + 6, Y: startA.Y})
+	waitForUI(t, tt, "轻微移动 6 DIP 仍触发分组折叠", func() bool {
+		_, folded := tt.Find("proj-alpha · 1")
+		return folded
+	})
+
+	// 拖过另一分组后释放，应完成重排。
+	foldedA, ok := tt.Find("proj-alpha · 1")
+	if !ok {
+		t.Fatal("未找到已折叠分组 proj-alpha · 1")
+	}
+	headB, ok := tt.Find("proj-beta")
+	if !ok {
+		t.Fatal("未找到侧栏目录分组 proj-beta")
+	}
+	beforeAB := foldedA.Y < headB.Y
+	tt.Drag(foldedA.Center(), headB.Center())
+	waitForUI(t, tt, "拖拽分组完成顺序交换", func() bool {
+		curA, okA := tt.Find("proj-alpha · 1")
+		curB, okB := tt.Find("proj-beta")
+		return okA && okB && (curA.Y < curB.Y) != beforeAB
+	})
+}
+
+func assertFileTabDragThresholdAndReorder(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	// 主区仍处于初始默认目录会话，直接打开文件面板并固定两个标签。
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "文件树列出测试文件", func() bool {
+		return tt.HasText("alpha.txt") && tt.HasText("beta.txt")
+	})
+	if err := tt.Click("alpha.txt"); err != nil {
+		t.Fatalf("点击 alpha.txt 失败：%v", err)
+	}
+	waitForUI(t, tt, "打开预览标签 alpha.txt", func() bool {
+		_, ok := tt.AccessByRole(ui.RoleTab, "alpha.txt")
+		return ok
+	})
+	tabA, ok := tt.AccessByRole(ui.RoleTab, "alpha.txt")
+	if !ok {
+		t.Fatal("未找到标签 alpha.txt")
+	}
+	tt.RightClickAt(ui.Point{X: tabA.Bounds.X + 12, Y: tabA.Bounds.Center().Y})
+	if err := tt.ChooseMenuItem("固定页签"); err != nil {
+		t.Fatalf("右键固定页签失败：%v（菜单=%v）", err, tt.Menu())
+	}
+	if err := tt.Click("beta.txt"); err != nil {
+		t.Fatalf("点击 beta.txt 失败：%v", err)
+	}
+	waitForUI(t, tt, "同时保留 alpha.txt 并激活 beta.txt", func() bool {
+		_, okA := tt.AccessByRole(ui.RoleTab, "alpha.txt")
+		tabB, okB := tt.AccessByRole(ui.RoleTab, "beta.txt")
+		return okA && okB && tabB.Selected
+	})
+
+	// 在非激活标签上移动 6 DIP 后松手：仍按点击激活该标签，不误拖。
+	tabA, ok = tt.AccessByRole(ui.RoleTab, "alpha.txt")
+	if !ok {
+		t.Fatal("未找到标签 alpha.txt")
+	}
+	tabPt := ui.Point{X: tabA.Bounds.X + 12, Y: tabA.Bounds.Center().Y}
+	tt.Press(tabPt, 0)
+	tt.MoveTo(ui.Point{X: tabPt.X + 6, Y: tabPt.Y})
+	tt.Release(ui.Point{X: tabPt.X + 6, Y: tabPt.Y})
+	waitForUI(t, tt, "标签轻微移动 6 DIP 仍按点击切换激活", func() bool {
+		curA, ok := tt.AccessByRole(ui.RoleTab, "alpha.txt")
+		return ok && curA.Selected
+	})
+
+	// 拖动标签越过另一标签右缘：完成顺序重排。
+	tabA, ok = tt.AccessByRole(ui.RoleTab, "alpha.txt")
+	if !ok {
+		t.Fatal("未找到标签 alpha.txt")
+	}
+	tabB, ok := tt.AccessByRole(ui.RoleTab, "beta.txt")
+	if !ok {
+		t.Fatal("未找到标签 beta.txt")
+	}
+	tt.Drag(
+		ui.Point{X: tabA.Bounds.X + 12, Y: tabA.Bounds.Center().Y},
+		ui.Point{X: tabB.Bounds.X + tabB.Bounds.W - 4, Y: tabB.Bounds.Center().Y},
+	)
+	waitForUI(t, tt, "拖拽标签完成顺序重排", func() bool {
+		curA, okA := tt.AccessByRole(ui.RoleTab, "alpha.txt")
+		curB, okB := tt.AccessByRole(ui.RoleTab, "beta.txt")
+		return okA && okB && curA.Bounds.X > curB.Bounds.X
+	})
+}

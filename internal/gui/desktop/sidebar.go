@@ -366,18 +366,19 @@ func (a *App) groupView(groupKey string, selectedSel *ui.Selector[string]) {
 					return nil
 				}
 				return groupDragValue{groupKey}
-			}).OnDragging(func(dragging bool) {
-				if dragging {
-					a.nav.drag.key = groupKey
-					a.nav.dragKey.Set(groupKey)
-					return
-				}
-				if a.nav.drag.key == groupKey {
-					if a.endGroupDrag() {
-						a.saveSessionGroups()
+			}).DragStartDistance(dragStartDistance).DragLook(dragCopyStyle).
+				OnDragging(func(dragging bool) {
+					if dragging {
+						a.nav.drag.key = groupKey
+						a.nav.dragKey.Set(groupKey)
+						return
 					}
-				}
-			})
+					if a.nav.drag.key == groupKey {
+						if a.endGroupDrag() {
+							a.saveSessionGroups()
+						}
+					}
+				})
 		}
 		header.Style(s.When(func() bool { return a.nav.dragKey.Get() == groupKey },
 			s.Opacity(0.45), s.Background(tokenFillPressed), s.Hover(s.Background(tokenFillPressed)),
