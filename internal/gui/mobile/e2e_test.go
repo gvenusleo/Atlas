@@ -3124,3 +3124,256 @@ func TestMobileAlbumQRPairingAndKeyboardDismissE2E(t *testing.T) {
 	tt.FingerUp(ui.Point{X: startX, Y: startY - 56})
 	assertReactiveHealth(t, tt)
 }
+
+func mountMobileAppWithPrefs(
+	t *testing.T, prefsPath string,
+) (*mobile.App, *ui.Tester, func()) {
+	t.Helper()
+	app := mobile.NewWithPrefsFile(prefsPath)
+	tt := ui.NewTester(app.View(), 390, 844)
+	tt.SetInsets(59, 0, 34, 0)
+	cleanup := sync.OnceFunc(func() {
+		app.Close()
+		tt.Close()
+	})
+	t.Cleanup(cleanup)
+	tt.Frame()
+	return app, tt, cleanup
+}
+
+// TestMobileDrawerGroupCollapsedPersistence 验证移动端抽屉目录分组的展开/收起状态
+// 能经偏好文件跨重启持久化，并在目录会话清空或清除配对时自动清理。
+func TestMobileDrawerGroupCollapsedPersistence(t *testing.T) {
+	llmServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "已收到")
+	}))
+	t.Cleanup(llmServer.Close)
+	stack := setupRemoteStack(t, llmServer.URL)
+
+	dirAlpha := filepath.Join(stack.homeDir, "alpha-repo")
+	dirBeta := filepath.Join(stack.homeDir, "beta-repo")
+	for _, d := range []string{dirAlpha, dirBeta} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	alphaSessID := seedSessionTurns(t, stack.hub, dirAlpha, "架构梳理任务", 1)
+	seedSessionTurns(t, stack.hub, dirBeta, "发布脚本排查", 1)
+	prefsPath := filepath.Join(t.TempDir(), "mobile-prefs.json")
+
+	// 1. 点击收起 alpha-repo，长按菜单收起再展开 beta-repo，关闭后重启应恢复对应状态。
+	_, tt1, close1 := mountMobileAppWithPrefs(t, prefsPath)
+	pairFromLanding(t, tt1, stack.newPairingURI(t))
+	openDrawer(t, tt1)
+	waitForUI(t, tt1, "抽屉列出两个目录分组", func() bool {
+		return tt1.HasText("架构梳理任务-1") && tt1.HasText("发布脚本排查-1")
+	})
+	if err := tt1.Click("切换分组 alpha-repo"); err != nil {
+		t.Fatalf("点击折叠 alpha-repo 失败：%v", err)
+	}
+	tt1.Advance(300 * time.Millisecond)
+	waitForUI(t, tt1, "alpha-repo 折叠并展示计数", func() bool {
+		return tt1.HasText("alpha-repo · 1") && !tt1.HasText("架构梳理任务-1")
+	})
+	longPressLabel(t, tt1, "切换分组 beta-repo")
+	waitForUI(t, tt1, "长按 beta-repo 弹出收起菜单", func() bool {
+		return tt1.HasText("收起分组")
+	})
+	if err := tt1.Click("收起分组"); err != nil {
+		t.Fatalf("长按菜单收起 beta-repo 失败：%v", err)
+	}
+	tt1.Advance(450 * time.Millisecond)
+	waitForUI(t, tt1, "beta-repo 折叠并展示计数", func() bool {
+		return tt1.HasText("beta-repo · 1") && !tt1.HasText("发布脚本排查-1")
+	})
+	longPressLabel(t, tt1, "切换分组 beta-repo")
+	waitForUI(t, tt1, "长按已收起分组弹出展开菜单", func() bool {
+		return tt1.HasText("展开分组")
+	})
+	if err := tt1.Click("展开分组"); err != nil {
+		t.Fatalf("长按菜单展开 beta-repo 失败：%v", err)
+	}
+	tt1.Advance(450 * time.Millisecond)
+	waitForUI(t, tt1, "beta-repo 重新展开", func() bool {
+		return tt1.HasText("发布脚本排查-1")
+	})
+	assertReactiveHealth(t, tt1)
+	close1()
+
+	// 2. 重启新实例连接同一主机，应恢复 alpha-repo 折叠与 beta-repo 展开状态。
+	_, tt2, close2 := mountMobileAppWithPrefs(t, prefsPath)
+	pairFromLanding(t, tt2, stack.newPairingURI(t))
+	openDrawer(t, tt2)
+	waitForUI(t, tt2, "重启后恢复 alpha-repo 折叠与 beta-repo 展开", func() bool {
+		return tt2.HasText("alpha-repo · 1") && !tt2.HasText("架构梳理任务-1") &&
+			tt2.HasText("发布脚本排查-1")
+	})
+
+	// 3. 删除 alpha-repo 的全部会话，刷新后应自动裁剪过时折叠键；随后重建会话不应沿用旧折叠态。
+	svc := stack.hub.Connect(nil)
+	delReq := protocol.DeleteSessionRequest{SessionID: alphaSessID}
+	if err := svc.DeleteSession(t.Context(), delReq); err != nil {
+		t.Fatalf("删除 alpha-repo 会话失败：%v", err)
+	}
+	waitForUI(t, tt2, "抽屉移除已清空的 alpha-repo 分组", func() bool {
+		return !tt2.HasText("alpha-repo · 1") && !tt2.HasText("alpha-repo")
+	})
+	seedSessionTurns(t, stack.hub, dirAlpha, "重建目录任务", 1)
+	waitForUI(t, tt2, "重建后的 alpha-repo 默认展开", func() bool {
+		return tt2.HasText("重建目录任务-1")
+	})
+	assertReactiveHealth(t, tt2)
+	close2()
+
+	// 4. 重启后确认已裁剪的 alpha-repo 落盘不残留旧折叠态，再收起 beta-repo 并清除配对。
+	_, tt3, close3 := mountMobileAppWithPrefs(t, prefsPath)
+	pairFromLanding(t, tt3, stack.newPairingURI(t))
+	openDrawer(t, tt3)
+	waitForUI(t, tt3, "裁剪落盘后重启 alpha-repo 仍默认展开", func() bool {
+		return tt3.HasText("重建目录任务-1") && tt3.HasText("发布脚本排查-1")
+	})
+	if err := tt3.Click("切换分组 beta-repo"); err != nil {
+		t.Fatalf("折叠 beta-repo 失败：%v", err)
+	}
+	tt3.Advance(300 * time.Millisecond)
+	waitForUI(t, tt3, "清除配对前 beta-repo 已收起", func() bool {
+		return tt3.HasText("beta-repo · 1") && !tt3.HasText("发布脚本排查-1")
+	})
+	if err := tt3.Click("设置"); err != nil {
+		t.Fatalf("进入设置页失败：%v", err)
+	}
+	tt3.Advance(350 * time.Millisecond)
+	waitForUI(t, tt3, "设置页展示清除配对", func() bool { return tt3.HasText("清除配对…") })
+	if err := tt3.Click("清除配对…"); err != nil {
+		t.Fatalf("点击清除配对失败：%v", err)
+	}
+	tt3.Advance(300 * time.Millisecond)
+	waitForUI(t, tt3, "弹出清除配对确认", func() bool { return tt3.HasText("确认清除") })
+	if err := tt3.Click("确认清除"); err != nil {
+		t.Fatalf("确认清除配对失败：%v", err)
+	}
+	tt3.Advance(350 * time.Millisecond)
+	waitForUI(t, tt3, "清除配对后回到未配对引导页", func() bool {
+		return tt3.HasText("扫码配对")
+	})
+	assertReactiveHealth(t, tt3)
+	close3()
+
+	// 5. 清除配对后重启并重新连接，beta-repo 应回到默认展开状态。
+	_, tt4, _ := mountMobileAppWithPrefs(t, prefsPath)
+	pairFromLanding(t, tt4, stack.newPairingURI(t))
+	openDrawer(t, tt4)
+	waitForUI(t, tt4, "清除配对后重启恢复默认展开", func() bool {
+		return tt4.HasText("重建目录任务-1") && tt4.HasText("发布脚本排查-1")
+	})
+	assertReactiveHealth(t, tt4)
+}
+
+func repairFromDrawer(t *testing.T, tt *ui.Tester, pairingURI string) {
+	t.Helper()
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("进入设置页失败：%v", err)
+	}
+	tt.Advance(350 * time.Millisecond)
+	waitForUI(t, tt, "设置页展示重新配对", func() bool { return tt.HasText("重新配对") })
+	if err := tt.Click("重新配对"); err != nil {
+		t.Fatalf("展开重新配对表单失败：%v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	waitForUI(t, tt, "重新配对输入框可见", func() bool {
+		_, ok := tt.Find(mobilePairPlaceholder)
+		return ok
+	})
+	if err := tt.Focus(mobilePairPlaceholder); err != nil {
+		t.Fatalf("聚焦重新配对输入框失败：%v", err)
+	}
+	tt.Type(pairingURI)
+	tt.Frame()
+	if err := tt.Click("配对"); err != nil {
+		t.Fatalf("提交重新配对失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "重新配对后回到主工作区", func() bool {
+		_, ok := tt.Find(mobilePromptPlaceholder)
+		_, hasBack := tt.Find("返回")
+		return ok && !hasBack
+	})
+	tt.Advance(350 * time.Millisecond)
+}
+
+// TestMobileDrawerGroupCollapsedSwitchServer 验证同指纹桌面端换地址重配时保留折叠态，
+// 而切换到不同指纹主机时即使目录路径完全相同也会清空旧主机的折叠态。
+func TestMobileDrawerGroupCollapsedSwitchServer(t *testing.T) {
+	llmServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "已收到")
+	}))
+	t.Cleanup(llmServer.Close)
+
+	stack1 := setupRemoteStack(t, llmServer.URL)
+	stack2 := setupRemoteStack(t, llmServer.URL)
+	// 在同一主机证书目录下再启动第二个监听地址，模拟同主机局域网 IP 变化（URL 不同、指纹相同）。
+	altSrv := ws.NewServer(stack1.hub.Connect, ws.ServerOptions{
+		CertDir:    stack1.atlasDir,
+		Auth:       stack1.auth,
+		DefaultCwd: func() string { return stack1.homeDir },
+	})
+	altSt, err := altSrv.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("启动同指纹备用监听失败：%v", err)
+	}
+	t.Cleanup(func() { _ = altSrv.Close(context.Background()) })
+	if altSt.Fingerprint != stack1.fp || altSt.URLs[0] == stack1.wsURL {
+		t.Fatalf("备用监听应同指纹不同地址：alt=(%s,%s) orig=(%s,%s)",
+			altSt.URLs[0], altSt.Fingerprint, stack1.wsURL, stack1.fp)
+	}
+
+	sharedDir := filepath.Join(t.TempDir(), "shared-repo")
+	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seedSessionTurns(t, stack1.hub, sharedDir, "主机一任务", 1)
+	seedSessionTurns(t, stack2.hub, sharedDir, "主机二任务", 1)
+	prefsPath := filepath.Join(t.TempDir(), "mobile-switch-prefs.json")
+
+	// 1. 连主机一并收起 shared-repo，再切换到同指纹新地址，折叠态应保留。
+	_, tt1, close1 := mountMobileAppWithPrefs(t, prefsPath)
+	pairFromLanding(t, tt1, stack1.newPairingURI(t))
+	openDrawer(t, tt1)
+	waitForUI(t, tt1, "主机一列出 shared-repo", func() bool {
+		return tt1.HasText("主机一任务-1")
+	})
+	if err := tt1.Click("切换分组 shared-repo"); err != nil {
+		t.Fatalf("收起 shared-repo 失败：%v", err)
+	}
+	tt1.Advance(300 * time.Millisecond)
+	waitForUI(t, tt1, "主机一 shared-repo 已收起", func() bool {
+		return tt1.HasText("shared-repo · 1") && !tt1.HasText("主机一任务-1")
+	})
+	p, err := stack1.auth.CreatePairing(time.Minute)
+	if err != nil {
+		t.Fatalf("生成同指纹备用地址配对码失败：%v", err)
+	}
+	repairFromDrawer(t, tt1, ws.BuildPairingURI(altSt.URLs[0], altSt.Fingerprint, p.Code))
+	openDrawer(t, tt1)
+	waitForUI(t, tt1, "同指纹换地址重配后保持 shared-repo 收起", func() bool {
+		return tt1.HasText("shared-repo · 1") && !tt1.HasText("主机一任务-1")
+	})
+
+	// 2. 切换到不同指纹的主机二（同样包含 shared-repo），折叠态应清空并默认展开。
+	repairFromDrawer(t, tt1, stack2.newPairingURI(t))
+	openDrawer(t, tt1)
+	waitForUI(t, tt1, "切换不同指纹主机后 shared-repo 恢复默认展开", func() bool {
+		return tt1.HasText("主机二任务-1")
+	})
+	assertReactiveHealth(t, tt1)
+	close1()
+
+	// 3. 重启后再连主机二，确认跨主机清空已落盘，shared-repo 保持展开。
+	_, tt2, _ := mountMobileAppWithPrefs(t, prefsPath)
+	pairFromLanding(t, tt2, stack2.newPairingURI(t))
+	openDrawer(t, tt2)
+	waitForUI(t, tt2, "跨主机切换后重启保持展开", func() bool {
+		return tt2.HasText("主机二任务-1")
+	})
+	assertReactiveHealth(t, tt2)
+}

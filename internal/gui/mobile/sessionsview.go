@@ -469,11 +469,7 @@ func (a *App) drawerGroupTrigger(
 	}
 	trigger.Label(func() string { return "切换分组 " + groupTitle() }).
 		OnChange(func() {
-			if open.Peek() {
-				a.collapsedGroups.Delete(cwd)
-			} else {
-				a.collapsedGroups.Add(cwd)
-			}
+			a.setGroupCollapsed(cwd, !open.Peek())
 		}).
 		OnLongPress(func() {
 			if g, ok := findGroup(); ok {

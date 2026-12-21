@@ -93,7 +93,9 @@ func (a *App) connectWith(rawURL, rawFP, rawToken, deviceID string) {
 		bump(a.connRev)
 		return
 	}
-	switchingServer := a.serverURL != "" && a.serverURL != target
+	diffHost := a.fingerprint != "" && fp != "" && a.fingerprint != fp
+	switchingServer := a.serverURL != "" && (a.serverURL != target || diffHost)
+	sameHost := a.fingerprint != "" && fp != "" && a.fingerprint == fp
 	a.manualDisconnect = false
 	a.authRevoked = false
 	a.applyCredentials(remoteCredentials{
@@ -103,7 +105,7 @@ func (a *App) connectWith(rawURL, rawFP, rawToken, deviceID string) {
 		DeviceID:    deviceID,
 	}, true)
 	if switchingServer {
-		a.clearServerState()
+		a.clearServerState(!sameHost)
 	}
 
 	a.connGen++
@@ -264,7 +266,7 @@ func (a *App) clearPairing() {
 	a.applyCredentials(remoteCredentials{}, false)
 	a.pairInput.Set("")
 	a.deleteSavedCredentials()
-	a.clearServerState()
+	a.clearServerState(true)
 	a.showToast("已清除配对信息")
 }
 
@@ -471,8 +473,9 @@ func (a *App) resetInFlightState() {
 	bump(a.sessionsRev)
 }
 
-// clearServerState 切换目标桌面端地址或清除配对时清空旧主机的会话、额度缓存与关联弹层。
-func (a *App) clearServerState() {
+// clearServerState 切换目标桌面端地址或清除配对时清空旧主机的会话、额度缓存与关联弹层；
+// 同机换地址重连时保留已持久化的抽屉折叠态，待刷新会话列表后再按实际目录裁剪。
+func (a *App) clearServerState(resetCollapsed bool) {
 	clear(a.chats)
 	a.quotas.Clear()
 	a.sessions = nil
@@ -485,7 +488,9 @@ func (a *App) clearServerState() {
 	a.currentSig.Set(nil)
 	a.drawerOpen.Set(false)
 	a.searchQuery.Set("")
-	a.collapsedGroups.Clear()
+	if resetCollapsed {
+		a.clearCollapsedGroups()
+	}
 	a.expandedGroups.Clear()
 	a.closeAllPickers()
 	a.renameOpen.Set(false)
