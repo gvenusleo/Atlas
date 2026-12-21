@@ -200,7 +200,10 @@ func (a *App) reloadTab(tb *fileTab, force bool) {
 	go func() {
 		content := readTab(p)
 		a.post(func() {
-			if !tb.reload(content, force) {
+			if tb.closed {
+				return
+			}
+			if !tb.reload(a, content, force) {
 				a.reloadTab(tb, force)
 			}
 		})
@@ -209,23 +212,26 @@ func (a *App) reloadTab(tb *fileTab, force bool) {
 
 // reload 应用重读结果；期间收到文件变化时保留现有内容与定位请求，返回 false 要求再次读取。
 // 非强制重读期间发生编辑时保留用户修改，并提示冲突。
-func (tb *fileTab) reload(content tabContent, force bool) bool {
+func (tb *fileTab) reload(a *App, content tabContent, force bool) bool {
 	tb.reloading = false
 	if tb.resync {
 		tb.resync = false
 		return false
 	}
 	switch {
+	case tb.pdf != nil && content.note == "" && content.isPDF:
+		tb.pdf.refresh(content.pdfData)
+		tb.stat, tb.changed, tb.gone = content.stat, false, false
 	case tb.ed != nil && !force && tb.dirty():
 		tb.changed = true
-	case tb.ed != nil && content.note == "" && content.img == nil:
+	case tb.ed != nil && content.note == "" && content.img == nil && !content.isPDF:
 		tb.ed.Buffer.Reset(content.text)
 		tb.saveDiverged = false
 		tb.edited.forget()
 		tb.mdImages.forgetLocalImages()
 		tb.stat, tb.changed, tb.gone = content.stat, false, false
 	default: // 以前不能预览现在可以，或现在不能预览了：重新建
-		tb.load(content)
+		tb.load(a, content)
 		tb.changed, tb.gone = false, false
 	}
 	tb.applyFileLocation()

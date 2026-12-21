@@ -628,7 +628,9 @@ func (a *App) optionActionRow(key string, glyph *ui.SVG, label string, click fun
 			s.Width(iconSM), s.Height(iconSM), s.NoShrink(true),
 			s.Align(s.Center), s.Justify(s.Center),
 		).Children(func() {
-			ui.Icon(glyph).Style(s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted))
+			if glyph != nil {
+				ui.Icon(glyph).Style(s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted))
+			}
 		})
 		ui.Text(label).Style(s.FontSize(uiSize), s.TextColor(s.Palette.Text), s.SingleLine(true))
 	})

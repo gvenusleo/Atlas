@@ -97,6 +97,15 @@ var (
 		s.Hover(s.Background(tokenFillHover)),
 		s.FocusVisible(s.Background(tokenFillHover)),
 	)
+	findBarStyle = s.Of(
+		s.Align(s.Center), s.Gap(space1), s.NoShrink(true),
+		s.Padding(space1+1, space2), s.Background(s.Palette.Surface),
+		s.BorderColor(tokenBorderSubtle), s.BorderWidth(0, 0, 1, 0),
+	)
+	findBarInputStyle = s.Of(
+		textFieldStyle, s.FontSize(captionSize), s.Padding(space1, space2),
+		s.Grow(1), s.MinWidth(60), s.Shrink(1),
+	)
 )
 
 // uiButton 构建内置 Default/Hover/Pressed/FocusVisible/Disabled 五态的标准按钮。
@@ -542,7 +551,57 @@ func panelEmptyActions(glyph *ui.SVG, title, hint string, actions func()) {
 	kit.PanelEmpty(glyph, title, hint, iconLG, bodySize, captionSize, actions)
 }
 
-// atlasFindBar 为检查器窄面板（Markdown、CSV、终端）提供紧凑的中文查找栏，避免宽按钮在小宽度下裁切。
+// findBarSpec 描述检查器窄面板紧凑查找栏的行为；同步计数（Markdown/CSV/终端）与异步步进（PDF）共用。
+type findBarSpec struct {
+	query         *ui.Signal[string]
+	inputKey      string
+	inputRef      **ui.TextInputElement
+	inputDisabled func() bool
+	stepDisabled  func() bool
+	status        func() string
+	onChange      func()
+	onStep        func(delta int)
+	onClose       func()
+}
+
+// compactFindBar 渲染检查器窄面板统一的紧凑中文查找栏，避免宽按钮在小宽度下裁切。
+func compactFindBar(spec findBarSpec) {
+	ui.Row().Role(ui.RoleToolbar).Label("查找").Style(findBarStyle).Children(func() {
+		ui.Shortcut(ui.Cmd, ui.KeyG, func() { spec.onStep(1) })
+		ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyG, func() { spec.onStep(-1) })
+		ui.Shortcut(0, ui.KeyEscape, spec.onClose)
+
+		in := ui.TextInput(spec.query).Placeholder("查找…").OnSubmit(func() { spec.onStep(1) })
+		if spec.onChange != nil {
+			in.OnChange(spec.onChange)
+		}
+		if spec.inputKey != "" {
+			in.Key(spec.inputKey)
+		}
+		in.Label("查找").AutoFocus().Style(findBarInputStyle)
+		if spec.inputDisabled != nil {
+			in.Disabled(spec.inputDisabled)
+		}
+		if spec.inputRef != nil {
+			*spec.inputRef = in
+		}
+
+		ui.Text(spec.status).Role(ui.RoleStatus).Style(
+			s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+			s.SingleLine(true), s.NoShrink(true), s.Padding(0, space1),
+		)
+		uiIconButton(arrowUpIcon, "上一处", controlHeightSM, false, spec.stepDisabled, func() {
+			spec.onStep(-1)
+		}).Tooltip("上一处 (⇧⌘G)").Style(s.NoShrink(true))
+		uiIconButton(arrowDownIcon, "下一处", controlHeightSM, false, spec.stepDisabled, func() {
+			spec.onStep(1)
+		}).Tooltip("下一处 (⌘G)").Style(s.NoShrink(true))
+		iconButton(closeIcon, "关闭", controlHeightSM, spec.onClose).
+			Tooltip("关闭 (Esc)").Style(s.NoShrink(true))
+	})
+}
+
+// atlasFindBar 为检查器窄面板（Markdown、CSV、终端）提供按匹配数步进的紧凑查找栏。
 func atlasFindBar(open *ui.Signal[bool], query *ui.Signal[string], matches func() int, current *ui.Signal[int]) {
 	ui.Show(open, func() {
 		count := ui.NewMemo(matches)
@@ -556,21 +615,10 @@ func atlasFindBar(open *ui.Signal[bool], query *ui.Signal[string], matches func(
 				current.Set((current.Peek() + delta + n) % n)
 			}
 		}
-		noMatches := func() bool { return count.Get() == 0 }
-		ui.Row().Role(ui.RoleToolbar).Label("查找").Style(
-			s.Align(s.Center), s.Gap(space1), s.NoShrink(true),
-			s.Padding(space1+1, space2), s.Background(s.Palette.Surface),
-			s.BorderColor(tokenBorderSubtle), s.BorderWidth(0, 0, 1, 0),
-		).Children(func() {
-			ui.Shortcut(ui.Cmd, ui.KeyG, func() { step(1) })
-			ui.Shortcut(ui.Cmd|ui.Shift, ui.KeyG, func() { step(-1) })
-			ui.Shortcut(0, ui.KeyEscape, func() { open.Set(false) })
-			in := ui.TextInput(query).Placeholder("查找…").OnSubmit(func() { step(1) })
-			in.Label("查找").AutoFocus().Style(
-				textFieldStyle, s.FontSize(captionSize), s.Padding(space1, space2),
-				s.Grow(1), s.MinWidth(60), s.Shrink(1),
-			)
-			ui.Text(func() string {
+		compactFindBar(findBarSpec{
+			query:        query,
+			stepDisabled: func() bool { return count.Get() == 0 },
+			status: func() string {
 				if query.Get() == "" {
 					return ""
 				}
@@ -579,16 +627,9 @@ func atlasFindBar(open *ui.Signal[bool], query *ui.Signal[string], matches func(
 					return "无匹配"
 				}
 				return fmt.Sprintf("%d/%d", current.Get()+1, n)
-			}).Role(ui.RoleStatus).Style(
-				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
-				s.SingleLine(true), s.NoShrink(true), s.Padding(0, space1),
-			)
-			uiIconButton(arrowUpIcon, "上一处", controlHeightSM, false, noMatches, func() { step(-1) }).
-				Tooltip("上一处 (⇧⌘G)").Style(s.NoShrink(true))
-			uiIconButton(arrowDownIcon, "下一处", controlHeightSM, false, noMatches, func() { step(1) }).
-				Tooltip("下一处 (⌘G)").Style(s.NoShrink(true))
-			iconButton(closeIcon, "关闭", controlHeightSM, func() { open.Set(false) }).
-				Tooltip("关闭 (Esc)").Style(s.NoShrink(true))
+			},
+			onStep:  step,
+			onClose: func() { open.Set(false) },
 		})
 	})
 }

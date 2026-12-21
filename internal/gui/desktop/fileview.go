@@ -46,9 +46,36 @@ func (a *App) filesCard(ch *chat) {
 	}).OnShortcut(ui.Cmd|ui.Shift, ui.KeyBracketLeft, func() { a.stepFileTab(ch, -1) }).
 		OnShortcut(ui.Cmd|ui.Shift, ui.KeyBracketRight, func() { a.stepFileTab(ch, 1) }).
 		OnShortcut(ui.Cmd, ui.KeyF, func() {
-			if tb := activeTab(); tb != nil && tb.ed != nil && peekSig(tb.renderSig) &&
+			tb := activeTab()
+			if tb == nil {
+				return
+			}
+			if tb.pdf != nil {
+				tb.pdf.openFind()
+				return
+			}
+			if tb.ed != nil && peekSig(tb.renderSig) &&
 				(isMarkdown(tb.path) || isCSV(tb.path)) {
 				tb.findOpen.Set(true)
+			}
+		}).
+		OnKey(func(ev ui.KeyEvent) bool {
+			tb := activeTab()
+			if tb == nil || tb.pdf == nil || !tb.pdf.hasDocument() {
+				return false
+			}
+			switch {
+			case (ev.Mods == ui.Cmd || ev.Mods == ui.Cmd|ui.Shift) && ev.Key == ui.KeyEqual:
+				tb.pdf.zoomIn()
+				return true
+			case ev.Mods == ui.Cmd && ev.Key == ui.KeyMinus:
+				tb.pdf.zoomOut()
+				return true
+			case ev.Mods == ui.Cmd && ev.Key == ui.Key0:
+				tb.pdf.resetZoom()
+				return true
+			default:
+				return false
 			}
 		}).
 		OnShortcut(ui.Cmd, ui.KeyZ, func() {
@@ -202,11 +229,17 @@ func (a *App) fileContent(ch *chat) {
 }
 
 func (a *App) fileHeader(ch *chat, tb *fileTab) {
+	hasPDF := func() bool {
+		tb.rev.Get()
+		return tb.pdf != nil
+	}
 	ui.Row().Style(
 		s.Height(controlHeightMD+space1), s.NoShrink(true), s.Align(s.Center), s.Gap(space1),
 		s.Padding(0, space2, 0, space3),
+		s.When(hasPDF, s.Padding(0, space2)),
 		s.BorderColor(tokenBorderSubtle), s.BorderWidth(0, 0, 1, 0),
 	).Children(func() {
+		pdfOutlineToggle(tb)
 		ui.Dynamic(func() {
 			tb.rev.Get()
 			pathLabel(filepath.ToSlash(relOrAbs(ch.cwd, tb.path)))
@@ -249,6 +282,7 @@ func (a *App) fileHeader(ch *chat, tb *fileTab) {
 			}).Style(s.Height(controlHeightSM))
 		})
 		renderToggle(tb)
+		a.pdfHeaderControls(tb)
 	})
 }
 
@@ -306,7 +340,11 @@ func (a *App) fileBanner(ch *chat, tb *fileTab) {
 		case tb.changed:
 			msg = "文件已在磁盘上更改"
 		case tb.gone:
-			msg = "文件已被删除，保存会重新创建它"
+			if tb.ed != nil {
+				msg = "文件已被删除，保存会重新创建它"
+			} else {
+				msg = "文件已被删除"
+			}
 		default:
 			return
 		}
@@ -335,6 +373,7 @@ func (a *App) fileBody(ch *chat, tb *fileTab) {
 	const (
 		bodyLoading bodyKind = iota
 		bodyImage
+		bodyPDF
 		bodyNote
 		bodyCSV
 		bodySVG
@@ -349,6 +388,8 @@ func (a *App) fileBody(ch *chat, tb *fileTab) {
 			return bodyLoading
 		case tb.img != nil:
 			return bodyImage
+		case tb.pdf != nil:
+			return bodyPDF
 		case tb.ed == nil:
 			return bodyNote
 		case render && isCSV(tb.path):
@@ -367,6 +408,8 @@ func (a *App) fileBody(ch *chat, tb *fileTab) {
 			panelLoading("正在读取文件…")
 		case bodyImage:
 			imagePreview(tb, tb.img)
+		case bodyPDF:
+			a.pdfFile(tb)
 		case bodyNote:
 			panelEmpty(folderIcon, "无法内置预览", tb.note, "在默认应用中打开", func() {
 				if tb.gone {

@@ -75,6 +75,7 @@ func (ch *chat) closePanel(p sidePanel) {
 func (ch *chat) closePanels() {
 	ch.starts++
 	ch.closeTerms()
+	ch.closeFiles()
 	ch.stopWatch()
 	ch.stopWatchHead()
 }
