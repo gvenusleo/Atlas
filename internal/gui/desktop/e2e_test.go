@@ -611,8 +611,8 @@ func assertRectNear(t *testing.T, label string, got ui.Rect, wantW, wantH float3
 	}
 }
 
-// 桌面 GUI 黑盒端到端测试：文件面板位图/SVG 预览与更改面板图片对比应按自然尺寸准确展开，
-// 不因边框宽度缩水，也不因极窄图或零宽 SVG 塌缩成竖线。
+// 桌面 GUI 黑盒端到端测试：文件面板位图/SVG 预览、Markdown 内嵌图片等比缩放与更改面板图片对比应按自然尺寸准确展开，
+// 不因边框宽度缩水，也不因极窄图、零宽 SVG 或宽图固定高度导致塌缩与上下留白。
 func TestGUIHeadlessImagePreviewE2E(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeGUISSEText(w, "完成")
@@ -623,7 +623,13 @@ func TestGUIHeadlessImagePreviewE2E(t *testing.T) {
 	initGUIGitRepo(t, homeDir)
 	magenta := color.RGBA{R: 255, G: 0, B: 255, A: 255}
 	writeSolidPNG(t, filepath.Join(homeDir, "pic.png"), 60, 40, magenta)
+	writeSolidPNG(t, filepath.Join(homeDir, "wide.png"), 1600, 800, magenta)
 	writeSolidPNG(t, filepath.Join(homeDir, "strip.png"), 2, 40, magenta)
+	if err := os.WriteFile(filepath.Join(homeDir, "gallery.md"), []byte(
+		"导语段落\n\n![宽图](wide.png)\n\n![小图](pic.png)\n\n结尾段落\n",
+	), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(homeDir, "icon.svg"), []byte(
 		`<svg xmlns="http://www.w3.org/2000/svg" width="48" height="32" viewBox="0 0 48 32">`+
 			`<rect width="48" height="32" fill="#000"/></svg>`,
@@ -671,6 +677,26 @@ func TestGUIHeadlessImagePreviewE2E(t *testing.T) {
 	if zeroRect.W < 10 || zeroRect.H < 39 {
 		t.Fatalf("zero.svg 尺寸为 %.2f×%.2f，疑似被 MaxWidth(0) 压扁", zeroRect.W, zeroRect.H)
 	}
+
+	// 打开含超宽图与小图的 Markdown 预览，宽图应按容器宽度等比缩小，不保留原图高度产生上下大片空白。
+	if err := tt.Click("gallery.md"); err != nil {
+		t.Fatalf("点击 gallery.md 失败：%v", err)
+	}
+	var wideBtn, smallBtn ui.Rect
+	waitForUI(t, tt, "gallery.md 图片加载完成", func() bool {
+		wb, ok1 := tt.AccessByRole(ui.RoleButton, "宽图")
+		sb, ok2 := tt.AccessByRole(ui.RoleButton, "小图")
+		if !ok1 || !ok2 {
+			return false
+		}
+		wideBtn, smallBtn = wb.Bounds, sb.Bounds
+		return true
+	})
+	if wideBtn.W < 100 || wideBtn.W >= 1600 {
+		t.Fatalf("Markdown 宽图宽度异常：%.2f×%.2f", wideBtn.W, wideBtn.H)
+	}
+	assertRectNear(t, "Markdown 宽图", wideBtn, wideBtn.W, wideBtn.W/2)
+	assertRectNear(t, "Markdown 小图", smallBtn, 60, 40)
 
 	// 修改工作区图片后打开更改面板，验证新旧两张对比图都按自然尺寸展开。
 	writeSolidPNG(t, filepath.Join(homeDir, "pic.png"), 80, 50, color.RGBA{R: 0, G: 200, B: 255, A: 255})

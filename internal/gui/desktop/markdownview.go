@@ -129,7 +129,8 @@ func (m *markdownImages) showParagraph(
 				btn.Children(func() {
 					imgStyle := s.Of(s.Radius(radiusSM), s.MaxWidth(s.Percent(100)))
 					if w, h := ui.ImageSize(src); w > 0 && h > 0 {
-						imgStyle = s.Of(imgStyle, s.AspectRatio(w/h))
+						// 覆盖 ui.Image 默认写入 baseStyle 的自然高度，使宽度受限时按宽高比等比缩放。
+						imgStyle = s.Of(imgStyle, s.Height(s.Auto), s.AspectRatio(w/h))
 					}
 					ui.Image(func() ui.ImageSource { return src }).Style(imgStyle).Label(alt)
 				})
