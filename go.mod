@@ -1,6 +1,6 @@
 module github.com/gvenusleo/atlas
 
-go 1.27.4
+go 1.27.5
 
 tool github.com/egoist/mygo/cmd/mygo
 
@@ -11,6 +11,7 @@ require (
 	github.com/coder/websocket v1.8.15
 	github.com/egoist/mygo v1.0.0-beta.14.0.20261220022454-05fb88a3f0ac
 	github.com/firede/limu v0.5.1
+	github.com/gvenusleo/mygo-pdf v0.6.1
 	github.com/openai/openai-go/v3 v3.102.0
 	go.yaml.in/yaml/v4 v4.0.0
 	golang.org/x/image v0.48.0

@@ -91,8 +91,10 @@ type fileTab struct {
 	loading   bool           // 还在读
 	reloading bool           // 正在重读，期间继续显示已有内容
 	resync    bool           // 重读期间收到文件变化，完成后再次读取
-	ed        *editor.State  // 文本的编辑器；不能预览、或是图片时为空
-	img       ui.ImageSource // 图片；文本与不能预览时为空
+	ed        *editor.State  // 文本的编辑器；不能预览、或是图片/PDF 时为空
+	img       ui.ImageSource // 图片；文本、PDF 与不能预览时为空
+	pdf       *pdfTab        // PDF 查看器；文本、图片与不能预览时为空
+	closed    bool           // 标签已关闭或被替换，后台加载结果须丢弃
 	note      string         // 不能预览的原因
 	position  *editor.Pos    // 异步读完后需要定位到的源码位置
 	heading   string         // 异步读完后需要定位到的预览标题
@@ -110,7 +112,7 @@ type fileTab struct {
 	renderSig *ui.Signal[bool]
 	anchorSig *ui.Signal[string]    // Markdown 预览挂载或切回时要定位的标题
 	mdView    *markdown.ViewElement // 当前挂载的 Markdown 预览，供重复跳转同一锚点
-	findOpen  *ui.Signal[bool]      // Markdown/CSV 预览查找条展开状态
+	findOpen  *ui.Signal[bool]      // Markdown/CSV/PDF 预览查找条展开状态
 	scroll    *ui.ScrollState
 	edited    memo[uint64, bool] // 有没有未保存的修改，按缓冲区的 version 缓存
 	mdImages  markdownImages
@@ -146,19 +148,34 @@ func (tb *fileTab) setRender(v bool) {
 	}
 }
 
+func (tb *fileTab) closePDF() {
+	if tb.pdf != nil {
+		tb.pdf.close()
+		tb.pdf = nil
+	}
+}
+
+// close 标记标签已退场并释放 PDF 查看器等原生资源。
+func (tb *fileTab) close() {
+	tb.closed = true
+	tb.closePDF()
+}
+
 // fileStat 是磁盘上一个文件的修改时间与大小，一样就当作没有变过。
 type fileStat struct {
 	mtime time.Time
 	size  int64
 }
 
-// tabContent 是读一个文件的结果：文本进编辑器，img 不为空时是图片，note 不为空时是
-// 不能预览的原因；三者只有一项成立。
+// tabContent 是读一个文件的结果：文本进编辑器，img 不为空时是图片，isPDF 为真时是
+// PDF，note 不为空时是不能预览的原因；四者只有一项成立。
 type tabContent struct {
-	text string
-	img  ui.ImageSource
-	stat fileStat
-	note string
+	text    string
+	img     ui.ImageSource
+	pdfData []byte
+	isPDF   bool
+	stat    fileStat
+	note    string
 }
 
 // same 报告磁盘上的文件 info 与 s 一样。
@@ -348,6 +365,7 @@ func (a *App) openFileMode(ch *chat, p string, preview bool) {
 		if i := slices.IndexFunc(fp.tabs, func(tab *fileTab) bool {
 			return tab.preview && !tab.dirty() && !tab.saving
 		}); i >= 0 {
+			fp.tabs[i].close()
 			fp.next++
 			tb = newFileTab(fp.next, abs, true)
 			tb.onSave = func() { a.saveTab(ch, tb, nil) }
@@ -369,7 +387,10 @@ func (a *App) openFileMode(ch *chat, p string, preview bool) {
 	go func() {
 		content := readTab(abs)
 		a.post(func() {
-			tb.load(content)
+			if tb.closed {
+				return
+			}
+			tb.load(a, content)
 			fp.bump()
 			ch.bump()
 		})
@@ -402,11 +423,14 @@ func (a *App) showFile(ch *chat, p string) {
 	a.openFile(ch, p)
 }
 
-// readTab 读取标签的文件，st 是读它之前它在磁盘上的样子。图片解码，文本读成 UTF-8；
-// 不能预览（太大、不是普通文件、不是 UTF-8 文本）时 note 是原因。
+// readTab 读取标签的文件，st 是读它之前它在磁盘上的样子。图片解码，PDF 读字节，文本读成
+// UTF-8；不能预览（太大、不是普通文件、不是 UTF-8 文本）时 note 是原因。
 func readTab(p string) tabContent {
 	if isRaster(p) {
 		return readImage(p)
+	}
+	if isPDF(p) {
+		return readPDF(p)
 	}
 	text, info, err := tools.ReadText(context.Background(), p)
 	content := tabContent{text: text}
@@ -425,9 +449,10 @@ func isMarkdown(p string) bool {
 	return ext == ".md" || ext == ".markdown"
 }
 
-// load 在文件读完后建出编辑器或记下图片；note 不空时不能预览。Markdown 与 CSV/TSV 先
-// 显示渲染后的样子，Markdown 与纯文本自动换行。
-func (tb *fileTab) load(content tabContent) {
+// load 在文件读完后建出编辑器、PDF 查看器或记下图片；note 不空时不能预览。Markdown 与
+// CSV/TSV 先显示渲染后的样子，Markdown 与纯文本自动换行。
+func (tb *fileTab) load(a *App, content tabContent) {
+	tb.closePDF()
 	tb.loading, tb.note, tb.stat, tb.img = false, content.note, content.stat, content.img
 	tb.saveDiverged = false
 	tb.edited.forget() // 新的缓冲区，旧的缓存不能用
@@ -437,6 +462,18 @@ func (tb *fileTab) load(content tabContent) {
 	tb.svg.forget()
 	tb.csv.forget()
 	setSig(tb.findOpen, false)
+	if content.note == "" && content.isPDF {
+		tb.ed, tb.position, tb.heading = nil, nil, ""
+		setSig(tb.anchorSig, "")
+		pt, note := a.newPDFTab(tb, content.pdfData)
+		if note != "" {
+			tb.note = note
+		} else {
+			tb.pdf = pt
+		}
+		tb.bump()
+		return
+	}
 	if content.note != "" || content.img != nil {
 		tb.ed, tb.position, tb.heading = nil, nil, ""
 		setSig(tb.anchorSig, "")
@@ -530,12 +567,23 @@ func (fp *filePanel) removeTab(tb *fileTab) {
 	if i < 0 {
 		return
 	}
+	tb.close()
 	fp.tabs = slices.Delete(fp.tabs, i, i+1)
 	if i < fp.active {
 		fp.active--
 	}
 	fp.active = max(min(fp.active, len(fp.tabs)-1), 0)
 	fp.syncTabs()
+}
+
+// closeFiles 释放会话文件面板中所有标签持有的本地资源（如 PDF 查看器）。
+func (ch *chat) closeFiles() {
+	if ch.files == nil {
+		return
+	}
+	for _, tb := range ch.files.tabs {
+		tb.close()
+	}
 }
 
 // activePath 返回当前标签的文件的绝对路径，没有标签时为空。

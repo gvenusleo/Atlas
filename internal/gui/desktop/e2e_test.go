@@ -1886,3 +1886,105 @@ func TestGUIHeadlessMarkdownSelectionQuoteAndLinksE2E(t *testing.T) {
 	})
 	assertUIReactiveHealth(t, tt)
 }
+
+// TestGUIHeadlessPDFFilePanelE2E 验证文件面板打开 PDF 的分流、128 MiB 上限、无窗口降级与
+// 只读文件删除提示，并确保预览标签替换、关闭与 MyGo 响应式绑定均无异常。
+func TestGUIHeadlessPDFFilePanelE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEText(w, "完成")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	docPath := filepath.Join(homeDir, "doc.pdf")
+	// 含二进制字节，确保不会误走文本读取路径。
+	if err := os.WriteFile(docPath, []byte("%PDF-1.7\n%\x80\x81\x00\n%%EOF\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	emptyPath := filepath.Join(homeDir, "empty.pdf")
+	if err := os.WriteFile(emptyPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hugePath := filepath.Join(homeDir, "huge.pdf")
+	hugeFile, err := os.OpenFile(hugePath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := hugeFile.Truncate((128 << 20) + 1); err != nil {
+		hugeFile.Close()
+		t.Fatal(err)
+	}
+	if err := hugeFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, "notes.txt"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "界面就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok
+	})
+
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "文件树列出 PDF 与文本文件", func() bool {
+		return tt.HasText("doc.pdf") && tt.HasText("empty.pdf") &&
+			tt.HasText("huge.pdf") && tt.HasText("notes.txt")
+	})
+
+	// 1. 打开 0 字节 PDF：必须仍走 PDF 分支，不能误落入代码编辑器。
+	if err := tt.Click("empty.pdf"); err != nil {
+		t.Fatalf("点击 empty.pdf 失败：%v", err)
+	}
+	waitForUI(t, tt, "0 字节 PDF 走 PDF 分支而非代码编辑器", func() bool {
+		return tt.HasText("当前环境不支持内置预览 PDF") && tt.HasText("在默认应用中打开")
+	})
+
+	// 2. 打开普通 PDF：走 PDF 分流而非文本读取，无窗口环境下优雅降级并提供默认应用打开入口。
+	if err := tt.Click("doc.pdf"); err != nil {
+		t.Fatalf("点击 doc.pdf 失败：%v", err)
+	}
+	waitForUI(t, tt, "doc.pdf 走 PDF 无窗口降级提示", func() bool {
+		return tt.HasText("当前环境不支持内置预览 PDF") && tt.HasText("在默认应用中打开")
+	})
+	if tt.HasText("不是 UTF-8 文本") {
+		t.Fatalf("PDF 不应落入文本读取错误分支，当前文本：%q", tt.Texts())
+	}
+
+	// 2. 删除磁盘上的只读 PDF 后切回文件面板触发同步，应提示已删除且不提示“保存会重新创建它”。
+	if err := os.Remove(docPath); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "只读 PDF 删除横幅显示正确文案", func() bool {
+		return tt.HasText("文件已被删除")
+	})
+	if tt.HasText("文件已被删除，保存会重新创建它") {
+		t.Fatalf("只读 PDF 不应提示保存重建，当前文本：%q", tt.Texts())
+	}
+
+	// 3. 预览页签复用打开超过 128 MiB 的 PDF：精确触发大小上限提示。
+	if err := tt.Click("huge.pdf"); err != nil {
+		t.Fatalf("点击 huge.pdf 失败：%v", err)
+	}
+	waitForUI(t, tt, "超过 128 MiB 的 PDF 显示超限提示", func() bool {
+		return tt.HasText("huge.pdf 文件大小超过 128 MiB 限制")
+	})
+
+	// 4. 切换到文本文件并关闭标签，校验响应式健康无泄漏。
+	if err := tt.Click("notes.txt"); err != nil {
+		t.Fatalf("点击 notes.txt 失败：%v", err)
+	}
+	waitForUI(t, tt, "切换到文本文件成功", func() bool {
+		return !tt.HasText("无法内置预览") && tt.HasText("关闭文件")
+	})
+	if err := tt.Click("关闭文件"); err != nil {
+		t.Fatalf("点击关闭文件失败：%v", err)
+	}
+	waitForUI(t, tt, "关闭文件标签回到空态", func() bool {
+		return tt.HasText("打开的文件显示在这里")
+	})
+	assertUIReactiveHealth(t, tt)
+}
