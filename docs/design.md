@@ -83,7 +83,7 @@ cmd/icon ────── 生成应用图标与托盘图标的独立开发工�
 | `schedule` | 定时任务类型、`schedule.json` 存取与触发判定；仅依赖标准库，由 `gui` 驱动，当前仅面向内置 Agent |
 | `limuui` | 将 `limu` Mermaid 图表场景（线条、描边、文字、字体度量）与 `limuui/mermaid` 源码高亮适配到 MyGo 1.0 绘制接口的本地薄适配层；仅依赖 `limu` 与 `mygo`，供 `gui/kit` 与 `gui/desktop` 复用 |
 | `gui/kit` | 桌面端与移动端共享的界面基础层：视觉 Token、配色方案、嵌入图标、Markdown/公式（`untie`）/Mermaid（`limuui`）渲染、图片解码、对话流状态机、按钮与输入原语/空态错误态/横幅/工具步骤/Diff/计划/输入卡/待发队列/上下文圆环与分段用量/配色色标/分段控件/渐隐边缘等共享组件与配置分组摘要逻辑；仅依赖 `protocol`、`imaging`、`limuui` 与 `mygo` |
-| `gui/desktop` | 桌面客户端；会话功能只经 `protocol` 使用后端，禁止 import `core`、`agent`、`store`、`hub`、`acpclient`；复用 `gui/kit`，本地实现检查器（更改、文件、终端）、工作树隔离、定时任务驱动与设置窗口 |
+| `gui/desktop` | 桌面客户端；会话功能只经 `protocol` 使用后端，禁止 import `core`、`agent`、`store`、`hub`、`acpclient`；复用 `gui/kit`，仅桌面端引入 `github.com/gvenusleo/mygo-pdf/pdf` 提供本地 PDF 预览（不进入 `gui/kit`、`gui/mobile` 与 `cmd/atlas-cli`），本地实现检查器（更改、文件、终端）、工作树隔离、定时任务驱动与设置窗口 |
 | `gui/mobile` | 移动端远程控制客户端；仅经 `ws` 客户端与 `protocol.Service` 连接桌面端实例，禁止 import `core`、`agent`、`store`、`hub`、`acpclient` 及桌面终端插件；内嵌 JetBrains Mono 静态等宽字体用于代码与等宽文本（界面与正文维持系统默认字体），复用 `gui/kit` 按钮/输入/状态原语、对话流、工具步骤、计划卡片、附着式待发队列、上下文圆环与用量详情、静默输入卡、原生分段控件与同心色标配色卡并适配移动端字号与触控热区，提供底部固定输入栏的新建会话空白主页、基于路由转场的独立全屏搜索页与设置页（扫码/一键粘贴配对码接入与外观设置）、原生顶层 Toast 视口（含撤销动作）、Mermaid 预览与源码切换浮层、发送失败未发草稿保留与外部 Agent 日志展开、冷启动防闪烁宽限期与加载延迟显现、滚动近顶自动加载更早历史、跟手拖拽的左侧会话抽屉栏（含目录平滑折叠、重名消歧、运行态/未读/错误状态、新建/会话/目录组长按操作菜单及二次删除确认）、工作目录/Agent/模型与思考深度/外部配置独立选择面板、纯图标复制、证书指纹钉扎 `wss://`、系统钥匙串凭据存储、回前台主动探活与前台静默退避重连恢复 |
 | `acp` | 预留服务端远程/协议适配包，负责在 `protocol` 与 ACP 线上格式之间转换 |
 | `ws` | 远程 WebSocket 服务端与客户端适配包，负责在 `protocol` 与 JSON/WebSocket 线上格式之间转换，提供自签名 ECDSA TLS 证书与 SHA-256 指纹钉扎、一次性配对码换取单设备 Bearer 令牌（`/pair`）及设备撤销踢线；仅依赖 `protocol`、标准库与 WebSocket 库，客户端实现 `protocol.Service` |
@@ -206,7 +206,7 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 
 - **`cmd/atlas-cli`**：独立只读二进制（编译产物 `atlas`），按平台置于 `resources/<os>-<arch>/bin/` 随桌面应用打包签名。通过 `store.OpenReadOnly` 提供 `history list/search/show/tool`，输出受 10 KiB 上限保护并支持超长单行 `--byte-offset` 续读。
 - **`schedule`**：只负责任务规则存取与触发点计算（本机时区、5 分钟容忍窗口、不重复触发）；由桌面进程定时轮询驱动，到点创建内置 `scheduled` 会话并发出内容。
-- **`gui`**：桌面端（`gui/desktop`）与移动端（`gui/mobile`）共享 `gui/kit`，均只在主线程读写界面状态，后台请求结果经 `Window.Update` 回到主线程并在界面切换后丢弃过期结果。桌面端除经 `protocol` 驱动内置与外部会话外，本地实现检查器（只读 Git 更改对比、文件编辑器/预览、工作目录终端）、Git 分支与工作树隔离（分支切换与同工作树运行互斥）、后台空闲会话回收（仅回收支持重载的会话，LRU 释放监视器与订阅）、独立设置窗口（含 CLI 手动安装/卸载、远程访问与外部 Agent 管理）与内置更新；详细桌面交互与视觉标准见 [gui.md](gui.md)。移动端不运行本地 Agent 与 SQLite，仅通过 `ws.Client` 控制远端桌面实例，使用 `mygo.Secrets` 持久化配对凭据（地址、指纹与令牌）、`plugins/preferences` 持久化外观与抽屉分组折叠偏好，并在应用回前台或网络恢复时自动重连并经 `OpenSession` 与 `ListHistory` 追平会话状态。
+- **`gui`**：桌面端（`gui/desktop`）与移动端（`gui/mobile`）共享 `gui/kit`，均只在主线程读写界面状态，后台请求结果经 `Window.Update` 回到主线程并在界面切换后丢弃过期结果。桌面端除经 `protocol` 驱动内置与外部会话外，本地实现检查器（只读 Git 更改对比、文件编辑器/预览含基于 `mygo-pdf` 的只读 PDF 查看、工作目录终端）、Git 分支与工作树隔离（分支切换与同工作树运行互斥）、后台空闲会话回收（仅回收支持重载的会话，LRU 释放监视器、PDF 查看器与订阅）、独立设置窗口（含 CLI 手动安装/卸载、远程访问与外部 Agent 管理）与内置更新；详细桌面交互与视觉标准见 [gui.md](gui.md)。移动端不运行本地 Agent 与 SQLite，不引入桌面终端插件与 `mygo-pdf`，仅通过 `ws.Client` 控制远端桌面实例，使用 `mygo.Secrets` 持久化配对凭据（地址、指纹与令牌）、`plugins/preferences` 持久化外观与抽屉分组折叠偏好，并在应用回前台或网络恢复时自动重连并经 `OpenSession` 与 `ListHistory` 追平会话状态。
 - **系统终端中的 CLI**：由用户在设置中安装或卸载。macOS 和 Linux 使用指向随包 CLI 的符号链接。Windows 将随包 CLI 所在目录加入用户 `PATH`，排在旧版副本目录之前。卸载命令行工具时只移除 Atlas 添加的条目，Windows 安装包的卸载程序复用同一清理逻辑。各平台的 CLI 均随桌面应用原地更新。
 
 ## 测试策略与自动测试范围
