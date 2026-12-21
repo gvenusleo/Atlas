@@ -55,6 +55,7 @@ func (a *App) refreshSessions() {
 			} else {
 				a.sessions = sessResp.Sessions
 				a.sessionsErr = ""
+				a.pruneCollapsedGroups()
 			}
 			if needDefault && wsErr == nil && wsResp.Default != "" {
 				a.defaultCwd = wsResp.Default
@@ -294,7 +295,7 @@ func (a *App) openGroupMenu(g workspaceGroup, collapsed bool) {
 	actions = append(actions, menuAction{
 		icon:  kit.ChevronIcon,
 		label: toggleLabel,
-		onTap: func() { a.collapsedGroups.Toggle(cwd) },
+		onTap: func() { a.toggleGroupCollapsed(cwd) },
 	})
 	if cwd != "" {
 		actions = append(actions, menuAction{
@@ -462,6 +463,7 @@ func (a *App) deleteSession(id string, removeOnly bool) {
 			a.sessions = slices.DeleteFunc(a.sessions, func(s protocol.SessionInfo) bool {
 				return s.SessionID == id
 			})
+			a.pruneCollapsedGroups()
 			bump(a.sessionsRev)
 			if a.current != nil && a.current.id == id {
 				a.closeAllPickers()
@@ -475,6 +477,64 @@ func (a *App) deleteSession(id string, removeOnly bool) {
 			a.showToast("已删除会话")
 		})
 	}()
+}
+
+func (a *App) setGroupCollapsed(cwd string, collapsed bool) {
+	a.collapsedGroups.Set(cwd, collapsed)
+	if cwd == "" {
+		return
+	}
+	cur := a.prefs.CollapsedGroups
+	i := slices.Index(cur, cwd)
+	if collapsed == (i >= 0) {
+		return
+	}
+	if collapsed {
+		a.prefs.CollapsedGroups = append(cur, cwd)
+	} else {
+		a.prefs.CollapsedGroups = slices.Delete(cur, i, i+1)
+	}
+	a.savePrefs()
+}
+
+func (a *App) toggleGroupCollapsed(cwd string) {
+	a.setGroupCollapsed(cwd, !a.collapsedGroups.PeekHas(cwd))
+}
+
+// pruneCollapsedGroups 按最新会话列表裁掉已不存在的目录键，避免清空后的目录遗留折叠状态。
+func (a *App) pruneCollapsedGroups() {
+	if len(a.prefs.CollapsedGroups) == 0 && a.collapsedGroups.PeekLen() == 0 {
+		return
+	}
+	present := make(map[string]bool, len(a.sessions))
+	for _, info := range a.sessions {
+		present[info.Cwd] = true
+	}
+	next := slices.DeleteFunc(slices.Clone(a.prefs.CollapsedGroups), func(cwd string) bool {
+		return cwd == "" || !present[cwd]
+	})
+	if len(next) == 0 {
+		next = nil
+	}
+	changed := !slices.Equal(next, a.prefs.CollapsedGroups)
+	a.prefs.CollapsedGroups = next
+	for _, cwd := range a.collapsedGroups.PeekKeys() {
+		if !present[cwd] {
+			a.collapsedGroups.Delete(cwd)
+		}
+	}
+	if changed {
+		a.savePrefs()
+	}
+}
+
+func (a *App) clearCollapsedGroups() {
+	a.collapsedGroups.Clear()
+	if len(a.prefs.CollapsedGroups) == 0 {
+		return
+	}
+	a.prefs.CollapsedGroups = nil
+	a.savePrefs()
 }
 
 func (a *App) agentDisplayName(id, fallback string) string {

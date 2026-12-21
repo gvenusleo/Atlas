@@ -1,9 +1,57 @@
 package mobile
 
-import "context"
+import (
+	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"os"
+	"sync"
+)
 
 // New 创建不读写本机偏好文件的无头移动端界面实例，仅在 go test 期间编译，供 mobile_test 使用。
 func New() *App { return newApp(false) }
+
+// NewWithPrefsFile 创建使用指定临时 JSON 文件持久化偏好的无头移动端实例，不触碰系统钥匙串，
+// 供端到端测试验证跨重启偏好恢复。
+func NewWithPrefsFile(path string) *App {
+	var mu sync.Mutex
+	get := func(key string, v any) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return false
+		}
+		var doc map[string]jsontext.Value
+		if json.Unmarshal(data, &doc) != nil {
+			return false
+		}
+		raw, ok := doc[key]
+		if !ok {
+			return false
+		}
+		return json.Unmarshal(raw, v) == nil
+	}
+	set := func(key string, v any) error {
+		mu.Lock()
+		defer mu.Unlock()
+		doc := map[string]jsontext.Value{}
+		if data, err := os.ReadFile(path); err == nil {
+			_ = json.Unmarshal(data, &doc)
+		}
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		doc[key] = raw
+		out, err := json.Marshal(doc)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(path, out, 0o600)
+	}
+	return newAppWithPrefs(false, get, set)
+}
 
 // SetPickQRImage 注入系统相册选择接缝，供端到端测试提供本地生成的二维码图片路径。
 func (a *App) SetPickQRImage(fn func(context.Context) ([]string, error)) {

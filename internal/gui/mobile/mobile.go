@@ -10,6 +10,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,8 +57,9 @@ const (
 )
 
 type mobilePrefs struct {
-	Theme   mygo.ThemeSource `json:"theme,omitempty"`
-	Palette string           `json:"palette,omitempty"`
+	Theme           mygo.ThemeSource `json:"theme,omitempty"`
+	Palette         string           `json:"palette,omitempty"`
+	CollapsedGroups []string         `json:"collapsed_groups,omitempty"`
 }
 
 type remoteCredentials struct {
@@ -78,6 +80,7 @@ type App struct {
 	mainCtx      *ui.Context
 	router       *ui.Router
 	persistPrefs bool
+	prefsSet     func(string, any) error
 	prefs        mobilePrefs
 	restored     savedRoute
 
@@ -168,6 +171,7 @@ type App struct {
 	deleteConfirmRemoveOnly bool
 	deleteConfirmRev        *ui.Signal[int]
 	prefsMu                 sync.Mutex
+	prefsWG                 sync.WaitGroup
 	prefsGen                atomic.Uint64
 
 	// 当前会话工作区、用量与浮层。
@@ -210,32 +214,64 @@ func Run() error {
 	return mygo.App.Run()
 }
 
-func loadMobilePrefs(persist bool) mobilePrefs {
+func loadMobilePrefs(get func(string, any) bool) mobilePrefs {
 	p := mobilePrefs{Theme: mygo.ThemeSystem, Palette: kit.DefaultScheme}
-	if !persist {
+	if get == nil {
 		return p
 	}
 	var saved mobilePrefs
-	if preferences.Get(prefsKey, &saved) {
+	if get(prefsKey, &saved) {
 		if saved.Theme == mygo.ThemeLight || saved.Theme == mygo.ThemeDark {
 			p.Theme = saved.Theme
 		}
 		if saved.Palette != "" {
 			p.Palette = kit.SchemeChoices[kit.SchemeIndex(saved.Palette)].ID
 		}
+		p.CollapsedGroups = cleanCollapsedGroups(saved.CollapsedGroups)
 	}
 	return p
 }
 
+func cleanCollapsedGroups(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, path := range paths {
+		if path == "" || seen[path] {
+			continue
+		}
+		seen[path] = true
+		out = append(out, path)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func newApp(persist bool) *App {
+	if !persist {
+		return newAppWithPrefs(false, nil, nil)
+	}
+	return newAppWithPrefs(true, preferences.Get, preferences.Set)
+}
+
+func newAppWithPrefs(
+	persistSecrets bool,
+	prefsGet func(string, any) bool,
+	prefsSet func(string, any) error,
+) *App {
 	registerEmbeddedFonts()
-	p := loadMobilePrefs(persist)
+	p := loadMobilePrefs(prefsGet)
 	router := newMobileRouter()
 	a := &App{
 		router:       router,
-		persistPrefs: persist,
+		persistPrefs: persistSecrets,
+		prefsSet:     prefsSet,
 		prefs:        p,
-		booting:      persist,
+		booting:      persistSecrets,
 		inForeground: true,
 		themeCfg: ui.NewSignal(kit.ThemeConfig{
 			Palette:  p.Palette,
@@ -253,7 +289,7 @@ func newApp(persist bool) *App {
 		scannerCam:         ui.NewSignal[*camera.Camera](nil),
 		scannerOpen:        ui.NewSignal(false),
 		drawerOpen:         ui.NewSignal(false),
-		collapsedGroups:    ui.NewSet[string](),
+		collapsedGroups:    ui.NewSet(p.CollapsedGroups...),
 		expandedGroups:     ui.NewSet[string](),
 		sessionsRefreshing: ui.NewSignal(false),
 		sessionsRev:        ui.NewSignal(0),
@@ -427,6 +463,7 @@ func (a *App) closeAll() {
 		a.client = nil
 		go func() { _ = cli.Close() }()
 	}
+	a.prefsWG.Wait()
 }
 
 func (a *App) startBootGrace(c *ui.Context) {
@@ -469,19 +506,21 @@ func (a *App) post(fn func()) {
 }
 
 func (a *App) savePrefs() {
-	if !a.persistPrefs {
+	if a.prefsSet == nil {
 		return
 	}
 	p := a.prefs
+	p.CollapsedGroups = slices.Clone(a.prefs.CollapsedGroups)
+	set := a.prefsSet
 	gen := a.prefsGen.Add(1)
-	go func() {
+	a.prefsWG.Go(func() {
 		a.prefsMu.Lock()
 		defer a.prefsMu.Unlock()
 		if a.prefsGen.Load() != gen {
 			return
 		}
-		_ = preferences.Set(prefsKey, p)
-	}()
+		_ = set(prefsKey, p)
+	})
 }
 
 func (a *App) loadCredentialsAndConnect() {

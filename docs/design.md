@@ -206,7 +206,7 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 
 - **`cmd/atlas-cli`**：独立只读二进制（编译产物 `atlas`），按平台置于 `resources/<os>-<arch>/bin/` 随桌面应用打包签名。通过 `store.OpenReadOnly` 提供 `history list/search/show/tool`，输出受 10 KiB 上限保护并支持超长单行 `--byte-offset` 续读。
 - **`schedule`**：只负责任务规则存取与触发点计算（本机时区、5 分钟容忍窗口、不重复触发）；由桌面进程定时轮询驱动，到点创建内置 `scheduled` 会话并发出内容。
-- **`gui`**：桌面端（`gui/desktop`）与移动端（`gui/mobile`）共享 `gui/kit`，均只在主线程读写界面状态，后台请求结果经 `Window.Update` 回到主线程并在界面切换后丢弃过期结果。桌面端除经 `protocol` 驱动内置与外部会话外，本地实现检查器（只读 Git 更改对比、文件编辑器/预览、工作目录终端）、Git 分支与工作树隔离（分支切换与同工作树运行互斥）、后台空闲会话回收（仅回收支持重载的会话，LRU 释放监视器与订阅）、独立设置窗口（含 CLI 手动安装/卸载、远程访问与外部 Agent 管理）与内置更新；详细桌面交互与视觉标准见 [gui.md](gui.md)。移动端不运行本地 Agent 与 SQLite，仅通过 `ws.Client` 控制远端桌面实例，使用 `mygo.Secrets` 持久化配对凭据（地址、指纹与令牌）、`plugins/preferences` 持久化外观偏好，并在应用回前台或网络恢复时自动重连并经 `OpenSession` 与 `ListHistory` 追平会话状态。
+- **`gui`**：桌面端（`gui/desktop`）与移动端（`gui/mobile`）共享 `gui/kit`，均只在主线程读写界面状态，后台请求结果经 `Window.Update` 回到主线程并在界面切换后丢弃过期结果。桌面端除经 `protocol` 驱动内置与外部会话外，本地实现检查器（只读 Git 更改对比、文件编辑器/预览、工作目录终端）、Git 分支与工作树隔离（分支切换与同工作树运行互斥）、后台空闲会话回收（仅回收支持重载的会话，LRU 释放监视器与订阅）、独立设置窗口（含 CLI 手动安装/卸载、远程访问与外部 Agent 管理）与内置更新；详细桌面交互与视觉标准见 [gui.md](gui.md)。移动端不运行本地 Agent 与 SQLite，仅通过 `ws.Client` 控制远端桌面实例，使用 `mygo.Secrets` 持久化配对凭据（地址、指纹与令牌）、`plugins/preferences` 持久化外观与抽屉分组折叠偏好，并在应用回前台或网络恢复时自动重连并经 `OpenSession` 与 `ListHistory` 追平会话状态。
 - **系统终端中的 CLI**：由用户在设置中安装或卸载。macOS 和 Linux 使用指向随包 CLI 的符号链接。Windows 将随包 CLI 所在目录加入用户 `PATH`，排在旧版副本目录之前。卸载命令行工具时只移除 Atlas 添加的条目，Windows 安装包的卸载程序复用同一清理逻辑。各平台的 CLI 均随桌面应用原地更新。
 
 ## 测试策略与自动测试范围
