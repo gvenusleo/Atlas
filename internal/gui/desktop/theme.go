@@ -50,9 +50,10 @@ const (
 	treeIndent      = 14  // 树每深一层缩进的宽度
 	barGap          = space1
 
-	sidebarMin     = 200 // 侧栏可拖动到的最小宽度
-	sidebarMax     = 360 // 侧栏可拖动到的最大宽度
-	sidebarDefault = 240 // 侧栏默认宽度，双击分隔条恢复
+	sidebarMin        = 200    // 侧栏可拖动到的最小宽度
+	sidebarMax        = 360    // 侧栏可拖动到的最大宽度
+	sidebarDefault    = 240    // 侧栏默认宽度，双击分隔条恢复
+	dragStartDistance = space2 // 可点击排序项的起拖距离，避免轻点时微移误触发拖拽
 
 	disabledAlpha = kit.DisabledAlpha
 
@@ -119,6 +120,15 @@ var (
 	activeFillStyle      = kit.ActiveFillStyle
 	selectedFillStyle    = kit.SelectedFillStyle
 	topSubtleBorderStyle = kit.TopSubtleBorderStyle
+	// dragCopyStyle 是拖拽排序副本的悬浮卡片外观，覆盖原位降透明占位态并保持 1px 浮层描边。
+	dragCopyStyle = s.Of(
+		s.Opacity(1),
+		s.Background(tokenSurfaceElevated),
+		s.Radius(radiusSM),
+		s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border),
+		popoverShadowAttr,
+	)
 
 	schemeByID         = kit.SchemeByID
 	schemeIndex        = kit.SchemeIndex

@@ -157,6 +157,9 @@ func tabStrip[T any](
 				})).
 				Label(func() string { return spec.label(item) }).
 				OnDragging(func(d bool) { dragging.Set(d) })
+			if spec.onReorder != nil {
+				tab.DragStartDistance(dragStartDistance).DragLook(dragCopyStyle)
+			}
 			if spec.dirty != nil {
 				tab.Description(func() string {
 					if spec.dirty(item) {
