@@ -1159,3 +1159,165 @@ func TestClientCompactionSeparatesAgentMessages(t *testing.T) {
 		t.Fatalf("压缩前后的助手回复被错误合并：replies=%v updates=%+v", replies, full.Updates)
 	}
 }
+
+func sendPrePromptPrelude(
+	ctx context.Context, conn *acp.AgentSideConnection, sid acp.SessionId,
+) {
+	updates := []acp.SessionUpdate{
+		{AgentMessageChunk: &acp.SessionUpdateAgentMessageChunk{
+			SessionUpdate: "agent_message_chunk", Content: acp.TextBlock("pi v1.0 startup"),
+		}},
+		{AgentThoughtChunk: &acp.SessionUpdateAgentThoughtChunk{
+			SessionUpdate: "agent_thought_chunk", Content: acp.TextBlock("boot thought"),
+		}},
+		{ToolCall: &acp.SessionUpdateToolCall{
+			SessionUpdate: "tool_call", ToolCallId: "boot-tc", Title: "boot",
+		}},
+		{Notice: &acp.SessionUpdateNotice{
+			SessionUpdate: "notice", Severity: acp.NoticeSeverityInfo, Title: "启动公告",
+		}},
+		{SessionInfoUpdate: &acp.SessionSessionInfoUpdate{
+			SessionUpdate: "session_info_update", Title: acp.PatchSet("New Session"),
+		}},
+		{CompactionUpdate: &acp.SessionCompactionUpdate{
+			SessionUpdate: "compaction_update", CompactionId: "boot-cmp",
+			Status: acp.CompactionStatusInProgress,
+		}},
+		{UsageUpdate: &acp.SessionUsageUpdate{
+			SessionUpdate: "usage_update", Used: 0, Size: 200000,
+		}},
+		{AvailableCommandsUpdate: &acp.SessionAvailableCommandsUpdate{
+			SessionUpdate: "available_commands_update",
+			AvailableCommands: []acp.AvailableCommand{
+				{Name: "compact", Description: "压缩上下文"},
+			},
+		}},
+	}
+	for _, u := range updates {
+		_ = conn.SessionUpdate(ctx, acp.SessionNotification{SessionId: sid, Update: u})
+	}
+}
+
+func TestACPClientIgnoresPrePromptContentUpdates(t *testing.T) {
+	t.Parallel()
+	fa := &fakeAgent{}
+	dial, _ := pipeDial(fa)
+
+	var mu sync.Mutex
+	var notes []protocol.Notification
+	touched := 0
+	cmdsReady := make(chan struct{}, 1)
+	turnDone := make(chan protocol.RunStateUpdate, 2)
+	cli := acpclient.New(config.AgentConfig{
+		ID: "fake", Name: "Fake", Command: "fake", Enabled: true,
+	}, acpclient.Options{
+		Dial: dial,
+		OnNotify: func(n protocol.Notification) {
+			mu.Lock()
+			notes = append(notes, n)
+			mu.Unlock()
+			switch u := n.Update.(type) {
+			case protocol.AvailableCommandsUpdate:
+				select {
+				case cmdsReady <- struct{}{}:
+				default:
+				}
+			case protocol.RunStateUpdate:
+				if !u.Running {
+					turnDone <- u
+				}
+			}
+		},
+		OnSessionTouched: func(protocol.SessionInfo, bool) {
+			mu.Lock()
+			touched++
+			mu.Unlock()
+		},
+	})
+	defer func() { _ = cli.Close(context.Background()) }()
+
+	ctx := t.Context()
+	created, err := cli.NewSession(ctx, protocol.NewSessionRequest{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatalf("NewSession 失败：%v", err)
+	}
+	fa.mu.Lock()
+	conn := fa.conn
+	fa.mu.Unlock()
+	sendPrePromptPrelude(ctx, conn, acp.SessionId(created.SessionID))
+	select {
+	case <-cmdsReady:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待空白会话准备态命令更新超时")
+	}
+	assertPrePromptDraftClean(t, cli, created.SessionID, &mu, &notes, &touched)
+	assertFirstPromptDeliversReply(t, ctx, cli, created.SessionID, turnDone, &mu, &notes, &touched)
+}
+
+func assertFirstPromptDeliversReply(
+	t *testing.T, ctx context.Context, cli *acpclient.Client, sid string,
+	turnDone <-chan protocol.RunStateUpdate,
+	mu *sync.Mutex, notes *[]protocol.Notification, touched *int,
+) {
+	t.Helper()
+	if _, err := cli.SendPrompt(ctx, protocol.SendPromptRequest{
+		SessionID: sid, Prompt: []protocol.ContentBlock{protocol.Text("你好")},
+	}); err != nil {
+		t.Fatalf("SendPrompt 失败：%v", err)
+	}
+	select {
+	case rs := <-turnDone:
+		if rs.StopReason != protocol.StopEndTurn || rs.Error != "" {
+			t.Fatalf("首轮运行结束状态异常：%+v", rs)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待首轮结束超时")
+	}
+	mu.Lock()
+	hasReply := slices.ContainsFunc(*notes, func(n protocol.Notification) bool {
+		u, ok := n.Update.(protocol.AgentMessageChunk)
+		return ok && u.Content.Text == "回复:你好"
+	})
+	gotTouched := *touched
+	mu.Unlock()
+	if !hasReply || gotTouched == 0 {
+		t.Fatalf("首条消息后未正常接收回复或索引触达：hasReply=%v touched=%d",
+			hasReply, gotTouched)
+	}
+}
+
+func assertPrePromptDraftClean(
+	t *testing.T, cli *acpclient.Client, sid string,
+	mu *sync.Mutex, notes *[]protocol.Notification, touched *int,
+) {
+	t.Helper()
+	mu.Lock()
+	snapshot := slices.Clone(*notes)
+	gotTouched := *touched
+	mu.Unlock()
+	var hasUsage, hasCmds bool
+	for _, n := range snapshot {
+		switch n.Update.(type) {
+		case protocol.UsageUpdate:
+			hasUsage = true
+		case protocol.AvailableCommandsUpdate:
+			hasCmds = true
+		case protocol.AgentMessageChunk, protocol.AgentThoughtChunk, protocol.ToolCall,
+			protocol.Notice, protocol.SessionInfoUpdate, protocol.CompactionUpdate:
+			t.Fatalf("空白新会话未发消息前不应推送 %T：%#v", n.Update, n.Update)
+		}
+	}
+	if !hasUsage || !hasCmds {
+		t.Fatalf("空白新会话准备态元信息缺失：usage=%v cmds=%v", hasUsage, hasCmds)
+	}
+	if gotTouched != 0 {
+		t.Fatalf("空白新会话未发消息前不应触达会话索引：touched=%d", gotTouched)
+	}
+	hist, err := cli.ListHistory(sid, 0, 10)
+	if err != nil {
+		t.Fatalf("ListHistory 失败：%v", err)
+	}
+	if len(hist.Updates) != 0 {
+		t.Fatalf("空白新会话未发消息前历史应为空，实际：%+v", hist.Updates)
+	}
+}
