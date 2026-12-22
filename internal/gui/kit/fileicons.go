@@ -2,6 +2,7 @@ package kit
 
 import (
 	"cmp"
+	"maps"
 	"path"
 	"strings"
 
@@ -183,7 +184,7 @@ var fileIconNames = map[string]string{
 // fileIcons 是用到的文件类型图标，按图标名；启动时就全部解析，图标名写错在这时就暴露。
 var fileIcons = func() map[string]*ui.SVG {
 	icons := map[string]*ui.SVG{"document": Icon("material/document")}
-	for _, name := range fileIconNames {
+	for name := range maps.Values(fileIconNames) {
 		if icons[name] == nil {
 			icons[name] = Icon("material/" + name)
 		}
@@ -193,6 +194,7 @@ var fileIcons = func() map[string]*ui.SVG {
 
 // FileIcon 返回路径对应的图标：目录用 FolderIcon，文件按名称或扩展名匹配 Material 图标。
 func FileIcon(p string) *ui.SVG {
+	p = strings.ReplaceAll(p, "\\", "/")
 	if strings.HasSuffix(p, "/") {
 		return FolderIcon
 	}

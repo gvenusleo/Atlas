@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"path"
 	"path/filepath"
@@ -15,9 +16,12 @@ import (
 	"unicode"
 )
 
-// PathMention 格式化指向工作区路径的 @ 引用；路径含空白或引号时自动加引号。
+// PathMention 格式化指向工作区路径的 @ 引用；路径含空白、引号或 # 时自动加引号。
 func PathMention(p string) string {
-	if strings.ContainsRune(p, '"') || strings.ContainsFunc(p, unicode.IsSpace) {
+	if p == "" {
+		return ""
+	}
+	if strings.ContainsAny(p, "\"#") || strings.ContainsFunc(p, unicode.IsSpace) {
 		p = strconv.Quote(p)
 	}
 	return "@" + p
@@ -25,14 +29,16 @@ func PathMention(p string) string {
 
 // NormalizeRelativePath 将目标路径规范为相对 cwd 的正斜杠路径，兼容 Unix 与 Windows 分隔符及盘符。
 func NormalizeRelativePath(cwd, targetPath string) string {
-	normTarget := strings.ReplaceAll(targetPath, "\\", "/")
-	normCwd := strings.TrimSuffix(strings.ReplaceAll(cwd, "\\", "/"), "/")
+	normTarget := cleanSlashPath(targetPath)
+	normCwd := strings.TrimSuffix(cleanSlashPath(cwd), "/")
 	if normCwd != "" {
-		if normTarget == normCwd {
-			return "."
-		}
-		if rest, ok := strings.CutPrefix(normTarget, normCwd+"/"); ok {
-			return rest
+		if samePlatformPrefix(normTarget, normCwd) {
+			if len(normTarget) == len(normCwd) {
+				return "."
+			}
+			if normTarget[len(normCwd)] == '/' {
+				return normTarget[len(normCwd)+1:]
+			}
 		}
 	}
 	if filepath.IsAbs(targetPath) {
@@ -41,14 +47,63 @@ func NormalizeRelativePath(cwd, targetPath string) string {
 	return normTarget
 }
 
+func cleanSlashPath(p string) string {
+	s := strings.ReplaceAll(p, "\\", "/")
+	if s == "" {
+		return ""
+	}
+	return path.Clean(s)
+}
+
+func samePlatformPrefix(target, cwd string) bool {
+	if len(target) < len(cwd) {
+		return false
+	}
+	if len(cwd) >= 2 && cwd[1] == ':' && len(target) >= 2 && target[1] == ':' {
+		return strings.EqualFold(target[:2], cwd[:2]) && target[2:len(cwd)] == cwd[2:]
+	}
+	return strings.HasPrefix(target, cwd)
+}
+
 // QuotePathRef 格式化纯路径引用（相对 cwd）。
 func QuotePathRef(cwd, targetPath string) string {
 	return PathMention(NormalizeRelativePath(cwd, targetPath))
 }
 
+// QuoteLinesLabel 返回引用代码行或差异新侧行号的按钮文案。
+func QuoteLinesLabel(start, end int) string {
+	if end < start {
+		start, end = end, start
+	}
+	if end > start {
+		return fmt.Sprintf("引用 L%d-L%d", start, end)
+	}
+	return fmt.Sprintf("引用 L%d", start)
+}
+
+// QuoteOldLinesLabel 返回引用差异旧侧行号的按钮文案。
+func QuoteOldLinesLabel(start, end int) string {
+	if end < start {
+		start, end = end, start
+	}
+	if end > start {
+		return fmt.Sprintf("引用旧版 L%d-L%d", start, end)
+	}
+	return fmt.Sprintf("引用旧版 L%d", start)
+}
+
 // QuoteLinesRef 格式化源码或工作区新侧的行号引用（@path#Lstart[-Lend]）。
 func QuoteLinesRef(cwd, targetPath string, start, end int) string {
 	base := QuotePathRef(cwd, targetPath)
+	if base == "" {
+		return ""
+	}
+	if end < start && end > 0 {
+		start, end = end, start
+	}
+	if start <= 0 {
+		return base
+	}
 	if end > start {
 		return fmt.Sprintf("%s#L%d-L%d", base, start, end)
 	}
@@ -58,6 +113,15 @@ func QuoteLinesRef(cwd, targetPath string, start, end int) string {
 // QuoteOldLinesRef 格式化差异旧侧的行号引用。
 func QuoteOldLinesRef(cwd, targetPath string, start, end int) string {
 	base := QuotePathRef(cwd, targetPath)
+	if base == "" {
+		return ""
+	}
+	if end < start && end > 0 {
+		start, end = end, start
+	}
+	if start <= 0 {
+		return base
+	}
 	if end > start {
 		return fmt.Sprintf("%s（旧版 L%d-L%d）", base, start, end)
 	}
@@ -67,6 +131,15 @@ func QuoteOldLinesRef(cwd, targetPath string, start, end int) string {
 // QuoteCommitLinesRef 格式化历史提交的行号引用。
 func QuoteCommitLinesRef(cwd, targetPath, shortHash string, start, end int) string {
 	base := QuotePathRef(cwd, targetPath)
+	if base == "" {
+		return ""
+	}
+	if end < start && end > 0 {
+		start, end = end, start
+	}
+	if start <= 0 {
+		return base
+	}
 	tag := "提交"
 	if shortHash != "" {
 		tag = "提交 " + shortHash
@@ -111,11 +184,14 @@ func buildRawTree(paths []string) (rawKids map[string][]string, rawTop []string)
 	rawKids = map[string][]string{}
 	linked := map[string]bool{}
 	for _, p := range paths {
-		item := p
+		item := path.Clean(strings.ReplaceAll(p, "\\", "/"))
+		if item == "" || item == "." || item == "/" {
+			continue
+		}
 		for !linked[item] {
 			linked[item] = true
 			dir := path.Dir(strings.TrimSuffix(item, "/"))
-			if dir == "." {
+			if dir == "." || dir == "/" {
 				rawTop = append(rawTop, item)
 				break
 			}
@@ -160,7 +236,7 @@ func (t *CompactTree) sortNodes(top []string) {
 	}
 	slices.SortFunc(top, byName)
 	t.Roots = top
-	for _, items := range t.Kids {
+	for items := range maps.Values(t.Kids) {
 		slices.SortFunc(items, byName)
 	}
 }
@@ -220,17 +296,21 @@ func ParseCSV(text string, comma rune) CSVTable {
 			table.Err = err.Error()
 			return table
 		}
-		if len(record) > CSVMaxCols {
-			record = record[:CSVMaxCols]
-			table.ColsCut = true
-		}
 		if table.Head == nil {
+			if len(record) > CSVMaxCols {
+				record = record[:CSVMaxCols]
+				table.ColsCut = true
+			}
 			table.Head = record
 			continue
 		}
 		if len(table.Rows) == CSVMaxRows {
 			table.RowsCut = true
 			return table
+		}
+		if len(record) > CSVMaxCols {
+			record = record[:CSVMaxCols]
+			table.ColsCut = true
 		}
 		table.Rows = append(table.Rows, record)
 	}
@@ -296,7 +376,7 @@ func (t CSVTable) parseNumbers(col int) ([]float64, bool) {
 			continue
 		}
 		v, err := strconv.ParseFloat(s, 64)
-		if err != nil {
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 			return nil, false
 		}
 		if vals == nil {

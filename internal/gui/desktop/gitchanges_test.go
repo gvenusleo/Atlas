@@ -40,6 +40,7 @@ func writeTestFile(t *testing.T, dir, rel, content string) {
 }
 
 func TestLoadChangesScopesAndRename(t *testing.T) {
+	t.Parallel()
 	repo := t.TempDir()
 	runGit(t, repo, "init", "-b", "main")
 	writeTestFile(t, repo, "a/b/old.txt",

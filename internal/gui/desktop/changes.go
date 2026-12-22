@@ -739,7 +739,7 @@ func (cp *changePanel) rebuildVisible() {
 			matched = append(matched, f)
 		}
 	}
-	cp.buildCompactTree(matched)
+	order := cp.buildCompactTree(matched)
 	visible := make(map[string]bool, len(matched))
 	for _, f := range matched {
 		visible[f.Path] = true
@@ -748,8 +748,7 @@ func (cp *changePanel) rebuildVisible() {
 	if !present {
 		cp.selected = cp.findRemainingIn(visible)
 	}
-	cp.paths = cp.paths[:0]
-	cp.appendFiles(cp.roots)
+	cp.paths = order
 	if !present {
 		if cp.selected == "" && len(cp.paths) > 0 {
 			cp.selected = cp.paths[0]
@@ -759,8 +758,8 @@ func (cp *changePanel) rebuildVisible() {
 	cp.choose(cp.selected)
 }
 
-// buildCompactTree 复用 kit.BuildCompactTree 构造单支目录压缩树。
-func (cp *changePanel) buildCompactTree(files []fileChange) {
+// buildCompactTree 复用 kit.BuildCompactTree 构造单支目录压缩树并返回展开后的叶子顺序。
+func (cp *changePanel) buildCompactTree(files []fileChange) []string {
 	paths := make([]string, len(files))
 	for i, f := range files {
 		paths[i] = f.Path
@@ -777,13 +776,11 @@ func (cp *changePanel) buildCompactTree(files []fileChange) {
 			}
 		}
 	}
+	return tree.Order
 }
 
 func (cp *changePanel) nodeLabel(item string) string {
-	if label, ok := cp.labels[item]; ok {
-		return label
-	}
-	return path.Base(strings.TrimSuffix(item, "/"))
+	return kit.CompactTree{Labels: cp.labels}.NodeLabel(item)
 }
 
 func (cp *changePanel) findRemainingIn(visible map[string]bool) string {
@@ -802,16 +799,6 @@ func (cp *changePanel) findRemainingIn(visible map[string]bool) string {
 		}
 	}
 	return ""
-}
-
-func (cp *changePanel) appendFiles(items []string) {
-	for _, item := range items {
-		if isDirNode(item) {
-			cp.appendFiles(cp.kids[item])
-		} else {
-			cp.paths = append(cp.paths, item)
-		}
-	}
 }
 
 func (cp *changePanel) revealFile() {

@@ -1,7 +1,6 @@
 package desktop
 
 import (
-	"fmt"
 	"path"
 	"path/filepath"
 	"slices"
@@ -161,29 +160,15 @@ func insertFileMentions(ch *chat, input *ui.TextAreaElement, paths []string) {
 	ch.input = ch.inputSig.Peek()
 }
 
-func quoteLinesLabel(start, end int) string {
-	if end > start {
-		return fmt.Sprintf("引用 L%d-L%d", start, end)
-	}
-	return fmt.Sprintf("引用 L%d", start)
-}
-
-func quoteOldLinesLabel(start, end int) string {
-	if end > start {
-		return fmt.Sprintf("引用旧版 L%d-L%d", start, end)
-	}
-	return fmt.Sprintf("引用旧版 L%d", start)
-}
+func quoteLinesLabel(start, end int) string    { return kit.QuoteLinesLabel(start, end) }
+func quoteOldLinesLabel(start, end int) string { return kit.QuoteOldLinesLabel(start, end) }
 
 func (a *App) quotePathToComposer(ch *chat, targetPath string) bool {
 	if ch.loading || (ch.queueEditing != nil && ch.queueEditing.saving) {
 		a.showToast("当前无法插入引用，请稍后再试")
 		return false
 	}
-	if filepath.IsAbs(targetPath) {
-		targetPath = relOrAbs(ch.cwd, targetPath)
-	}
-	return a.appendComposerRef(ch, pathMention(filepath.ToSlash(targetPath)))
+	return a.appendComposerRef(ch, kit.QuotePathRef(ch.cwd, targetPath))
 }
 
 func (a *App) quoteLinesToComposer(ch *chat, targetPath string, start, end int) bool {
@@ -191,14 +176,7 @@ func (a *App) quoteLinesToComposer(ch *chat, targetPath string, start, end int) 
 		a.showToast("当前无法插入引用，请稍后再试")
 		return false
 	}
-	if filepath.IsAbs(targetPath) {
-		targetPath = relOrAbs(ch.cwd, targetPath)
-	}
-	ref := fmt.Sprintf("%s#L%d", pathMention(filepath.ToSlash(targetPath)), start)
-	if end > start {
-		ref = fmt.Sprintf("%s#L%d-L%d", pathMention(filepath.ToSlash(targetPath)), start, end)
-	}
-	return a.appendComposerRef(ch, ref)
+	return a.appendComposerRef(ch, kit.QuoteLinesRef(ch.cwd, targetPath, start, end))
 }
 
 func (a *App) quoteOldLinesToComposer(ch *chat, targetPath string, start, end int) bool {
@@ -206,14 +184,7 @@ func (a *App) quoteOldLinesToComposer(ch *chat, targetPath string, start, end in
 		a.showToast("当前无法插入引用，请稍后再试")
 		return false
 	}
-	if filepath.IsAbs(targetPath) {
-		targetPath = relOrAbs(ch.cwd, targetPath)
-	}
-	ref := fmt.Sprintf("%s（旧版 L%d）", pathMention(filepath.ToSlash(targetPath)), start)
-	if end > start {
-		ref = fmt.Sprintf("%s（旧版 L%d-L%d）", pathMention(filepath.ToSlash(targetPath)), start, end)
-	}
-	return a.appendComposerRef(ch, ref)
+	return a.appendComposerRef(ch, kit.QuoteOldLinesRef(ch.cwd, targetPath, start, end))
 }
 
 func (a *App) quoteCommitLinesToComposer(
@@ -223,19 +194,9 @@ func (a *App) quoteCommitLinesToComposer(
 		a.showToast("当前无法插入引用，请稍后再试")
 		return false
 	}
-	if filepath.IsAbs(targetPath) {
-		targetPath = relOrAbs(ch.cwd, targetPath)
-	}
-	tag := "提交"
-	if shortHash != "" {
-		tag = "提交 " + shortHash
-	}
-	ref := fmt.Sprintf("%s（%s L%d）", pathMention(filepath.ToSlash(targetPath)), tag, start)
-	if end > start {
-		ref = fmt.Sprintf("%s（%s L%d-L%d）",
-			pathMention(filepath.ToSlash(targetPath)), tag, start, end)
-	}
-	return a.appendComposerRef(ch, ref)
+	return a.appendComposerRef(
+		ch, kit.QuoteCommitLinesRef(ch.cwd, targetPath, shortHash, start, end),
+	)
 }
 
 func (a *App) appendComposerRef(ch *chat, ref string) bool {

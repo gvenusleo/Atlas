@@ -24,9 +24,11 @@ const (
 	detachedHead = workspace.BranchDetached
 )
 
-func findGitRoot(cwd string) string                   { return workspace.FindGitRoot(cwd) }
-func findRepos(cwd string) []string                   { return workspace.FindRepos(cwd) }
-func scanRepos(cwd string, stopAtFirst bool) []string { return workspace.ScanRepos(cwd, stopAtFirst) }
+func findGitRoot(cwd string) string { return workspace.FindGitRoot(cwd) }
+func findRepos(cwd string) []string { return workspace.FindRepos(cwd) }
+func scanRepos(cwd string, stopAtFirst bool) []string {
+	return workspace.ScanRepos(cwd, stopAtFirst)
+}
 func gitOut(ctx context.Context, dir string, args ...string) ([]byte, error) {
 	return workspace.GitOut(ctx, dir, args...)
 }

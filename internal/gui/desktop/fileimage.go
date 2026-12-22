@@ -7,35 +7,23 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
-	"strings"
 
 	"github.com/egoist/mygo/ui"
 
 	"github.com/gvenusleo/atlas/internal/imaging"
+	"github.com/gvenusleo/atlas/internal/workspace"
 )
 
 // 图片的限制。位图解码后长边缩到 imageEdge 以内，高分屏也够清楚。
 const (
-	imageMaxBytes = 20 << 20
+	imageMaxBytes = workspace.ImageMaxBytes
 	imageEdge     = 2048
 )
 
-// errImageTooBig 说明图片文件超过了 imageMaxBytes，读的时候才发现。
-var errImageTooBig = errors.New("图片太大")
+var errImageTooBig = workspace.ErrImageTooBig
 
-// fileRasterExts 是文件面板按位图读取的图片扩展名，与 imaging 解得了的格式一致。
-// 附件的 imageExts（attach.go）是另一回事，那是能发给模型的图片。
-var fileRasterExts = []string{"png", "jpg", "jpeg", "webp", "gif"}
-
-// isRaster 报告路径是不是要按位图读取的图片。SVG 是可编辑的文本，走文本那条路，
-// 预览另算（parseSVG）。
-func isRaster(p string) bool {
-	return slices.Contains(fileRasterExts, strings.TrimPrefix(extOf(p), "."))
-}
-
-// isSVG 报告路径是不是 SVG。
-func isSVG(p string) bool { return extOf(p) == ".svg" }
+func isRaster(p string) bool { return workspace.IsRaster(p) }
+func isSVG(p string) bool    { return workspace.IsSVG(p) }
 
 // svgImage 是把 SVG 文本解析成图的结果：src 不为空时画它，note 不为空时是解析失败的原因。
 type svgImage struct {
@@ -104,14 +92,8 @@ func decodePreviewImage(data []byte, svg bool) (ui.ImageSource, error) {
 	return ui.NewBitmap(img), nil
 }
 
-// readImageData 限制实际读取的大小，文件大小和响应头都可能与内容不符。
-func readImageData(r io.Reader) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, imageMaxBytes+1))
-	if err == nil && len(data) > imageMaxBytes {
-		return nil, errImageTooBig
-	}
-	return data, err
-}
+// readImageData 委托 workspace.ReadImageData 限制实际读取大小。
+func readImageData(r io.Reader) ([]byte, error) { return workspace.ReadImageData(r) }
 
 // decodeImagePath 从磁盘重新读取并缩放解码位图，供 ReleasePixelsWith 按需恢复像素。
 func decodeImagePath(p string, edge int) (image.Image, error) {
@@ -146,7 +128,5 @@ func releaseBitmapFromPath(c *ui.Context, src ui.ImageSource, p string, edge int
 	})
 }
 
-// noteOf 把错误里的完整路径换成文件名，内容区里放不下完整路径。
-func noteOf(p string, err error) string {
-	return strings.ReplaceAll(err.Error(), p, filepath.Base(p))
-}
+// noteOf 委托 workspace.NoteOf 隐藏完整目录路径。
+func noteOf(p string, err error) string { return workspace.NoteOf(p, err) }

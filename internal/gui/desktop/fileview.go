@@ -1,7 +1,6 @@
 package desktop
 
 import (
-	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -11,6 +10,8 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
+
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 )
 
 const imageInset = space4
@@ -18,7 +19,6 @@ const imageInset = space4
 const (
 	csvVirtualMinCols = 12
 	csvColumnWidth    = 120
-	checkerCell       = 8
 )
 
 // filesCard 渲染检查器中的「文件」面板正文：顶部文件标签栏、左侧文件树、右侧文件内容。
@@ -313,22 +313,8 @@ func renderToggle(tb *fileTab) {
 	})
 }
 
-// pathLabel 画文件路径：目录在左可收缩省略，文件名在末尾保持完整可见。
-func pathLabel(rel string) {
-	dir, name := path.Split(rel)
-	dir = strings.ReplaceAll(strings.TrimSuffix(dir, "/"), "/", " / ")
-	ui.Row().Style(
-		s.Grow(1), s.MinWidth(0), s.Gap(space1), s.Align(s.Center), s.Overflow(s.ClipX),
-	).Children(func() {
-		if dir != "" {
-			ui.Text(dir+" /").Style(
-				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
-				s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
-			)
-		}
-		ui.Text(name).Style(s.FontSize(captionSize), s.SingleLine(true), s.NoShrink(true))
-	})
-}
+// pathLabel 委托 kit.PathLabel 画左端省略目录、末尾保留完整文件名的路径。
+func pathLabel(rel string) { kit.PathLabel(rel, captionSize) }
 
 func (a *App) fileBanner(ch *chat, tb *fileTab) {
 	ui.Dynamic(func() {
@@ -592,48 +578,9 @@ func imagePreview(tb *fileTab, src ui.ImageSource) {
 	})
 }
 
-// checkerboardImageFrame 绘制带棋盘格底与细边框的图片预览框，按自然宽度封顶并随可用宽度等比缩放。
+// checkerboardImageFrame 委托 kit.CheckerboardImageFrame 绘制亮暗棋盘格图片预览框。
 func checkerboardImageFrame(src ui.ImageSource, label string) {
-	w, h := ui.ImageSize(src)
-	frame := ui.Column().Style(
-		s.Width(s.Fill),
-		s.Radius(radiusMD), s.BorderWidth(1),
-		s.BorderColor(s.Palette.Border), s.Overflow(s.Clip),
-	)
-	if w > 0 {
-		// MaxWidth 按 border-box 计算，须计入左右各 1 DIP 的边框宽度，避免自然尺寸缩窄或极窄图归零。
-		frame.Style(s.MaxWidth(w + 2))
-	}
-	frame.Draw(func(p *ui.Painter, r ui.Rect) {
-		t := p.Theme()
-		drawCheckerboard(p, r, checkerCell, checkerLight(t), checkerDark(t))
-	})
-	frame.Children(func() {
-		img := ui.Image(func() ui.ImageSource { return src }).Style(s.Width(s.Fill))
-		if w > 0 && h > 0 {
-			img = img.Style(s.Height(s.Auto), s.AspectRatio(w/h))
-		}
-		img.Label(label)
-	})
-}
-
-func drawCheckerboard(p *ui.Painter, r ui.Rect, cell float32, light, dark s.Color) {
-	p.Fill(r, light, 0)
-	cols := int(r.W/cell) + 1
-	rows := int(r.H/cell) + 1
-	for row := range rows {
-		for col := range cols {
-			if (row+col)%2 == 1 {
-				x := r.X + float32(col)*cell
-				y := r.Y + float32(row)*cell
-				w := min(cell, r.X+r.W-x)
-				h := min(cell, r.Y+r.H-y)
-				if w > 0 && h > 0 {
-					p.Fill(ui.Rect{X: x, Y: y, W: w, H: h}, dark, 0)
-				}
-			}
-		}
-	}
+	kit.CheckerboardImageFrame(src, label)
 }
 
 func (a *App) svgPreview(tb *fileTab) {

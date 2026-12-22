@@ -17,7 +17,8 @@ const (
 	maxMyersD = 1024
 )
 
-const badgeHeight = ControlHeightSM - Space1
+// DiffBadgeHeight 是桌面端默认 DiffPill 的高度。
+const DiffBadgeHeight = ControlHeightSM - Space1
 
 // EditDiff 是编辑里一处替换的行级对比。
 type EditDiff struct {
@@ -274,28 +275,35 @@ func HeadLines(str string, n int) string {
 
 // DiffPill 渲染工具或步骤组的增删行统计徽标（+N −M）。
 func DiffPill(counts func() (added, removed int)) ui.Element {
+	return DiffPillSized(counts, DiffBadgeHeight, CaptionSize)
+}
+
+// DiffPillSized 按指定高度与字号渲染增删行统计徽标（+N −M），供桌面与移动端各自对齐高度标尺。
+func DiffPillSized(
+	counts func() (added, removed int), height, fontSize float32,
+) ui.Element {
 	return ui.Row().Style(
-		s.Height(badgeHeight), s.NoShrink(true), s.Radius(RadiusXS), s.Overflow(s.Clip),
+		s.Height(height), s.NoShrink(true), s.Radius(RadiusXS), s.Overflow(s.Clip),
 	).Children(func() {
 		ui.Row().Style(
-			s.Height(badgeHeight), s.Align(s.Center), s.Padding(0, Space1+2),
+			s.Height(height), s.Align(s.Center), s.Padding(0, Space1+2),
 			s.Background(PillBg(s.Palette.Success)),
 		).Children(func() {
 			ui.Text(func() string {
 				ad, _ := counts()
 				return fmt.Sprintf("+%d", ad)
 			}).ContentTransition(ui.ContentTransition{Numeric: true}).
-				Style(s.FontSize(CaptionSize), s.TextColor(s.Palette.Success), s.SingleLine(true))
+				Style(s.FontSize(fontSize), s.TextColor(s.Palette.Success), s.SingleLine(true))
 		})
 		ui.Row().Style(
-			s.Height(badgeHeight), s.Align(s.Center), s.Padding(0, Space1+2),
+			s.Height(height), s.Align(s.Center), s.Padding(0, Space1+2),
 			s.Background(PillBg(s.Palette.Danger)),
 		).Children(func() {
 			ui.Text(func() string {
 				_, rm := counts()
 				return fmt.Sprintf("−%d", rm)
 			}).ContentTransition(ui.ContentTransition{Numeric: true}).
-				Style(s.FontSize(CaptionSize), s.TextColor(s.Palette.Danger), s.SingleLine(true))
+				Style(s.FontSize(fontSize), s.TextColor(s.Palette.Danger), s.SingleLine(true))
 		})
 	})
 }

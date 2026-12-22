@@ -1,7 +1,9 @@
 package kit
 
 import (
+	"path"
 	"slices"
+	"strings"
 
 	"github.com/egoist/mygo/plugins/loading"
 	s "github.com/egoist/mygo/style"
@@ -12,6 +14,8 @@ import (
 const (
 	PaletteSwatchOuter = 14
 	PaletteSwatchInner = 8
+	// CheckerCell 是亮暗图片预览棋盘格的默认单格边长。
+	CheckerCell float32 = 8
 	// SegmentedFill 传入 Segmented 的 width 参数，表示各分段等宽撑满容器宽度。
 	SegmentedFill float32 = -1
 )
@@ -251,5 +255,68 @@ func PagingToastCapsule(label string, fontSize float32) {
 				Style(s.NoShrink(true))
 			ui.Text(label).Style(s.FontSize(fontSize), s.TextColor(s.Palette.TextMuted))
 		})
+	})
+}
+
+// DrawCheckerboard 绘制亮暗自适应棋盘格背景，供图片与 SVG 透明预览复用。
+func DrawCheckerboard(p *ui.Painter, r ui.Rect, cell float32) {
+	t := p.Theme()
+	light, dark := CheckerLight(t), CheckerDark(t)
+	p.Fill(r, light, 0)
+	cols := int(r.W/cell) + 1
+	rows := int(r.H/cell) + 1
+	for row := range rows {
+		for col := range cols {
+			if (row+col)%2 == 1 {
+				x := r.X + float32(col)*cell
+				y := r.Y + float32(row)*cell
+				w := min(cell, r.X+r.W-x)
+				h := min(cell, r.Y+r.H-y)
+				if w > 0 && h > 0 {
+					p.Fill(ui.Rect{X: x, Y: y, W: w, H: h}, dark, 0)
+				}
+			}
+		}
+	}
+}
+
+// CheckerboardImageFrame 绘制带亮暗棋盘格底与细边框的图片预览框，按自然宽度封顶并等比缩放。
+func CheckerboardImageFrame(src ui.ImageSource, label string) ui.Element {
+	w, h := ui.ImageSize(src)
+	frame := ui.Column().Style(
+		s.Width(s.Fill), s.Radius(RadiusMD), s.BorderWidth(1),
+		s.BorderColor(s.Palette.Border), s.Overflow(s.Clip),
+	)
+	if w > 0 {
+		// MaxWidth 按 border-box 计算，须计入左右各 1 DIP 边框，避免极窄图归零。
+		frame.Style(s.MaxWidth(w + 2))
+	}
+	frame.Draw(func(p *ui.Painter, r ui.Rect) {
+		DrawCheckerboard(p, r, CheckerCell)
+	})
+	frame.Children(func() {
+		img := ui.Image(func() ui.ImageSource { return src }).Style(s.Width(s.Fill))
+		if w > 0 && h > 0 {
+			img = img.Style(s.Height(s.Auto), s.AspectRatio(w/h))
+		}
+		img.Label(label)
+	})
+	return frame
+}
+
+// PathLabel 绘制左端省略目录、右侧保留完整文件名的路径标题。
+func PathLabel(rel string, fontSize float32) {
+	dir, name := path.Split(strings.ReplaceAll(rel, "\\", "/"))
+	dir = strings.ReplaceAll(strings.TrimSuffix(dir, "/"), "/", " / ")
+	ui.Row().Style(
+		s.Grow(1), s.MinWidth(0), s.Gap(Space1), s.Align(s.Center), s.Overflow(s.ClipX),
+	).Children(func() {
+		if dir != "" {
+			ui.Text(dir+" /").Style(
+				s.FontSize(fontSize), s.TextColor(s.Palette.TextMuted),
+				s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+			)
+		}
+		ui.Text(name).Style(s.FontSize(fontSize), s.SingleLine(true), s.NoShrink(true))
 	})
 }
