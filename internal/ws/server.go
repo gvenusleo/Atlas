@@ -30,7 +30,7 @@ const (
 	defaultPingInterval   = 20 * time.Second
 	defaultReadLimit      = 32 << 20 // 32 MiB，容纳含图片附件的发送请求与历史页
 	maxConcurrentRequests = 32       // 单连接最大并发 RPC 数量，防止异常客户端无界拉起 goroutine
-	maxConcurrentDiffs    = 4        // 限制服务端并发读取文件对比，避免打满桌面端 git 进程
+	maxWorkspaceOps       = 4        // 限制服务端并发执行重工作区操作（Diff/Changes/大图），避免打满桌面资源
 	compressionThreshold  = 1024     // 1 KiB 以上消息启用 Per-Message Deflate 压缩
 	writeTimeout          = 10 * time.Second
 	cleanupTimeout        = 3 * time.Second
@@ -66,10 +66,10 @@ type ServerStatus struct {
 
 // Server 托管桌面端内置的 WebSocket 远程服务，负责把连接映射到 protocol.Service。
 type Server struct {
-	connect   func(protocol.Subscriber) protocol.Service
-	opts      ServerOptions
-	pathCache *workspace.PathCache
-	diffSem   chan struct{}
+	connect      func(protocol.Subscriber) protocol.Service
+	opts         ServerOptions
+	pathCache    *workspace.PathCache
+	workspaceSem chan struct{}
 
 	lifecycleMu sync.Mutex // 串行化 Start 与 Stop，防止并发启停交错泄漏监听
 
@@ -92,12 +92,12 @@ func NewServer(connect func(protocol.Subscriber) protocol.Service, opts ServerOp
 	opts.PingInterval = cmp.Or(opts.PingInterval, defaultPingInterval)
 	opts.ReadLimit = cmp.Or(opts.ReadLimit, defaultReadLimit)
 	return &Server{
-		connect:   connect,
-		opts:      opts,
-		pathCache: workspace.NewPathCache(),
-		diffSem:   make(chan struct{}, maxConcurrentDiffs),
-		conns:     make(map[*serverConn]struct{}),
-		listeners: make(map[int]func()),
+		connect:      connect,
+		opts:         opts,
+		pathCache:    workspace.NewPathCache(),
+		workspaceSem: make(chan struct{}, maxWorkspaceOps),
+		conns:        make(map[*serverConn]struct{}),
+		listeners:    make(map[int]func()),
 	}
 }
 
@@ -376,6 +376,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		slowCh:       make(chan struct{}, 1),
 		reqSem:       make(chan struct{}, maxConcurrentRequests),
 		openSessions: make(map[string]bool),
+		inflight:     make(map[uint64]context.CancelFunc),
 	}
 	sc.svc = s.connect(sc)
 
@@ -426,6 +427,8 @@ type serverConn struct {
 
 	sessMu       sync.Mutex
 	openSessions map[string]bool
+	reqMu        sync.Mutex
+	inflight     map[uint64]context.CancelFunc
 	reqWG        sync.WaitGroup
 }
 
@@ -490,6 +493,10 @@ func (c *serverConn) readLoop() {
 		if err := json.Unmarshal(data, &req); err != nil {
 			c.close(websocket.StatusInvalidFramePayloadData, "invalid json")
 			return
+		}
+		if req.Cancel != 0 {
+			c.cancelRequest(req.Cancel)
+			continue
 		}
 		if req.ID == 0 || req.Method == "" {
 			continue
@@ -589,16 +596,37 @@ func (c *serverConn) trackSession(id string, open bool) {
 	c.sessMu.Unlock()
 }
 
+func (c *serverConn) cancelRequest(id uint64) {
+	c.reqMu.Lock()
+	cancel := c.inflight[id]
+	c.reqMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (c *serverConn) handleRequest(req frame) {
-	res, err := c.dispatch(req.Method, req.Params)
+	reqCtx, reqCancel := context.WithCancel(c.ctx)
+	c.reqMu.Lock()
+	c.inflight[req.ID] = reqCancel
+	c.reqMu.Unlock()
+	defer func() {
+		c.reqMu.Lock()
+		delete(c.inflight, req.ID)
+		c.reqMu.Unlock()
+		reqCancel()
+	}()
+	res, err := c.dispatch(reqCtx, req.Method, req.Params)
 	c.sendResponse(req.ID, res, err)
 }
 
-func (c *serverConn) dispatch(method string, params jsontext.Value) (any, error) {
+func (c *serverConn) dispatch(
+	ctx context.Context, method string, params jsontext.Value,
+) (any, error) {
 	switch method {
 	case methodSessionNew:
 		return decodeAndCall(params, func(in protocol.NewSessionRequest) (any, error) {
-			out, err := c.svc.NewSession(c.ctx, in)
+			out, err := c.svc.NewSession(ctx, in)
 			if err == nil {
 				c.trackSession(out.SessionID, true)
 			}
@@ -606,7 +634,7 @@ func (c *serverConn) dispatch(method string, params jsontext.Value) (any, error)
 		})
 	case methodSessionOpen:
 		return decodeAndCall(params, func(in protocol.OpenSessionRequest) (any, error) {
-			out, err := c.svc.OpenSession(c.ctx, in)
+			out, err := c.svc.OpenSession(ctx, in)
 			if err == nil {
 				c.trackSession(in.SessionID, true)
 			}
@@ -614,11 +642,11 @@ func (c *serverConn) dispatch(method string, params jsontext.Value) (any, error)
 		})
 	case methodSessionList:
 		return decodeAndCall(params, func(in protocol.ListSessionsRequest) (any, error) {
-			return c.svc.ListSessions(c.ctx, in)
+			return c.svc.ListSessions(ctx, in)
 		})
 	case methodSessionDelete:
 		return decodeAndCall(params, func(in protocol.DeleteSessionRequest) (any, error) {
-			err := c.svc.DeleteSession(c.ctx, in)
+			err := c.svc.DeleteSession(ctx, in)
 			if err == nil {
 				c.trackSession(in.SessionID, false)
 			}
@@ -626,7 +654,7 @@ func (c *serverConn) dispatch(method string, params jsontext.Value) (any, error)
 		})
 	case methodSessionClose:
 		return decodeAndCall(params, func(in protocol.CloseSessionRequest) (any, error) {
-			err := c.svc.CloseSession(c.ctx, in)
+			err := c.svc.CloseSession(ctx, in)
 			if err == nil {
 				c.trackSession(in.SessionID, false)
 			}
@@ -634,72 +662,76 @@ func (c *serverConn) dispatch(method string, params jsontext.Value) (any, error)
 		})
 	case methodSessionRename:
 		return decodeAndCall(params, func(in protocol.RenameSessionRequest) (any, error) {
-			return nil, c.svc.RenameSession(c.ctx, in)
+			return nil, c.svc.RenameSession(ctx, in)
 		})
 	case methodPromptSend, methodPromptQueueUpdate, methodPromptQueueDelete,
 		methodPromptQueueResume, methodTurnCancel, methodConfigSet:
-		return c.dispatchTurn(method, params)
+		return c.dispatchTurn(ctx, method, params)
 	case methodHistoryList:
-		return c.handleListHistory(params)
+		return c.handleListHistory(ctx, params)
 	case methodHistoryUsers:
 		return decodeAndCall(params, func(in protocol.ListUserMessagesRequest) (any, error) {
-			return c.svc.ListUserMessages(c.ctx, in)
+			return c.svc.ListUserMessages(ctx, in)
 		})
 	case methodAgentList, methodAgentReconnect, methodAgentAuthenticate, methodAgentQuota:
-		return c.dispatchAgent(method, params)
+		return c.dispatchAgent(ctx, method, params)
 	case methodWorkspaceList, methodWorkspaceTree, methodWorkspaceSearch,
 		methodWorkspaceRead, methodWorkspaceChanges, methodWorkspaceDiff,
 		methodWorkspaceBranches, methodWorkspaceHasRepos:
-		return c.dispatchWorkspace(method, params)
+		return c.dispatchWorkspace(ctx, method, params)
 	default:
 		return nil, fmt.Errorf("%w: %s", protocol.ErrUnsupported, method)
 	}
 }
 
-func (c *serverConn) dispatchTurn(method string, params jsontext.Value) (any, error) {
+func (c *serverConn) dispatchTurn(
+	ctx context.Context, method string, params jsontext.Value,
+) (any, error) {
 	switch method {
 	case methodPromptSend:
 		return decodeAndCall(params, func(in protocol.SendPromptRequest) (any, error) {
-			return c.svc.SendPrompt(c.ctx, in)
+			return c.svc.SendPrompt(ctx, in)
 		})
 	case methodPromptQueueUpdate:
 		return decodeAndCall(params, func(in protocol.UpdateQueuedPromptRequest) (any, error) {
-			return nil, c.svc.UpdateQueuedPrompt(c.ctx, in)
+			return nil, c.svc.UpdateQueuedPrompt(ctx, in)
 		})
 	case methodPromptQueueDelete:
 		return decodeAndCall(params, func(in protocol.DeleteQueuedPromptRequest) (any, error) {
-			return nil, c.svc.DeleteQueuedPrompt(c.ctx, in)
+			return nil, c.svc.DeleteQueuedPrompt(ctx, in)
 		})
 	case methodPromptQueueResume:
 		return decodeAndCall(params, func(in protocol.ResumePromptQueueRequest) (any, error) {
-			return nil, c.svc.ResumePromptQueue(c.ctx, in)
+			return nil, c.svc.ResumePromptQueue(ctx, in)
 		})
 	case methodTurnCancel:
 		return decodeAndCall(params, func(in protocol.CancelTurnRequest) (any, error) {
-			return nil, c.svc.CancelTurn(c.ctx, in)
+			return nil, c.svc.CancelTurn(ctx, in)
 		})
 	default:
 		return decodeAndCall(params, func(in protocol.SetConfigOptionRequest) (any, error) {
-			return c.svc.SetConfigOption(c.ctx, in)
+			return c.svc.SetConfigOption(ctx, in)
 		})
 	}
 }
 
-func (c *serverConn) dispatchAgent(method string, params jsontext.Value) (any, error) {
+func (c *serverConn) dispatchAgent(
+	ctx context.Context, method string, params jsontext.Value,
+) (any, error) {
 	switch method {
 	case methodAgentList:
-		return c.svc.ListAgents(c.ctx, protocol.ListAgentsRequest{})
+		return c.svc.ListAgents(ctx, protocol.ListAgentsRequest{})
 	case methodAgentReconnect:
 		return decodeAndCall(params, func(in protocol.ReconnectAgentRequest) (any, error) {
-			return nil, c.svc.ReconnectAgent(c.ctx, in)
+			return nil, c.svc.ReconnectAgent(ctx, in)
 		})
 	case methodAgentAuthenticate:
 		return decodeAndCall(params, func(in protocol.AuthenticateAgentRequest) (any, error) {
-			return nil, c.svc.AuthenticateAgent(c.ctx, in)
+			return nil, c.svc.AuthenticateAgent(ctx, in)
 		})
 	default:
 		return decodeAndCall(params, func(in protocol.GetAgentQuotaRequest) (any, error) {
-			return c.svc.GetAgentQuota(c.ctx, in)
+			return c.svc.GetAgentQuota(ctx, in)
 		})
 	}
 }
@@ -712,12 +744,12 @@ func decodeAndCall[In any](params jsontext.Value, fn func(In) (any, error)) (any
 	return fn(in)
 }
 
-func (c *serverConn) handleListHistory(params jsontext.Value) (any, error) {
+func (c *serverConn) handleListHistory(ctx context.Context, params jsontext.Value) (any, error) {
 	var in protocol.ListHistoryRequest
 	if err := unmarshalParams(params, &in); err != nil {
 		return nil, err
 	}
-	resp, err := c.svc.ListHistory(c.ctx, in)
+	resp, err := c.svc.ListHistory(ctx, in)
 	if err != nil {
 		return nil, err
 	}
@@ -728,8 +760,8 @@ func (c *serverConn) handleListHistory(params jsontext.Value) (any, error) {
 	return wireListHistoryResponse{Updates: encoded, Oldest: resp.Oldest}, nil
 }
 
-func (c *serverConn) handleListWorkspaces() (ListWorkspacesResponse, error) {
-	sessions, err := c.svc.ListSessions(c.ctx, protocol.ListSessionsRequest{All: true})
+func (c *serverConn) handleListWorkspaces(ctx context.Context) (ListWorkspacesResponse, error) {
+	sessions, err := c.svc.ListSessions(ctx, protocol.ListSessionsRequest{All: true})
 	if err != nil {
 		return ListWorkspacesResponse{}, err
 	}

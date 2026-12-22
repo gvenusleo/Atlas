@@ -128,8 +128,7 @@ func buildDialOptions(target string, opts ClientOptions) (*websocket.DialOptions
 	var out websocket.DialOptions
 	if opts.DialOptions != nil {
 		out = *opts.DialOptions
-	}
-	if out.CompressionMode == 0 {
+	} else {
 		out.CompressionMode = websocket.CompressionNoContextTakeover
 		out.CompressionThreshold = compressionThreshold
 	}
@@ -320,9 +319,20 @@ func (c *Client) call(ctx context.Context, method string, params, out any) error
 		return nil
 	case <-ctx.Done():
 		c.removePending(id)
+		c.sendCancel(id)
 		return ctx.Err()
 	case <-c.done:
 		return cmp.Or(c.Err(), errors.New("连接已关闭"))
+	}
+}
+
+func (c *Client) sendCancel(id uint64) {
+	if id == 0 || c.closed.Load() {
+		return
+	}
+	select {
+	case c.writeCh <- frame{Cancel: id}:
+	default:
 	}
 }
 

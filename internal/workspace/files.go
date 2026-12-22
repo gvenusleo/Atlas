@@ -3,6 +3,7 @@
 package workspace
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/base64"
@@ -14,16 +15,20 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/gvenusleo/atlas/internal/imaging"
-	"github.com/gvenusleo/atlas/internal/tools"
 )
 
 const (
+	// TextMaxBytes 是只读文本预览的单个文件大小上限。
+	TextMaxBytes = 10 << 20
 	// ImageMaxBytes 是预览图片文件的原始大小上限。
 	ImageMaxBytes = 20 << 20
 	// DefaultImageEdge 是远程图片预缩放的默认长边上限。
 	DefaultImageEdge = 1600
+	// MaxImageEdge 是远程图片预缩放允许的最大长边上限。
+	MaxImageEdge = 2048
 )
 
 var (
@@ -38,15 +43,24 @@ type DirEntry struct {
 	IsDir bool   `json:"isDir,omitzero"`
 }
 
-// FileStat 是磁盘文件的修改时间（纳秒）与大小，用于跳过未变更重传。
+// FileStat 是磁盘文件的修改时间（纳秒）、大小与图片预览长边，用于跳过未变更重传。
 type FileStat struct {
 	Mtime int64 `json:"mtime,omitzero"`
 	Size  int64 `json:"size,omitzero"`
+	Edge  int   `json:"edge,omitzero"`
 }
 
 // Same 报告 stat 是否与磁盘信息一致。
 func (s FileStat) Same(info fs.FileInfo) bool {
 	return info != nil && info.ModTime().UnixNano() == s.Mtime && info.Size() == s.Size
+}
+
+// ClampImageEdge 将请求的图片预览长边约束到合法范围 [1, MaxImageEdge]。
+func ClampImageEdge(edge int) int {
+	if edge <= 0 {
+		return DefaultImageEdge
+	}
+	return min(edge, MaxImageEdge)
 }
 
 // FileKind 描述读取后的文件内容形态。
@@ -118,8 +132,11 @@ func FormatBytes(n int64) string {
 }
 
 // ReadDir 读取目录条目：目录在前、文件在后，各自按名称不区分大小写排序，不含 Skipped 条目。
-func ReadDir(dir string) []DirEntry {
-	items, _ := os.ReadDir(dir)
+func ReadDir(dir string) ([]DirEntry, error) {
+	items, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
 	entries := make([]DirEntry, 0, len(items))
 	for _, it := range items {
 		if Skipped(it.Name()) {
@@ -127,7 +144,7 @@ func ReadDir(dir string) []DirEntry {
 		}
 		isDir := it.IsDir()
 		if it.Type()&fs.ModeSymlink != 0 {
-			if info, err := os.Stat(filepath.Join(dir, it.Name())); err == nil {
+			if info, statErr := os.Stat(filepath.Join(dir, it.Name())); statErr == nil {
 				isDir = info.IsDir()
 			}
 		}
@@ -145,7 +162,7 @@ func ReadDir(dir string) []DirEntry {
 			cmp.Compare(x.Name, y.Name),
 		)
 	})
-	return entries
+	return entries, nil
 }
 
 // ReadImageData 限制读取的图片原始大小，防止超大文件耗尽内存。
@@ -158,65 +175,99 @@ func ReadImageData(r io.Reader) ([]byte, error) {
 }
 
 // ReadFile 只读读取目标文件；支持按 known 跳过未变更重传，并对位图按 maxEdge 预缩放。
+// 仅在成功读出有效内容时返回 Stat，避免错误态在修复权限或重试时错误命中 Unchanged。
 func ReadFile(ctx context.Context, p string, maxEdge int, known FileStat) FileContent {
+	if ctx != nil && ctx.Err() != nil {
+		return FileContent{Kind: FileNote, Note: ctx.Err().Error()}
+	}
 	info, err := os.Stat(p)
 	if err != nil {
 		return FileContent{Kind: FileNote, Note: NoteOf(p, err)}
 	}
-	stat := FileStat{Mtime: info.ModTime().UnixNano(), Size: info.Size()}
-	if known.Mtime != 0 && known.Same(info) {
+	edge := 0
+	if IsRaster(p) {
+		edge = ClampImageEdge(maxEdge)
+	}
+	stat := FileStat{Mtime: info.ModTime().UnixNano(), Size: info.Size(), Edge: edge}
+	if known.Mtime != 0 && known.Same(info) && (edge == 0 || known.Edge == edge) {
 		return FileContent{Unchanged: true, Stat: stat}
 	}
 	if IsPDF(p) {
-		return FileContent{
-			Kind: FilePDF,
-			Stat: stat,
-			Note: "移动端暂不支持 PDF 预览，请在桌面端查看",
-		}
+		return FileContent{Kind: FilePDF, Stat: stat}
 	}
 	if IsRaster(p) {
-		return readRasterPreview(p, info, stat, maxEdge)
+		return readRasterPreview(ctx, p, info, stat, edge)
 	}
-	text, readInfo, readErr := tools.ReadText(ctx, p)
-	if readInfo != nil {
-		stat = FileStat{Mtime: readInfo.ModTime().UnixNano(), Size: readInfo.Size()}
-	}
-	if readErr != nil {
-		return FileContent{Kind: FileNote, Stat: stat, Note: NoteOf(p, readErr)}
-	}
-	return FileContent{Kind: FileText, Text: text, Stat: stat}
+	return readTextPreview(ctx, p, info, stat)
 }
 
-func readRasterPreview(p string, info fs.FileInfo, stat FileStat, maxEdge int) FileContent {
+func readTextPreview(ctx context.Context, p string, info fs.FileInfo, stat FileStat) FileContent {
 	if !info.Mode().IsRegular() {
-		return FileContent{Kind: FileNote, Stat: stat, Note: filepath.Base(p) + " 不是普通文件"}
+		return FileContent{Kind: FileNote, Note: filepath.Base(p) + " 不是普通文件"}
+	}
+	if info.Size() > TextMaxBytes {
+		return FileContent{
+			Kind: FileNote,
+			Note: fmt.Sprintf("%s 文件大小超过 %d MiB 限制", filepath.Base(p), TextMaxBytes>>20),
+		}
+	}
+	file, err := os.Open(p)
+	if err != nil {
+		return FileContent{Kind: FileNote, Note: NoteOf(p, err)}
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, TextMaxBytes+1))
+	if err != nil {
+		return FileContent{Kind: FileNote, Note: NoteOf(p, err)}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return FileContent{Kind: FileNote, Note: ctx.Err().Error()}
+	}
+	if len(data) > TextMaxBytes {
+		return FileContent{
+			Kind: FileNote,
+			Note: fmt.Sprintf("%s 文件大小超过 %d MiB 限制", filepath.Base(p), TextMaxBytes>>20),
+		}
+	}
+	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+		return FileContent{Kind: FileNote, Note: filepath.Base(p) + " 不是 UTF-8 文本"}
+	}
+	return FileContent{Kind: FileText, Text: string(data), Stat: stat}
+}
+
+func readRasterPreview(
+	ctx context.Context, p string, info fs.FileInfo, stat FileStat, edge int,
+) FileContent {
+	if !info.Mode().IsRegular() {
+		return FileContent{Kind: FileNote, Note: filepath.Base(p) + " 不是普通文件"}
 	}
 	if info.Size() > ImageMaxBytes {
 		return FileContent{
 			Kind: FileNote,
-			Stat: stat,
 			Note: fmt.Sprintf("%s 文件大小超过 %d MiB 限制", filepath.Base(p), ImageMaxBytes>>20),
 		}
 	}
 	file, err := os.Open(p)
 	if err != nil {
-		return FileContent{Kind: FileNote, Stat: stat, Note: NoteOf(p, err)}
+		return FileContent{Kind: FileNote, Note: NoteOf(p, err)}
 	}
 	defer file.Close()
 	raw, err := ReadImageData(file)
 	if errors.Is(err, ErrImageTooBig) {
 		return FileContent{
 			Kind: FileNote,
-			Stat: stat,
 			Note: fmt.Sprintf("%s 文件大小超过 %d MiB 限制", filepath.Base(p), ImageMaxBytes>>20),
 		}
 	}
 	if err != nil {
-		return FileContent{Kind: FileNote, Stat: stat, Note: NoteOf(p, err)}
+		return FileContent{Kind: FileNote, Note: NoteOf(p, err)}
 	}
-	encoded, w, h, err := imaging.FitPreview(raw, cmp.Or(maxEdge, DefaultImageEdge))
+	if ctx != nil && ctx.Err() != nil {
+		return FileContent{Kind: FileNote, Note: ctx.Err().Error()}
+	}
+	encoded, w, h, err := imaging.FitPreview(raw, edge)
 	if err != nil {
-		return FileContent{Kind: FileNote, Stat: stat, Note: NoteOf(p, err)}
+		return FileContent{Kind: FileNote, Note: NoteOf(p, err)}
 	}
 	return FileContent{
 		Kind:      FileImage,

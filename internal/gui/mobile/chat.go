@@ -239,6 +239,8 @@ func (a *App) evictIdleChats() {
 
 // startBlankSession 切换到空白新建会话主页（类似桌面端新建工作区），不落库直到发送首条消息。
 func (a *App) startBlankSession(cwd, agentID string) {
+	a.drawerOpen.Set(false)
+	a.closeAllPickers()
 	if a.current != nil && a.current.fresh() && a.current.id != "" {
 		a.closeUnusedDraft(a.current)
 	}
@@ -250,8 +252,6 @@ func (a *App) startBlankSession(cwd, agentID string) {
 	a.touchChat(ch)
 	a.restored.SessionID = ""
 	a.currentSig.Set(ch)
-	a.drawerOpen.Set(false)
-	a.closeAllPickers()
 	a.evictIdleChats()
 	if cwd != "" && a.client != nil {
 		a.startDraftSession(ch)
@@ -364,6 +364,7 @@ func (a *App) selectWorkspace(cwd string) {
 	ch.cwd = cwd
 	ch.hasRepos = false
 	ch.repoProbed = false
+	ch.repoProbeGen++
 	if ch.inspector != nil {
 		ch.inspector.resetForCwd(cwd)
 	}
@@ -376,6 +377,7 @@ func (a *App) selectWorkspace(cwd string) {
 	bump(ch.rev)
 	if a.client != nil {
 		a.startDraftSession(ch)
+		a.probeSessionRepos(ch)
 	}
 }
 
@@ -408,6 +410,8 @@ func (a *App) selectAgent(agentID string) {
 }
 
 func (a *App) openSessionInfo(info protocol.SessionInfo) {
+	a.drawerOpen.Set(false)
+	a.closeAllPickers()
 	if a.current != nil && a.current.fresh() && a.current.id != "" &&
 		a.current.id != info.SessionID {
 		a.closeUnusedDraft(a.current)
@@ -422,8 +426,6 @@ func (a *App) openSessionInfo(info protocol.SessionInfo) {
 	a.touchChat(ch)
 	a.restored.SessionID = ch.id
 	a.currentSig.Set(ch)
-	a.drawerOpen.Set(false)
-	a.closeAllPickers()
 	a.evictIdleChats()
 	if !alreadyOpen {
 		a.openSavedChat(ch)

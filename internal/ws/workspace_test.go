@@ -2,6 +2,7 @@ package ws_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"image"
 	"image/color"
@@ -13,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/coder/websocket"
 
 	"github.com/gvenusleo/atlas/internal/ws"
 )
@@ -59,28 +62,11 @@ func encodeTestPNG(t *testing.T, w, h int, c color.RGBA) []byte {
 	return buf.Bytes()
 }
 
-func TestWorkspaceFileAndChangesRPC(t *testing.T) {
-	_, wsURL, _, _ := setupStack(t, func(w http.ResponseWriter, r *http.Request) {
-		writeSSEText(w, "ok")
-	}, ws.ServerOptions{})
-
-	cli, err := ws.Dial(t.Context(), wsURL, newRecorder(), ws.ClientOptions{})
-	if err != nil {
-		t.Fatalf("Dial 失败：%v", err)
-	}
-	defer cli.Close()
-
-	// 1. 非 Git 目录探测。
-	plainDir := t.TempDir()
-	hasPlain, err := cli.HasWorkspaceRepos(t.Context(), ws.WorkspaceHasReposRequest{Cwd: plainDir})
-	if err != nil || hasPlain.HasRepos {
-		t.Fatalf("非 Git 目录探测期望 false，实际 has=%v err=%v", hasPlain.HasRepos, err)
-	}
-
-	// 2. 构建真实 Git 工作区（含子目录、图片、PDF、已暂存/未暂存/未跟踪改动、分支）。
+func setupWorkspaceRepo(t *testing.T) string {
+	t.Helper()
 	repo := t.TempDir()
 	runGitCmd(t, repo, "init", "-b", "main")
-	writeFile(t, repo, "README.md", "# Atlas\nhello\n")
+	writeFile(t, repo, "README.md", "# Atlas\nhello\n"+strings.Repeat("payload line\n", 120))
 	writeFile(t, repo, "pkg/app.go", "package pkg\n\nfunc Hello() string { return \"old\" }\n")
 	if err := os.WriteFile(
 		filepath.Join(repo, "logo.png"),
@@ -96,16 +82,46 @@ func TestWorkspaceFileAndChangesRPC(t *testing.T) {
 	runGitCmd(t, repo, "switch", "-c", "feat/mobile")
 	writeFile(t, repo, "pkg/app.go", "package pkg\n\nfunc Hello() string { return \"staged\" }\n")
 	runGitCmd(t, repo, "add", "pkg/app.go")
-	writeFile(t, repo, "README.md", "# Atlas\nhello\nmobile inspector\n")
+	writeFile(t, repo, "README.md",
+		"# Atlas\nhello\nmobile inspector\n"+strings.Repeat("payload line\n", 120))
 	writeFile(t, repo, "notes/todo.txt", "first line\nsecond line\n")
+	return repo
+}
 
-	hasRepo, err := cli.HasWorkspaceRepos(t.Context(), ws.WorkspaceHasReposRequest{Cwd: repo})
+func TestWorkspaceFileAndChangesRPC(t *testing.T) {
+	_, wsURL, _, _ := setupStack(t, func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "ok")
+	}, ws.ServerOptions{})
+
+	cli, err := ws.Dial(t.Context(), wsURL, newRecorder(), ws.ClientOptions{})
+	if err != nil {
+		t.Fatalf("Dial 失败：%v", err)
+	}
+	defer cli.Close()
+
+	// 1. 空 cwd 与非 Git 目录探测。
+	if _, err := cli.HasWorkspaceRepos(t.Context(), ws.HasWorkspaceReposRequest{}); err == nil {
+		t.Fatal("空 cwd 调用 HasWorkspaceRepos 应返回错误")
+	}
+	plainDir := t.TempDir()
+	hasPlain, err := cli.HasWorkspaceRepos(t.Context(), ws.HasWorkspaceReposRequest{Cwd: plainDir})
+	if err != nil || hasPlain.HasRepos {
+		t.Fatalf("非 Git 目录探测期望 false，实际 has=%v err=%v", hasPlain.HasRepos, err)
+	}
+
+	repo := setupWorkspaceRepo(t)
+	hasRepo, err := cli.HasWorkspaceRepos(t.Context(), ws.HasWorkspaceReposRequest{Cwd: repo})
 	if err != nil || !hasRepo.HasRepos {
 		t.Fatalf("Git 仓库探测期望 true，实际 has=%v err=%v", hasRepo.HasRepos, err)
 	}
 
-	// 3. 目录懒加载与服务端路径模糊搜索。
-	rootTree, err := cli.ReadWorkspaceTree(t.Context(), ws.WorkspaceTreeRequest{Cwd: repo})
+	// 2. 目录懒加载（含不存在目录报错）与服务端路径模糊搜索。
+	if _, err := cli.ReadWorkspaceTree(t.Context(), ws.ReadWorkspaceTreeRequest{
+		Cwd: repo, Rel: "does-not-exist",
+	}); err == nil {
+		t.Fatal("读取不存在目录应返回错误")
+	}
+	rootTree, err := cli.ReadWorkspaceTree(t.Context(), ws.ReadWorkspaceTreeRequest{Cwd: repo})
 	if err != nil {
 		t.Fatalf("ReadWorkspaceTree 失败：%v", err)
 	}
@@ -113,43 +129,40 @@ func TestWorkspaceFileAndChangesRPC(t *testing.T) {
 	for _, e := range rootTree.Entries {
 		names = append(names, e.Name)
 	}
-	if !slices.Contains(names, "pkg") || !slices.Contains(names, "README.md") {
+	if !slices.Contains(names, "pkg") || !slices.Contains(names, "README.md") ||
+		slices.Contains(names, ".git") {
 		t.Fatalf("根目录条目异常：%v", names)
 	}
-	if slices.Contains(names, ".git") {
-		t.Fatalf("根目录不应包含 .git：%v", names)
-	}
-
-	searchResp, err := cli.SearchWorkspacePaths(t.Context(), ws.WorkspaceSearchRequest{
-		Cwd:       repo,
-		Query:     "app.go",
-		FilesOnly: true,
+	searchResp, err := cli.SearchWorkspacePaths(t.Context(), ws.SearchWorkspacePathsRequest{
+		Cwd: repo, Query: "app.go", FilesOnly: true,
 	})
 	if err != nil || len(searchResp.Paths) == 0 || searchResp.Paths[0] != "pkg/app.go" {
 		t.Fatalf("SearchWorkspacePaths 结果异常：paths=%v err=%v", searchResp.Paths, err)
 	}
 
-	// 4. 只读文件读取：文本 + mtime/size 跳过重传 + 图片缩放 + PDF 提示。
-	fc, err := cli.ReadWorkspaceFile(t.Context(), ws.WorkspaceReadRequest{
-		Cwd: repo,
-		Rel: "README.md",
+	// 3. 只读文件读取（超过压缩阈值 >1 KiB）：文本 + mtime/size 缓存 + 变更失效 + 图片缩放 + PDF。
+	fc, err := cli.ReadWorkspaceFile(t.Context(), ws.ReadWorkspaceFileRequest{
+		Cwd: repo, Rel: "README.md",
 	})
 	if err != nil || fc.Kind != ws.FileText || !strings.Contains(fc.Text, "mobile inspector") {
 		t.Fatalf("读取文本文件失败：%+v err=%v", fc, err)
 	}
-	fcHit, err := cli.ReadWorkspaceFile(t.Context(), ws.WorkspaceReadRequest{
-		Cwd:   repo,
-		Rel:   "README.md",
-		Known: fc.Stat,
+	fcHit, err := cli.ReadWorkspaceFile(t.Context(), ws.ReadWorkspaceFileRequest{
+		Cwd: repo, Rel: "README.md", Known: fc.Stat,
 	})
 	if err != nil || !fcHit.Unchanged || fcHit.Text != "" {
 		t.Fatalf("未变更文件应命中缓存跳过重传：%+v err=%v", fcHit, err)
 	}
+	writeFile(t, repo, "README.md", "# Atlas\nmodified-after-cache\n")
+	fcMiss, err := cli.ReadWorkspaceFile(t.Context(), ws.ReadWorkspaceFileRequest{
+		Cwd: repo, Rel: "README.md", Known: fc.Stat,
+	})
+	if err != nil || fcMiss.Unchanged || !strings.Contains(fcMiss.Text, "modified-after-cache") {
+		t.Fatalf("磁盘修改后应返回最新文本：%+v err=%v", fcMiss, err)
+	}
 
-	imgRes, err := cli.ReadWorkspaceFile(t.Context(), ws.WorkspaceReadRequest{
-		Cwd:     repo,
-		Rel:     "logo.png",
-		MaxEdge: 120,
+	imgRes, err := cli.ReadWorkspaceFile(t.Context(), ws.ReadWorkspaceFileRequest{
+		Cwd: repo, Rel: "logo.png", MaxEdge: 120,
 	})
 	if err != nil || imgRes.Kind != ws.FileImage || imgRes.Width != 240 || imgRes.Height != 120 {
 		t.Fatalf("读取图片元信息异常：%+v err=%v", imgRes, err)
@@ -163,55 +176,97 @@ func TestWorkspaceFileAndChangesRPC(t *testing.T) {
 		t.Fatalf("服务端应将图片缩放到 MaxEdge=120 以内，实际 %dx%d err=%v",
 			cfg.Width, cfg.Height, err)
 	}
-
-	pdfRes, err := cli.ReadWorkspaceFile(t.Context(), ws.WorkspaceReadRequest{
-		Cwd: repo,
-		Rel: "doc.pdf",
+	pdfRes, err := cli.ReadWorkspaceFile(t.Context(), ws.ReadWorkspaceFileRequest{
+		Cwd: repo, Rel: "doc.pdf",
 	})
-	if err != nil || pdfRes.Kind != ws.FilePDF || pdfRes.Note == "" {
-		t.Fatalf("PDF 文件应返回移动端只读提示：%+v err=%v", pdfRes, err)
+	if err != nil || pdfRes.Kind != ws.FilePDF {
+		t.Fatalf("PDF 文件应返回 FilePDF 类型：%+v err=%v", pdfRes, err)
 	}
 
-	// 5. Git 分支、更改列表与单文件 Diff + 指纹跳过重传。
-	branches, err := cli.ListWorkspaceBranches(t.Context(), ws.WorkspaceBranchesRequest{Cwd: repo})
+	// 4. Git 分支、更改列表、单文件 Diff、指纹命中与参数注入拦截。
+	assertWorkspaceChangesAndDiff(t, cli, repo)
+}
+
+func assertWorkspaceChangesAndDiff(t *testing.T, cli *ws.Client, repo string) {
+	t.Helper()
+	branches, err := cli.ListWorkspaceBranches(t.Context(), ws.ListWorkspaceBranchesRequest{
+		Cwd: repo,
+	})
 	if err != nil || len(branches.Options) < 2 {
 		t.Fatalf("分支列表异常：%+v err=%v", branches, err)
 	}
-
-	uncommitted, err := cli.LoadWorkspaceChanges(t.Context(), ws.WorkspaceChangesRequest{
-		Cwd:   repo,
-		Scope: ws.ChangeScope{Kind: ws.ScopeUncommitted},
+	uncommitted, err := cli.LoadWorkspaceChanges(t.Context(), ws.LoadWorkspaceChangesRequest{
+		Cwd: repo, Scope: ws.ChangeScope{Kind: ws.ScopeUncommitted},
 	})
-	if err != nil || uncommitted.Err != "" || !uncommitted.HasStaged || !uncommitted.HasUnstaged {
-		t.Fatalf("未提交更改元信息异常：%+v err=%v", uncommitted, err)
+	if err != nil || uncommitted.Err != "" || !uncommitted.HasStaged || !uncommitted.HasUnstaged ||
+		len(uncommitted.Files) != 3 {
+		t.Fatalf("未提交更改结果异常：%+v err=%v", uncommitted, err)
 	}
-	if len(uncommitted.Files) != 3 {
-		t.Fatalf("未提交更改文件数 = %d，期望 3：%v", len(uncommitted.Files), uncommitted.Files)
-	}
-
-	staged, err := cli.LoadWorkspaceChanges(t.Context(), ws.WorkspaceChangesRequest{
-		Cwd:   repo,
-		Scope: ws.ChangeScope{Kind: ws.ScopeStaged},
+	staged, err := cli.LoadWorkspaceChanges(t.Context(), ws.LoadWorkspaceChangesRequest{
+		Cwd: repo, Scope: ws.ChangeScope{Kind: ws.ScopeStaged},
 	})
 	if err != nil || len(staged.Files) != 1 || staged.Files[0].Path != "pkg/app.go" {
 		t.Fatalf("已暂存范围异常：%+v err=%v", staged, err)
 	}
-
 	chg := staged.Files[0]
-	diff1, err := cli.ReadWorkspaceDiff(t.Context(), ws.WorkspaceDiffRequest{
-		Cwd:    repo,
-		Change: chg,
+	diff1, err := cli.ReadWorkspaceDiff(t.Context(), ws.ReadWorkspaceDiffRequest{
+		Cwd: repo, Change: chg,
 	})
 	if err != nil || diff1.Kind != ws.DiffViewText ||
 		!strings.Contains(diff1.Before, `"old"`) || !strings.Contains(diff1.After, `"staged"`) {
 		t.Fatalf("读取文件 Diff 内容异常：%+v err=%v", diff1, err)
 	}
-	diffHit, err := cli.ReadWorkspaceDiff(t.Context(), ws.WorkspaceDiffRequest{
-		Cwd:              repo,
-		Change:           chg,
-		KnownFingerprint: chg.Fingerprint,
+	diffHit, err := cli.ReadWorkspaceDiff(t.Context(), ws.ReadWorkspaceDiffRequest{
+		Cwd: repo, Change: chg, KnownFingerprint: diff1.Fingerprint,
 	})
 	if err != nil || !diffHit.Unchanged || diffHit.Before != "" || diffHit.After != "" {
 		t.Fatalf("相同指纹应跳过 Diff 重传：%+v err=%v", diffHit, err)
+	}
+
+	// 验证显式禁用压缩的客户端仍可与启用压缩的服务端互通，且单请求取消后连接保持健康。
+	injectedTarget := filepath.Join(t.TempDir(), "should-not-exist")
+	badDiff, err := cli.ReadWorkspaceDiff(t.Context(), ws.ReadWorkspaceDiffRequest{
+		Cwd: repo,
+		Change: ws.FileChange{
+			Path: "pkg/app.go", Repo: ".", OldRef: "--output=" + injectedTarget,
+			Orig: "pkg/app.go", NewRef: ws.RefWorktree,
+		},
+	})
+	if err != nil || badDiff.Kind != ws.DiffViewNote {
+		t.Fatalf("选项注入应安全拒绝：%+v err=%v", badDiff, err)
+	}
+	if _, statErr := os.Stat(injectedTarget); !os.IsNotExist(statErr) {
+		t.Fatalf("选项注入不应写盘：%s", injectedTarget)
+	}
+}
+
+func TestWorkspaceCompressionDisabledClientAndCancel(t *testing.T) {
+	_, wsURL, _, _ := setupStack(t, func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "ok")
+	}, ws.ServerOptions{})
+
+	cli, err := ws.Dial(t.Context(), wsURL, newRecorder(), ws.ClientOptions{
+		DialOptions: &websocket.DialOptions{CompressionMode: websocket.CompressionDisabled},
+	})
+	if err != nil {
+		t.Fatalf("无压缩客户端 Dial 失败：%v", err)
+	}
+	defer cli.Close()
+
+	dir := t.TempDir()
+	writeFile(t, dir, "big.txt", strings.Repeat("hello world\n", 200))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := cli.ReadWorkspaceFile(ctx, ws.ReadWorkspaceFileRequest{
+		Cwd: dir, Rel: "big.txt",
+	}); err == nil {
+		t.Fatal("已取消请求应返回错误")
+	}
+	// 取消单请求后，连接仍应可正常服务后续请求。
+	fc, err := cli.ReadWorkspaceFile(t.Context(), ws.ReadWorkspaceFileRequest{
+		Cwd: dir, Rel: "big.txt",
+	})
+	if err != nil || fc.Kind != ws.FileText || !strings.Contains(fc.Text, "hello world") {
+		t.Fatalf("单请求取消后后续读取失败：%+v err=%v", fc, err)
 	}
 }

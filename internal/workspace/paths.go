@@ -3,6 +3,7 @@ package workspace
 import (
 	"cmp"
 	"context"
+	"io/fs"
 	"maps"
 	"os"
 	"path"
@@ -20,6 +21,10 @@ const (
 	PathsMaxAge = 3 * time.Second
 	// DefaultSearchLimit 是远程路径检索的默认返回上限。
 	DefaultSearchLimit = 50
+	// MaxSearchLimit 限制单次远程路径检索最多返回条目数，避免构造超大响应。
+	MaxSearchLimit = 200
+	pathBuildLimit = 10 * time.Second
+	pathCacheMax   = 16
 )
 
 // PathEntry 预计算路径的小写形式、文件名边界与深度，避免每次筛选重复做字符串处理。
@@ -66,15 +71,27 @@ func walkPaths(ctx context.Context, cwd string) []string {
 		if ctx != nil && ctx.Err() != nil {
 			return nil
 		}
-		entries, _ := os.ReadDir(filepath.Join(cwd, dirs[0]))
+		dir := dirs[0]
+		entries, _ := os.ReadDir(filepath.Join(cwd, dir))
 		for _, e := range entries {
-			rel := path.Join(dirs[0], e.Name())
-			switch {
-			case Skipped(e.Name()):
-			case !e.IsDir():
-				paths = append(paths, rel)
-			default:
+			if len(paths) >= WalkLimit {
+				break
+			}
+			if Skipped(e.Name()) {
+				continue
+			}
+			rel := path.Join(dir, e.Name())
+			isDir := e.IsDir()
+			if e.Type()&fs.ModeSymlink != 0 {
+				if info, err := os.Stat(filepath.Join(cwd, rel)); err == nil && info.IsDir() {
+					// 跳过指向目录的符号链接，避免循环软链导致无限遍历，同时不误归为文件。
+					continue
+				}
+			}
+			if isDir {
 				dirs = append(dirs, rel)
+			} else {
+				paths = append(paths, rel)
 			}
 		}
 	}
@@ -95,6 +112,7 @@ func withDirs(files []string) []string {
 }
 
 // RankPathEntries 按文件名完全匹配 > 前缀匹配 > 文件名包含 > 全路径包含打分并排序。
+// 不隐式裁剪 query 首尾空格，保留匹配含空格文件名的能力；需要去空白的调用方自行处理。
 func RankPathEntries(entries []PathEntry, query string, limit int, filesOnly bool) []string {
 	if limit <= 0 || len(entries) == 0 {
 		return nil
@@ -103,7 +121,7 @@ func RankPathEntries(entries []PathEntry, query string, limit int, filesOnly boo
 		path         string
 		score, depth int
 	}
-	query = strings.ToLower(strings.TrimSpace(query))
+	query = strings.ToLower(query)
 	var hits []hit
 	for _, e := range entries {
 		if filesOnly && e.IsDir {
@@ -151,6 +169,7 @@ type cachedPaths struct {
 type pathBuildJob struct {
 	done    chan struct{}
 	entries []PathEntry
+	err     error
 }
 
 // PathCache 为多个工作目录缓存路径检索索引，避免移动端频繁筛选按键反复遍历磁盘。
@@ -172,49 +191,65 @@ func NewPathCache() *PathCache {
 func (c *PathCache) Search(
 	ctx context.Context, cwd, query string, limit int, filesOnly bool,
 ) ([]string, error) {
-	limit = cmp.Or(limit, DefaultSearchLimit)
+	if limit <= 0 {
+		limit = DefaultSearchLimit
+	}
+	limit = min(limit, MaxSearchLimit)
 	entries, err := c.entries(ctx, cwd)
 	if err != nil {
 		return nil, err
 	}
-	return RankPathEntries(entries, query, limit, filesOnly), nil
+	return RankPathEntries(entries, strings.TrimSpace(query), limit, filesOnly), nil
 }
 
 func (c *PathCache) entries(ctx context.Context, cwd string) ([]PathEntry, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	key := filepath.Clean(cwd)
 	c.mu.Lock()
-	if hit, ok := c.byCwd[cwd]; ok && time.Since(hit.at) <= PathsMaxAge {
+	if hit, ok := c.byCwd[key]; ok && time.Since(hit.at) <= PathsMaxAge {
 		c.mu.Unlock()
 		return hit.entries, nil
 	}
-	if job, busy := c.loading[cwd]; busy {
-		c.mu.Unlock()
-		select {
-		case <-job.done:
-			return job.entries, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+	job, busy := c.loading[key]
+	if !busy {
+		job = &pathBuildJob{done: make(chan struct{})}
+		c.loading[key] = job
+		go c.buildJob(key, job)
 	}
-	job := &pathBuildJob{done: make(chan struct{})}
-	c.loading[cwd] = job
 	c.mu.Unlock()
 
-	built := BuildPathEntries(ListPathsContext(ctx, cwd))
-	job.entries = built
+	select {
+	case <-job.done:
+		return job.entries, job.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// buildJob 使用独立带超时的上下文构建索引，避免单个调用方取消或断连毒化其余健康等待者。
+func (c *PathCache) buildJob(key string, job *pathBuildJob) {
+	buildCtx, cancel := context.WithTimeout(context.Background(), pathBuildLimit)
+	defer cancel()
+	built := BuildPathEntries(ListPathsContext(buildCtx, key))
+	err := buildCtx.Err()
+	job.entries, job.err = built, err
 
 	c.mu.Lock()
-	if ctx.Err() == nil {
-		if len(c.byCwd) > 16 {
+	if err == nil {
+		now := time.Now()
+		if len(c.byCwd) >= pathCacheMax {
+			maps.DeleteFunc(c.byCwd, func(_ string, v cachedPaths) bool {
+				return now.Sub(v.at) > PathsMaxAge
+			})
+		}
+		if len(c.byCwd) >= pathCacheMax {
 			clear(c.byCwd)
 		}
-		c.byCwd[cwd] = cachedPaths{entries: built, at: time.Now()}
+		c.byCwd[key] = cachedPaths{entries: built, at: now}
 	}
-	delete(c.loading, cwd)
+	delete(c.loading, key)
 	c.mu.Unlock()
 	close(job.done)
-
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return built, nil
 }

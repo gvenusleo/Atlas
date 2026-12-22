@@ -29,17 +29,21 @@ func (a *App) inspectorFileDetailBar(ch *chatSession, ins *mobileInspector, rel 
 			ui.Icon(kit.ChevronLeftIcon).Style(s.FontSize(mIconMD), s.TextColor(s.Palette.Text))
 		})
 		inspectorDetailPathTitle(rel)
-		ui.DynamicOn(func() *mobileFileView {
-			ins.rev.Get()
-			return ins.fileViews[rel]
-		}, func(fv *mobileFileView) {
-			if fv != nil {
-				a.inspectorFileDetailActions(ch, ins, fv)
-			}
-		})
-		ui.ButtonBase().Label("关闭工作区面板").OnClick(a.closeInspector).
-			Style(mIconButtonStyle).Children(func() {
-			ui.Icon(kit.CloseIcon).Style(s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted))
+		ui.Row().Style(s.Align(s.Center), s.Gap(0), s.NoShrink(true)).Children(func() {
+			ui.DynamicOn(func() *mobileFileView {
+				ins.rev.Get()
+				return ins.fileViews[rel]
+			}, func(fv *mobileFileView) {
+				if fv != nil {
+					a.inspectorFileDetailActions(ch, ins, fv)
+				}
+			})
+			ui.ButtonBase().Label("关闭工作区面板").OnClick(a.closeInspector).
+				Style(mIconButtonStyle).Children(func() {
+				ui.Icon(kit.CloseIcon).Style(
+					s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted),
+				)
+			})
 		})
 	})
 }
@@ -66,7 +70,7 @@ func (a *App) inspectorFileDetailActions(
 				if rendered {
 					glyph = kit.CodeIcon
 				}
-				ui.Icon(glyph).Style(s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted))
+				ui.Icon(glyph).Style(s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted))
 			})
 		})
 	})
@@ -79,7 +83,7 @@ func (a *App) inspectorFileDetailActions(
 			a.applyInspectorFileWrap(ch)
 		}).Style(mIconButtonStyle).Children(func() {
 			ui.Icon(kit.ScrollIcon).Style(
-				s.FontSize(mIconSM),
+				s.FontSize(mIconMD),
 				s.TextColor(func() s.Color {
 					ins.rev.Get()
 					if ins.fileWrap {
@@ -93,7 +97,8 @@ func (a *App) inspectorFileDetailActions(
 }
 
 func (a *App) inspectorFilesBody(
-	ch *chatSession, ins *mobileInspector, safe ui.Reader[ui.Insets],
+	c *ui.Context, ch *chatSession, ins *mobileInspector,
+	safe ui.Reader[ui.Insets], drag *rightDrawerDrag, drawerW func() float32,
 ) {
 	activeFn := func() string {
 		ins.rev.Get()
@@ -101,17 +106,17 @@ func (a *App) inspectorFilesBody(
 	}
 	ui.DynamicOn(activeFn, func(rel string) {
 		if rel != "" {
-			a.inspectorFileDetailBody(ch, ins, rel, safe)
+			a.inspectorFileDetailBody(c, ch, ins, rel, safe, drag, drawerW)
 			return
 		}
-		a.inspectorFilesListBody(ch, ins, safe)
+		a.inspectorFilesListBody(c, ch, ins, safe, drag, drawerW)
 	})
 }
 
 func (a *App) inspectorFilesListBody(
-	ch *chatSession, ins *mobileInspector, safe ui.Reader[ui.Insets],
+	c *ui.Context, ch *chatSession, ins *mobileInspector,
+	safe ui.Reader[ui.Insets], drag *rightDrawerDrag, drawerW func() float32,
 ) {
-	c := ui.Current()
 	mounted := false
 	ui.Watch(ins.fileFilter.Get, func(q, _ string) {
 		if !mounted {
@@ -126,10 +131,13 @@ func (a *App) inspectorFilesListBody(
 	}
 	showSpinner := delayedFlag(c, loadingNow, mLoadingDelay)
 
-	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), mPageFadeAttr).Children(func() {
+	root := ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), mPageFadeAttr)
+	// 仅在文件列表态整面绑定水平右滑关闭，详情态释放全部水平滑动给代码与表格。
+	drag.bind(c, root, 2, drawerW, a.closeInspector)
+	root.Children(func() {
 		ui.Box().Style(
 			s.Width(s.Fill), s.NoShrink(true),
-			s.Padding(kit.Space2, kit.Space3, kit.Space2, kit.Space3),
+			s.Padding(kit.Space2, kit.Space4, kit.Space2, kit.Space4),
 		).Children(func() {
 			mSearchField(ins.fileFilter, "搜索工作区文件…", "搜索工作区文件")
 		})
@@ -147,9 +155,17 @@ func (a *App) inspectorFileSearchList(
 	ch *chatSession, ins *mobileInspector, safe ui.Reader[ui.Insets],
 ) {
 	ui.Dynamic(func() {
-		ins.rev.Get()
+		ins.searchRev.Get()
 		if ins.searchLoading && len(ins.searchResults) == 0 {
 			kit.PanelLoadingSpinner("正在搜索文件…", loading.Ring)
+			return
+		}
+		if ins.searchErr != "" && len(ins.searchResults) == 0 {
+			kit.PanelError("搜索文件失败", ins.searchErr, mBodySize, mCaptionSize, func() {
+				mSegmentButton(kit.BtnSecondary, kit.RotateCCWIcon, "重试", false, func() {
+					a.scheduleInspectorFileSearch(ch, ins.fileFilter.Peek())
+				})
+			})
 			return
 		}
 		if len(ins.searchResults) == 0 {
@@ -158,7 +174,9 @@ func (a *App) inspectorFileSearchList(
 			)
 			return
 		}
-		ui.ScrollView().TrackScroll(ins.filterScroll).
+		ui.ScrollView().
+			KeyboardDismiss().
+			TrackScroll(ins.filterScroll).
 			Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).
 			Children(func() {
 				ui.Column().Style(
@@ -166,7 +184,7 @@ func (a *App) inspectorFileSearchList(
 					s.Padding(func() s.Edges {
 						return s.Pad(0, kit.Space2, max(kit.Space4, safe.Get().Bottom), kit.Space2)
 					}),
-					s.Gap(kit.Space1/2),
+					s.Gap(kit.Space1),
 				).Children(func() {
 					for _, rel := range ins.searchResults {
 						a.inspectorFileSearchRow(ch, rel)
@@ -183,7 +201,7 @@ func (a *App) inspectorFileSearchRow(ch *chatSession, rel string) {
 		a.openInspectorFile(ch, rel, 0)
 	}).Style(
 		s.Width(s.Fill), s.MinHeight(mRowHeight),
-		s.Padding(kit.Space1, kit.Space3, kit.Space1, kit.Space3),
+		s.Padding(kit.Space1, kit.Space2, kit.Space1, kit.Space2),
 		s.Radius(kit.RadiusMD), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),
 		s.Hover(s.Background(kit.TokenFillHover)),
 		s.Pressed(s.Background(kit.TokenFillPressed)),
@@ -193,7 +211,7 @@ func (a *App) inspectorFileSearchRow(ch *chatSession, rel string) {
 			ui.Text(name).Style(s.FontSize(mUISize), s.SingleLine(true), s.MinWidth(0))
 			if dir != "" {
 				ui.Text(dir).Style(
-					s.FontSize(mCaptionSize-1), s.TextColor(s.Palette.TextMuted),
+					s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
 					s.SingleLine(true), s.MinWidth(0),
 				)
 			}
@@ -208,6 +226,7 @@ func (a *App) inspectorFileTreeList(
 	type treeMode uint8
 	const (
 		tmLoading treeMode = iota
+		tmError
 		tmEmpty
 		tmReady
 	)
@@ -217,6 +236,8 @@ func (a *App) inspectorFileTreeList(
 		switch {
 		case !loaded && ins.filesLoading:
 			return tmLoading
+		case ins.filesErr != "" && len(roots) == 0:
+			return tmError
 		case len(roots) == 0:
 			return tmEmpty
 		default:
@@ -229,10 +250,20 @@ func (a *App) inspectorFileTreeList(
 			ui.Show(showSpinner, func() {
 				kit.PanelLoadingSpinner("正在读取目录…", loading.Ring)
 			})
+		case tmError:
+			kit.PanelError("无法读取目录", func() string {
+				ins.treeRev.Get()
+				return ins.filesErr
+			}, mBodySize, mCaptionSize, func() {
+				mSegmentButton(kit.BtnSecondary, kit.RotateCCWIcon, "重试", false, func() {
+					a.refreshInspectorFiles(ch)
+				})
+			})
 		case tmEmpty:
 			kit.PanelEmpty(kit.FolderIcon, "目录为空", "", mIconLG, mBodySize, mCaptionSize, nil)
 		case tmReady:
 			ui.ScrollView().
+				KeyboardDismiss().
 				TrackScroll(ins.treeScroll).
 				PullToRefresh(ins.filesRefreshing, func() { a.refreshInspectorFiles(ch) }).
 				Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).
@@ -244,7 +275,7 @@ func (a *App) inspectorFileTreeList(
 								0, kit.Space2, max(kit.Space4, safe.Get().Bottom), kit.Space2,
 							)
 						}),
-						s.Gap(kit.Space1/2),
+						s.Gap(kit.Space1),
 					).Children(func() {
 						a.renderInspectorDirChildren(ch, ins, "", 0)
 					})
@@ -253,20 +284,38 @@ func (a *App) inspectorFileTreeList(
 	})
 }
 
+type inspectorTreeEntry struct {
+	path  string
+	isDir bool
+}
+
+func (e inspectorTreeEntry) key() string {
+	if e.isDir {
+		return "d:" + e.path
+	}
+	return "f:" + e.path
+}
+
 func (a *App) renderInspectorDirChildren(
 	ch *chatSession, ins *mobileInspector, dir string, depth int,
 ) {
-	itemsMemo := ui.NewMemoFunc(func() []string {
+	itemsMemo := ui.NewMemoFunc(func() []inspectorTreeEntry {
 		ins.treeRev.Get()
-		return slices.Clone(ins.kids[dir])
-	}, slices.Equal)
-	ui.For(itemsMemo, func(item string) string { return item }, func(p string) {
-		if ins.isDir[p] {
-			a.renderInspectorDirRow(ch, ins, p, depth)
-			return
+		kids := ins.kids[dir]
+		out := make([]inspectorTreeEntry, len(kids))
+		for i, p := range kids {
+			out[i] = inspectorTreeEntry{path: p, isDir: ins.isDir[p]}
 		}
-		a.renderInspectorFileRow(ch, p, depth)
-	})
+		return out
+	}, slices.Equal)
+	ui.For(itemsMemo, func(item inspectorTreeEntry) string { return item.key() },
+		func(item inspectorTreeEntry) {
+			if item.isDir {
+				a.renderInspectorDirRow(ch, ins, item.path, depth)
+				return
+			}
+			a.renderInspectorFileRow(ch, item.path, depth)
+		})
 }
 
 func (a *App) renderInspectorDirRow(
@@ -313,7 +362,7 @@ func (a *App) renderInspectorFileRow(ch *chatSession, p string, depth int) {
 		a.openInspectorFile(ch, p, 0)
 	}).Style(
 		s.Width(s.Fill), s.MinHeight(mDrawerRowH),
-		s.Padding(kit.Space1, kit.Space3, kit.Space1, kit.Space2+indent+kit.IconSM+kit.Space2),
+		s.Padding(kit.Space1, kit.Space2, kit.Space1, kit.Space2+indent+kit.IconSM+kit.Space2),
 		s.Radius(kit.RadiusMD), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),
 		s.Hover(s.Background(kit.TokenFillHover)),
 		s.Pressed(s.Background(kit.TokenFillPressed)),
@@ -328,15 +377,14 @@ func (a *App) renderInspectorFileRow(ch *chatSession, p string, depth int) {
 // ---- 只读文件详情态 ----
 
 func (a *App) inspectorFileDetailBody(
-	ch *chatSession, ins *mobileInspector, rel string, safe ui.Reader[ui.Insets],
+	c *ui.Context, ch *chatSession, ins *mobileInspector, rel string,
+	safe ui.Reader[ui.Insets], drag *rightDrawerDrag, drawerW func() float32,
 ) {
-	c := ui.Current()
 	fvFn := func() *mobileFileView {
 		ins.rev.Get()
 		return ins.fileViews[rel]
 	}
-	if ins.fileViews[rel] == nil {
-		// 延迟到帧后创建并拉取，避免在视图构建期间写信号。
+	if fv := ins.fileViews[rel]; fv == nil || (!fv.loaded && !fv.loading && fv.note == "") {
 		c.Post(func() {
 			if a.current == ch && ch.inspector == ins && ins.activeFile == rel {
 				a.openInspectorFile(ch, rel, 0)
@@ -353,6 +401,7 @@ func (a *App) inspectorFileDetailBody(
 		).Children(func() {
 			ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
 				a.inspectorFileContent(fv)
+				a.inspectorDetailEdgeStrip(c, drag, drawerW)
 			})
 			a.inspectorFileFooter(ch, fv, safe)
 		})
@@ -371,7 +420,7 @@ func (a *App) inspectorFileContent(fv *mobileFileView) {
 		fv.rev.Get()
 		render := fv.renderSig.Get()
 		switch {
-		case !fv.loaded && fv.loading:
+		case !fv.loaded && (fv.loading || fv.note == ""):
 			return mFileBodyKey{mode: 0}
 		case fv.kind == ws.FileNote || fv.kind == ws.FilePDF || fv.note != "":
 			return mFileBodyKey{mode: 1, contentVer: fv.contentVer}
@@ -414,15 +463,8 @@ func (a *App) inspectorFileContent(fv *mobileFileView) {
 }
 
 func (a *App) inspectorSourcePreview(fv *mobileFileView) {
-	fv.ed.Theme = kit.CodeTheme(a.peekScheme())
+	fv.ed.Theme = kit.CanvasCodeTheme(a.peekScheme())
 	fv.ed.Font = editor.Font{Family: mCodeFontFamily, Size: mCodeSize}
-	ui.Effect(func() {
-		palette := a.themeCfg.Get().Palette
-		if fv.ed != nil {
-			fv.ed.Theme = kit.CodeTheme(kit.SchemeByID(palette))
-			fv.ed.Refresh()
-		}
-	})
 	editor.View(fv.ed).Style(s.Width(s.Fill), s.Height(s.Fill))
 }
 
@@ -443,7 +485,7 @@ func (a *App) inspectorCSVPreview(fv *mobileFileView) {
 		if note := tbl.Note(); note != "" {
 			ui.Text(note).Style(
 				s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-				s.Padding(kit.Space2, kit.Space3),
+				s.Padding(kit.Space2, kit.Space4),
 			)
 		}
 		if len(tbl.Head) == 0 {
@@ -468,7 +510,9 @@ func (a *App) inspectorCSVPreview(fv *mobileFileView) {
 			if i < len(tbl.Head) {
 				title = tbl.Head[i]
 			}
-			cols[i] = ui.TableColumn{Title: title, ID: strconv.Itoa(i), Sortable: true, Width: 120}
+			cols[i] = ui.TableColumn{
+				Title: title, ID: strconv.Itoa(i), Sortable: true, Width: mCSVColW,
+			}
 		}
 		ui.Table(orderMemo, func(rowIdx int) int { return rowIdx }, cols,
 			func(rowIdx, col int) {
@@ -482,11 +526,11 @@ func (a *App) inspectorRasterPreview(fv *mobileFileView) {
 	pw, ph := fv.img.Size()
 	imgScale := func() float32 {
 		winW := c.Size().Get().Width
-		maxW := float32(320)
+		maxW := float32(mSVGMaxW)
 		if winW > 0 {
-			maxW = max(160, winW-kit.Space4*2)
+			maxW = max(mImageMinW, winW-kit.Space4*2)
 		}
-		return min(1, maxW/float32(max(pw, 1)), 420/float32(max(ph, 1)))
+		return min(1, maxW/float32(max(pw, 1)), mFileImageMaxH/float32(max(ph, 1)))
 	}
 	ui.Column().Style(
 		s.Width(s.Fill), s.Height(s.Fill),
@@ -496,11 +540,19 @@ func (a *App) inspectorRasterPreview(fv *mobileFileView) {
 			a.lightboxZoom.Set(uimobile.Zoom{Scale: 1})
 			a.lightboxSig.Set(fv.img)
 		}).Style(s.Radius(kit.RadiusMD)).Children(func() {
-			ui.Image(fv.img).Style(
-				s.Width(func() float32 { return float32(pw) * imgScale() }),
-				s.Height(func() float32 { return float32(ph) * imgScale() }),
-				s.Radius(kit.RadiusMD),
+			frame := ui.Box().Style(
+				s.Radius(kit.RadiusMD), s.BorderWidth(1),
+				s.BorderColor(kit.TokenBorderSubtle), s.Overflow(s.Clip),
 			)
+			frame.Draw(func(p *ui.Painter, r ui.Rect) {
+				kit.DrawCheckerboard(p, r, kit.CheckerCell)
+			})
+			frame.Children(func() {
+				ui.Image(fv.img).Style(
+					s.Width(func() float32 { return float32(pw) * imgScale() }),
+					s.Height(func() float32 { return float32(ph) * imgScale() }),
+				)
+			})
 		})
 		ui.Textf("%d×%d · %s · 轻点缩放查看", fv.imgW, fv.imgH, ws.FormatBytes(fv.stat.Size)).Style(
 			s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
@@ -513,7 +565,16 @@ func (a *App) inspectorSVGPreview(fv *mobileFileView) {
 		s.Width(s.Fill), s.Height(s.Fill),
 		s.Justify(s.Center), s.Align(s.Center), s.Padding(kit.Space4),
 	).Children(func() {
-		ui.Image(fv.svg).Style(s.MaxWidth(320), s.MaxHeight(360))
+		frame := ui.Box().Style(
+			s.Padding(kit.Space3), s.Radius(kit.RadiusMD), s.BorderWidth(1),
+			s.BorderColor(kit.TokenBorderSubtle), s.Overflow(s.Clip),
+		)
+		frame.Draw(func(p *ui.Painter, r ui.Rect) {
+			kit.DrawCheckerboard(p, r, kit.CheckerCell)
+		})
+		frame.Children(func() {
+			ui.Image(fv.svg).Style(s.MaxWidth(mSVGMaxW), s.MaxHeight(mSVGMaxH))
+		})
 	})
 }
 

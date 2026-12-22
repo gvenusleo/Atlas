@@ -1,11 +1,14 @@
 package ws
 
 import (
-	"cmp"
 	"context"
 	"encoding/json/jsontext"
+	"errors"
+	"fmt"
 	"path/filepath"
+	"strings"
 
+	"github.com/gvenusleo/atlas/internal/protocol"
 	"github.com/gvenusleo/atlas/internal/workspace"
 )
 
@@ -91,46 +94,52 @@ func IsSVG(p string) bool { return workspace.IsSVG(p) }
 // IsPDF 报告路径是否为 PDF 文件。
 func IsPDF(p string) bool { return workspace.IsPDF(p) }
 
-// WorkspaceTreeRequest 读取 cwd 下相对目录 rel 的直接子条目。
-type WorkspaceTreeRequest struct {
+// ReadWorkspaceTreeRequest 读取 cwd 下目录 rel 的直接子条目；rel 为绝对路径时直接读取。
+type ReadWorkspaceTreeRequest struct {
 	Cwd string `json:"cwd"`
 	Rel string `json:"rel,omitempty"`
 }
 
-// WorkspaceTreeResponse 返回排序后的目录条目列表。
-type WorkspaceTreeResponse struct {
+// ReadWorkspaceTreeResponse 返回排序后的目录条目列表。
+type ReadWorkspaceTreeResponse struct {
 	Entries []DirEntry `json:"entries"`
 }
 
-// WorkspaceSearchRequest 在 cwd 中按关键词检索匹配路径。
-type WorkspaceSearchRequest struct {
+// SearchWorkspacePathsRequest 在 cwd 中按关键词检索匹配路径。
+type SearchWorkspacePathsRequest struct {
 	Cwd       string `json:"cwd"`
 	Query     string `json:"query"`
 	Limit     int    `json:"limit,omitzero"`
 	FilesOnly bool   `json:"filesOnly,omitzero"`
 }
 
-// WorkspaceSearchResponse 返回按匹配度排序的相对路径列表。
-type WorkspaceSearchResponse struct {
+// SearchWorkspacePathsResponse 返回按匹配度排序的相对路径列表。
+type SearchWorkspacePathsResponse struct {
 	Paths []string `json:"paths"`
 }
 
-// WorkspaceReadRequest 只读读取文件；Rel 为绝对路径时直接读取，否则相对 Cwd 解析。
-type WorkspaceReadRequest struct {
+// ReadWorkspaceFileRequest 只读读取文件；Rel 为绝对路径时直接读取，否则相对 Cwd 解析。
+type ReadWorkspaceFileRequest struct {
 	Cwd     string   `json:"cwd"`
 	Rel     string   `json:"rel"`
 	MaxEdge int      `json:"maxEdge,omitzero"`
 	Known   FileStat `json:"known,omitzero"`
 }
 
-// WorkspaceChangesRequest 按范围读取工作目录的 Git 更改列表。
-type WorkspaceChangesRequest struct {
+// ReadWorkspaceFileResponse 是 ReadWorkspaceFile 的响应类型。
+type ReadWorkspaceFileResponse = FileContent
+
+// LoadWorkspaceChangesRequest 按范围读取工作目录的 Git 更改列表。
+type LoadWorkspaceChangesRequest struct {
 	Cwd   string      `json:"cwd"`
 	Scope ChangeScope `json:"scope,omitzero"`
 }
 
-// WorkspaceDiffRequest 读取单个变更文件的对比数据，支持指纹跳过重传与强制加载大文件。
-type WorkspaceDiffRequest struct {
+// LoadWorkspaceChangesResponse 是 LoadWorkspaceChanges 的响应类型。
+type LoadWorkspaceChangesResponse = ChangeSet
+
+// ReadWorkspaceDiffRequest 读取单个变更文件的对比数据，支持指纹跳过重传与强制加载大文件。
+type ReadWorkspaceDiffRequest struct {
 	Cwd              string     `json:"cwd"`
 	Change           FileChange `json:"change"`
 	Force            bool       `json:"force,omitzero"`
@@ -138,144 +147,240 @@ type WorkspaceDiffRequest struct {
 	KnownFingerprint string     `json:"knownFingerprint,omitempty"`
 }
 
-// WorkspaceBranchesRequest 枚举工作目录的本地与远程分支，供基准分支切换。
-type WorkspaceBranchesRequest struct {
+// ReadWorkspaceDiffResponse 是 ReadWorkspaceDiff 的响应类型。
+type ReadWorkspaceDiffResponse = DiffData
+
+// ListWorkspaceBranchesRequest 枚举工作目录的本地与远程分支，供基准分支切换。
+type ListWorkspaceBranchesRequest struct {
 	Cwd string `json:"cwd"`
 }
 
-// WorkspaceHasReposRequest 探测工作目录是否位于 Git 仓库内或包含子仓库。
-type WorkspaceHasReposRequest struct {
+// ListWorkspaceBranchesResponse 是 ListWorkspaceBranches 的响应类型。
+type ListWorkspaceBranchesResponse = BranchList
+
+// HasWorkspaceReposRequest 探测工作目录是否位于 Git 仓库内或包含子仓库。
+type HasWorkspaceReposRequest struct {
 	Cwd string `json:"cwd"`
 }
 
-// WorkspaceHasReposResponse 返回 Git 仓库探测结果。
-type WorkspaceHasReposResponse struct {
+// HasWorkspaceReposResponse 返回 Git 仓库探测结果。
+type HasWorkspaceReposResponse struct {
 	HasRepos bool `json:"hasRepos,omitzero"`
 }
 
-func (c *serverConn) dispatchWorkspace(method string, params jsontext.Value) (any, error) {
+var errEmptyWorkspaceCwd = errors.New("工作目录不能为空")
+
+func requireWorkspaceCwd(cwd string) (string, error) {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return "", errEmptyWorkspaceCwd
+	}
+	return cwd, nil
+}
+
+func (c *serverConn) acquireWorkspaceSlot(ctx context.Context) (func(), error) {
+	select {
+	case c.srv.workspaceSem <- struct{}{}:
+		return func() { <-c.srv.workspaceSem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (c *serverConn) dispatchWorkspace(
+	ctx context.Context, method string, params jsontext.Value,
+) (any, error) {
 	switch method {
 	case methodWorkspaceList:
-		return c.handleListWorkspaces()
+		return c.handleListWorkspaces(ctx)
 	case methodWorkspaceTree:
-		return decodeAndCall(params, func(in WorkspaceTreeRequest) (any, error) {
-			dir := in.Cwd
-			if in.Rel != "" {
-				if filepath.IsAbs(in.Rel) {
-					dir = in.Rel
-				} else {
-					dir = filepath.Join(in.Cwd, in.Rel)
-				}
-			}
-			return WorkspaceTreeResponse{Entries: workspace.ReadDir(dir)}, nil
+		return decodeAndCall(params, func(in ReadWorkspaceTreeRequest) (any, error) {
+			return c.handleWorkspaceTree(in)
 		})
 	case methodWorkspaceSearch:
-		return decodeAndCall(params, func(in WorkspaceSearchRequest) (any, error) {
-			paths, err := c.srv.pathCache.Search(
-				c.ctx, in.Cwd, in.Query, in.Limit, in.FilesOnly,
-			)
+		return decodeAndCall(params, func(in SearchWorkspacePathsRequest) (any, error) {
+			cwd, err := requireWorkspaceCwd(in.Cwd)
 			if err != nil {
 				return nil, err
 			}
-			return WorkspaceSearchResponse{Paths: paths}, nil
+			paths, err := c.srv.pathCache.Search(ctx, cwd, in.Query, in.Limit, in.FilesOnly)
+			if err != nil {
+				return nil, err
+			}
+			return SearchWorkspacePathsResponse{Paths: paths}, nil
 		})
 	case methodWorkspaceRead:
-		return decodeAndCall(params, func(in WorkspaceReadRequest) (any, error) {
-			target := in.Rel
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(in.Cwd, target)
-			}
-			edge := cmp.Or(in.MaxEdge, workspace.DefaultImageEdge)
-			return workspace.ReadFile(c.ctx, target, edge, in.Known), nil
+		return decodeAndCall(params, func(in ReadWorkspaceFileRequest) (any, error) {
+			return c.handleWorkspaceRead(ctx, in)
 		})
 	case methodWorkspaceChanges:
-		return decodeAndCall(params, func(in WorkspaceChangesRequest) (any, error) {
-			return workspace.LoadChanges(c.ctx, in.Cwd, in.Scope), nil
+		return decodeAndCall(params, func(in LoadWorkspaceChangesRequest) (any, error) {
+			cwd, err := requireWorkspaceCwd(in.Cwd)
+			if err != nil {
+				return nil, err
+			}
+			release, err := c.acquireWorkspaceSlot(ctx)
+			if err != nil {
+				return nil, err
+			}
+			defer release()
+			return workspace.LoadChanges(ctx, cwd, in.Scope), nil
 		})
 	case methodWorkspaceDiff:
-		return decodeAndCall(params, func(in WorkspaceDiffRequest) (any, error) {
-			select {
-			case c.srv.diffSem <- struct{}{}:
-				defer func() { <-c.srv.diffSem }()
-			case <-c.ctx.Done():
-				return nil, c.ctx.Err()
-			}
-			edge := cmp.Or(in.MaxEdge, workspace.DefaultImageEdge)
-			return workspace.ReadChange(
-				c.ctx, in.Cwd, in.Change, in.Force, edge, in.KnownFingerprint,
-			), nil
+		return decodeAndCall(params, func(in ReadWorkspaceDiffRequest) (any, error) {
+			return c.handleWorkspaceDiff(ctx, in)
 		})
 	case methodWorkspaceBranches:
-		return decodeAndCall(params, func(in WorkspaceBranchesRequest) (any, error) {
-			return workspace.ReadBranches(c.ctx, in.Cwd)
+		return decodeAndCall(params, func(in ListWorkspaceBranchesRequest) (any, error) {
+			cwd, err := requireWorkspaceCwd(in.Cwd)
+			if err != nil {
+				return nil, err
+			}
+			return workspace.ReadBranches(ctx, cwd)
+		})
+	case methodWorkspaceHasRepos:
+		return decodeAndCall(params, func(in HasWorkspaceReposRequest) (any, error) {
+			cwd, err := requireWorkspaceCwd(in.Cwd)
+			if err != nil {
+				return nil, err
+			}
+			return HasWorkspaceReposResponse{HasRepos: len(workspace.ScanRepos(cwd, true)) > 0}, nil
 		})
 	default:
-		return decodeAndCall(params, func(in WorkspaceHasReposRequest) (any, error) {
-			has := len(workspace.ScanRepos(in.Cwd, true)) > 0
-			return WorkspaceHasReposResponse{HasRepos: has}, nil
-		})
+		return nil, fmt.Errorf("%w: %s", protocol.ErrUnsupported, method)
 	}
+}
+
+func (c *serverConn) handleWorkspaceTree(in ReadWorkspaceTreeRequest) (any, error) {
+	dir := strings.TrimSpace(in.Rel)
+	if dir == "" {
+		cwd, err := requireWorkspaceCwd(in.Cwd)
+		if err != nil {
+			return nil, err
+		}
+		dir = cwd
+	} else if !filepath.IsAbs(dir) {
+		cwd, err := requireWorkspaceCwd(in.Cwd)
+		if err != nil {
+			return nil, err
+		}
+		dir = filepath.Join(cwd, dir)
+	}
+	entries, err := workspace.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	return ReadWorkspaceTreeResponse{Entries: entries}, nil
+}
+
+func (c *serverConn) handleWorkspaceRead(
+	ctx context.Context, in ReadWorkspaceFileRequest,
+) (any, error) {
+	target := strings.TrimSpace(in.Rel)
+	if target == "" {
+		return nil, errors.New("文件路径不能为空")
+	}
+	if !filepath.IsAbs(target) {
+		cwd, err := requireWorkspaceCwd(in.Cwd)
+		if err != nil {
+			return nil, err
+		}
+		target = filepath.Join(cwd, target)
+	}
+	if workspace.IsRaster(target) {
+		release, err := c.acquireWorkspaceSlot(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	}
+	edge := workspace.ClampImageEdge(in.MaxEdge)
+	res := workspace.ReadFile(ctx, target, edge, in.Known)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return res, nil
+}
+
+func (c *serverConn) handleWorkspaceDiff(
+	ctx context.Context, in ReadWorkspaceDiffRequest,
+) (any, error) {
+	cwd, err := requireWorkspaceCwd(in.Cwd)
+	if err != nil {
+		return nil, err
+	}
+	release, err := c.acquireWorkspaceSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	edge := workspace.ClampImageEdge(in.MaxEdge)
+	res := workspace.ReadChange(ctx, cwd, in.Change, in.Force, edge, in.KnownFingerprint)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return res, nil
 }
 
 // ReadWorkspaceTree 读取工作目录指定子目录的直接条目。
 func (c *Client) ReadWorkspaceTree(
-	ctx context.Context, req WorkspaceTreeRequest,
-) (WorkspaceTreeResponse, error) {
-	var out WorkspaceTreeResponse
+	ctx context.Context, req ReadWorkspaceTreeRequest,
+) (ReadWorkspaceTreeResponse, error) {
+	var out ReadWorkspaceTreeResponse
 	err := c.call(ctx, methodWorkspaceTree, req, &out)
 	return out, err
 }
 
 // SearchWorkspacePaths 在服务端路径索引中模糊检索工作目录文件。
 func (c *Client) SearchWorkspacePaths(
-	ctx context.Context, req WorkspaceSearchRequest,
-) (WorkspaceSearchResponse, error) {
-	var out WorkspaceSearchResponse
+	ctx context.Context, req SearchWorkspacePathsRequest,
+) (SearchWorkspacePathsResponse, error) {
+	var out SearchWorkspacePathsResponse
 	err := c.call(ctx, methodWorkspaceSearch, req, &out)
 	return out, err
 }
 
 // ReadWorkspaceFile 只读读取工作区文件（支持 mtime/size 跳过重传与图片预缩放）。
 func (c *Client) ReadWorkspaceFile(
-	ctx context.Context, req WorkspaceReadRequest,
-) (FileContent, error) {
-	var out FileContent
+	ctx context.Context, req ReadWorkspaceFileRequest,
+) (ReadWorkspaceFileResponse, error) {
+	var out ReadWorkspaceFileResponse
 	err := c.call(ctx, methodWorkspaceRead, req, &out)
 	return out, err
 }
 
 // LoadWorkspaceChanges 读取工作目录在指定比较范围下的 Git 更改列表。
 func (c *Client) LoadWorkspaceChanges(
-	ctx context.Context, req WorkspaceChangesRequest,
-) (ChangeSet, error) {
-	var out ChangeSet
+	ctx context.Context, req LoadWorkspaceChangesRequest,
+) (LoadWorkspaceChangesResponse, error) {
+	var out LoadWorkspaceChangesResponse
 	err := c.call(ctx, methodWorkspaceChanges, req, &out)
 	return out, err
 }
 
 // ReadWorkspaceDiff 读取单个变更文件的对比数据（支持指纹跳过重传与图片预缩放）。
 func (c *Client) ReadWorkspaceDiff(
-	ctx context.Context, req WorkspaceDiffRequest,
-) (DiffData, error) {
-	var out DiffData
+	ctx context.Context, req ReadWorkspaceDiffRequest,
+) (ReadWorkspaceDiffResponse, error) {
+	var out ReadWorkspaceDiffResponse
 	err := c.call(ctx, methodWorkspaceDiff, req, &out)
 	return out, err
 }
 
 // ListWorkspaceBranches 枚举工作目录的本地与远程分支列表。
 func (c *Client) ListWorkspaceBranches(
-	ctx context.Context, req WorkspaceBranchesRequest,
-) (BranchList, error) {
-	var out BranchList
+	ctx context.Context, req ListWorkspaceBranchesRequest,
+) (ListWorkspaceBranchesResponse, error) {
+	var out ListWorkspaceBranchesResponse
 	err := c.call(ctx, methodWorkspaceBranches, req, &out)
 	return out, err
 }
 
 // HasWorkspaceRepos 探测工作目录是否包含可查看更改的 Git 仓库。
 func (c *Client) HasWorkspaceRepos(
-	ctx context.Context, req WorkspaceHasReposRequest,
-) (WorkspaceHasReposResponse, error) {
-	var out WorkspaceHasReposResponse
+	ctx context.Context, req HasWorkspaceReposRequest,
+) (HasWorkspaceReposResponse, error) {
+	var out HasWorkspaceReposResponse
 	err := c.call(ctx, methodWorkspaceHasRepos, req, &out)
 	return out, err
 }

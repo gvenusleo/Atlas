@@ -472,7 +472,8 @@ func (a *App) closeAll() {
 			ch.inspector.cancelInFlight()
 		}
 	}
-	if a.current != nil && a.current.inspector != nil {
+	if a.current != nil && a.current.inspector != nil &&
+		(a.current.id == "" || a.chats[a.current.id] != a.current) {
 		a.current.inspector.cancelInFlight()
 	}
 	for _, off := range a.lifecycleOff {
@@ -657,11 +658,14 @@ func (a *App) setPalette(id string) {
 
 func (a *App) refreshOpenToolThemes(sc kit.Scheme) {
 	theme := kit.CodeTheme(sc)
+	canvasTheme := kit.CanvasCodeTheme(sc)
 	for _, ch := range a.chats {
 		kit.RefreshToolThemes(ch.stream, theme, nil)
+		refreshInspectorThemes(ch, canvasTheme)
 	}
 	if a.current != nil && (a.current.id == "" || a.chats[a.current.id] != a.current) {
 		kit.RefreshToolThemes(a.current.stream, theme, nil)
+		refreshInspectorThemes(a.current, canvasTheme)
 	}
 }
 

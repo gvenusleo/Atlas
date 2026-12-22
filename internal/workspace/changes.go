@@ -64,7 +64,20 @@ const (
 
 // Letter 返回更改类型在文件列表中的单字符标记。
 func (k ChangeKind) Letter() string {
-	return [...]string{"M", "A", "D", "R", "!"}[k]
+	switch k {
+	case ChangeModified:
+		return "M"
+	case ChangeAdded:
+		return "A"
+	case ChangeDeleted:
+		return "D"
+	case ChangeRenamed:
+		return "R"
+	case ChangeConflict:
+		return "!"
+	default:
+		return "?"
+	}
 }
 
 // CommitSummary 是近期提交选择器中的一条提交摘要。
@@ -107,6 +120,7 @@ func (c FileChange) CanOpenFile() bool {
 type ChangeSet struct {
 	Files        []FileChange    `json:"files,omitempty"`
 	Truncated    bool            `json:"truncated,omitzero"`
+	NoRepo       bool            `json:"noRepo,omitzero"`
 	Err          string          `json:"err,omitempty"`
 	TotalAdded   int             `json:"totalAdded,omitzero"`
 	TotalRemoved int             `json:"totalRemoved,omitzero"`
@@ -123,7 +137,7 @@ type ChangeSet struct {
 func LoadChanges(ctx context.Context, cwd string, scope ChangeScope) ChangeSet {
 	repos := FindRepos(cwd)
 	if len(repos) == 0 {
-		return ChangeSet{Err: "工作目录下没有 git 仓库"}
+		return ChangeSet{NoRepo: true, Err: "工作目录下没有 git 仓库"}
 	}
 	ctx, cancel := withGitTimeout(ctx)
 	defer cancel()
@@ -198,17 +212,25 @@ func loadAllRepoChanges(
 	budget := &untrackedBudget{files: untrackedBudgetFiles, bytes: untrackedBudgetBytes}
 	outs := make([]repoLoadOut, len(repos))
 	if len(repos) == 1 {
-		res, err := loadRepoChanges(ctx, filepath.Join(cwd, repos[0]), scope, !multi, budget)
+		res, err := loadRepoChanges(
+			ctx, filepath.Join(cwd, repos[0]), repos[0], scope, !multi, budget,
+		)
 		outs[0] = repoLoadOut{repo: repos[0], res: res, err: err}
 		return outs
 	}
 	sem := make(chan struct{}, 6)
 	var wg sync.WaitGroup
 	for i, repo := range repos {
+		if ctx.Err() != nil {
+			outs[i] = repoLoadOut{repo: repo, err: ctx.Err()}
+			continue
+		}
 		sem <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-sem }()
-			res, err := loadRepoChanges(ctx, filepath.Join(cwd, repo), scope, !multi, budget)
+			res, err := loadRepoChanges(
+				ctx, filepath.Join(cwd, repo), repo, scope, !multi, budget,
+			)
 			outs[i] = repoLoadOut{repo: repo, res: res, err: err}
 		})
 	}
@@ -217,14 +239,14 @@ func loadAllRepoChanges(
 }
 
 func loadRepoChanges(
-	ctx context.Context, dir string, scope ChangeScope, single bool, budget *untrackedBudget,
+	ctx context.Context, dir, repo string, scope ChangeScope, single bool, budget *untrackedBudget,
 ) (repoChangesResult, error) {
 	var res repoChangesResult
 	prefixRaw, err := GitOut(ctx, dir, "rev-parse", "--show-prefix")
 	if err != nil {
 		return res, errors.New(GitError(err))
 	}
-	prefix := strings.TrimSuffix(string(prefixRaw), "\n")
+	prefix := strings.TrimRight(string(prefixRaw), "\r\n")
 	var (
 		headID                 string
 		headErr                error
@@ -267,7 +289,7 @@ func loadRepoChanges(
 	if err != nil {
 		return res, err
 	}
-	stampFingerprints(dir, res.files)
+	stampFingerprints(dir, repo, res.files)
 	return res, nil
 }
 
@@ -282,7 +304,7 @@ func loadUncommitted(
 				Path: s.path, RepoPath: s.repoPath, Kind: ChangeAdded,
 				NewRef: RefWorktree, Staged: s.staged, Unstaged: s.unstaged,
 			}
-			c.Added = budget.count(filepath.Join(dir, c.Path))
+			c.Added = budget.count(ctx, filepath.Join(dir, c.Path))
 			files = append(files, c)
 		}
 		return files, nil
@@ -310,7 +332,7 @@ func loadUncommitted(
 				Path: s.path, RepoPath: s.repoPath, Kind: ChangeAdded,
 				NewRef: RefWorktree, Unstaged: true,
 			}
-			c.Added = budget.count(filepath.Join(dir, c.Path))
+			c.Added = budget.count(ctx, filepath.Join(dir, c.Path))
 			files = append(files, c)
 		} else if s.kind == ChangeConflict {
 			c := FileChange{
@@ -371,7 +393,7 @@ func loadUnstaged(
 				Path: s.path, RepoPath: s.repoPath, Kind: ChangeAdded,
 				NewRef: RefWorktree, Unstaged: true,
 			}
-			c.Added = budget.count(filepath.Join(dir, c.Path))
+			c.Added = budget.count(ctx, filepath.Join(dir, c.Path))
 			files = append(files, c)
 		}
 	}
@@ -417,7 +439,7 @@ func loadBranchChanges(
 			Path: s.path, RepoPath: s.repoPath, Kind: ChangeAdded,
 			NewRef: RefWorktree, Unstaged: true,
 		}
-		c.Added = budget.count(filepath.Join(dir, s.path))
+		c.Added = budget.count(ctx, filepath.Join(dir, s.path))
 		files = append(files, c)
 	}
 	return resolvedBase, mergeBase, files, nil
@@ -557,10 +579,11 @@ func parseDiffRawFields(fields []string, prefix, oldRef, newRef string) ([]FileC
 			i++
 			continue
 		}
-		if !strings.HasPrefix(meta, ":") {
+		rest, ok := strings.CutPrefix(meta, ":")
+		if !ok {
 			break
 		}
-		parts := strings.Fields(meta[1:])
+		parts := strings.Fields(rest)
 		if len(parts) < 5 || i+1 >= len(fields) || parts[4] == "" {
 			i++
 			continue
@@ -589,11 +612,16 @@ func makeRawChange(
 	if code == 'D' {
 		target = origPath
 	}
-	if prefix != "" && !strings.HasPrefix(target, prefix) {
-		return FileChange{}, false
+	rel := target
+	if prefix != "" {
+		var ok bool
+		rel, ok = strings.CutPrefix(target, prefix)
+		if !ok {
+			return FileChange{}, false
+		}
 	}
 	c := FileChange{
-		Path:     strings.TrimPrefix(target, prefix),
+		Path:     rel,
 		Orig:     origPath,
 		RepoPath: target,
 		OldRef:   oldRef,
@@ -696,11 +724,16 @@ func parseStatus(out, prefix string) (entries []statusEntry, hasStaged, hasUnsta
 				origName = fields[i]
 			}
 		}
-		if prefix != "" && !strings.HasPrefix(name, prefix) {
-			continue
+		rel := name
+		if prefix != "" {
+			var ok bool
+			rel, ok = strings.CutPrefix(name, prefix)
+			if !ok {
+				continue
+			}
 		}
 		e := statusEntry{
-			path:     strings.TrimPrefix(name, prefix),
+			path:     rel,
 			orig:     origName,
 			repoPath: name,
 		}
@@ -712,6 +745,8 @@ func parseStatus(out, prefix string) (entries []statusEntry, hasStaged, hasUnsta
 			hasUnstaged = true
 		case strings.Contains(xy, "U") || xy == "AA" || xy == "DD":
 			e.kind = ChangeConflict
+			e.unstaged = true
+			hasUnstaged = true
 		default:
 			if xy[0] != ' ' {
 				e.staged = true
@@ -738,9 +773,10 @@ func parseStatus(out, prefix string) (entries []statusEntry, hasStaged, hasUnsta
 	return entries, hasStaged, hasUnstaged
 }
 
-func stampFingerprints(dir string, files []FileChange) {
+func stampFingerprints(dir, repo string, files []FileChange) {
 	for i := range files {
 		f := &files[i]
+		f.Repo = repo
 		var size, mtime int64
 		if info, err := os.Lstat(filepath.Join(dir, f.Path)); err == nil {
 			f.WorktreeExists = info.Mode().IsRegular()
@@ -749,10 +785,14 @@ func stampFingerprints(dir string, files []FileChange) {
 				mtime = info.ModTime().UnixNano()
 			}
 		}
-		f.Fingerprint = fmt.Sprintf("%d|%s|%s|%s|%s|%s|%s|%s|%s|%d|%d",
-			f.Kind, f.OldRef, f.NewRef, f.Orig, f.RepoPath,
-			f.OldHash, f.NewHash, f.OldMode, f.NewMode, size, mtime)
+		f.Fingerprint = formatChangeFingerprint(*f, size, mtime)
 	}
+}
+
+func formatChangeFingerprint(f FileChange, size, mtime int64) string {
+	return fmt.Sprintf("%s|%d|%s|%s|%s|%s|%s|%s|%s|%s|%d|%d",
+		f.Repo, f.Kind, f.OldRef, f.NewRef, f.Orig, f.RepoPath,
+		f.OldHash, f.NewHash, f.OldMode, f.NewMode, size, mtime)
 }
 
 type untrackedBudget struct {
@@ -761,7 +801,7 @@ type untrackedBudget struct {
 	bytes int64
 }
 
-func (b *untrackedBudget) count(p string) int {
+func (b *untrackedBudget) count(ctx context.Context, p string) int {
 	b.mu.Lock()
 	if b.files <= 0 || b.bytes <= 0 {
 		b.mu.Unlock()
@@ -780,33 +820,42 @@ func (b *untrackedBudget) count(p string) int {
 	b.files--
 	b.bytes -= info.Size()
 	b.mu.Unlock()
-	return streamLineCount(p)
+	return streamLineCount(ctx, p)
 }
 
-func streamLineCount(p string) int {
+func streamLineCount(ctx context.Context, p string) int {
 	f, err := os.Open(p)
 	if err != nil {
 		return 0
 	}
 	defer f.Close()
+	r := io.LimitReader(f, DiffMaxBytes+1)
 	buf := make([]byte, 32*1024)
 	lines, total := 0, 0
 	var lastByte byte
 	for {
-		n, err := f.Read(buf)
+		if ctx != nil && ctx.Err() != nil {
+			return 0
+		}
+		n, err := r.Read(buf)
 		if n > 0 {
+			if total+n > DiffMaxBytes {
+				return 0
+			}
 			chunk := buf[:n]
 			if bytes.IndexByte(chunk, 0) >= 0 {
 				return 0
 			}
-			if total == 0 && !validUTF8Prefix(chunk[:min(len(chunk), 8192)], err == io.EOF) {
+			if total == 0 && !validUTF8Prefix(
+				chunk[:min(len(chunk), 8192)], errors.Is(err, io.EOF),
+			) {
 				return 0
 			}
 			lines += bytes.Count(chunk, []byte{'\n'})
 			lastByte = chunk[n-1]
 			total += n
 		}
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {

@@ -459,6 +459,9 @@ func (a *App) deleteSession(id string, removeOnly bool) {
 				a.showToast("删除失败：" + err.Error())
 				return
 			}
+			if old := a.chats[id]; old != nil && old.inspector != nil {
+				old.inspector.cancelInFlight()
+			}
 			delete(a.chats, id)
 			a.sessions = slices.DeleteFunc(a.sessions, func(s protocol.SessionInfo) bool {
 				return s.SessionID == id

@@ -2,7 +2,6 @@ package mobile_test
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -51,14 +50,8 @@ func composerValue(tt *ui.Tester) string {
 	return ""
 }
 
-func TestMobileInspectorDrawerChangesAndFiles(t *testing.T) {
-	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeSSEText(w, "已收到")
-	}))
-	t.Cleanup(llm.Close)
-
-	stack := setupRemoteStack(t, llm.URL)
-	repo := stack.homeDir
+func setupMobileGitRepo(t *testing.T, repo string) {
+	t.Helper()
 	runMobileGit(t, repo, "init", "-b", "main")
 	writeRepoFile(t, repo, "README.md", "# 项目说明\n\n第一段正文。\n")
 	writeRepoFile(t, repo, "src/main.go", "package main\n\nfunc main() {\n\tprintln(\"v1\")\n}\n")
@@ -69,6 +62,17 @@ func TestMobileInspectorDrawerChangesAndFiles(t *testing.T) {
 	writeRepoFile(t, repo, "src/main.go", "package main\n\nfunc main() {\n\tprintln(\"v2\")\n}\n")
 	runMobileGit(t, repo, "add", "src/main.go")
 	writeRepoFile(t, repo, "README.md", "# 项目说明\n\n第一段正文。\n新增一行描述。\n")
+}
+
+func TestMobileInspectorDrawerChangesAndFiles(t *testing.T) {
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "已收到")
+	}))
+	t.Cleanup(llm.Close)
+
+	stack := setupRemoteStack(t, llm.URL)
+	repo := stack.homeDir
+	setupMobileGitRepo(t, repo)
 
 	_, tt := mountMobileApp(t)
 	pairFromLanding(t, tt, stack.newPairingURI(t))
@@ -79,7 +83,28 @@ func TestMobileInspectorDrawerChangesAndFiles(t *testing.T) {
 		return ok && !info.Disabled && hasFiles
 	})
 
-	// 1. 从会话右侧打开全宽更改抽屉并验证抽屉全宽。
+	// 1. 打开全宽更改抽屉、切换范围、导航上下文件并引用到输入框。
+	verifyMobileChangesFlow(t, tt)
+
+	// 2. 打开只读文件抽屉：目录树、搜索防抖关抽屉不卡死、Markdown 预览/源码与磁盘刷新。
+	verifyMobileFilesFlow(t, tt, repo)
+
+	// 3. 发送含引用的消息，验证完整闭环。
+	if err := tt.Click("发送"); err != nil {
+		t.Fatalf("发送引用消息失败：%v", err)
+	}
+	waitForUI(t, tt, "引用消息成功发送并收到回复", func() bool {
+		return tt.HasText("@src/main.go") && tt.HasText("@README.md") && tt.HasText("已收到")
+	})
+
+	// 4. 在抽屉保持打开态时断连并重启服务端，验证自动重连后抽屉自动刷新出新增改动。
+	verifyMobileInspectorOpenReconnect(t, tt, stack, repo)
+
+	assertReactiveHealth(t, tt)
+}
+
+func verifyMobileChangesFlow(t *testing.T, tt *ui.Tester) {
+	t.Helper()
 	if err := tt.Click("更改"); err != nil {
 		t.Fatalf("点击更改入口失败：%v", err)
 	}
@@ -91,7 +116,25 @@ func TestMobileInspectorDrawerChangesAndFiles(t *testing.T) {
 			tt.HasText("README.md") && tt.HasText("main.go")
 	})
 
-	// 2. 切换审阅范围到「仅已暂存」，确认只剩 src/main.go。
+	// 点开 README.md（位于列表末尾）并用底栏「上一个文件」切到 src/main.go，再点返回确认热区不挡住返回按钮。
+	if err := tt.Click("README.md"); err != nil {
+		t.Fatalf("打开 README.md 更改详情失败：%v", err)
+	}
+	waitForUI(t, tt, "更改详情展示上一个文件按钮", func() bool {
+		info, ok := tt.AccessNamed("上一个文件")
+		return ok && !info.Disabled && tt.HasText("引用")
+	})
+	if err := tt.Click("上一个文件"); err != nil {
+		t.Fatalf("点击上一个文件失败：%v", err)
+	}
+	waitForUI(t, tt, "切换到 src/main.go 详情", func() bool {
+		return tt.HasText("main.go")
+	})
+	if err := tt.Click("返回更改列表"); err != nil {
+		t.Fatalf("点击返回更改列表失败：%v", err)
+	}
+
+	// 切换审阅范围到「仅已暂存」，确认只剩 src/main.go。
 	if err := tt.Click("审阅范围：未提交"); err != nil {
 		t.Fatalf("打开审阅范围失败：%v", err)
 	}
@@ -107,7 +150,6 @@ func TestMobileInspectorDrawerChangesAndFiles(t *testing.T) {
 		return tt.HasText("main.go") && !tt.HasText("README.md")
 	})
 
-	// 3. 点开 src/main.go 查看统一合并差异并引用到输入框。
 	if err := tt.Click("src/main.go"); err != nil {
 		t.Fatalf("打开更改详情失败：%v", err)
 	}
@@ -123,8 +165,10 @@ func TestMobileInspectorDrawerChangesAndFiles(t *testing.T) {
 		_, hasBack := tt.Find("返回更改列表")
 		return !hasBack && strings.Contains(composerValue(tt), "@src/main.go")
 	})
+}
 
-	// 4. 从会话右侧打开只读文件抽屉，浏览目录树、服务端搜索、打开 Markdown 并切换源码与引用。
+func verifyMobileFilesFlow(t *testing.T, tt *ui.Tester, repo string) {
+	t.Helper()
 	if err := tt.Click("文件"); err != nil {
 		t.Fatalf("点击文件入口失败：%v", err)
 	}
@@ -142,18 +186,24 @@ func TestMobileInspectorDrawerChangesAndFiles(t *testing.T) {
 		return hasMain
 	})
 
-	// 验证服务端模糊搜索。
+	// 回归测试：搜索防抖期内立刻关闭抽屉再重开，不应永久卡在「正在搜索文件…」，而应自动补搜。
 	if err := tt.Focus("搜索工作区文件"); err != nil {
 		t.Fatalf("聚焦文件搜索框失败：%v", err)
 	}
 	tt.Type("main.go")
+	if err := tt.Click("关闭工作区面板"); err != nil {
+		t.Fatalf("防抖期内关闭抽屉失败：%v", err)
+	}
+	tt.Advance(400 * time.Millisecond)
+	if err := tt.Click("文件"); err != nil {
+		t.Fatalf("重开文件抽屉失败：%v", err)
+	}
 	tt.Advance(250 * time.Millisecond)
-	waitForUI(t, tt, "服务端模糊搜索返回 src/main.go", func() bool {
+	waitForUI(t, tt, "重开文件面板后自动完成搜索返回 src/main.go", func() bool {
 		_, ok := tt.Find("src/main.go")
-		return ok
+		return ok && !tt.HasText("正在搜索文件…")
 	})
 
-	// 选中搜索结果验证源码只读详情态，再返回打开 README.md 验证 Markdown 预览与源码切换。
 	if err := tt.Click("src/main.go"); err != nil {
 		t.Fatalf("从搜索结果打开 src/main.go 失败：%v", err)
 	}
@@ -164,7 +214,6 @@ func TestMobileInspectorDrawerChangesAndFiles(t *testing.T) {
 	if err := tt.Click("返回文件列表"); err != nil {
 		t.Fatalf("返回文件列表失败：%v", err)
 	}
-	// 清空搜索词：通过全选删除退回目录树。
 	if err := tt.Focus("搜索工作区文件"); err != nil {
 		t.Fatalf("聚焦搜索框失败：%v", err)
 	}
@@ -175,6 +224,7 @@ func TestMobileInspectorDrawerChangesAndFiles(t *testing.T) {
 		_, hasReadme := tt.Find("README.md")
 		return hasReadme
 	})
+
 	if err := tt.Click("README.md"); err != nil {
 		t.Fatalf("打开 README.md 失败：%v", err)
 	}
@@ -189,6 +239,7 @@ func TestMobileInspectorDrawerChangesAndFiles(t *testing.T) {
 		_, hasPreview := tt.Find("查看预览")
 		return hasPreview
 	})
+	// 磁盘更新后重开应保留用户的源码模式（切回预览验证新正文生效）。
 	if err := tt.Click("引用"); err != nil {
 		t.Fatalf("点击文件引用失败：%v", err)
 	}
@@ -200,59 +251,42 @@ func TestMobileInspectorDrawerChangesAndFiles(t *testing.T) {
 			strings.Contains(val, "@README.md")
 	})
 
-	// 5. 磁盘修改 README.md 后重开文件详情，验证预览内容真实刷新（防 DynamicOn 旧键缓存）。
 	writeRepoFile(t, repo, "README.md", "# 项目说明\n\n更新后的第二段正文。\n")
 	if err := tt.Click("文件"); err != nil {
 		t.Fatalf("重开文件面板失败：%v", err)
 	}
 	tt.Advance(250 * time.Millisecond)
-	waitForUI(t, tt, "重开文件面板后 README.md 预览刷新出最新内容", func() bool {
+	waitForUI(t, tt, "重开文件面板保持源码模式并可切预览查看最新内容", func() bool {
+		_, hasPreview := tt.Find("查看预览")
+		return hasPreview
+	})
+	if err := tt.Click("查看预览"); err != nil {
+		t.Fatalf("切回预览失败：%v", err)
+	}
+	waitForUI(t, tt, "README.md 预览刷新出最新正文", func() bool {
 		return tt.HasText("更新后的第二段正文。")
 	})
 	if err := tt.Click("关闭工作区面板"); err != nil {
 		t.Fatalf("关闭工作区面板失败：%v", err)
 	}
 	tt.Advance(400 * time.Millisecond)
+}
 
-	// 6. 发送含引用的消息，验证完整对话闭环与响应式健康。
-	if err := tt.Click("发送"); err != nil {
-		t.Fatalf("发送引用消息失败：%v", err)
-	}
-	waitForUI(t, tt, "引用消息成功发送并收到回复", func() bool {
-		return tt.HasText("@src/main.go") && tt.HasText("@README.md") && tt.HasText("已收到")
-	})
-
-	// 7. 断连重启后再次打开更改抽屉，验证在途加载态已干净复位且能读取新增改动。
-	stopCtx, cancelStop := context.WithTimeout(context.Background(), 2*time.Second)
-	_ = stack.wsServer.Stop(stopCtx)
-	cancelStop()
-	waitForUI(t, tt, "服务端停服后进入断开状态", func() bool {
-		return tt.HasText("重新连接")
-	})
-	writeRepoFile(t, repo, "after_reconnect.txt", "reconnected change\n")
-	if _, err := stack.wsServer.Start(stack.addr); err != nil {
-		t.Fatalf("重启 wsServer 失败：%v", err)
-	}
-	tt.Advance(1100 * time.Millisecond)
-	waitForUI(t, tt, "服务端恢复后移动端自动重连成功", func() bool {
-		_, hasChanges := tt.Find("更改")
-		return hasChanges && !tt.HasText("重新连接")
-	})
+func verifyMobileInspectorOpenReconnect(
+	t *testing.T, tt *ui.Tester, stack *remoteStack, repo string,
+) {
+	t.Helper()
+	// 保持更改列表抽屉处于打开态，切回未提交范围后再触发断连与自动重连。
 	if err := tt.Click("更改"); err != nil {
-		t.Fatalf("重连后打开更改抽屉失败：%v", err)
+		t.Fatalf("打开更改抽屉失败：%v", err)
 	}
 	tt.Advance(250 * time.Millisecond)
-	// 若仍停留在上次打开的详情页，确认不再出现 context canceled 错误，再返回列表切换范围。
 	if _, inDetail := tt.Find("返回更改列表"); inDetail {
-		waitForUI(t, tt, "重连后详情页自动重新拉取且无 context canceled 残留", func() bool {
-			return !tt.HasText("context canceled") && !tt.HasText("读取对比失败")
-		})
 		if err := tt.Click("返回更改列表"); err != nil {
 			t.Fatalf("返回更改列表失败：%v", err)
 		}
 		tt.Advance(200 * time.Millisecond)
 	}
-	// 切回未提交范围以查看新增未跟踪文件。
 	if err := tt.Click("审阅范围：已暂存"); err != nil {
 		t.Fatalf("打开审阅范围失败：%v", err)
 	}
@@ -261,26 +295,60 @@ func TestMobileInspectorDrawerChangesAndFiles(t *testing.T) {
 		t.Fatalf("切回未提交更改失败：%v", err)
 	}
 	tt.Advance(250 * time.Millisecond)
-	waitForUI(t, tt, "重连后更改面板正常加载且包含新增改动", func() bool {
+
+	stopCtx, cancelStop := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = stack.wsServer.Stop(stopCtx)
+	cancelStop()
+	tt.Advance(200 * time.Millisecond)
+
+	writeRepoFile(t, repo, "after_reconnect.txt", "reconnected change\n")
+	if _, err := stack.wsServer.Start(stack.addr); err != nil {
+		t.Fatalf("重启 wsServer 失败：%v", err)
+	}
+	tt.Advance(1200 * time.Millisecond)
+	waitForUI(t, tt, "开着抽屉断连重连后自动刷新出 after_reconnect.txt", func() bool {
 		return tt.HasText("after_reconnect.txt")
 	})
-
-	assertReactiveHealth(t, tt)
 }
 
-func TestMobileInspectorNonGitDisablesChangesButton(t *testing.T) {
+func TestMobileInspectorNonGitAndWorkspaceSwitch(t *testing.T) {
 	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeSSEText(w, fmt.Sprintf("ok-%d", time.Now().UnixNano()))
+		writeSSEText(w, "ok")
 	}))
 	t.Cleanup(llm.Close)
 
 	stack := setupRemoteStack(t, llm.URL)
-	writeRepoFile(t, stack.homeDir, "hello.txt", "plain workspace\n")
+	// 初始 homeDir 为 Git 仓库，随后通过工作目录选择器切到非 Git 临时目录，验证更改按钮即时禁用。
+	setupMobileGitRepo(t, stack.homeDir)
+	plainDir := t.TempDir()
+	writeRepoFile(t, plainDir, "hello.txt", "plain workspace\n")
 
 	_, tt := mountMobileApp(t)
 	pairFromLanding(t, tt, stack.newPairingURI(t))
 
-	waitForUI(t, tt, "非 Git 目录下顶栏更改按钮置灰禁用且文件面板仍可用", func() bool {
+	waitForUI(t, tt, "初始 Git 目录下更改按钮可用", func() bool {
+		info, ok := tt.AccessNamed("更改")
+		return ok && !info.Disabled
+	})
+
+	// 切换到非 Git 目录。
+	if err := tt.Click("工作目录"); err != nil {
+		t.Fatalf("打开工作目录面板失败：%v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	if err := tt.Click("输入其他路径"); err != nil {
+		t.Fatalf("展开自定义路径失败：%v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Key(0, ui.KeyBackspace)
+	tt.Type(plainDir)
+	if err := tt.Click("应用"); err != nil {
+		t.Fatalf("应用非 Git 目录失败：%v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+
+	waitForUI(t, tt, "切换至非 Git 目录后更改按钮置灰禁用且文件面板仍可用", func() bool {
 		info, ok := tt.AccessNamed("更改")
 		_, hasFiles := tt.Find("文件")
 		return ok && info.Disabled && hasFiles

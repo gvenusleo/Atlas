@@ -75,12 +75,6 @@ func (fp *filePanel) setActive(i int) {
 	fp.bump()
 }
 
-// fileEntry 是目录里的一项。
-type fileEntry struct {
-	name string
-	dir  bool
-}
-
 // fileTab 是文件面板里打开的一个文件。
 type fileTab struct {
 	id        int
@@ -287,30 +281,20 @@ func (fp *filePanel) reset(cwd string) {
 func (a *App) readDir(ch *chat, rel string) {
 	fp, cwd, gen := ch.files, ch.cwd, ch.files.gen
 	go func() {
-		entries := readEntries(filepath.Join(cwd, rel))
+		entries, _ := workspace.ReadDir(filepath.Join(cwd, rel))
 		a.post(func() {
 			if fp.gen != gen { // 读的时候换了工作目录的，结果作废
 				return
 			}
 			kids := make([]string, len(entries)) // 空目录也不是 nil：树据此知道它是目录
 			for i, e := range entries {
-				kids[i] = path.Join(rel, e.name)
-				fp.isDir[kids[i]] = e.dir
+				kids[i] = path.Join(rel, e.Name)
+				fp.isDir[kids[i]] = e.IsDir
 			}
 			fp.kids[rel] = kids
 			fp.bump()
 		})
 	}()
-}
-
-// readEntries 委托 workspace.ReadDir 读取并排序目录条目。
-func readEntries(dir string) []fileEntry {
-	items := workspace.ReadDir(dir)
-	entries := make([]fileEntry, len(items))
-	for i, it := range items {
-		entries[i] = fileEntry{name: it.Name, dir: it.IsDir}
-	}
-	return entries
 }
 
 // openFile 以固定页签形式打开文件；若该文件已作为预览页签存在，则固定之。

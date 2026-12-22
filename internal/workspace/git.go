@@ -25,6 +25,17 @@ const (
 
 // FindGitRoot 查找 cwd 所在的工作树根；无 .git 时不拉起 git 避免系统弹窗。
 func FindGitRoot(cwd string) string {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return ""
+	}
+	if !filepath.IsAbs(cwd) {
+		abs, err := filepath.Abs(cwd)
+		if err != nil {
+			return ""
+		}
+		cwd = abs
+	}
 	for cwd != "" {
 		if _, err := os.Lstat(filepath.Join(cwd, ".git")); err == nil {
 			return cwd
@@ -45,6 +56,9 @@ func FindRepos(cwd string) []string {
 
 // ScanRepos 扫描 cwd 自身或其子目录（最多 repoDepth 层）中的 Git 仓库。
 func ScanRepos(cwd string, stopAtFirst bool) []string {
+	if strings.TrimSpace(cwd) == "" {
+		return nil
+	}
 	if FindGitRoot(cwd) != "" {
 		return []string{"."}
 	}
@@ -138,12 +152,12 @@ func ReadCurrentBranch(ctx context.Context, cwd string) (BranchOption, error) {
 
 // ReadBranches 按最近提交时间倒序枚举本地与远程分支。
 func ReadBranches(ctx context.Context, cwd string) (BranchList, error) {
+	ctx, cancel := withGitTimeout(ctx)
+	defer cancel()
 	current, err := ReadCurrentBranch(ctx, cwd)
 	if err != nil {
 		return BranchList{}, err
 	}
-	ctx, cancel := withGitTimeout(ctx)
-	defer cancel()
 	options := readBranchOptions(ctx, cwd, "refs/heads", BranchLocal)
 	options = append(options, readBranchOptions(ctx, cwd, "refs/remotes", BranchRemote)...)
 	index := slices.Index(options, current)
@@ -173,17 +187,23 @@ func readBranchOptions(ctx context.Context, cwd, ns string, kind BranchKind) []B
 
 // SwitchBranch 切换到本地或远程分支。
 func SwitchBranch(ctx context.Context, cwd, name string, remote bool) error {
+	if name == "" || strings.HasPrefix(name, "-") {
+		return errors.New("无效的分支名")
+	}
 	ctx, cancel := withGitTimeout(ctx)
 	defer cancel()
-	args := []string{"switch", name}
+	args := []string{"switch", "--end-of-options", name}
 	if remote {
 		branch := name
 		if _, after, ok := strings.Cut(name, "/"); ok {
 			branch = after
 		}
-		args = []string{"switch", "-c", branch, "--track", name}
+		if branch == "" || strings.HasPrefix(branch, "-") {
+			return errors.New("无效的分支名")
+		}
+		args = []string{"switch", "-c", branch, "--track", "--end-of-options", name}
 		if HasBranch(ctx, cwd, branch) {
-			args = []string{"switch", branch}
+			args = []string{"switch", "--end-of-options", branch}
 		}
 	}
 	if _, err := GitOut(ctx, cwd, args...); err != nil {

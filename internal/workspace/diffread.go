@@ -2,17 +2,20 @@ package workspace
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/gvenusleo/atlas/internal/imaging"
+	"github.com/gvenusleo/atlas/internal/shellenv"
 )
 
 // DiffContentKind 是单个文件差异区的渲染形态。
@@ -57,12 +60,13 @@ type DiffData struct {
 }
 
 // ReadChange 读取单个变更文件的远程对比数据：图片按 maxEdge 预缩放并编码为 base64；
-// knownFingerprint 与 c.Fingerprint 一致且非强制重读时返回 Unchanged。
+// 服务端会现场复算当前工作区指纹（图片同时纳入 maxEdge），与 knownFingerprint 一致且非强制时返回 Unchanged。
 func ReadChange(
 	ctx context.Context, cwd string, c FileChange, force bool, maxEdge int,
 	knownFingerprint string,
 ) DiffData {
-	return readChange(ctx, cwd, c, force, cmp.Or(maxEdge, DefaultImageEdge), knownFingerprint, true)
+	edge := ClampImageEdge(maxEdge)
+	return readChange(ctx, cwd, c, force, edge, knownFingerprint, true)
 }
 
 // ReadChangeRaw 读取单个变更文件的本地对比数据：图片保留原始字节（Raw），
@@ -73,20 +77,35 @@ func ReadChangeRaw(
 	return readChange(ctx, cwd, c, force, 0, knownFingerprint, false)
 }
 
+func liveChangeFingerprint(cwd string, c FileChange, edge int, encodeImages bool) string {
+	var size, mtime int64
+	if c.NewRef == RefWorktree {
+		if info, err := os.Lstat(filepath.Join(cwd, c.Path)); err == nil {
+			size = info.Size()
+			mtime = info.ModTime().UnixNano()
+		}
+	}
+	fp := formatChangeFingerprint(c, size, mtime)
+	if encodeImages && IsRaster(c.Path) {
+		fp = fmt.Sprintf("%s|e%d", fp, edge)
+	}
+	return fp
+}
+
 func readChange(
 	ctx context.Context, cwd string, c FileChange, force bool, maxEdge int,
 	knownFingerprint string, encodeImages bool,
 ) DiffData {
-	if knownFingerprint != "" && c.Fingerprint != "" &&
-		knownFingerprint == c.Fingerprint && !force {
-		return DiffData{Unchanged: true, Fingerprint: c.Fingerprint}
+	liveFP := liveChangeFingerprint(cwd, c, maxEdge, encodeImages)
+	if knownFingerprint != "" && !force && knownFingerprint == liveFP {
+		return DiffData{Unchanged: true, Fingerprint: liveFP}
 	}
 	ctx, cancel := withGitTimeout(ctx)
 	defer cancel()
 	repoDir := filepath.Join(cwd, c.Repo)
 	if c.Kind == ChangeConflict && (c.OldRef == RefIndex || c.NewRef == RefIndex) {
 		return DiffData{
-			Fingerprint: c.Fingerprint,
+			Fingerprint: liveFP,
 			Kind:        DiffViewInfo,
 			Title:       "文件存在合并冲突",
 			Detail:      "暂存区没有可用的合并结果，请在「未提交的更改」中查看冲突内容",
@@ -99,7 +118,7 @@ func readChange(
 				c.NewMode = "120000"
 			case !info.Mode().IsRegular():
 				return DiffData{
-					Fingerprint: c.Fingerprint,
+					Fingerprint: liveFP,
 					Kind:        DiffViewNote,
 					Title:       "不支持对比此类型文件",
 					Detail:      "该路径不是普通文件（如管道、套接字或目录）",
@@ -118,7 +137,7 @@ func readChange(
 	default:
 		out = readTextChange(ctx, cwd, repoDir, c, force)
 	}
-	out.Fingerprint = c.Fingerprint
+	out.Fingerprint = liveFP
 	return out
 }
 
@@ -147,8 +166,7 @@ func readSubmoduleChange(c FileChange) DiffData {
 }
 
 func shortHash(h string) string {
-	h = strings.TrimLeft(h, "0")
-	if h == "" {
+	if strings.Trim(h, "0") == "" {
 		return "无"
 	}
 	if len(h) > 8 {
@@ -172,7 +190,7 @@ func readSymlinkChange(ctx context.Context, cwd, repoDir string, c FileChange) D
 		if sz, ok := GitRefSize(ctx, repoDir, ref, repoPath); ok && sz > 4096 {
 			return ""
 		}
-		out, err := ReadGitRefBytes(ctx, repoDir, ref, repoPath)
+		out, err := ReadGitRefBytesLimit(ctx, repoDir, ref, repoPath, 4096)
 		if err != nil {
 			return ""
 		}
@@ -245,7 +263,7 @@ func loadSideImage(
 			RestorePath: restorePath,
 		}, ""
 	}
-	encoded, w, h, err := imaging.FitPreview(data, cmp.Or(maxEdge, DefaultImageEdge))
+	encoded, w, h, err := imaging.FitPreview(data, ClampImageEdge(maxEdge))
 	if err != nil {
 		return nil, err.Error()
 	}
@@ -261,7 +279,6 @@ func loadSideImage(
 func readSideImageBytes(
 	ctx context.Context, cwd, repoDir, ref, repoPath, rel string,
 ) (data []byte, restorePath, note string) {
-	var err error
 	if ref == RefWorktree {
 		p := filepath.Join(cwd, rel)
 		info, statErr := os.Lstat(p)
@@ -274,21 +291,31 @@ func readSideImageBytes(
 		if info.Size() > ImageMaxBytes {
 			return nil, "", fmt.Sprintf("图片大小超过 %d MiB 限制", ImageMaxBytes>>20)
 		}
-		data, err = os.ReadFile(p)
-		restorePath = p
-	} else {
-		if sz, ok := GitRefSize(ctx, repoDir, ref, repoPath); ok && sz > ImageMaxBytes {
+		file, err := os.Open(p)
+		if err != nil {
+			return nil, "", NoteOf(p, err)
+		}
+		defer file.Close()
+		data, err = ReadImageData(file)
+		if errors.Is(err, ErrImageTooBig) {
 			return nil, "", fmt.Sprintf("图片大小超过 %d MiB 限制", ImageMaxBytes>>20)
 		}
-		data, err = ReadGitRefBytes(ctx, repoDir, ref, repoPath)
+		if err != nil {
+			return nil, "", NoteOf(p, err)
+		}
+		return data, p, ""
+	}
+	if sz, ok := GitRefSize(ctx, repoDir, ref, repoPath); ok && sz > ImageMaxBytes {
+		return nil, "", fmt.Sprintf("图片大小超过 %d MiB 限制", ImageMaxBytes>>20)
+	}
+	data, err := ReadGitRefBytesLimit(ctx, repoDir, ref, repoPath, ImageMaxBytes)
+	if errors.Is(err, errRefTooBig) {
+		return nil, "", fmt.Sprintf("图片大小超过 %d MiB 限制", ImageMaxBytes>>20)
 	}
 	if err != nil {
 		return nil, "", GitError(err)
 	}
-	if len(data) > ImageMaxBytes {
-		return nil, "", fmt.Sprintf("图片大小超过 %d MiB 限制", ImageMaxBytes>>20)
-	}
-	return data, restorePath, ""
+	return data, "", ""
 }
 
 func readTextChange(
@@ -368,11 +395,21 @@ func readTextSide(
 		if note := checkSizeLimit(info.Size(), limit); note != nil {
 			return "", note
 		}
-		data, err = os.ReadFile(p)
+		file, openErr := os.Open(p)
+		if openErr != nil {
+			return "", &DiffData{
+				Kind: DiffViewNote, Title: "无法读取文件", Detail: NoteOf(p, openErr),
+			}
+		}
+		data, err = io.ReadAll(io.LimitReader(file, limit+1))
+		_ = file.Close()
 		if err != nil {
 			return "", &DiffData{
 				Kind: DiffViewNote, Title: "无法读取文件", Detail: NoteOf(p, err),
 			}
+		}
+		if note := checkSizeLimit(int64(len(data)), limit); note != nil {
+			return "", note
 		}
 	} else {
 		if sz, ok := GitRefSize(ctx, repoDir, ref, repoPath); ok {
@@ -380,7 +417,10 @@ func readTextSide(
 				return "", note
 			}
 		}
-		data, err = ReadGitRefBytes(ctx, repoDir, ref, repoPath)
+		data, err = ReadGitRefBytesLimit(ctx, repoDir, ref, repoPath, limit)
+		if errors.Is(err, errRefTooBig) {
+			return "", checkSizeLimit(limit+1, limit)
+		}
 		if err != nil {
 			return "", &DiffData{
 				Kind: DiffViewNote, Title: "无法读取历史版本", Detail: GitError(err),
@@ -439,21 +479,86 @@ func metadataOnlyInfo(c FileChange) DiffData {
 	return DiffData{Kind: DiffViewInfo, Title: title, Detail: strings.Join(parts, "；")}
 }
 
-func gitRefSpec(ref, repoPath string) string {
-	if ref == RefIndex {
-		return ":0:" + repoPath
+var errRefTooBig = errors.New("git 对象超过大小上限")
+
+func validGitRef(ref string) bool {
+	if ref == "" || strings.HasPrefix(ref, "-") {
+		return false
 	}
-	return ref + ":" + repoPath
+	for i := range len(ref) {
+		b := ref[i]
+		if b < 0x20 || b == 0x7f || b == ':' {
+			return false
+		}
+	}
+	return true
 }
 
-// ReadGitRefBytes 从指定 git ref（或暂存区 RefIndex）读取文件原始字节。
+func gitRefSpec(ref, repoPath string) (string, error) {
+	if strings.ContainsRune(repoPath, 0) {
+		return "", errors.New("无效的文件路径")
+	}
+	if ref == RefIndex {
+		return ":0:" + repoPath, nil
+	}
+	if !validGitRef(ref) {
+		return "", errors.New("无效的 git 引用")
+	}
+	return ref + ":" + repoPath, nil
+}
+
+// ReadGitRefBytes 从指定 git ref（或暂存区 RefIndex）读取文件原始字节（默认上限 DiffMaxBytes）。
 func ReadGitRefBytes(ctx context.Context, repoDir, ref, repoPath string) ([]byte, error) {
-	return GitOut(ctx, repoDir, "show", gitRefSpec(ref, repoPath))
+	return ReadGitRefBytesLimit(ctx, repoDir, ref, repoPath, DiffMaxBytes)
+}
+
+// ReadGitRefBytesLimit 以 cat-file blob 安全读取指定 git 对象并限制最大字节数，避免参数注入与 OOM。
+func ReadGitRefBytesLimit(
+	ctx context.Context, repoDir, ref, repoPath string, limit int64,
+) ([]byte, error) {
+	spec, err := gitRefSpec(ref, repoPath)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.CommandContext(
+		ctx, "git", "-C", repoDir, "cat-file", "blob", "--end-of-options", spec,
+	)
+	cmd.Env = append(shellenv.Environ(), "GIT_OPTIONAL_LOCKS=0")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(stdout, limit+1))
+	if int64(len(data)) > limit {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return nil, errRefTooBig
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if waitErr != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return nil, errors.New(msg)
+		}
+		return nil, waitErr
+	}
+	return data, nil
 }
 
 // GitRefSize 查询 git 对象字节数，提前拦截超大二进制文件。
 func GitRefSize(ctx context.Context, repoDir, ref, repoPath string) (int64, bool) {
-	out, err := GitOut(ctx, repoDir, "cat-file", "-s", gitRefSpec(ref, repoPath))
+	spec, err := gitRefSpec(ref, repoPath)
+	if err != nil {
+		return 0, false
+	}
+	out, err := GitOut(ctx, repoDir, "cat-file", "-s", "--end-of-options", spec)
 	if err != nil {
 		return 0, false
 	}
