@@ -49,10 +49,13 @@ func (a *App) view() {
 		Children(func() {
 			a.routerView(showLanding, showWorkspace)
 			a.drawerOverlay()
+			a.inspectorDrawerOverlay()
 			a.workspaceSheet()
 			a.agentPickerSheet()
 			a.modelPickerSheet()
 			a.configPickerSheet()
+			a.changeScopeSheet()
+			a.changeOptionsSheet()
 			a.usageSheet()
 			a.actionMenuSheet()
 			a.renameSheet()

@@ -100,6 +100,37 @@ func (a *App) workspaceTopBar(ch *chatSession, isWelcome *ui.Memo[bool]) {
 				s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
 			)
 		})
+		showInspectorBtns := func() bool {
+			a.connRev.Get()
+			if ch == nil || a.connState != connConnected {
+				return false
+			}
+			ch.rev.Get()
+			return ch.cwd != ""
+		}
+		ui.Show(showInspectorBtns, func() {
+			changesDisabled := func() bool {
+				ch.rev.Get()
+				return ch.repoProbed && !ch.hasRepos
+			}
+			ui.ButtonBase().Key("m-open-changes").Label("更改").
+				Disabled(changesDisabled).
+				OnClick(func() { a.openInspector(ch, mInspectorChangesTab) }).
+				Style(mIconButtonStyle, s.Disabled(s.Opacity(kit.DisabledAlpha))).
+				Children(func() {
+					ui.Icon(kit.DiffIcon).Style(
+						s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted),
+					)
+				})
+			ui.ButtonBase().Key("m-open-files").Label("文件").
+				OnClick(func() { a.openInspector(ch, mInspectorFilesTab) }).
+				Style(mIconButtonStyle).
+				Children(func() {
+					ui.Icon(kit.FolderIcon).Style(
+						s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted),
+					)
+				})
+		})
 		showSessionMenu := func() bool {
 			if !showChatChrome() {
 				return false

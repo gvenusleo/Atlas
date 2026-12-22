@@ -168,34 +168,46 @@ type drawerDragSample struct {
 	x float32
 }
 
+// drawerDragTracker 记录最近触控采样点并计算水平甩动速度，供左右边缘抽屉共享。
+type drawerDragTracker struct {
+	samples [4]drawerDragSample
+	n       int
+}
+
+func (d *drawerDragTracker) reset(now time.Time, x float32) {
+	d.n = 0
+	d.record(now, x)
+}
+
+func (d *drawerDragTracker) record(now time.Time, x float32) {
+	copy(d.samples[1:], d.samples[:len(d.samples)-1])
+	d.samples[0] = drawerDragSample{t: now, x: x}
+	d.n = min(d.n+1, len(d.samples))
+}
+
+func (d *drawerDragTracker) velocity(now time.Time) float32 {
+	if d.n < 2 || now.Sub(d.samples[0].t) > 80*time.Millisecond {
+		return 0
+	}
+	last, first := d.samples[0], d.samples[0]
+	for i := 1; i < d.n; i++ {
+		if now.Sub(d.samples[i].t) > 100*time.Millisecond {
+			break
+		}
+		first = d.samples[i]
+	}
+	if dt := float32(last.t.Sub(first.t).Seconds()); dt > 0 {
+		return (last.x - first.x) / dt
+	}
+	return 0
+}
+
 func (a *App) bindDrawerDrag(
 	c *ui.Context, panel ui.Element, drawerW func() float32,
 	dragX *ui.Signal[float32], dragging *ui.Signal[bool],
 ) {
 	var startX float32
-	var samples [4]drawerDragSample
-	var n int
-	record := func(now time.Time, x float32) {
-		copy(samples[1:], samples[:len(samples)-1])
-		samples[0] = drawerDragSample{t: now, x: x}
-		n = min(n+1, len(samples))
-	}
-	velocity := func(now time.Time) float32 {
-		if n < 2 || now.Sub(samples[0].t) > 80*time.Millisecond {
-			return 0
-		}
-		last, first := samples[0], samples[0]
-		for i := 1; i < n; i++ {
-			if now.Sub(samples[i].t) > 100*time.Millisecond {
-				break
-			}
-			first = samples[i]
-		}
-		if dt := float32(last.t.Sub(first.t).Seconds()); dt > 0 {
-			return (last.x - first.x) / dt
-		}
-		return 0
-	}
+	var tracker drawerDragTracker
 	panel.DragAxis(s.Horizontal).OnPointer(func(ev ui.PointerEvent) {
 		now := c.Now()
 		w := drawerW()
@@ -204,21 +216,21 @@ func (a *App) bindDrawerDrag(
 			if ev.Button != 0 {
 				return
 			}
-			startX, n = ev.Window.X-dragX.Peek(), 0
-			record(now, ev.Window.X)
+			startX = ev.Window.X - dragX.Peek()
+			tracker.reset(now, ev.Window.X)
 			dragging.Set(true)
 		case ui.PointerMove:
 			if !dragging.Peek() {
 				return
 			}
-			record(now, ev.Window.X)
+			tracker.record(now, ev.Window.X)
 			dragX.Set(min(float32(0), max(-w, ev.Window.X-startX)))
 		case ui.PointerRelease, ui.PointerCancel:
 			if !dragging.Peek() {
 				return
 			}
 			dx := dragX.Peek()
-			v := velocity(now)
+			v := tracker.velocity(now)
 			dragging.Set(false)
 			dragX.Set(0)
 			if ev.Kind == ui.PointerRelease && (dx < -w*0.32 || v < -420) {

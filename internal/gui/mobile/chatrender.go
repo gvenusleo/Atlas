@@ -40,6 +40,9 @@ func (a *App) streamViewOptions(ch *chatSession) *kit.StreamViewOptions {
 		RenderPictures: func(pics []*kit.Picture, user bool) {
 			a.renderStreamPictures(pics, user)
 		},
+		OnOpenFile: func(p string, line int) {
+			a.openInspectorFileAt(ch, p, line)
+		},
 		OnRefillInput: func(text string) {
 			ch.inputSig.Set(text)
 			if ch.composerEl.Valid() {
