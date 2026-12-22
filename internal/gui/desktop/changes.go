@@ -10,6 +10,8 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
+
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 )
 
 const (
@@ -123,14 +125,11 @@ type changeView struct {
 func (v *changeView) bump()     { bump(v.rev) }
 func (v *changeView) bumpHunk() { bump(v.hunkRev) }
 
-func isDirNode(item string) bool { return strings.HasSuffix(item, "/") }
+func isDirNode(item string) bool { return kit.IsDirNode(item) }
 
-func dirNodeKey(dir string) string { return dir + "/" }
+func dirNodeKey(dir string) string { return kit.DirNodeKey(dir) }
 
-func canOpenChangeFile(chg fileChange) bool {
-	return chg.worktreeExists && chg.kind != changeDeleted &&
-		chg.newMode != "160000" && chg.newMode != "120000"
-}
+func canOpenChangeFile(chg fileChange) bool { return chg.CanOpenFile() }
 
 func (a *App) toggleChanges() { a.togglePanel(changesPanel) }
 
@@ -158,7 +157,7 @@ func (cp *changePanel) reset(cwd string) {
 	cp.stopDebounce()
 	cp.cwd = cwd
 	cp.gen++
-	cp.scope = changeScope{kind: scopeUncommitted}
+	cp.scope = changeScope{Kind: scopeUncommitted}
 	cp.set, cp.loaded, cp.loading, cp.again = changeSet{}, false, false, false
 	setSig(cp.filterSig, "")
 	cp.roots, cp.kids, cp.labels = nil, nil, map[string]string{}
@@ -209,11 +208,11 @@ func (a *App) setChangeScope(ch *chat, scope changeScope) {
 	cp.loading, cp.again, cp.loaded = false, false, false
 	// 保留范围菜单所需的仓库级摘要，清空旧范围文件列表，避免切范围期间闪现过期内容。
 	cp.set = changeSet{
-		multiRepo:   cp.set.multiRepo,
-		hasStaged:   cp.set.hasStaged,
-		hasUnstaged: cp.set.hasUnstaged,
-		defaultBase: cp.set.defaultBase,
-		commits:     cp.set.commits,
+		MultiRepo:   cp.set.MultiRepo,
+		HasStaged:   cp.set.HasStaged,
+		HasUnstaged: cp.set.HasUnstaged,
+		DefaultBase: cp.set.DefaultBase,
+		Commits:     cp.set.Commits,
 	}
 	cp.roots, cp.kids, cp.labels = nil, nil, map[string]string{}
 	cp.files, cp.paths, cp.selected = nil, nil, ""
@@ -251,14 +250,14 @@ func (a *App) refreshChanges(ch *chat) {
 			}
 			cp.loading = false
 			// 多子仓库汇总模式不支持切换基准或提交，同步回退为未提交范围。
-			if set.multiRepo && cp.scope.kind != scopeUncommitted {
-				cp.scope = changeScope{kind: scopeUncommitted}
+			if set.MultiRepo && cp.scope.Kind != scopeUncommitted {
+				cp.scope = changeScope{Kind: scopeUncommitted}
 			}
 			// 暂存/未暂存细分在已无暂存改动时自动平滑回到「未提交的更改」。
-			if (cp.scope.kind == scopeStaged || cp.scope.kind == scopeUnstaged) &&
-				!set.hasStaged && set.err == "" {
+			if (cp.scope.Kind == scopeStaged || cp.scope.Kind == scopeUnstaged) &&
+				!set.HasStaged && set.Err == "" {
 				cp.again = false
-				cp.scope = changeScope{kind: scopeUncommitted}
+				cp.scope = changeScope{Kind: scopeUncommitted}
 				a.refreshChanges(ch)
 				return
 			}
@@ -430,7 +429,7 @@ func (a *App) openChangeFile(ch *chat, rel string) {
 // isWSNoDiff 报告文件在开启忽略空白差异且完成比较后是否无实质改动。
 func (cp *changePanel) isWSNoDiff(v *changeView, chg fileChange) bool {
 	return cp.opts.ignoreWhitespace && v != nil && v.diff != nil &&
-		chg.oldRef != "" && chg.newRef != "" &&
+		chg.OldRef != "" && chg.NewRef != "" &&
 		!v.diff.Comparing() && len(v.diff.Hunks()) == 0
 }
 
@@ -490,21 +489,21 @@ func (a *App) quoteDiffToComposer(ch *chat, v *changeView) {
 		start, end = end, start
 	}
 	if r.Side == editor.DiffOld {
-		target := cmp.Or(chg.origRel, v.path)
+		target := cmp.Or(chg.OrigRel, v.path)
 		if a.quoteOldLinesToComposer(ch, target, start, end) {
 			v.diff.SetSelectedLines(editor.DiffLineRange{}, false)
 			v.bump()
 		}
 		return
 	}
-	if chg.kind == changeDeleted {
+	if chg.Kind == changeDeleted {
 		a.showToast("该文件已删除，请选择旧版一侧的行号引用")
 		return
 	}
-	if cp.scope.kind == scopeCommit {
-		short := cp.scope.short
-		if short == "" && len(cp.scope.commit) >= 7 {
-			short = cp.scope.commit[:7]
+	if cp.scope.Kind == scopeCommit {
+		short := cp.scope.Short
+		if short == "" && len(cp.scope.Commit) >= 7 {
+			short = cp.scope.Commit[:7]
 		}
 		if a.quoteCommitLinesToComposer(ch, v.path, short, start, end) {
 			v.diff.SetSelectedLines(editor.DiffLineRange{}, false)
@@ -539,7 +538,7 @@ func (a *App) loadDiffFor(ch *chat, rel string, force bool) {
 	}
 	effectiveForce := force || view.forceLoad
 	// 文件内容与加载上限均未变化时跳过重复读取，避免闪烁与无谓 IO。
-	if view.loaded && !view.loading && view.fingerprint == chg.fingerprint &&
+	if view.loaded && !view.loading && view.fingerprint == chg.Fingerprint &&
 		view.forceLoad == effectiveForce {
 		return
 	}
@@ -558,7 +557,7 @@ func (a *App) loadDiffFor(ch *chat, rel string, force bool) {
 			}
 			view.loading = false
 			view.loaded = true
-			view.fingerprint = chg.fingerprint
+			view.fingerprint = chg.Fingerprint
 			view.forceLoad = effectiveForce
 			savedY, hasSaved := cp.scrollY[rel]
 			if hasSaved {
@@ -711,9 +710,9 @@ func (a *App) applyDiffOptionChange(ch *chat) {
 }
 
 func (cp *changePanel) updateFiles() {
-	cp.files = make(map[string]fileChange, len(cp.set.files))
-	for _, f := range cp.set.files {
-		cp.files[f.path] = f
+	cp.files = make(map[string]fileChange, len(cp.set.Files))
+	for _, f := range cp.set.Files {
+		cp.files[f.Path] = f
 	}
 	maps.DeleteFunc(cp.views, func(rel string, _ *changeView) bool {
 		_, ok := cp.files[rel]
@@ -734,16 +733,16 @@ func (cp *changePanel) updateFiles() {
 func (cp *changePanel) rebuildVisible() {
 	q := strings.ToLower(strings.TrimSpace(peekSig(cp.filterSig)))
 	var matched []fileChange
-	for _, f := range cp.set.files {
-		if q == "" || strings.Contains(strings.ToLower(f.path), q) ||
-			(f.origRel != "" && strings.Contains(strings.ToLower(f.origRel), q)) {
+	for _, f := range cp.set.Files {
+		if q == "" || strings.Contains(strings.ToLower(f.Path), q) ||
+			(f.OrigRel != "" && strings.Contains(strings.ToLower(f.OrigRel), q)) {
 			matched = append(matched, f)
 		}
 	}
 	cp.buildCompactTree(matched)
 	visible := make(map[string]bool, len(matched))
 	for _, f := range matched {
-		visible[f.path] = true
+		visible[f.Path] = true
 	}
 	_, present := visible[cp.selected]
 	if !present {
@@ -760,72 +759,17 @@ func (cp *changePanel) rebuildVisible() {
 	cp.choose(cp.selected)
 }
 
-// buildCompactTree 构造单支目录压缩树：目录键统一以 "/" 结尾，避免与同名已删文件冲突。
+// buildCompactTree 复用 kit.BuildCompactTree 构造单支目录压缩树。
 func (cp *changePanel) buildCompactTree(files []fileChange) {
-	rawKids, rawTop := buildRawTree(files)
-	cp.kids, cp.labels = map[string][]string{}, map[string]string{}
-	var compact func(node string) string
-	compact = func(node string) string {
-		if !isDirNode(node) {
-			return node
-		}
-		cur, label := node, path.Base(strings.TrimSuffix(node, "/"))
-		kids := rawKids[cur]
-		for len(kids) == 1 && isDirNode(kids[0]) {
-			cur = kids[0]
-			label += "/" + path.Base(strings.TrimSuffix(cur, "/"))
-			kids = rawKids[cur]
-		}
-		cp.labels[cur] = label
-		out := make([]string, 0, len(kids))
-		for _, k := range kids {
-			out = append(out, compact(k))
-		}
-		cp.kids[cur] = out
-		return cur
+	paths := make([]string, len(files))
+	for i, f := range files {
+		paths[i] = f.Path
 	}
-	top := make([]string, 0, len(rawTop))
-	for _, item := range rawTop {
-		top = append(top, compact(item))
-	}
-	cp.sortTree(top)
-}
-
-func buildRawTree(files []fileChange) (rawKids map[string][]string, rawTop []string) {
-	rawKids = map[string][]string{}
-	linked := map[string]bool{}
-	for _, f := range files {
-		item := f.path
-		for !linked[item] {
-			linked[item] = true
-			dir := path.Dir(strings.TrimSuffix(item, "/"))
-			if dir == "." {
-				rawTop = append(rawTop, item)
-				break
-			}
-			dirKey := dirNodeKey(dir)
-			rawKids[dirKey] = append(rawKids[dirKey], item)
-			item = dirKey
-		}
-	}
-	return rawKids, rawTop
-}
-
-func (cp *changePanel) sortTree(top []string) {
-	byName := func(x, y string) int {
-		if dx, dy := isDirNode(x), isDirNode(y); dx != dy {
-			if dx {
-				return -1
-			}
-			return 1
-		}
-		lx, ly := cp.nodeLabel(x), cp.nodeLabel(y)
-		return cmp.Or(cmp.Compare(strings.ToLower(lx), strings.ToLower(ly)), cmp.Compare(x, y))
-	}
-	slices.SortFunc(top, byName)
-	cp.roots = top
-	for dir, items := range cp.kids {
-		slices.SortFunc(items, byName)
+	tree := kit.BuildCompactTree(paths)
+	cp.roots = tree.Roots
+	cp.kids = tree.Kids
+	cp.labels = tree.Labels
+	for dir := range cp.kids {
 		if !cp.seen[dir] {
 			cp.seen[dir] = true
 			if cp.openDirs != nil {

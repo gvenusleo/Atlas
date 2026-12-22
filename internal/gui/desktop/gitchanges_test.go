@@ -70,48 +70,48 @@ func TestLoadChangesScopesAndRename(t *testing.T) {
 	writeTestFile(t, repo, "keep.txt", "alpha\nbeta modified\n")
 	writeTestFile(t, repo, "untracked.txt", "中文一行\n第二行")
 
-	// 1. 未提交更改：包含重命名统计、未暂存、未跟踪，且正确标记 hasStaged/hasUnstaged。
-	uncommitted := loadChanges(repo, changeScope{kind: scopeUncommitted})
-	if uncommitted.err != "" || !uncommitted.hasStaged || !uncommitted.hasUnstaged {
+	// 1. 未提交更改：包含重命名统计、未暂存、未跟踪，且正确标记 HasStaged/HasUnstaged。
+	uncommitted := loadChanges(repo, changeScope{Kind: scopeUncommitted})
+	if uncommitted.Err != "" || !uncommitted.HasStaged || !uncommitted.HasUnstaged {
 		t.Fatalf("未提交范围元数据异常：%+v", uncommitted)
 	}
 	byPath := map[string]fileChange{}
-	for _, f := range uncommitted.files {
-		byPath[f.path] = f
+	for _, f := range uncommitted.Files {
+		byPath[f.Path] = f
 	}
 	rn, ok := byPath["a/b/new.txt"]
-	if !ok || rn.kind != changeRenamed || rn.origRel != "a/b/old.txt" {
+	if !ok || rn.Kind != changeRenamed || rn.OrigRel != "a/b/old.txt" {
 		t.Fatalf("重命名识别错误：%+v", rn)
 	}
-	if rn.added != 2 || rn.removed != 1 {
-		t.Fatalf("重命名增删行数 = +%d -%d，期望 +2 -1", rn.added, rn.removed)
+	if rn.Added != 2 || rn.Removed != 1 {
+		t.Fatalf("重命名增删行数 = +%d -%d，期望 +2 -1", rn.Added, rn.Removed)
 	}
-	if ut := byPath["untracked.txt"]; ut.kind != changeAdded || ut.added != 2 {
+	if ut := byPath["untracked.txt"]; ut.Kind != changeAdded || ut.Added != 2 {
 		t.Fatalf("未跟踪文件行数统计错误：%+v", ut)
 	}
 
 	// 2. 仅已暂存与仅未暂存细分。
-	staged := loadChanges(repo, changeScope{kind: scopeStaged})
-	if len(staged.files) != 1 || staged.files[0].path != "a/b/new.txt" {
-		t.Fatalf("已暂存范围 = %+v，期望仅包含 a/b/new.txt", staged.files)
+	staged := loadChanges(repo, changeScope{Kind: scopeStaged})
+	if len(staged.Files) != 1 || staged.Files[0].Path != "a/b/new.txt" {
+		t.Fatalf("已暂存范围 = %+v，期望仅包含 a/b/new.txt", staged.Files)
 	}
-	unstaged := loadChanges(repo, changeScope{kind: scopeUnstaged})
+	unstaged := loadChanges(repo, changeScope{Kind: scopeUnstaged})
 	var unstagedPaths []string
-	for _, f := range unstaged.files {
-		unstagedPaths = append(unstagedPaths, f.path)
+	for _, f := range unstaged.Files {
+		unstagedPaths = append(unstagedPaths, f.Path)
 	}
 	if !slices.Equal(unstagedPaths, []string{"keep.txt", "untracked.txt"}) {
 		t.Fatalf("未暂存范围 = %v，期望 [keep.txt untracked.txt]", unstagedPaths)
 	}
 
 	// 3. 分支全部更改（merge-base 语义）：应包含 feat.txt 与工作区更改，不应把 main_only.txt 算作删除。
-	branch := loadChanges(repo, changeScope{kind: scopeBranch, baseRef: "main"})
-	if branch.err != "" {
-		t.Fatalf("分支对比失败：%s", branch.err)
+	branch := loadChanges(repo, changeScope{Kind: scopeBranch, BaseRef: "main"})
+	if branch.Err != "" {
+		t.Fatalf("分支对比失败：%s", branch.Err)
 	}
 	var branchPaths []string
-	for _, f := range branch.files {
-		branchPaths = append(branchPaths, f.path)
+	for _, f := range branch.Files {
+		branchPaths = append(branchPaths, f.Path)
 	}
 	wantBranch := []string{"a/b/new.txt", "feat.txt", "keep.txt", "untracked.txt"}
 	if !slices.Equal(branchPaths, wantBranch) {
@@ -119,15 +119,15 @@ func TestLoadChangesScopesAndRename(t *testing.T) {
 	}
 
 	// 4. 提交范围（普通提交、根提交与合并提交）。
-	cm := loadChanges(repo, changeScope{kind: scopeCommit, commit: featCommit})
-	if len(cm.files) != 1 || cm.files[0].path != "feat.txt" || cm.files[0].added != 1 {
-		t.Fatalf("单提交范围 = %+v", cm.files)
+	cm := loadChanges(repo, changeScope{Kind: scopeCommit, Commit: featCommit})
+	if len(cm.Files) != 1 || cm.Files[0].Path != "feat.txt" || cm.Files[0].Added != 1 {
+		t.Fatalf("单提交范围 = %+v", cm.Files)
 	}
-	root := loadChanges(repo, changeScope{kind: scopeCommit, commit: firstCommit})
-	if len(root.files) != 2 {
-		t.Fatalf("根提交文件数 = %d，期望 2", len(root.files))
+	root := loadChanges(repo, changeScope{Kind: scopeCommit, Commit: firstCommit})
+	if len(root.Files) != 2 {
+		t.Fatalf("根提交文件数 = %d，期望 2", len(root.Files))
 	}
-	data := readChange(repo, cm.files[0], false)
+	data := readChange(repo, cm.Files[0], false)
 	if data.kind != diffViewText || data.after != "feature line\n" {
 		t.Fatalf("读取提交内容错误：%+v", data)
 	}
@@ -136,9 +136,9 @@ func TestLoadChangesScopesAndRename(t *testing.T) {
 	runGit(t, repo, "switch", "main")
 	runGit(t, repo, "merge", "--no-ff", "feat", "-m", "合并 feat")
 	mergeCommit := runGit(t, repo, "rev-parse", "HEAD")
-	merged := loadChanges(repo, changeScope{kind: scopeCommit, commit: mergeCommit})
-	if len(merged.files) != 1 || merged.files[0].path != "feat.txt" {
-		t.Fatalf("合并提交范围 = %+v，期望包含 feat.txt", merged.files)
+	merged := loadChanges(repo, changeScope{Kind: scopeCommit, Commit: mergeCommit})
+	if len(merged.Files) != 1 || merged.Files[0].Path != "feat.txt" {
+		t.Fatalf("合并提交范围 = %+v，期望包含 feat.txt", merged.Files)
 	}
 }
 
@@ -160,13 +160,13 @@ func TestLoadChangesFallsBackToRawWhenNumstatFails(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(p, 0o644) })
 
 	// 工作区已跟踪文件不可读时 --numstat 会失败但 --raw 成功；应降级返回文件列表与 0/0 统计。
-	uncommitted := loadChanges(repo, changeScope{kind: scopeUncommitted})
-	if uncommitted.err != "" {
-		t.Fatalf("--numstat 失败时未降级返回：err=%s", uncommitted.err)
+	uncommitted := loadChanges(repo, changeScope{Kind: scopeUncommitted})
+	if uncommitted.Err != "" {
+		t.Fatalf("--numstat 失败时未降级返回：err=%s", uncommitted.Err)
 	}
-	if len(uncommitted.files) != 1 || uncommitted.files[0].path != "secret.txt" ||
-		uncommitted.files[0].added != 0 || uncommitted.files[0].removed != 0 {
-		t.Fatalf("降级结果异常：%+v", uncommitted.files)
+	if len(uncommitted.Files) != 1 || uncommitted.Files[0].Path != "secret.txt" ||
+		uncommitted.Files[0].Added != 0 || uncommitted.Files[0].Removed != 0 {
+		t.Fatalf("降级结果异常：%+v", uncommitted.Files)
 	}
 }
 
@@ -197,11 +197,11 @@ func TestReadChangeFlagsMergeConflictMarkers(t *testing.T) {
 		t.Fatal("预期 git merge 产生冲突，实际却成功合并")
 	}
 
-	cs := loadChanges(repo, changeScope{kind: scopeUncommitted})
-	if len(cs.files) != 1 || cs.files[0].kind != changeConflict {
-		t.Fatalf("冲突识别异常：%+v", cs.files)
+	cs := loadChanges(repo, changeScope{Kind: scopeUncommitted})
+	if len(cs.Files) != 1 || cs.Files[0].Kind != changeConflict {
+		t.Fatalf("冲突识别异常：%+v", cs.Files)
 	}
-	data := readChange(repo, cs.files[0], false)
+	data := readChange(repo, cs.Files[0], false)
 	want := []editor.DiffFlag{{Side: editor.DiffNew, First: 1, Last: 5}}
 	if data.kind != diffViewText || !slices.Equal(data.flags, want) {
 		t.Fatalf("冲突标记行区间 = %+v (kind=%v)，期望 %+v", data.flags, data.kind, want)
@@ -212,7 +212,7 @@ func TestReadChangeFlagsMergeConflictMarkers(t *testing.T) {
 		t, repo, "conflict.txt",
 		"<<<<<<< orphan\nnormal line\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> side\n",
 	)
-	data = readChange(repo, cs.files[0], false)
+	data = readChange(repo, cs.Files[0], false)
 	wantTwo := []editor.DiffFlag{
 		{Side: editor.DiffNew, First: 0, Last: 0},
 		{Side: editor.DiffNew, First: 2, Last: 6},
@@ -223,8 +223,24 @@ func TestReadChangeFlagsMergeConflictMarkers(t *testing.T) {
 
 	// 解决冲突清除标记后不应再产出警告行区间。
 	writeTestFile(t, repo, "conflict.txt", "head\nresolved\ntail\n")
-	data = readChange(repo, cs.files[0], false)
+	data = readChange(repo, cs.Files[0], false)
 	if len(data.flags) != 0 {
 		t.Fatalf("已清除冲突标记仍残留 flags：%+v", data.flags)
+	}
+}
+
+func TestReadChangeCorruptImageReturnsNote(t *testing.T) {
+	t.Parallel()
+	repo := t.TempDir()
+	runGit(t, repo, "init", "-b", "main")
+	writeTestFile(t, repo, "broken.png", "not-a-valid-png")
+
+	cs := loadChanges(repo, changeScope{Kind: scopeUncommitted})
+	if len(cs.Files) != 1 {
+		t.Fatalf("期望 1 项图片更改，实际 %+v", cs.Files)
+	}
+	data := readChange(repo, cs.Files[0], false)
+	if data.kind != diffViewNote || data.title == "" {
+		t.Fatalf("损坏图片应降级为 diffViewNote 提示，实际 kind=%v title=%q", data.kind, data.title)
 	}
 }

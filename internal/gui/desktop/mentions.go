@@ -1,17 +1,18 @@
 package desktop
 
 import (
-	"cmp"
 	"fmt"
 	"path"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
+
+	"github.com/gvenusleo/atlas/internal/gui/kit"
+	"github.com/gvenusleo/atlas/internal/workspace"
 )
 
 // mentionLimit 是路径筛选最多列出的项数，@ 补全与文件树的筛选都用它。
@@ -122,47 +123,9 @@ func pathEntryOptions(entries []pathEntry, query string) []option {
 	return options
 }
 
-// rankPathEntries 基于预计算的小写路径、文件名边界与深度打分排序，消除按键时的逐项字符串分配。
+// rankPathEntries 委托 workspace.RankPathEntries。
 func rankPathEntries(entries []pathEntry, query string, limit int, filesOnly bool) []string {
-	if limit <= 0 || len(entries) == 0 {
-		return nil
-	}
-	type hit struct {
-		path         string
-		score, depth int
-	}
-	query = strings.ToLower(query)
-	var hits []hit
-	for _, e := range entries {
-		if filesOnly && e.isDir {
-			continue
-		}
-		name := e.lower[e.baseStart:e.baseEnd]
-		var score int
-		switch {
-		case name == query:
-			score = 4
-		case strings.HasPrefix(name, query):
-			score = 3
-		case strings.Contains(name, query):
-			score = 2
-		case strings.Contains(e.lower, query):
-			score = 1
-		default:
-			continue
-		}
-		hits = append(hits, hit{path: e.orig, score: score, depth: e.depth})
-	}
-	slices.SortFunc(hits, func(x, y hit) int {
-		return cmp.Or(cmp.Compare(y.score, x.score), cmp.Compare(x.depth, y.depth),
-			cmp.Compare(len(x.path), len(y.path)), cmp.Compare(x.path, y.path))
-	})
-	n := min(len(hits), limit)
-	ranked := make([]string, n)
-	for i := range n {
-		ranked[i] = hits[i].path
-	}
-	return ranked
+	return workspace.RankPathEntries(entries, query, limit, filesOnly)
 }
 
 // pathOption 是一个文件或目录（以 / 结尾）在列表里的一项：图标按类型，名称是文件名，
@@ -177,12 +140,7 @@ func pathOption(p string) option {
 	}
 }
 
-func pathMention(p string) string {
-	if strings.ContainsRune(p, '"') || strings.ContainsFunc(p, unicode.IsSpace) {
-		p = strconv.Quote(p)
-	}
-	return "@" + p
-}
+func pathMention(p string) string { return kit.PathMention(p) }
 
 func insertFileMentions(ch *chat, input *ui.TextAreaElement, paths []string) {
 	mentions := make([]string, len(paths))

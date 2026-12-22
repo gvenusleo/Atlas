@@ -80,6 +80,44 @@ func PrepareBytes(data []byte) (Image, error) {
 	return block(out, mime), nil
 }
 
+// FitPreview 为远程预览整理图片：按 EXIF 转正并把长边缩到 edge 以内，返回紧凑编码字节与
+// 原始像素尺寸（已按 EXIF 方向校正）。小图且无需旋转时直接保留原字节避免无谓重编码。
+func FitPreview(data []byte, edge int) (encoded []byte, width, height int, err error) {
+	if len(data) > maxSource {
+		return nil, 0, 0, fmt.Errorf("图片超过 %d MB", maxSource>>20)
+	}
+	if edge <= 0 {
+		edge = maxEdge
+	}
+	size, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if errors.Is(err, image.ErrFormat) {
+		return nil, 0, 0, ErrUnsupported
+	}
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("无法读取图片: %w", err)
+	}
+	if !slices.Contains(formats, format) {
+		return nil, 0, 0, ErrUnsupported
+	}
+	ori := exifOrientation(data)
+	width, height = size.Width, size.Height
+	if ori >= 5 && ori <= 8 {
+		width, height = height, width
+	}
+	if format != "gif" && len(data) <= keepBytes && max(width, height) <= edge && ori == 1 {
+		return data, width, height, nil
+	}
+	img, err := Decode(data, edge)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	out, _, err := reencode(img)
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("编码图片失败: %w", err)
+	}
+	return out, width, height, nil
+}
+
 // Decode 解码图片：按 EXIF 方向转正，长边缩到 edge 以内，不放大。
 func Decode(data []byte, edge int) (image.Image, error) {
 	size, _, err := image.DecodeConfig(bytes.NewReader(data))

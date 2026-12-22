@@ -1,20 +1,18 @@
 package desktop
 
 import (
-	"cmp"
 	"context"
 	"io/fs"
-	"os"
 	"path"
 	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/gvenusleo/atlas/internal/tools"
+	"github.com/gvenusleo/atlas/internal/workspace"
 )
 
 // filePanel 是会话的文件面板：文件树、筛选，以及打开的文件标签。
@@ -305,33 +303,13 @@ func (a *App) readDir(ch *chat, rel string) {
 	}()
 }
 
-// readEntries 读取一个目录：目录在前、文件在后，各自按名称不分大小写排序，不含 skipped 的名字。
-// 读不了时当作空目录。
+// readEntries 委托 workspace.ReadDir 读取并排序目录条目。
 func readEntries(dir string) []fileEntry {
-	items, _ := os.ReadDir(dir)
-	entries := make([]fileEntry, 0, len(items))
-	for _, it := range items {
-		if skipped(it.Name()) {
-			continue
-		}
-		isDir := it.IsDir()
-		if it.Type()&fs.ModeSymlink != 0 { // 指向目录的符号链接当作目录
-			if info, err := os.Stat(filepath.Join(dir, it.Name())); err == nil {
-				isDir = info.IsDir()
-			}
-		}
-		entries = append(entries, fileEntry{it.Name(), isDir})
+	items := workspace.ReadDir(dir)
+	entries := make([]fileEntry, len(items))
+	for i, it := range items {
+		entries[i] = fileEntry{name: it.Name, dir: it.IsDir}
 	}
-	slices.SortFunc(entries, func(x, y fileEntry) int {
-		if x.dir != y.dir {
-			if x.dir {
-				return -1
-			}
-			return 1
-		}
-		return cmp.Or(cmp.Compare(strings.ToLower(x.name), strings.ToLower(y.name)),
-			cmp.Compare(x.name, y.name))
-	})
 	return entries
 }
 

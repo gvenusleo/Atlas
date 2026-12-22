@@ -65,11 +65,11 @@ func (a *App) changesCard(ch *chat, cardW func() float32) {
 	}
 	hasPartialErr := func() bool {
 		cp.rev.Get()
-		return cp.set.err != "" && len(cp.set.files) > 0
+		return cp.set.Err != "" && len(cp.set.Files) > 0
 	}
 	hasBanner := func() bool {
 		cp.rev.Get()
-		return hasPartialErr() || cp.set.truncated
+		return hasPartialErr() || cp.set.Truncated
 	}
 
 	root := ui.Column().Key("changes-card").Style(s.Grow(1), s.MinHeight(0)).
@@ -85,7 +85,7 @@ func (a *App) changesCard(ch *chat, cardW func() float32) {
 			).Children(func() {
 				ui.Text(func() string {
 					cp.rev.Get()
-					return cp.set.err
+					return cp.set.Err
 				}).Style(
 					s.TextColor(s.Palette.Danger), s.FontSize(captionSize),
 					s.Grow(1), s.MinWidth(0),
@@ -94,7 +94,7 @@ func (a *App) changesCard(ch *chat, cardW func() float32) {
 		})
 		ui.Show(func() bool {
 			cp.rev.Get()
-			return cp.set.truncated
+			return cp.set.Truncated
 		}, func() {
 			ui.Row().Key("truncated-banner").Style(
 				s.NoShrink(true), s.Align(s.Center), s.Gap(space2), s.Padding(space1+2, space3),
@@ -119,9 +119,9 @@ func (a *App) changesCard(ch *chat, cardW func() float32) {
 			switch {
 			case !cp.loaded:
 				return stateLoading
-			case cp.set.err != "" && len(cp.set.files) == 0:
+			case cp.set.Err != "" && len(cp.set.Files) == 0:
 				return stateError
-			case len(cp.set.files) == 0:
+			case len(cp.set.Files) == 0:
 				return stateEmpty
 			default:
 				return stateSplit
@@ -134,7 +134,7 @@ func (a *App) changesCard(ch *chat, cardW func() float32) {
 			case stateError:
 				panelError("无法读取更改", func() string {
 					cp.rev.Get()
-					return cp.set.err
+					return cp.set.Err
 				}, "重试", func() { a.refreshChanges(ch) })
 			case stateEmpty:
 				a.changeEmptyState(ch)
@@ -159,20 +159,20 @@ func (a *App) changeEmptyState(ch *chat) {
 	ui.Dynamic(func() {
 		cp.rev.Get()
 		title, hint := "没有更改", "工作目录与 HEAD 一致"
-		switch cp.scope.kind {
+		switch cp.scope.Kind {
 		case scopeStaged:
 			title, hint = "没有已暂存更改", "暂存区与 HEAD 一致"
 		case scopeUnstaged:
 			title, hint = "没有未暂存更改", "工作区与暂存区一致"
 		case scopeBranch:
-			base := cmp.Or(cp.set.resolvedBase, "基准分支")
+			base := cmp.Or(cp.set.ResolvedBase, "基准分支")
 			title, hint = "没有分支更改", fmt.Sprintf("当前工作区相对 %s 没有差异", base)
 		case scopeCommit:
 			title, hint = "此提交没有文件更改", "该提交在当前目录下未修改文件"
 		}
-		if cp.scope.kind != scopeUncommitted {
+		if cp.scope.Kind != scopeUncommitted {
 			panelEmpty(diffIcon, title, hint, "查看未提交更改", func() {
-				a.setChangeScope(ch, changeScope{kind: scopeUncommitted})
+				a.setChangeScope(ch, changeScope{Kind: scopeUncommitted})
 			})
 			return
 		}
@@ -222,7 +222,7 @@ func (a *App) changeBar(
 		a.changeScopePicker(ch)
 		ui.Show(func() bool {
 			cp.rev.Get()
-			return len(cp.set.files) > 0
+			return len(cp.set.Files) > 0
 		}, func() {
 			ui.Row().Style(
 				s.Height(badgeHeight), s.NoShrink(true), s.Align(s.Center),
@@ -230,18 +230,18 @@ func (a *App) changeBar(
 			).Children(func() {
 				ui.Text(func() string {
 					cp.rev.Get()
-					return compactCount(len(cp.set.files))
+					return compactCount(len(cp.set.Files))
 				}).Style(s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true)).
 					ContentTransition(ui.ContentTransition{Numeric: true})
 			})
 		})
 		ui.Show(func() bool {
 			cp.rev.Get()
-			return cp.set.totalAdded+cp.set.totalRemoved > 0 && cardW() >= changeBarStatsMinW
+			return cp.set.TotalAdded+cp.set.TotalRemoved > 0 && cardW() >= changeBarStatsMinW
 		}, func() {
 			diffPill(func() (int, int) {
 				cp.rev.Get()
-				return cp.set.totalAdded, cp.set.totalRemoved
+				return cp.set.TotalAdded, cp.set.TotalRemoved
 			})
 		})
 		ui.Box().Style(s.Grow(1), s.MinWidth(0))
@@ -260,7 +260,7 @@ func (a *App) changeScopePicker(ch *chat) {
 	cp := ch.changes
 	multiRepo := func() bool {
 		cp.rev.Get()
-		return cp.set.multiRepo
+		return cp.set.MultiRepo
 	}
 	ui.Show(multiRepo, func() {
 		ui.Text("更改").Style(s.FontSize(uiSize), s.Padding(0, space1+2), s.SingleLine(true))
@@ -315,23 +315,23 @@ func (a *App) changeScopePicker(ch *chat) {
 }
 
 func changeScopeLabel(cp *changePanel) (label, tip string) {
-	switch cp.scope.kind {
+	switch cp.scope.Kind {
 	case scopeStaged:
 		return "已暂存", "对比 HEAD 与暂存区"
 	case scopeUnstaged:
 		return "未暂存", "对比暂存区与工作区（含未跟踪文件）"
 	case scopeBranch:
-		base := cmp.Or(cp.scope.baseRef, cp.set.resolvedBase, cp.set.defaultBase)
+		base := cmp.Or(cp.scope.BaseRef, cp.set.ResolvedBase, cp.set.DefaultBase)
 		if base == "" {
 			return "分支更改", "按共同祖先对比基准分支与工作区"
 		}
 		return "相对 " + base, fmt.Sprintf("对比 %s 分叉点与当前工作区（含已提交与未提交更改）", base)
 	case scopeCommit:
-		short := cp.scope.short
-		if short == "" && len(cp.scope.commit) >= 7 {
-			short = cp.scope.commit[:7]
+		short := cp.scope.Short
+		if short == "" && len(cp.scope.Commit) >= 7 {
+			short = cp.scope.Commit[:7]
 		}
-		return short, "提交：" + cp.scope.subject
+		return short, "提交：" + cp.scope.Subject
 	default:
 		return "未提交", "对比 HEAD 与当前工作区（含未跟踪文件）"
 	}
@@ -344,23 +344,23 @@ func (a *App) drawScopeMenu(ch *chat, st *scopePopoverState) {
 		a.setChangeScope(ch, scope)
 	}
 	scopeMenuRow("scope-uncommitted", "未提交的更改", "对比 HEAD 与工作区（含未跟踪文件）",
-		cp.scope.kind == scopeUncommitted, func() {
-			pick(changeScope{kind: scopeUncommitted})
+		cp.scope.Kind == scopeUncommitted, func() {
+			pick(changeScope{Kind: scopeUncommitted})
 		})
-	if cp.set.hasStaged {
+	if cp.set.HasStaged {
 		scopeMenuRow("scope-staged", "仅已暂存", "对比 HEAD 与暂存区",
-			cp.scope.kind == scopeStaged, func() {
-				pick(changeScope{kind: scopeStaged})
+			cp.scope.Kind == scopeStaged, func() {
+				pick(changeScope{Kind: scopeStaged})
 			})
 		scopeMenuRow("scope-unstaged", "仅未暂存", "对比暂存区与工作区",
-			cp.scope.kind == scopeUnstaged, func() {
-				pick(changeScope{kind: scopeUnstaged})
+			cp.scope.Kind == scopeUnstaged, func() {
+				pick(changeScope{Kind: scopeUnstaged})
 			})
 	}
-	if len(cp.set.commits) > 0 || cp.set.defaultBase != "" || cp.scope.kind == scopeBranch {
+	if len(cp.set.Commits) > 0 || cp.set.DefaultBase != "" || cp.scope.Kind == scopeBranch {
 		a.drawBranchScopeRow(ch, st, pick)
 	}
-	if len(cp.set.commits) > 0 {
+	if len(cp.set.Commits) > 0 {
 		a.drawRecentCommitsSection(cp, pick)
 	}
 }
@@ -369,14 +369,14 @@ func (a *App) drawBranchScopeRow(
 	ch *chat, st *scopePopoverState, pick func(changeScope),
 ) {
 	cp := ch.changes
-	base := cmp.Or(cp.scope.baseRef, cp.set.defaultBase)
+	base := cmp.Or(cp.scope.BaseRef, cp.set.DefaultBase)
 	openBasePicker := func() {
 		st.branchSelect.reset()
 		st.pickingBase.Set(true)
 	}
 	if base == "" {
 		scopeMenuRow("scope-branch", "对比分支…", "选择基准分支并对比分支全部更改",
-			cp.scope.kind == scopeBranch, openBasePicker)
+			cp.scope.Kind == scopeBranch, openBasePicker)
 		return
 	}
 	tip := fmt.Sprintf("对比 %s 分叉点与当前工作区（含已提交与未提交更改）", base)
@@ -385,16 +385,16 @@ func (a *App) drawBranchScopeRow(
 			s.Grow(1), s.MinWidth(0), s.Justify(s.Start), s.Align(s.Center),
 			s.Gap(space2), s.Padding(space1+2, space1, space1+2, space2+2), s.Radius(radiusSM),
 		).Label("相对 " + base).OnClick(func() {
-			// 未手动指定过基准时保留空 baseRef，以便切分支后继续自动推导默认基准。
-			pick(changeScope{kind: scopeBranch, baseRef: cp.scope.baseRef})
+			// 未手动指定过基准时保留空 BaseRef，以便切分支后继续自动推导默认基准。
+			pick(changeScope{Kind: scopeBranch, BaseRef: cp.scope.BaseRef})
 		}).Children(func() {
-			checkSlot(cp.scope.kind == scopeBranch)
+			checkSlot(cp.scope.Kind == scopeBranch)
 			ui.Text("相对 "+base).Style(
 				s.FontSize(uiSize), s.TextColor(s.Palette.Text),
 				s.SingleLine(true), s.Grow(1), s.MinWidth(0),
 			)
 		})
-		if len(ch.branch.list.options) > 0 {
+		if len(ch.branch.list.Options) > 0 {
 			iconButton(branchIcon, "切换基准分支", barButton, openBasePicker)
 		}
 	})
@@ -407,15 +407,15 @@ func (a *App) drawRecentCommitsSection(cp *changePanel, pick func(changeScope)) 
 		s.Padding(space1/2, space2+2), s.SingleLine(true),
 	)
 	ui.ScrollView().Key("recent-commits-scroll").Style(s.MaxHeight(scopeCommitsMaxH)).Children(func() {
-		for _, cm := range cp.set.commits {
+		for _, cm := range cp.set.Commits {
 			c := cm
-			selected := cp.scope.kind == scopeCommit && cp.scope.commit == c.hash
+			selected := cp.scope.Kind == scopeCommit && cp.scope.Commit == c.Hash
 			a.commitMenuRow(c, selected, func() {
 				pick(changeScope{
-					kind:    scopeCommit,
-					commit:  c.hash,
-					short:   c.short,
-					subject: c.subject,
+					Kind:    scopeCommit,
+					Commit:  c.Hash,
+					Short:   c.Short,
+					Subject: c.Subject,
 				})
 			})
 		}
@@ -435,18 +435,18 @@ func (a *App) drawBaseBranchPicker(ch *chat, st *scopePopoverState) {
 	ui.Divider().Style(s.Margin(space1, space1))
 	filtered := ui.NewMemoFunc(func() []branchOption {
 		ch.stateRev.Get()
-		return filterSelectOptions(ch.branch.list.options, st.branchSelect.query.Get(), branchOptionLabel)
+		return filterSelectOptions(ch.branch.list.Options, st.branchSelect.query.Get(), branchOptionLabel)
 	}, nil)
 	current := ui.NewMemo(func() branchOption {
 		ch.stateRev.Get()
 		cp.rev.Get()
-		targetName := cmp.Or(cp.scope.baseRef, cp.set.defaultBase)
-		for _, opt := range ch.branch.list.options {
-			if opt.name == targetName {
+		targetName := cmp.Or(cp.scope.BaseRef, cp.set.DefaultBase)
+		for _, opt := range ch.branch.list.Options {
+			if opt.Name == targetName {
 				return opt
 			}
 		}
-		return branchOption{name: targetName}
+		return branchOption{Name: targetName}
 	})
 	var keyNav bool
 	ui.Watch(st.branchSelect.query.Get, func(_, _ string) {
@@ -456,7 +456,7 @@ func (a *App) drawBaseBranchPicker(ch *chat, st *scopePopoverState) {
 	pick := func(opt branchOption) {
 		st.open.Set(false)
 		st.pickingBase.Set(false)
-		a.setChangeScope(ch, changeScope{kind: scopeBranch, baseRef: opt.name})
+		a.setChangeScope(ch, changeScope{Kind: scopeBranch, BaseRef: opt.Name})
 	}
 	ui.Row().Style(s.Align(s.Center), s.Gap(space2), s.Padding(space1, space2)).Children(func() {
 		ui.Icon(searchIcon).Style(
@@ -477,7 +477,7 @@ func (a *App) drawBaseBranchPicker(ch *chat, st *scopePopoverState) {
 	renderSearchableOptions(st.branchSelect.scroll, filtered, st.branchSelect.selIdx, &keyNav,
 		current, branchOptionLabel,
 		func(previous, next branchOption) bool {
-			return previous.kind != remoteBranch && next.kind == remoteBranch
+			return previous.Kind != remoteBranch && next.Kind == remoteBranch
 		}, pick)
 }
 
@@ -494,16 +494,16 @@ func scopeMenuRow(key, title, tip string, selected bool, click func()) {
 }
 
 func (a *App) commitMenuRow(cm commitSummary, selected bool, click func()) {
-	tip := cm.short + " · " + cm.subject
-	popupHoverItem(ui.ButtonBase().Key("commit-"+cm.hash)).Style(
+	tip := cm.Short + " · " + cm.Subject
+	popupHoverItem(ui.ButtonBase().Key("commit-"+cm.Hash)).Style(
 		s.Justify(s.Start), s.Align(s.Center), s.Gap(space2),
-	).Label(cm.subject).Tooltip(tip).OnClick(click).Children(func() {
+	).Label(cm.Subject).Tooltip(tip).OnClick(click).Children(func() {
 		checkSlot(selected)
-		ui.Text(cm.subject).Style(
+		ui.Text(cm.Subject).Style(
 			s.FontSize(uiSize), s.TextColor(s.Palette.Text),
 			s.SingleLine(true), s.Grow(1), s.MinWidth(0),
 		)
-		ui.Text(ago(cm.at)).Style(
+		ui.Text(ago(cm.At)).Style(
 			s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
 			s.SingleLine(true), s.NoShrink(true),
 		)
@@ -817,12 +817,12 @@ func (a *App) changeItem(ch *chat, item string) {
 }
 
 func changeItemTooltip(chg fileChange) string {
-	tip := chg.path
-	if chg.kind == changeRenamed && chg.origRel != "" && chg.origRel != chg.path {
-		tip = chg.origRel + " → " + chg.path
+	tip := chg.Path
+	if chg.Kind == changeRenamed && chg.OrigRel != "" && chg.OrigRel != chg.Path {
+		tip = chg.OrigRel + " → " + chg.Path
 	}
-	if chg.added > 0 || chg.removed > 0 {
-		tip += fmt.Sprintf(" · +%d −%d", chg.added, chg.removed)
+	if chg.Added > 0 || chg.Removed > 0 {
+		tip += fmt.Sprintf(" · +%d −%d", chg.Added, chg.Removed)
 	}
 	return tip
 }
@@ -832,7 +832,7 @@ func (a *App) changeMenu(ch *chat, item string) func(*ui.Menu) {
 	rel := strings.TrimSuffix(item, "/")
 	return func(m *ui.Menu) {
 		chg := ch.changes.files[item]
-		exists := !isFile || chg.worktreeExists
+		exists := !isFile || chg.WorktreeExists
 		if isFile {
 			m.Item("在文件面板打开").Disabled(!canOpenChangeFile(chg)).OnClick(func() {
 				a.openChangeFile(ch, item)
@@ -847,10 +847,10 @@ func (a *App) changeMenu(ch *chat, item string) func(*ui.Menu) {
 }
 
 func changeStatusTagReactive(chgFn func() fileChange) {
-	ui.Text(func() string { return chgFn().kind.letter() }).Style(
+	ui.Text(func() string { return chgFn().Kind.Letter() }).Style(
 		s.FontSize(captionSize),
 		s.TextColor(func() s.Color {
-			switch chgFn().kind {
+			switch chgFn().Kind {
 			case changeAdded:
 				return s.Palette.Success
 			case changeDeleted, changeConflict:

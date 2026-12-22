@@ -679,7 +679,7 @@ func (a *App) fileTable(tb *fileTab) {
 		if err != nil {
 			col = -1
 		}
-		return tbl.order(col, ord.Descending)
+		return tbl.Order(col, ord.Descending)
 	}, nil)
 	matchRows := ui.NewMemoFunc(func() []int {
 		q := activeQuery.Get()
@@ -688,11 +688,11 @@ func (a *App) fileTable(tb *fileTab) {
 		}
 		tbl := tableMemo.Get()
 		ord := orderMemo.Get()
-		cols := tbl.width()
+		cols := tbl.Width()
 		var rows []int
 		for i, rowIdx := range ord {
 			for col := range cols {
-				if strings.Contains(strings.ToLower(tbl.cell(rowIdx, col)), q) {
+				if strings.Contains(strings.ToLower(tbl.Cell(rowIdx, col)), q) {
 					rows = append(rows, i)
 					break
 				}
@@ -712,16 +712,16 @@ func (a *App) fileTable(tb *fileTab) {
 			return len(matchRows.Get())
 		}, findCurrent)
 
-		ui.Show(func() bool { return tableMemo.Get().note() != "" }, func() {
-			ui.Text(func() string { return tableMemo.Get().note() }).Style(
+		ui.Show(func() bool { return tableMemo.Get().Note() != "" }, func() {
+			ui.Text(func() string { return tableMemo.Get().Note() }).Style(
 				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
 				s.Padding(space1+2, space3),
 			)
 		})
 		ui.Dynamic(func() {
 			tbl := tableMemo.Get()
-			if len(tbl.head) == 0 {
-				if tbl.note() == "" {
+			if len(tbl.Head) == 0 {
+				if tbl.Note() == "" {
 					panelEmpty(folderIcon, "文件是空的", "", "", nil)
 				}
 				return
@@ -735,7 +735,7 @@ func (a *App) fileTable(tb *fileTab) {
 			}
 			tableEl := ui.Table(orderMemo, func(rowIdx int) int { return rowIdx }, cols,
 				func(rowIdx, col int) {
-					text := tbl.cell(rowIdx, col)
+					text := tbl.Cell(rowIdx, col)
 					lower := strings.ToLower(text)
 					ui.Text(text).Style(
 						s.FontSize(uiSize), s.SingleLine(true),
@@ -769,11 +769,11 @@ func (a *App) fileTable(tb *fileTab) {
 }
 
 func tableColumns(table csvTable) []ui.TableColumn {
-	cols := make([]ui.TableColumn, table.width())
+	cols := make([]ui.TableColumn, table.Width())
 	for i := range cols {
 		title := ""
-		if i < len(table.head) {
-			title = table.head[i]
+		if i < len(table.Head) {
+			title = table.Head[i]
 		}
 		cols[i] = ui.TableColumn{Title: title, ID: strconv.Itoa(i), Sortable: true}
 	}
