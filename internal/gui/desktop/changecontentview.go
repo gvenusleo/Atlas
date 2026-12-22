@@ -196,11 +196,11 @@ func (a *App) changeSectionHeader(ch *chat, rel string, isOpen func() bool) {
 					})
 					ui.Show(func() bool {
 						chg := chgFn()
-						return chg.added+chg.removed > 0
+						return chg.Added+chg.Removed > 0
 					}, func() {
 						diffPill(func() (int, int) {
 							chg := chgFn()
-							return chg.added, chg.removed
+							return chg.Added, chg.Removed
 						})
 					})
 					changeStatusTagReactive(chgFn)
@@ -250,12 +250,12 @@ func (a *App) changeHeader(
 
 // changePathTitle 使用左端省略路径展示当前文件，重命名时同时标明源路径。
 func changePathTitle(chg fileChange) {
-	if chg.kind == changeRenamed && chg.origRel != "" && chg.origRel != chg.path {
-		tip := chg.origRel + " → " + chg.path
+	if chg.Kind == changeRenamed && chg.OrigRel != "" && chg.OrigRel != chg.Path {
+		tip := chg.OrigRel + " → " + chg.Path
 		ui.Row().Style(
 			s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(space1), s.Overflow(s.ClipX),
 		).Tooltip(tip).Children(func() {
-			ui.Text(path.Base(chg.origRel)).Style(
+			ui.Text(path.Base(chg.OrigRel)).Style(
 				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
 				s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
 			)
@@ -263,12 +263,12 @@ func changePathTitle(chg fileChange) {
 				s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
 				s.SingleLine(true), s.NoShrink(true),
 			)
-			pathLabel(chg.path)
+			pathLabel(chg.Path)
 		})
 		return
 	}
-	ui.Box().Style(s.Grow(1), s.MinWidth(0)).Tooltip(chg.path).Children(func() {
-		pathLabel(chg.path)
+	ui.Box().Style(s.Grow(1), s.MinWidth(0)).Tooltip(chg.Path).Children(func() {
+		pathLabel(chg.Path)
 	})
 }
 
@@ -386,7 +386,7 @@ func (a *App) changeActions(
 					label := quoteOldLinesLabel(start, end)
 					textButton(label, "引用旧版选中行到对话 (⌘L)",
 						func() { a.quoteDiffToComposer(ch, v) })
-				case chg.kind != changeDeleted:
+				case chg.Kind != changeDeleted:
 					label := quoteLinesLabel(start, end)
 					textButton(label, "引用选中行到对话 (⌘L)",
 						func() { a.quoteDiffToComposer(ch, v) })
@@ -573,9 +573,9 @@ func (a *App) changeInfoCard(ch *chat, v *changeView, chg fileChange) {
 
 func (a *App) changeWSNoDiffCard(ch *chat, v *changeView, chg fileChange) {
 	detail := "仅存在空白字符或缩进差异"
-	if chg.oldMode != "" && chg.newMode != "" && chg.oldMode != chg.newMode {
+	if chg.OldMode != "" && chg.NewMode != "" && chg.OldMode != chg.NewMode {
 		detail += fmt.Sprintf("；文件权限由 %s 变更为 %s",
-			shortMode(chg.oldMode), shortMode(chg.newMode))
+			shortMode(chg.OldMode), shortMode(chg.NewMode))
 	}
 	panelEmptyActions(diffIcon, "忽略空白后无内容差异", detail, func() {
 		uiButton(btnSecondary, nil, "显示空白差异", false, func() {
@@ -602,7 +602,7 @@ func (a *App) changeNoteCard(ch *chat, v *changeView, chg fileChange) {
 				a.openChangeFile(ch, v.path)
 			})
 		}
-		if chg.worktreeExists {
+		if chg.WorktreeExists {
 			uiButton(btnSecondary, nil, revealLabel(), false, func() {
 				a.revealItem(filepath.Join(ch.cwd, v.path))
 			})

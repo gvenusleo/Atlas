@@ -87,14 +87,18 @@ type chatSession struct {
 	stream  *kit.Stream
 	pending []protocol.Notification // 历史加载期间到达的实时通知
 
-	rev         *ui.Signal[int]
-	inputSig    *ui.Signal[string]
-	composerEl  ui.Element
-	attachments []pendingAttachment
-	attachRev   *ui.Signal[int]
-	planOpen    *ui.Signal[bool]
-	listEl      *ui.ListElement[*kit.ChatBlock, int]
-	listScroll  *ui.ScrollState
+	rev          *ui.Signal[int]
+	inputSig     *ui.Signal[string]
+	composerEl   ui.Element
+	attachments  []pendingAttachment
+	attachRev    *ui.Signal[int]
+	planOpen     *ui.Signal[bool]
+	listEl       *ui.ListElement[*kit.ChatBlock, int]
+	listScroll   *ui.ScrollState
+	inspector    *mobileInspector
+	hasRepos     bool
+	repoProbed   bool
+	repoProbeGen int
 }
 
 func (a *App) newChatSession(id string, info protocol.SessionInfo) *chatSession {
@@ -133,6 +137,10 @@ func (ch *chatSession) resetInFlight() {
 	ch.authenticating = false
 	ch.preparingImgs = 0
 	ch.pending = nil
+	ch.repoProbeGen++
+	if ch.inspector != nil {
+		ch.inspector.resetInFlight()
+	}
 	bump(ch.attachRev)
 	bump(ch.rev)
 }
@@ -215,6 +223,9 @@ func (a *App) evictIdleChats() {
 	cli := a.client
 	for _, ch := range idle[:len(idle)-maxIdleChats] {
 		id := ch.id
+		if ch.inspector != nil {
+			ch.inspector.cancelInFlight()
+		}
 		delete(a.chats, id)
 		if cli != nil {
 			go func(sessionID string) {
@@ -228,6 +239,8 @@ func (a *App) evictIdleChats() {
 
 // startBlankSession 切换到空白新建会话主页（类似桌面端新建工作区），不落库直到发送首条消息。
 func (a *App) startBlankSession(cwd, agentID string) {
+	a.drawerOpen.Set(false)
+	a.closeAllPickers()
 	if a.current != nil && a.current.fresh() && a.current.id != "" {
 		a.closeUnusedDraft(a.current)
 	}
@@ -239,11 +252,10 @@ func (a *App) startBlankSession(cwd, agentID string) {
 	a.touchChat(ch)
 	a.restored.SessionID = ""
 	a.currentSig.Set(ch)
-	a.drawerOpen.Set(false)
-	a.closeAllPickers()
 	a.evictIdleChats()
 	if cwd != "" && a.client != nil {
 		a.startDraftSession(ch)
+		a.probeSessionRepos(ch)
 	}
 }
 
@@ -277,6 +289,7 @@ func (a *App) fillBlankWorkspace() {
 	bump(ch.rev)
 	if a.client != nil {
 		a.startDraftSession(ch)
+		a.probeSessionRepos(ch)
 	}
 }
 
@@ -349,6 +362,12 @@ func (a *App) selectWorkspace(cwd string) {
 	}
 	a.closeUnusedDraft(ch)
 	ch.cwd = cwd
+	ch.hasRepos = false
+	ch.repoProbed = false
+	ch.repoProbeGen++
+	if ch.inspector != nil {
+		ch.inspector.resetForCwd(cwd)
+	}
 	ch.options = nil
 	clear(ch.boolOpts)
 	ch.choosing = false
@@ -358,6 +377,7 @@ func (a *App) selectWorkspace(cwd string) {
 	bump(ch.rev)
 	if a.client != nil {
 		a.startDraftSession(ch)
+		a.probeSessionRepos(ch)
 	}
 }
 
@@ -385,10 +405,13 @@ func (a *App) selectAgent(agentID string) {
 	bump(ch.rev)
 	if ch.cwd != "" && a.client != nil {
 		a.startDraftSession(ch)
+		a.probeSessionRepos(ch)
 	}
 }
 
 func (a *App) openSessionInfo(info protocol.SessionInfo) {
+	a.drawerOpen.Set(false)
+	a.closeAllPickers()
 	if a.current != nil && a.current.fresh() && a.current.id != "" &&
 		a.current.id != info.SessionID {
 		a.closeUnusedDraft(a.current)
@@ -403,8 +426,6 @@ func (a *App) openSessionInfo(info protocol.SessionInfo) {
 	a.touchChat(ch)
 	a.restored.SessionID = ch.id
 	a.currentSig.Set(ch)
-	a.drawerOpen.Set(false)
-	a.closeAllPickers()
 	a.evictIdleChats()
 	if !alreadyOpen {
 		a.openSavedChat(ch)
@@ -458,6 +479,7 @@ func (a *App) openSavedChat(ch *chatSession) {
 				ch.err = "打开会话失败：" + openErr.Error()
 			} else {
 				ch.attach(openResp.ConfigOptions, openResp.State)
+				a.probeSessionRepos(ch)
 				a.setSessionInfoRunning(ch.id, openResp.State.Run.Running)
 				if ag, ok := a.agentInfo(ch.agentID); ok && ag.Stderr != "" {
 					ch.agentStderr = ag.Stderr
@@ -779,6 +801,7 @@ func (a *App) applyRunStateUpdate(ch *chatSession, u protocol.RunStateUpdate) {
 			if ch.agentID != "" {
 				a.markAgentQuotaDirty(ch.agentID)
 			}
+			a.refreshInspectorOnTurnEnd(ch)
 		}
 	}
 	if u.Invalidated {

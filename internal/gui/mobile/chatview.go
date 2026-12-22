@@ -100,6 +100,14 @@ func (a *App) workspaceTopBar(ch *chatSession, isWelcome *ui.Memo[bool]) {
 				s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
 			)
 		})
+		showInspectorBtns := func() bool {
+			a.connRev.Get()
+			if ch == nil || a.connState != connConnected {
+				return false
+			}
+			ch.rev.Get()
+			return ch.cwd != ""
+		}
 		showSessionMenu := func() bool {
 			if !showChatChrome() {
 				return false
@@ -107,12 +115,37 @@ func (a *App) workspaceTopBar(ch *chatSession, isWelcome *ui.Memo[bool]) {
 			ch.rev.Get()
 			return ch.id != "" && (ch.saved || len(ch.stream.Items) > 0)
 		}
-		ui.Show(showSessionMenu, func() {
-			ui.ButtonBase().OnClick(func() { a.openCurrentSessionMenu(ch) }).
-				Label("会话操作").Style(mIconButtonStyle).Children(func() {
-				ui.Icon(kit.MoreIcon).Style(
-					s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted),
-				)
+		ui.Row().Style(s.Align(s.Center), s.Gap(0), s.NoShrink(true)).Children(func() {
+			ui.Show(showInspectorBtns, func() {
+				changesDisabled := func() bool {
+					ch.rev.Get()
+					return ch.repoProbed && !ch.hasRepos
+				}
+				ui.ButtonBase().Key("m-open-changes").Label("更改").
+					Disabled(changesDisabled).
+					OnClick(func() { a.openInspector(ch, mInspectorChangesTab) }).
+					Style(mIconButtonStyle).
+					Children(func() {
+						ui.Icon(kit.DiffIcon).Style(
+							s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted),
+						)
+					})
+				ui.ButtonBase().Key("m-open-files").Label("文件").
+					OnClick(func() { a.openInspector(ch, mInspectorFilesTab) }).
+					Style(mIconButtonStyle).
+					Children(func() {
+						ui.Icon(kit.FolderIcon).Style(
+							s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted),
+						)
+					})
+			})
+			ui.Show(showSessionMenu, func() {
+				ui.ButtonBase().OnClick(func() { a.openCurrentSessionMenu(ch) }).
+					Label("会话操作").Style(mIconButtonStyle).Children(func() {
+					ui.Icon(kit.MoreIcon).Style(
+						s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted),
+					)
+				})
 			})
 		})
 	})

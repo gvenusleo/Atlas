@@ -1,0 +1,509 @@
+package mobile
+
+import (
+	"cmp"
+	"context"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
+
+	"github.com/gvenusleo/atlas/internal/gui/kit"
+	"github.com/gvenusleo/atlas/internal/ws"
+)
+
+const (
+	mInspectorChangesTab = 0
+	mInspectorFilesTab   = 1
+
+	mFileCacheLimit    = 16
+	mDiffCacheLimit    = 20
+	mSearchDebounce    = 180 * time.Millisecond
+	mSearchResultLimit = 50
+	mImageMaxEdge      = 1600
+)
+
+// mobileInspector 是单个会话绑定的右侧全宽抽屉状态（同时承载更改与只读文件浏览）。
+type mobileInspector struct {
+	cwd string
+
+	// 文件树与模糊搜索状态。
+	fileGen         int
+	kids            map[string][]string
+	isDir           map[string]bool
+	dirGen          map[string]int
+	openDirs        *ui.Set[string]
+	opened          map[string]bool
+	filesLoading    bool
+	filesErr        string
+	filesRefreshing *ui.Signal[bool]
+	fileFilter      *ui.Signal[string]
+	searchResults   []string
+	searchLoading   bool
+	searchErr       string
+	searchDirty     bool // 搜索被取消后重开文件页签需自动重搜
+	searchGen       int
+	searchTimer     *time.Timer
+	searchCancel    context.CancelFunc
+	fileCancel      context.CancelFunc
+	treeScroll      *ui.ScrollState
+	filterScroll    *ui.ScrollState
+	treeRev         *ui.Signal[int] // 目录树条目变更专用，避免触发顶栏或搜索区重建
+	searchRev       *ui.Signal[int] // 搜索结果专用，避免与详情/顶栏互相干扰
+
+	// 只读文件详情状态与 LRU 缓存。
+	activeFile string
+	fileViews  map[string]*mobileFileView
+	fileClock  uint64
+	fileWrap   bool
+
+	// 更改列表与差异详情状态。
+	changeGen         int
+	scope             ws.ChangeScope
+	set               ws.ChangeSet
+	changesLoaded     bool
+	changesLoading    bool
+	changesAgain      bool
+	changesRefreshing *ui.Signal[bool]
+	branches          ws.BranchList
+	branchesLoaded    bool
+	changeFilter      *ui.Signal[string]
+	flatList          bool
+	diffWrapSig       *ui.Signal[bool]
+	ignoreWSSig       *ui.Signal[bool]
+	tree              kit.CompactTree
+	filesByPath       map[string]ws.FileChange
+	changeOpenDirs    *ui.Set[string]
+	changeSeen        map[string]bool
+	selectedChange    string
+	diffViews         map[string]*mobileDiffView
+	diffClock         uint64
+	diffCancel        context.CancelFunc
+	changeListScroll  *ui.ScrollState
+	changeListRev     *ui.Signal[int] // 更改列表专用，避免不相关状态变化整表重建
+
+	rev *ui.Signal[int]
+}
+
+func newMobileInspector(cwd string) *mobileInspector {
+	return &mobileInspector{
+		cwd:               cwd,
+		kids:              map[string][]string{},
+		isDir:             map[string]bool{},
+		dirGen:            map[string]int{},
+		openDirs:          ui.NewSet[string](),
+		opened:            map[string]bool{},
+		filesRefreshing:   ui.NewSignal(false),
+		fileFilter:        ui.NewSignal(""),
+		treeScroll:        ui.NewScrollState(),
+		filterScroll:      ui.NewScrollState(),
+		treeRev:           ui.NewSignal(0),
+		searchRev:         ui.NewSignal(0),
+		fileViews:         map[string]*mobileFileView{},
+		fileWrap:          true,
+		changesRefreshing: ui.NewSignal(false),
+		changeFilter:      ui.NewSignal(""),
+		diffWrapSig:       ui.NewSignal(true),
+		ignoreWSSig:       ui.NewSignal(false),
+		filesByPath:       map[string]ws.FileChange{},
+		changeOpenDirs:    ui.NewSet[string](),
+		changeSeen:        map[string]bool{},
+		diffViews:         map[string]*mobileDiffView{},
+		changeListScroll:  ui.NewScrollState(),
+		changeListRev:     ui.NewSignal(0),
+		rev:               ui.NewSignal(0),
+	}
+}
+
+func (ins *mobileInspector) cancelInFlight() {
+	if ins.searchTimer != nil {
+		ins.searchTimer.Stop()
+		ins.searchTimer = nil
+	}
+	if ins.searchCancel != nil {
+		ins.searchCancel()
+		ins.searchCancel = nil
+	}
+	if ins.searchLoading {
+		ins.searchLoading = false
+		if strings.TrimSpace(ins.fileFilter.Peek()) != "" {
+			ins.searchDirty = true
+		}
+		bump(ins.searchRev)
+	}
+	if ins.fileCancel != nil {
+		ins.fileCancel()
+		ins.fileCancel = nil
+	}
+	if ins.diffCancel != nil {
+		ins.diffCancel()
+		ins.diffCancel = nil
+	}
+}
+
+// resetInFlight 在断连或切服时清理全部被中断的在途加载态，防止重连后抽屉永久卡死在加载中。
+func (ins *mobileInspector) resetInFlight() {
+	ins.cancelInFlight()
+	ins.fileGen++
+	ins.changeGen++
+	ins.searchGen++
+	ins.filesLoading = false
+	ins.filesRefreshing.Set(false)
+	ins.searchLoading = false
+	if strings.TrimSpace(ins.fileFilter.Peek()) != "" {
+		ins.searchDirty = true
+	}
+	ins.changesLoading = false
+	ins.changesAgain = false
+	ins.changesRefreshing.Set(false)
+	for _, fv := range ins.fileViews {
+		if fv.loading {
+			fv.loading = false
+			bump(fv.rev)
+		}
+	}
+	for _, dv := range ins.diffViews {
+		if dv.loading {
+			dv.loading = false
+			bump(dv.rev)
+		}
+	}
+	bump(ins.treeRev)
+	bump(ins.searchRev)
+	bump(ins.changeListRev)
+	bump(ins.rev)
+}
+
+func (ins *mobileInspector) resetForCwd(cwd string) {
+	ins.cancelInFlight()
+	ins.cwd = cwd
+	ins.fileGen++
+	ins.kids = map[string][]string{}
+	ins.isDir = map[string]bool{}
+	ins.dirGen = map[string]int{}
+	ins.openDirs.Clear()
+	ins.opened = map[string]bool{}
+	ins.filesLoading = false
+	ins.filesErr = ""
+	ins.filesRefreshing.Set(false)
+	ins.fileFilter.Set("")
+	ins.searchResults = nil
+	ins.searchLoading = false
+	ins.searchErr = ""
+	ins.searchDirty = false
+	ins.activeFile = ""
+	ins.fileViews = map[string]*mobileFileView{}
+	ins.changeGen++
+	ins.scope = ws.ChangeScope{Kind: ws.ScopeUncommitted}
+	ins.set = ws.ChangeSet{}
+	ins.changesLoaded, ins.changesLoading, ins.changesAgain = false, false, false
+	ins.changesRefreshing.Set(false)
+	ins.branches = ws.BranchList{}
+	ins.branchesLoaded = false
+	ins.changeFilter.Set("")
+	ins.tree = kit.CompactTree{}
+	ins.filesByPath = map[string]ws.FileChange{}
+	ins.changeOpenDirs.Clear()
+	ins.changeSeen = map[string]bool{}
+	ins.selectedChange = ""
+	ins.diffViews = map[string]*mobileDiffView{}
+	bump(ins.treeRev)
+	bump(ins.searchRev)
+	bump(ins.changeListRev)
+	bump(ins.rev)
+}
+
+func (a *App) ensureInspector(ch *chatSession) *mobileInspector {
+	if ch.inspector == nil {
+		ch.inspector = newMobileInspector(ch.cwd)
+	} else if ch.inspector.cwd != ch.cwd {
+		ch.inspector.resetForCwd(ch.cwd)
+	}
+	return ch.inspector
+}
+
+// refreshInspectorThemes 在切换配色方案时同步更新缓存中的只读文件与差异对比主题，
+// 避免在视图 ui.Effect 中调用 Refresh() 间接写信号。
+func refreshInspectorThemes(ch *chatSession, theme *editor.Theme) {
+	if ch == nil || ch.inspector == nil {
+		return
+	}
+	ins := ch.inspector
+	for _, fv := range ins.fileViews {
+		if fv.ed != nil {
+			fv.ed.Theme = theme
+			fv.ed.Refresh()
+		}
+	}
+	for _, dv := range ins.diffViews {
+		if dv.diff != nil {
+			dv.diff.Theme = theme
+			dv.diff.Refresh()
+		}
+	}
+}
+
+// probeSessionRepos 异步探测会话工作目录是否包含 Git 仓库，决定顶栏「更改」入口可用状态。
+func (a *App) probeSessionRepos(ch *chatSession) {
+	cli := a.client
+	if cli == nil || ch == nil || ch.cwd == "" {
+		return
+	}
+	cwd, cgen := ch.cwd, a.connGen
+	ch.repoProbeGen++
+	pgen := ch.repoProbeGen
+	go func() {
+		ctx, cancel := withTimeout()
+		resp, err := cli.HasWorkspaceRepos(ctx, ws.HasWorkspaceReposRequest{Cwd: cwd})
+		cancel()
+		a.post(func() {
+			if a.connGen != cgen || ch.repoProbeGen != pgen || ch.cwd != cwd || err != nil {
+				return
+			}
+			if ch.hasRepos != resp.HasRepos || !ch.repoProbed {
+				ch.hasRepos = resp.HasRepos
+				ch.repoProbed = true
+				bump(ch.rev)
+			}
+		})
+	}()
+}
+
+// openInspector 从会话右侧打开全宽工作区抽屉并切换到指定页签（0=更改，1=文件）。
+func (a *App) openInspector(ch *chatSession, tab int) {
+	if ch == nil || ch.cwd == "" || a.client == nil {
+		return
+	}
+	a.drawerOpen.Set(false)
+	a.closeAllPickers()
+	ins := a.ensureInspector(ch)
+	a.inspectorTab.Set(tab)
+	a.inspectorOpen.Set(true)
+	if tab == mInspectorChangesTab {
+		a.refreshInspectorChanges(ch, false)
+	} else {
+		a.openInspectorFilesTab(ch, ins, true)
+	}
+}
+
+func (a *App) closeInspector() {
+	a.changeScopeOpen.Set(false)
+	a.changeOptionsOpen.Set(false)
+	a.inspectorOpen.Set(false)
+	if ch := a.current; ch != nil && ch.inspector != nil {
+		ch.inspector.cancelInFlight()
+	}
+}
+
+func (a *App) switchInspectorTab(ch *chatSession, tab int) {
+	if ch == nil {
+		return
+	}
+	ins := a.ensureInspector(ch)
+	a.inspectorTab.Set(tab)
+	if tab == mInspectorChangesTab {
+		if !ins.changesLoaded && !ins.changesLoading {
+			a.refreshInspectorChanges(ch, false)
+			return
+		}
+		if ins.selectedChange != "" {
+			if dv := ins.diffViews[ins.selectedChange]; dv == nil || (!dv.loaded && !dv.loading) {
+				a.loadInspectorDiff(ch, ins.selectedChange, false)
+			}
+		}
+		return
+	}
+	a.openInspectorFilesTab(ch, ins, true)
+}
+
+// openInspectorFileAt 打开右侧抽屉的文件页签并读取指定路径，line > 0 时定位到源码该行。
+func (a *App) openInspectorFileAt(ch *chatSession, target string, line int) {
+	if ch == nil || ch.cwd == "" || a.client == nil || strings.TrimSpace(target) == "" {
+		return
+	}
+	rel := kit.NormalizeRelativePath(ch.cwd, target)
+	a.drawerOpen.Set(false)
+	a.closeAllPickers()
+	ins := a.ensureInspector(ch)
+	a.inspectorTab.Set(mInspectorFilesTab)
+	a.inspectorOpen.Set(true)
+	a.openInspectorFilesTab(ch, ins, false)
+	a.openInspectorFile(ch, rel, line)
+}
+
+// refreshInspectorOnReconnect 在断连自动重连后刷新仍处于打开状态的右侧工作区抽屉。
+func (a *App) refreshInspectorOnReconnect(ch *chatSession) {
+	if ch == nil || a.current != ch || ch.cwd == "" || a.client == nil {
+		return
+	}
+	if !a.inspectorOpen.Peek() || ch.inspector == nil {
+		return
+	}
+	ins := ch.inspector
+	if a.inspectorTab.Peek() == mInspectorChangesTab {
+		a.refreshInspectorChanges(ch, false)
+		return
+	}
+	a.openInspectorFilesTab(ch, ins, true)
+}
+
+// refreshInspectorOnTurnEnd 在当前轮结束后，若右侧抽屉处于打开态则按指纹静默刷新。
+func (a *App) refreshInspectorOnTurnEnd(ch *chatSession) {
+	if ch == nil || a.current != ch || ch.cwd == "" || a.client == nil {
+		return
+	}
+	if !ch.repoProbed {
+		a.probeSessionRepos(ch)
+	}
+	if !a.inspectorOpen.Peek() || ch.inspector == nil {
+		return
+	}
+	ins := ch.inspector
+	if a.inspectorTab.Peek() == mInspectorChangesTab {
+		a.refreshInspectorChanges(ch, false)
+		return
+	}
+	a.openInspectorFilesTab(ch, ins, true)
+}
+
+// pruneLRU 按最后访问时钟淘汰超出 limit 的非活跃、非加载条目，统一供文件与差异缓存复用。
+func pruneLRU[T any](
+	items map[string]T, limit int, keep func(string, T) bool, used func(T) uint64,
+) {
+	if len(items) <= limit {
+		return
+	}
+	type entry struct {
+		key  string
+		used uint64
+	}
+	var victims []entry
+	for k, v := range items {
+		if keep(k, v) {
+			continue
+		}
+		victims = append(victims, entry{key: k, used: used(v)})
+	}
+	slices.SortFunc(victims, func(x, y entry) int { return cmp.Compare(x.used, y.used) })
+	over := len(items) - limit
+	for i := range min(over, len(victims)) {
+		delete(items, victims[i].key)
+	}
+}
+
+// ---- 引用回填输入框 ----
+
+func (a *App) appendRefToComposer(ch *chatSession, ref string) {
+	if ch == nil || ref == "" {
+		return
+	}
+	cur := ch.inputSig.Peek()
+	if cur != "" && !strings.HasSuffix(cur, " ") && !strings.HasSuffix(cur, "\n") {
+		cur += " "
+	}
+	ch.inputSig.Set(cur + ref + " ")
+	a.closeInspector()
+	if ch.composerEl.Valid() {
+		ch.composerEl.Focus()
+	}
+	a.showToast("已引用到输入框")
+}
+
+func (a *App) quoteInspectorFile(ch *chatSession, fv *mobileFileView) {
+	if ch == nil || fv == nil {
+		return
+	}
+	if !fv.renderSig.Peek() {
+		if start, end, ok := fv.selectedLines(); ok && start > 0 {
+			a.appendRefToComposer(ch, kit.QuoteLinesRef(ch.cwd, fv.rel, start, end))
+			return
+		}
+	}
+	a.appendRefToComposer(ch, kit.QuotePathRef(ch.cwd, fv.rel))
+}
+
+func (a *App) quoteInspectorDiff(ch *chatSession, dv *mobileDiffView) {
+	if ch == nil || dv == nil {
+		return
+	}
+	ins := a.ensureInspector(ch)
+	chg, ok := ins.filesByPath[dv.rel]
+	if !ok {
+		return
+	}
+	if dv.diff != nil {
+		if r, hasSel := dv.diff.SelectedLines(); hasSel {
+			a.quoteInspectorDiffRange(ch, ins, dv, chg, r)
+			return
+		}
+	}
+	target := dv.rel
+	if chg.Kind == ws.ChangeDeleted {
+		target = cmp.Or(chg.OrigRel, dv.rel)
+	}
+	a.appendRefToComposer(ch, kit.QuotePathRef(ch.cwd, target))
+}
+
+func (a *App) quoteInspectorDiffRange(
+	ch *chatSession, ins *mobileInspector, dv *mobileDiffView,
+	chg ws.FileChange, r editor.DiffLineRange,
+) {
+	start, end := r.Start+1, r.End+1
+	if end < start {
+		start, end = end, start
+	}
+	if r.Side == editor.DiffOld {
+		dv.diff.SetSelectedLines(editor.DiffLineRange{}, false)
+		bump(dv.rev)
+		target := cmp.Or(chg.OrigRel, dv.rel)
+		a.appendRefToComposer(ch, kit.QuoteOldLinesRef(ch.cwd, target, start, end))
+		return
+	}
+	if chg.Kind == ws.ChangeDeleted {
+		a.showToast("该文件已删除，请选择旧版一侧的行号引用")
+		return
+	}
+	dv.diff.SetSelectedLines(editor.DiffLineRange{}, false)
+	bump(dv.rev)
+	if ins.scope.Kind == ws.ScopeCommit {
+		short := commitShortHash(ins.scope.Short, ins.scope.Commit)
+		ref := kit.QuoteCommitLinesRef(ch.cwd, dv.rel, short, start, end)
+		a.appendRefToComposer(ch, ref)
+		return
+	}
+	a.appendRefToComposer(ch, kit.QuoteLinesRef(ch.cwd, dv.rel, start, end))
+}
+
+func commitShortHash(short, hash string) string {
+	if short != "" {
+		return short
+	}
+	if len(hash) >= 7 {
+		return hash[:7]
+	}
+	return hash
+}
+
+func quoteFileButtonLabel(fv *mobileFileView) string {
+	if !fv.renderSig.Get() {
+		if start, end, ok := fv.selectedLines(); ok && start > 0 {
+			return kit.QuoteLinesLabel(start, end)
+		}
+	}
+	return "引用"
+}
+
+func quoteDiffButtonLabel(dv *mobileDiffView) string {
+	if dv.diff != nil {
+		if r, ok := dv.diff.SelectedLines(); ok {
+			start, end := r.Start+1, r.End+1
+			if r.Side == editor.DiffOld {
+				return kit.QuoteOldLinesLabel(start, end)
+			}
+			return kit.QuoteLinesLabel(start, end)
+		}
+	}
+	return "引用"
+}

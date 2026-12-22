@@ -47,6 +47,19 @@ const (
 	mThumbMaxAssistant = 320 // 助手图片缩略图最大边长
 	mPreviewMinEdge    = 120 // 大图预览最小边长下限
 	mQueueMaxH         = 180 // 待发队列最大滚动高度
+
+	mInspectorDefaultW = 390 // 抽屉首帧未测得视口宽时的默认宽度
+	mInspectorEdgeHotW = 24  // 详情态左缘右滑关闭热区宽度
+	mInspectorSegW     = 84  // 工作区顶栏「更改 / 文件」分段单项宽
+	mInspectorSegH     = 32  // 工作区顶栏分段控件高度（对齐 mPillHeight）
+	mBadgeHeight       = 24  // 移动端计数与增删行徽标统一高度
+	mDiffFooterIconBtn = 36  // 更改详情底栏紧凑纯图标导航按钮边长
+	mDiffImageMaxH     = 280 // 更改对比图片卡片预览最大高度
+	mFileImageMaxH     = 420 // 文件图片预览最大高度
+	mImageMinW         = 160 // 预览图片最小宽度下限
+	mSVGMaxW           = 320 // SVG 预览最大宽度
+	mSVGMaxH           = 360 // SVG 预览最大高度
+	mCSVColW           = 120 // CSV 预览默认列宽
 )
 
 const (
@@ -108,6 +121,13 @@ var (
 
 	mIconButtonStyle = s.Of(
 		s.Width(mTouchTarget), s.Height(mTouchTarget), s.Radius(kit.RadiusMD),
+		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+		s.Hover(s.Background(kit.TokenFillHover)),
+		s.Pressed(s.Background(kit.TokenFillPressed)),
+	)
+
+	mCompactIconBtnStyle = s.Of(
+		s.Width(mDiffFooterIconBtn), s.Height(mDiffFooterIconBtn), s.Radius(kit.RadiusMD),
 		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
 		s.Hover(s.Background(kit.TokenFillHover)),
 		s.Pressed(s.Background(kit.TokenFillPressed)),

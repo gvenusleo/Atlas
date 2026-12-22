@@ -28,26 +28,26 @@ func (st *selectSearchState) reset() {
 }
 
 func branchOptionLabel(option branchOption) string {
-	if option.kind == detachedHead {
-		return option.name + "（分离 HEAD）"
+	if option.Kind == detachedHead {
+		return option.Name + "（分离 HEAD）"
 	}
-	return option.name
+	return option.Name
 }
 
 func (a *App) drawBranchPicker(ch *chat) {
 	hasBranches := func() bool {
 		ch.stateRev.Get()
-		return len(ch.branch.list.options) > 0
+		return len(ch.branch.list.Options) > 0
 	}
 	ui.Show(hasBranches, func() {
 		state := newSelectSearchState()
 		current := ui.NewMemo(func() branchOption {
 			ch.stateRev.Get()
 			list := ch.branch.list
-			if len(list.options) == 0 || list.current < 0 || list.current >= len(list.options) {
+			if len(list.Options) == 0 || list.Current < 0 || list.Current >= len(list.Options) {
 				return branchOption{}
 			}
-			return list.options[list.current]
+			return list.Options[list.Current]
 		})
 		button := ui.ButtonBase().Key("branch-picker")
 		styleSelectTrigger(button, "分支", branchIcon,
@@ -69,7 +69,7 @@ func (a *App) drawBranchPicker(ch *chat) {
 			)
 			filtered := ui.NewMemoFunc(func() []branchOption {
 				ch.stateRev.Get()
-				return filterSelectOptions(ch.branch.list.options, state.query.Get(), branchOptionLabel)
+				return filterSelectOptions(ch.branch.list.Options, state.query.Get(), branchOptionLabel)
 			}, nil)
 			ui.Watch(state.query.Get, func(_, _ string) {
 				keyNav = false
@@ -78,7 +78,7 @@ func (a *App) drawBranchPicker(ch *chat) {
 			pick := func(option branchOption) {
 				state.open.Set(false)
 				if option != current.Peek() {
-					a.chooseBranch(ch, option.name, option.kind == remoteBranch)
+					a.chooseBranch(ch, option.Name, option.Kind == remoteBranch)
 				}
 			}
 			ui.Row().Style(s.Align(s.Center), s.Gap(space2), s.Padding(space1, space2)).Children(func() {
@@ -93,7 +93,7 @@ func (a *App) drawBranchPicker(ch *chat) {
 			ui.Divider().Style(s.Margin(space1, space1))
 			renderSearchableOptions(state.scroll, filtered, state.selIdx, &keyNav, current, branchOptionLabel,
 				func(previous, next branchOption) bool {
-					return previous.kind != remoteBranch && next.kind == remoteBranch
+					return previous.Kind != remoteBranch && next.Kind == remoteBranch
 				}, pick)
 			ui.Divider().Style(s.Margin(space1, space1))
 			a.drawNewBranchButton(ch, &state)

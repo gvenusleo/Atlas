@@ -125,12 +125,12 @@ func buildDialOptions(target string, opts ClientOptions) (*websocket.DialOptions
 	if fp != "" && strings.HasPrefix(target, "ws://") {
 		return nil, noop, errors.New("配置了证书指纹时必须使用 wss:// 加密连接")
 	}
-	if opts.DialOptions == nil && fp == "" && strings.TrimSpace(opts.Token) == "" {
-		return nil, noop, nil
-	}
 	var out websocket.DialOptions
 	if opts.DialOptions != nil {
 		out = *opts.DialOptions
+	} else {
+		out.CompressionMode = websocket.CompressionNoContextTakeover
+		out.CompressionThreshold = compressionThreshold
 	}
 	cleanup := noop
 	if fp != "" && out.HTTPClient == nil {
@@ -319,9 +319,20 @@ func (c *Client) call(ctx context.Context, method string, params, out any) error
 		return nil
 	case <-ctx.Done():
 		c.removePending(id)
+		c.sendCancel(id)
 		return ctx.Err()
 	case <-c.done:
 		return cmp.Or(c.Err(), errors.New("连接已关闭"))
+	}
+}
+
+func (c *Client) sendCancel(id uint64) {
+	if id == 0 || c.closed.Load() {
+		return
+	}
+	select {
+	case c.writeCh <- frame{Cancel: id}:
+	default:
 	}
 }
 

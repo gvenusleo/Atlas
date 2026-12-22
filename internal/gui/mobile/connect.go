@@ -467,7 +467,7 @@ func (a *App) resetInFlightState() {
 	for _, ch := range a.chats {
 		ch.resetInFlight()
 	}
-	if a.current != nil {
+	if a.current != nil && (a.current.id == "" || a.chats[a.current.id] != a.current) {
 		a.current.resetInFlight()
 	}
 	bump(a.sessionsRev)
@@ -476,6 +476,16 @@ func (a *App) resetInFlightState() {
 // clearServerState 切换目标桌面端地址或清除配对时清空旧主机的会话、额度缓存与关联弹层；
 // 同机换地址重连时保留已持久化的抽屉折叠态，待刷新会话列表后再按实际目录裁剪。
 func (a *App) clearServerState(resetCollapsed bool) {
+	a.closeAllPickers()
+	for _, ch := range a.chats {
+		if ch.inspector != nil {
+			ch.inspector.cancelInFlight()
+		}
+	}
+	if a.current != nil && a.current.inspector != nil &&
+		(a.current.id == "" || a.chats[a.current.id] != a.current) {
+		a.current.inspector.cancelInFlight()
+	}
 	clear(a.chats)
 	a.quotas.Clear()
 	a.sessions = nil
@@ -492,7 +502,6 @@ func (a *App) clearServerState(resetCollapsed bool) {
 		a.clearCollapsedGroups()
 	}
 	a.expandedGroups.Clear()
-	a.closeAllPickers()
 	a.renameOpen.Set(false)
 	a.renameID = ""
 	a.renameGen++
@@ -652,10 +661,13 @@ func (a *App) onConnected() {
 	if a.current != nil {
 		if a.current.id != "" {
 			a.openSavedChat(a.current)
+			a.refreshInspectorOnReconnect(a.current)
 			return
 		}
 		if a.current.cwd != "" {
 			a.startDraftSession(a.current)
+			a.probeSessionRepos(a.current)
+			a.refreshInspectorOnReconnect(a.current)
 		}
 		return
 	}

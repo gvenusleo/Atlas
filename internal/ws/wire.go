@@ -3,6 +3,7 @@
 package ws
 
 import (
+	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -56,6 +57,7 @@ type ListWorkspacesResponse struct {
 
 type frame struct {
 	ID     uint64         `json:"id,omitzero"`
+	Cancel uint64         `json:"cancel,omitzero"`
 	Method string         `json:"method,omitempty"`
 	Params jsontext.Value `json:"params,omitempty"`
 	Result jsontext.Value `json:"result,omitempty"`
@@ -111,6 +113,7 @@ var sentinelErrors = []struct {
 	{"turn_changed", protocol.ErrTurnChanged},
 	{"queued_prompt_changed", protocol.ErrQueuedPromptChanged},
 	{"unsupported", protocol.ErrUnsupported},
+	{"canceled", context.Canceled},
 }
 
 func encodeError(err error) *wireError {

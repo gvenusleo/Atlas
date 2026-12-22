@@ -137,3 +137,42 @@ func TestPrepareAndDecodeImageFormatsScalingAndEXIF(t *testing.T) {
 		t.Fatalf("非法格式错误 = %v，期望 ErrUnsupported", err)
 	}
 }
+
+func TestFitPreviewScalingEXIFAndCorrupt(t *testing.T) {
+	t.Parallel()
+
+	// 1. 小图且方向正常时无损直通原字节并返回原始尺寸。
+	small := encodePNG(t, image.NewRGBA(image.Rect(0, 0, 64, 32)))
+	out, w, h, err := imaging.FitPreview(small, 200)
+	if err != nil || w != 64 || h != 32 || !bytes.Equal(out, small) {
+		t.Fatalf("小图直通异常：w=%d h=%d same=%v err=%v", w, h, bytes.Equal(out, small), err)
+	}
+
+	// 2. 超过目标 edge 时等比缩放，原始宽高元数据保留真实值。
+	large := encodePNG(t, image.NewRGBA(image.Rect(0, 0, 400, 200)))
+	scaled, w, h, err := imaging.FitPreview(large, 100)
+	if err != nil || w != 400 || h != 200 {
+		t.Fatalf("超限图元信息异常：w=%d h=%d err=%v", w, h, err)
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(scaled))
+	if err != nil || cfg.Width != 100 || cfg.Height != 50 {
+		t.Fatalf("缩放结果 = %dx%d（%v），期望 100x50", cfg.Width, cfg.Height, err)
+	}
+
+	// 3. EXIF Orientation=6（旋转 90 度）应交换报告宽高并转正编码像素。
+	src := image.NewRGBA(image.Rect(0, 0, 120, 60))
+	oriented, w, h, err := imaging.FitPreview(buildJPEGWithEXIFOrientation(t, src, 6), 1600)
+	if err != nil || w != 60 || h != 120 {
+		t.Fatalf("EXIF 转正宽高异常：w=%d h=%d err=%v", w, h, err)
+	}
+	ocfg, _, err := image.DecodeConfig(bytes.NewReader(oriented))
+	if err != nil || ocfg.Width != 60 || ocfg.Height != 120 {
+		t.Fatalf("EXIF 转正输出尺寸 = %dx%d（%v），期望 60x120", ocfg.Width, ocfg.Height, err)
+	}
+
+	// 4. 头部合法但正文截断的 PNG 不应直通，必须报错拦截。
+	truncated := small[:len(small)/2]
+	if _, _, _, err := imaging.FitPreview(truncated, 1600); err == nil {
+		t.Fatal("截断损坏的 PNG 应报错，实际却直通返回")
+	}
+}

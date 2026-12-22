@@ -3,28 +3,22 @@ package desktop
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"image"
-	"os"
-	"path/filepath"
-	"strconv"
-	"strings"
-	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
 	"github.com/gvenusleo/atlas/internal/imaging"
+	"github.com/gvenusleo/atlas/internal/workspace"
 )
 
-// diffContentKind 是单个文件差异区的渲染形态。
-type diffContentKind uint8
+type diffContentKind = workspace.DiffContentKind
 
 const (
-	diffViewText  diffContentKind = iota // 正常文本对比
-	diffViewImage                        // 图片新旧预览对比
-	diffViewInfo                         // 纯重命名、权限变更、符号链接或子模块
-	diffViewNote                         // 大文件按需加载、二进制或读取错误提示
+	diffViewText  = workspace.DiffViewText
+	diffViewImage = workspace.DiffViewImage
+	diffViewInfo  = workspace.DiffViewInfo
+	diffViewNote  = workspace.DiffViewNote
 )
 
 // changeImage 保存图片对比里单侧的解码结果与尺寸信息。
@@ -32,7 +26,7 @@ type changeImage struct {
 	src           ui.ImageSource
 	width, height int
 	size          int64
-	restorePath   string // 工作区侧记录原文件路径，用于显示后释放 CPU 像素缓冲
+	restorePath   string
 }
 
 // changeData 是 readChange 返回的结构化结果，供 changeView 直接消费。
@@ -40,199 +34,70 @@ type changeData struct {
 	kind     diffContentKind
 	before   string
 	after    string
-	flags    []editor.DiffFlag // 合并冲突文件在新侧高亮的冲突标记行区间
+	flags    []editor.DiffFlag
 	oldImg   *changeImage
 	newImg   *changeImage
 	title    string
 	detail   string
-	canForce bool // 超软上限（1 MiB）但未超硬上限（10 MiB），允许用户手动强制加载
+	canForce bool
 }
 
-// readChange 按当前比较范围与选项读取单个变更文件的对比数据。
+// readChange 委托 workspace.ReadChangeRaw 读取本地原始对比数据：图片单次解码为位图，
+// 避免桌面端无谓的重编码与 base64 膨胀；任一侧解码失败时转为 diffViewNote 提示。
 func readChange(cwd string, c fileChange, force bool) changeData {
-	ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
-	defer cancel()
-	repoDir := filepath.Join(cwd, c.repo)
-	if c.kind == changeConflict && (c.oldRef == refIndex || c.newRef == refIndex) {
-		return changeData{
-			kind:   diffViewInfo,
-			title:  "文件存在合并冲突",
-			detail: "暂存区没有可用的合并结果，请在「未提交的更改」中查看冲突内容",
+	raw := workspace.ReadChangeRaw(context.Background(), cwd, c, force, "")
+	out := changeData{
+		kind:     raw.Kind,
+		before:   raw.Before,
+		after:    raw.After,
+		title:    raw.Title,
+		detail:   raw.Detail,
+		canForce: raw.CanForce,
+	}
+	if len(raw.Flags) > 0 {
+		out.flags = make([]editor.DiffFlag, len(raw.Flags))
+		for i, f := range raw.Flags {
+			out.flags[i] = editor.DiffFlag{Side: editor.DiffNew, First: f.First, Last: f.Last}
 		}
 	}
-	if c.newRef == refWorktree {
-		if info, err := os.Lstat(filepath.Join(cwd, c.path)); err == nil {
-			switch {
-			case info.Mode()&os.ModeSymlink != 0:
-				c.newMode = "120000"
-			case !info.Mode().IsRegular():
-				return changeData{
-					kind:   diffViewNote,
-					title:  "不支持对比此类型文件",
-					detail: "该路径不是普通文件（如管道、套接字或目录）",
-				}
-			}
-		}
+	if raw.Kind != diffViewImage {
+		return out
 	}
-	if c.oldMode == "160000" || c.newMode == "160000" {
-		return readSubmoduleChange(c)
-	}
-	if c.oldMode == "120000" || c.newMode == "120000" {
-		return readSymlinkChange(ctx, cwd, repoDir, c)
-	}
-	if isRaster(c.path) {
-		return readImageChange(ctx, cwd, repoDir, c)
-	}
-	return readTextChange(ctx, cwd, repoDir, c, force)
-}
-
-func readSubmoduleChange(c fileChange) changeData {
-	oldShort, newShort := shortHash(c.oldHash), shortHash(c.newHash)
-	switch c.kind {
-	case changeAdded:
-		return changeData{
-			kind:   diffViewInfo,
-			title:  "新增子模块",
-			detail: fmt.Sprintf("子模块指向提交 %s", newShort),
-		}
-	case changeDeleted:
-		return changeData{
-			kind:   diffViewInfo,
-			title:  "删除子模块",
-			detail: fmt.Sprintf("原指向提交 %s", oldShort),
-		}
-	default:
-		detail := fmt.Sprintf("提交指针由 %s 变更为 %s", oldShort, newShort)
-		if oldShort == newShort && oldShort != "" {
-			detail = fmt.Sprintf("子模块 %s 工作区存在未提交改动", oldShort)
-		}
-		return changeData{kind: diffViewInfo, title: "子模块变更", detail: detail}
-	}
-}
-
-func shortHash(h string) string {
-	h = strings.TrimLeft(h, "0")
-	if h == "" {
-		return "无"
-	}
-	if len(h) > 8 {
-		return h[:8]
-	}
-	return h
-}
-
-func readSymlinkChange(ctx context.Context, cwd, repoDir string, c fileChange) changeData {
-	readTarget := func(mode, ref, repoPath, workPath string) string {
-		if ref == "" || mode != "120000" {
-			return ""
-		}
-		if ref == refWorktree {
-			target, err := os.Readlink(filepath.Join(cwd, workPath))
-			if err != nil {
-				return ""
-			}
-			return target
-		}
-		if sz, ok := gitRefSize(ctx, repoDir, ref, repoPath); ok && sz > 4096 {
-			return ""
-		}
-		out, err := readGitRefBytes(ctx, repoDir, ref, repoPath)
+	if raw.OldImg != nil {
+		img, err := decodeChangeImage(raw.OldImg)
 		if err != nil {
-			return ""
+			return changeData{
+				kind: diffViewNote, title: "无法预览旧版本图片", detail: err.Error(),
+			}
 		}
-		return string(out)
+		out.oldImg = img
 	}
-	oldIsLink, newIsLink := c.oldMode == "120000", c.newMode == "120000"
-	oldTarget := readTarget(c.oldMode, c.oldRef, c.orig, c.path)
-	newTarget := readTarget(c.newMode, c.newRef, c.repoPath, c.path)
-	switch {
-	case !oldIsLink && newIsLink && c.oldRef != "":
-		return changeData{
-			kind:   diffViewInfo,
-			title:  "文件类型变更为符号链接",
-			detail: "由普通文件变为指向 " + newTarget + " 的符号链接",
+	if raw.NewImg != nil {
+		img, err := decodeChangeImage(raw.NewImg)
+		if err != nil {
+			return changeData{
+				kind: diffViewNote, title: "无法预览图片", detail: err.Error(),
+			}
 		}
-	case oldIsLink && !newIsLink && c.newRef != "":
+		out.newImg = img
+	}
+	if out.oldImg == nil && out.newImg == nil {
 		return changeData{
-			kind:   diffViewInfo,
-			title:  "符号链接变更为普通文件",
-			detail: "原指向 " + oldTarget + "，现已替换为普通文件",
-		}
-	case c.kind == changeAdded || !oldIsLink:
-		return changeData{kind: diffViewInfo, title: "新增符号链接", detail: "指向 " + newTarget}
-	case c.kind == changeDeleted || !newIsLink:
-		return changeData{kind: diffViewInfo, title: "删除符号链接", detail: "原指向 " + oldTarget}
-	default:
-		return changeData{
-			kind:   diffViewInfo,
-			title:  "符号链接变更",
-			detail: fmt.Sprintf("目标由 %s 变更为 %s", oldTarget, newTarget),
+			kind: diffViewNote, title: "无法预览图片", detail: "未读取到有效的图片内容",
 		}
 	}
+	return out
 }
 
-func readImageChange(ctx context.Context, cwd, repoDir string, c fileChange) changeData {
-	var oldImg, newImg *changeImage
-	if c.oldRef != "" {
-		img, note := loadSideImage(ctx, cwd, repoDir, c.oldRef, c.orig, c.path)
-		if note != "" {
-			return changeData{kind: diffViewNote, title: "无法预览旧版本图片", detail: note}
-		}
-		oldImg = img
-	}
-	if c.newRef != "" {
-		img, note := loadSideImage(ctx, cwd, repoDir, c.newRef, c.repoPath, c.path)
-		if note != "" {
-			return changeData{kind: diffViewNote, title: "无法预览图片", detail: note}
-		}
-		newImg = img
-	}
-	if oldImg == nil && newImg == nil {
-		return changeData{kind: diffViewNote, title: "无法预览图片", detail: "未读取到有效的图片内容"}
-	}
-	return changeData{kind: diffViewImage, oldImg: oldImg, newImg: newImg}
-}
-
-func loadSideImage(
-	ctx context.Context, cwd, repoDir, ref, repoPath, rel string,
-) (*changeImage, string) {
-	var data []byte
-	var err error
-	var restorePath string
-	if ref == refWorktree {
-		p := filepath.Join(cwd, rel)
-		info, statErr := os.Lstat(p)
-		if statErr != nil {
-			return nil, noteOf(p, statErr)
-		}
-		if !info.Mode().IsRegular() {
-			return nil, "不是普通图片文件"
-		}
-		if info.Size() > imageMaxBytes {
-			return nil, fmt.Sprintf("图片大小超过 %d MiB 限制", imageMaxBytes>>20)
-		}
-		data, err = os.ReadFile(p)
-		restorePath = p
-	} else {
-		if sz, ok := gitRefSize(ctx, repoDir, ref, repoPath); ok && sz > imageMaxBytes {
-			return nil, fmt.Sprintf("图片大小超过 %d MiB 限制", imageMaxBytes>>20)
-		}
-		data, err = readGitRefBytes(ctx, repoDir, ref, repoPath)
-	}
+func decodeChangeImage(src *workspace.DiffImageData) (*changeImage, error) {
+	bmp, err := imaging.Decode(src.Raw, imageEdge)
 	if err != nil {
-		return nil, gitError(err)
-	}
-	if len(data) > imageMaxBytes {
-		return nil, fmt.Sprintf("图片大小超过 %d MiB 限制", imageMaxBytes>>20)
-	}
-	bmp, err := imaging.Decode(data, imageEdge)
-	if err != nil {
-		return nil, err.Error()
+		return nil, err
 	}
 	b := bmp.Bounds()
 	w, h := b.Dx(), b.Dy()
 	// 优先展示原始像素尺寸，同时沿用 EXIF 转正后的横纵方向。
-	if cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(data)); cfgErr == nil &&
+	if cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(src.Raw)); cfgErr == nil &&
 		cfg.Width > 0 && cfg.Height > 0 {
 		w, h = cfg.Width, cfg.Height
 		if (w > h) != (b.Dx() > b.Dy()) {
@@ -243,190 +108,10 @@ func loadSideImage(
 		src:         ui.NewBitmap(bmp),
 		width:       w,
 		height:      h,
-		size:        int64(len(data)),
-		restorePath: restorePath,
-	}, ""
+		size:        src.Size,
+		restorePath: src.RestorePath,
+	}, nil
 }
 
-func readTextChange(
-	ctx context.Context, cwd, repoDir string, c fileChange, force bool,
-) changeData {
-	limit := int64(diffSoftBytes)
-	if force {
-		limit = diffMaxBytes
-	}
-	before, note := readTextSide(ctx, cwd, repoDir, c.oldRef, c.orig, c.path, limit)
-	if note != nil {
-		return *note
-	}
-	after, note := readTextSide(ctx, cwd, repoDir, c.newRef, c.repoPath, c.path, limit)
-	if note != nil {
-		return *note
-	}
-	if before == after && c.oldRef != "" && c.newRef != "" {
-		return metadataOnlyInfo(c)
-	}
-	var flags []editor.DiffFlag
-	if c.kind == changeConflict && c.newRef == refWorktree {
-		flags = conflictFlags(after)
-	}
-	return changeData{kind: diffViewText, before: before, after: after, flags: flags}
-}
-
-// conflictFlags 扫描工作区文件中的 Git 合并冲突标记区间，供 DiffView 以警告色标出。
-func conflictFlags(text string) []editor.DiffFlag {
-	var flags []editor.DiffFlag
-	start := -1
-	lineNo := 0
-	for line := range strings.SplitSeq(text, "\n") {
-		switch {
-		case strings.HasPrefix(line, "<<<<<<<"):
-			if start >= 0 {
-				flags = append(flags, editor.DiffFlag{
-					Side: editor.DiffNew, First: start, Last: start,
-				})
-			}
-			start = lineNo
-		case start >= 0 && strings.HasPrefix(line, ">>>>>>>"):
-			flags = append(flags, editor.DiffFlag{
-				Side: editor.DiffNew, First: start, Last: lineNo,
-			})
-			start = -1
-		}
-		lineNo++
-	}
-	if start >= 0 {
-		flags = append(flags, editor.DiffFlag{
-			Side: editor.DiffNew, First: start, Last: start,
-		})
-	}
-	return flags
-}
-
-func readTextSide(
-	ctx context.Context, cwd, repoDir, ref, repoPath, rel string, limit int64,
-) (string, *changeData) {
-	if ref == "" {
-		return "", nil
-	}
-	var data []byte
-	var err error
-	if ref == refWorktree {
-		p := filepath.Join(cwd, rel)
-		info, statErr := os.Lstat(p)
-		if statErr != nil {
-			return "", &changeData{kind: diffViewNote, title: "无法读取文件", detail: noteOf(p, statErr)}
-		}
-		if !info.Mode().IsRegular() {
-			return "", &changeData{
-				kind:   diffViewNote,
-				title:  "不支持对比此类型文件",
-				detail: "该路径不是普通文件",
-			}
-		}
-		if note := checkSizeLimit(info.Size(), limit); note != nil {
-			return "", note
-		}
-		data, err = os.ReadFile(p)
-		if err != nil {
-			return "", &changeData{kind: diffViewNote, title: "无法读取文件", detail: noteOf(p, err)}
-		}
-	} else {
-		if sz, ok := gitRefSize(ctx, repoDir, ref, repoPath); ok {
-			if note := checkSizeLimit(sz, limit); note != nil {
-				return "", note
-			}
-		}
-		data, err = readGitRefBytes(ctx, repoDir, ref, repoPath)
-		if err != nil {
-			return "", &changeData{kind: diffViewNote, title: "无法读取历史版本", detail: gitError(err)}
-		}
-		if note := checkSizeLimit(int64(len(data)), limit); note != nil {
-			return "", note
-		}
-	}
-	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
-		return "", &changeData{
-			kind:   diffViewNote,
-			title:  "二进制或非 UTF-8 文件",
-			detail: fmt.Sprintf("文件大小 %s，不支持文本对比", formatBytes(int64(len(data)))),
-		}
-	}
-	return string(data), nil
-}
-
-func checkSizeLimit(size, limit int64) *changeData {
-	if size > diffMaxBytes {
-		return &changeData{
-			kind:   diffViewNote,
-			title:  "文件过大，不显示对比",
-			detail: fmt.Sprintf("文件大小 %s，超过 %d MiB 上限", formatBytes(size), diffMaxBytes>>20),
-		}
-	}
-	if size > limit {
-		return &changeData{
-			kind:     diffViewNote,
-			title:    "文件较大，已暂缓自动对比",
-			detail:   fmt.Sprintf("文件大小 %s，大文件直接渲染可能影响流畅度", formatBytes(size)),
-			canForce: true,
-		}
-	}
-	return nil
-}
-
-func metadataOnlyInfo(c fileChange) changeData {
-	var parts []string
-	if c.kind == changeRenamed && c.origRel != "" {
-		parts = append(parts, fmt.Sprintf("已由 %s 重命名为 %s，文本内容无变化", c.origRel, c.path))
-	}
-	if c.oldMode != "" && c.newMode != "" && c.oldMode != c.newMode {
-		parts = append(parts, fmt.Sprintf("文件权限由 %s 变更为 %s",
-			shortMode(c.oldMode), shortMode(c.newMode)))
-	}
-	if len(parts) == 0 {
-		return changeData{kind: diffViewInfo, title: "没有文本差异", detail: "文件前后文本内容一致"}
-	}
-	title := "仅文件属性变更"
-	if c.kind == changeRenamed {
-		title = "纯重命名，内容无变化"
-	}
-	return changeData{kind: diffViewInfo, title: title, detail: strings.Join(parts, "；")}
-}
-
-func shortMode(mode string) string {
-	if len(mode) > 3 {
-		return mode[len(mode)-3:]
-	}
-	return mode
-}
-
-func gitRefSpec(ref, repoPath string) string {
-	if ref == refIndex {
-		return ":0:" + repoPath
-	}
-	return ref + ":" + repoPath
-}
-
-func readGitRefBytes(ctx context.Context, repoDir, ref, repoPath string) ([]byte, error) {
-	return gitOut(ctx, repoDir, "show", gitRefSpec(ref, repoPath))
-}
-
-func gitRefSize(ctx context.Context, repoDir, ref, repoPath string) (int64, bool) {
-	out, err := gitOut(ctx, repoDir, "cat-file", "-s", gitRefSpec(ref, repoPath))
-	if err != nil {
-		return 0, false
-	}
-	n, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
-	return n, err == nil
-}
-
-func formatBytes(n int64) string {
-	switch {
-	case n >= 1<<20:
-		return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
-	case n >= 1<<10:
-		return fmt.Sprintf("%.1f KiB", float64(n)/(1<<10))
-	default:
-		return fmt.Sprintf("%d B", n)
-	}
-}
+func shortMode(mode string) string { return workspace.ShortMode(mode) }
+func formatBytes(n int64) string   { return workspace.FormatBytes(n) }

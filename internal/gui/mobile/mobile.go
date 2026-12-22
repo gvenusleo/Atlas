@@ -174,22 +174,28 @@ type App struct {
 	prefsWG                 sync.WaitGroup
 	prefsGen                atomic.Uint64
 
-	// 当前会话工作区、用量与浮层。
-	chats          map[string]*chatSession
-	chatUse        uint64
-	current        *chatSession
-	currentSig     *ui.Signal[*chatSession]
-	nextChatKey    int
-	usageOpen      *ui.Signal[bool]
-	quotas         *kit.QuotaStore
-	lightboxSig    *ui.Signal[*ui.Bitmap]
-	lightboxZoom   *ui.Signal[uimobile.Zoom]
-	mermaidOpen    *ui.Signal[bool]
-	mermaidJob     *ui.Signal[*kit.MermaidLayout]
-	mermaidMode    *ui.Signal[int]
-	mermaidZoom    *ui.Signal[uimobile.Zoom]
-	lifecycleOff   []func()
-	sessionsReqGen int
+	// 当前会话工作区、用量、右侧工作区抽屉与浮层。
+	chats             map[string]*chatSession
+	chatUse           uint64
+	current           *chatSession
+	currentSig        *ui.Signal[*chatSession]
+	nextChatKey       int
+	inspectorOpen     *ui.Signal[bool]
+	inspectorTab      *ui.Signal[int]
+	changeScopeOpen   *ui.Signal[bool]
+	changeBasePicking *ui.Signal[bool]
+	changeBaseQuery   *ui.Signal[string]
+	changeOptionsOpen *ui.Signal[bool]
+	usageOpen         *ui.Signal[bool]
+	quotas            *kit.QuotaStore
+	lightboxSig       *ui.Signal[*ui.Bitmap]
+	lightboxZoom      *ui.Signal[uimobile.Zoom]
+	mermaidOpen       *ui.Signal[bool]
+	mermaidJob        *ui.Signal[*kit.MermaidLayout]
+	mermaidMode       *ui.Signal[int]
+	mermaidZoom       *ui.Signal[uimobile.Zoom]
+	lifecycleOff      []func()
+	sessionsReqGen    int
 }
 
 // Run 启动移动端应用：加载偏好、挂载主窗口并注册前后台与网络重连监听。
@@ -347,6 +353,12 @@ func (a *App) initPickerSignals() {
 	a.renameErr = ui.NewSignal("")
 	a.deleteConfirmOpen = ui.NewSignal(false)
 	a.deleteConfirmRev = ui.NewSignal(0)
+	a.inspectorOpen = ui.NewSignal(false)
+	a.inspectorTab = ui.NewSignal(mInspectorChangesTab)
+	a.changeScopeOpen = ui.NewSignal(false)
+	a.changeBasePicking = ui.NewSignal(false)
+	a.changeBaseQuery = ui.NewSignal("")
+	a.changeOptionsOpen = ui.NewSignal(false)
 }
 
 func (a *App) openSettings() {
@@ -398,6 +410,7 @@ func (a *App) goHome() {
 }
 
 func (a *App) closeAllPickers() {
+	a.closeInspector()
 	a.workspaceOpen.Set(false)
 	a.agentPickerOpen.Set(false)
 	a.modelPickerOpen.Set(false)
@@ -454,6 +467,15 @@ func (a *App) closeAll() {
 	a.stopBootTimer()
 	a.stopReconnectTimer()
 	a.closeScanner()
+	for _, ch := range a.chats {
+		if ch.inspector != nil {
+			ch.inspector.cancelInFlight()
+		}
+	}
+	if a.current != nil && a.current.inspector != nil &&
+		(a.current.id == "" || a.chats[a.current.id] != a.current) {
+		a.current.inspector.cancelInFlight()
+	}
 	for _, off := range a.lifecycleOff {
 		off()
 	}
@@ -636,11 +658,14 @@ func (a *App) setPalette(id string) {
 
 func (a *App) refreshOpenToolThemes(sc kit.Scheme) {
 	theme := kit.CodeTheme(sc)
+	canvasTheme := kit.CanvasCodeTheme(sc)
 	for _, ch := range a.chats {
 		kit.RefreshToolThemes(ch.stream, theme, nil)
+		refreshInspectorThemes(ch, canvasTheme)
 	}
 	if a.current != nil && (a.current.id == "" || a.chats[a.current.id] != a.current) {
 		kit.RefreshToolThemes(a.current.stream, theme, nil)
+		refreshInspectorThemes(a.current, canvasTheme)
 	}
 }
 
