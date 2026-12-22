@@ -22,6 +22,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/gvenusleo/atlas/internal/protocol"
+	"github.com/gvenusleo/atlas/internal/workspace"
 )
 
 const (
@@ -29,6 +30,8 @@ const (
 	defaultPingInterval   = 20 * time.Second
 	defaultReadLimit      = 32 << 20 // 32 MiB，容纳含图片附件的发送请求与历史页
 	maxConcurrentRequests = 32       // 单连接最大并发 RPC 数量，防止异常客户端无界拉起 goroutine
+	maxConcurrentDiffs    = 4        // 限制服务端并发读取文件对比，避免打满桌面端 git 进程
+	compressionThreshold  = 1024     // 1 KiB 以上消息启用 Per-Message Deflate 压缩
 	writeTimeout          = 10 * time.Second
 	cleanupTimeout        = 3 * time.Second
 )
@@ -63,8 +66,10 @@ type ServerStatus struct {
 
 // Server 托管桌面端内置的 WebSocket 远程服务，负责把连接映射到 protocol.Service。
 type Server struct {
-	connect func(protocol.Subscriber) protocol.Service
-	opts    ServerOptions
+	connect   func(protocol.Subscriber) protocol.Service
+	opts      ServerOptions
+	pathCache *workspace.PathCache
+	diffSem   chan struct{}
 
 	lifecycleMu sync.Mutex // 串行化 Start 与 Stop，防止并发启停交错泄漏监听
 
@@ -89,6 +94,8 @@ func NewServer(connect func(protocol.Subscriber) protocol.Service, opts ServerOp
 	return &Server{
 		connect:   connect,
 		opts:      opts,
+		pathCache: workspace.NewPathCache(),
+		diffSem:   make(chan struct{}, maxConcurrentDiffs),
 		conns:     make(map[*serverConn]struct{}),
 		listeners: make(map[int]func()),
 	}
@@ -348,7 +355,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	raw, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true, // 移动端与原生客户端不带浏览器 Origin，由 Authenticate 承担鉴权
+		InsecureSkipVerify:   true, // 移动端与原生客户端不带浏览器 Origin，由 Authenticate 承担鉴权
+		CompressionMode:      websocket.CompressionNoContextTakeover,
+		CompressionThreshold: compressionThreshold,
 	})
 	if err != nil {
 		return
@@ -638,8 +647,10 @@ func (c *serverConn) dispatch(method string, params jsontext.Value) (any, error)
 		})
 	case methodAgentList, methodAgentReconnect, methodAgentAuthenticate, methodAgentQuota:
 		return c.dispatchAgent(method, params)
-	case methodWorkspaceList:
-		return c.handleListWorkspaces()
+	case methodWorkspaceList, methodWorkspaceTree, methodWorkspaceSearch,
+		methodWorkspaceRead, methodWorkspaceChanges, methodWorkspaceDiff,
+		methodWorkspaceBranches, methodWorkspaceHasRepos:
+		return c.dispatchWorkspace(method, params)
 	default:
 		return nil, fmt.Errorf("%w: %s", protocol.ErrUnsupported, method)
 	}

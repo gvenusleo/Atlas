@@ -125,12 +125,13 @@ func buildDialOptions(target string, opts ClientOptions) (*websocket.DialOptions
 	if fp != "" && strings.HasPrefix(target, "ws://") {
 		return nil, noop, errors.New("配置了证书指纹时必须使用 wss:// 加密连接")
 	}
-	if opts.DialOptions == nil && fp == "" && strings.TrimSpace(opts.Token) == "" {
-		return nil, noop, nil
-	}
 	var out websocket.DialOptions
 	if opts.DialOptions != nil {
 		out = *opts.DialOptions
+	}
+	if out.CompressionMode == 0 {
+		out.CompressionMode = websocket.CompressionNoContextTakeover
+		out.CompressionThreshold = compressionThreshold
 	}
 	cleanup := noop
 	if fp != "" && out.HTTPClient == nil {
