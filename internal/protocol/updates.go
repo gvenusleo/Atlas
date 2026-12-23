@@ -272,6 +272,12 @@ type SessionListUpdate struct {
 	Running   *bool  `json:"running,omitzero"`
 }
 
+// SideChatUpdate 报告会话旁白的清空、流式增量、定稿或运行态变化。
+type SideChatUpdate struct {
+	Cleared bool   `json:"cleared,omitzero"`
+	Update  Update `json:"update,omitempty"`
+}
+
 func (UserMessageChunk) Type() string        { return "user_message_chunk" }
 func (AgentMessageChunk) Type() string       { return "agent_message_chunk" }
 func (AgentThoughtChunk) Type() string       { return "agent_thought_chunk" }
@@ -289,3 +295,4 @@ func (PlanUpdate) Type() string              { return "plan_update" }
 func (AvailableCommandsUpdate) Type() string { return "available_commands_update" }
 func (AgentStateUpdate) Type() string        { return "agent_state_update" }
 func (SessionListUpdate) Type() string       { return "session_list" }
+func (SideChatUpdate) Type() string          { return "side_chat_update" }

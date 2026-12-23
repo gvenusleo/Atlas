@@ -689,6 +689,38 @@ func (c *conn) CancelTurn(ctx context.Context, req protocol.CancelTurnRequest) e
 	return cli.CancelTurn(req)
 }
 
+func (c *conn) SendSidePrompt(
+	ctx context.Context, req protocol.SendSidePromptRequest,
+) (protocol.SendSidePromptResponse, error) {
+	if _, _, isACP := parseSessionID(req.SessionID); !isACP {
+		return c.builtin.SendSidePrompt(ctx, req)
+	}
+	if _, _, err := c.requireExternal(req.SessionID); err != nil {
+		return protocol.SendSidePromptResponse{}, err
+	}
+	return protocol.SendSidePromptResponse{}, protocol.ErrUnsupported
+}
+
+func (c *conn) CancelSideTurn(ctx context.Context, req protocol.CancelSideTurnRequest) error {
+	if _, _, isACP := parseSessionID(req.SessionID); !isACP {
+		return c.builtin.CancelSideTurn(ctx, req)
+	}
+	if _, _, err := c.requireExternal(req.SessionID); err != nil {
+		return err
+	}
+	return protocol.ErrUnsupported
+}
+
+func (c *conn) ClearSideChat(ctx context.Context, req protocol.ClearSideChatRequest) error {
+	if _, _, isACP := parseSessionID(req.SessionID); !isACP {
+		return c.builtin.ClearSideChat(ctx, req)
+	}
+	if _, _, err := c.requireExternal(req.SessionID); err != nil {
+		return err
+	}
+	return protocol.ErrUnsupported
+}
+
 func (c *conn) SetConfigOption(
 	ctx context.Context, req protocol.SetConfigOptionRequest,
 ) (protocol.SetConfigOptionResponse, error) {

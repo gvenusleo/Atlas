@@ -322,6 +322,13 @@ func (s *session) readModel() (agent.Model, agent.ThinkingLevel) {
 
 // ensureModel 在会话没有可用的模型时再选一次（设置可能已经改好了）；仍然选不出就返回原因。
 func (s *session) ensureModel(ctx context.Context) error {
+	// 模型已就绪时走无写锁快路径，避免主会话写库期间阻塞并行旁白请求。
+	s.mu.Lock()
+	ready := s.model.Stream != nil
+	s.mu.Unlock()
+	if ready {
+		return nil
+	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	s.mu.Lock()

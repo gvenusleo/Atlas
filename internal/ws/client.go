@@ -362,9 +362,12 @@ func (c *Client) NewSession(
 func (c *Client) OpenSession(
 	ctx context.Context, req protocol.OpenSessionRequest,
 ) (protocol.OpenSessionResponse, error) {
-	var out protocol.OpenSessionResponse
-	err := c.call(ctx, methodSessionOpen, req, &out)
-	return out, err
+	var raw wireOpenSessionResponse
+	if err := c.call(ctx, methodSessionOpen, req, &raw); err != nil {
+		return protocol.OpenSessionResponse{}, err
+	}
+	raw.State.SideChat.Updates = decodeUpdatesBestEffort(raw.SideChatUpdates)
+	return raw.OpenSessionResponse, nil
 }
 
 func (c *Client) ListSessions(
@@ -415,6 +418,22 @@ func (c *Client) ResumePromptQueue(
 
 func (c *Client) CancelTurn(ctx context.Context, req protocol.CancelTurnRequest) error {
 	return c.call(ctx, methodTurnCancel, req, nil)
+}
+
+func (c *Client) SendSidePrompt(
+	ctx context.Context, req protocol.SendSidePromptRequest,
+) (protocol.SendSidePromptResponse, error) {
+	var out protocol.SendSidePromptResponse
+	err := c.call(ctx, methodSidePromptSend, req, &out)
+	return out, err
+}
+
+func (c *Client) CancelSideTurn(ctx context.Context, req protocol.CancelSideTurnRequest) error {
+	return c.call(ctx, methodSideTurnCancel, req, nil)
+}
+
+func (c *Client) ClearSideChat(ctx context.Context, req protocol.ClearSideChatRequest) error {
+	return c.call(ctx, methodSideClear, req, nil)
 }
 
 func (c *Client) SetConfigOption(

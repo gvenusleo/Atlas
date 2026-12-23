@@ -144,18 +144,21 @@ func streamResponse(ctx context.Context, r *run, keepMessages int) AssistantMess
 			r.emit(Event{Type: EventDelta, Delta: d})
 		}
 	}
-	onOverflow := func() bool {
-		cut := len(r.Messages) - keepMessages
-		prefix := SummaryPrefixLen(r.Messages)
-		// 超限恢复时若已有先前摘要块，整体归并为单块，避免追加新块反而扩大上下文。
-		recovery, _ = prepareCompaction(ctx, r, cut, prefix > 0)
-		if recovery.Content == "" {
-			return false
+	var onOverflow func() bool
+	if !r.DisableContextMaintenance {
+		onOverflow = func() bool {
+			cut := len(r.Messages) - keepMessages
+			prefix := SummaryPrefixLen(r.Messages)
+			// 超限恢复时若已有先前摘要块，整体归并为单块，避免追加新块反而扩大上下文。
+			recovery, _ = prepareCompaction(ctx, r, cut, prefix > 0)
+			if recovery.Content == "" {
+				return false
+			}
+			if streamed {
+				r.emit(Event{Type: EventRetry, Retry: RetryInfo{Attempt: 1, Max: 1, Error: "上下文超限"}})
+			}
+			return true
 		}
-		if streamed {
-			r.emit(Event{Type: EventRetry, Retry: RetryInfo{Attempt: 1, Max: 1, Error: "上下文超限"}})
-		}
-		return true
 	}
 	final := streamWithRetry(ctx, r, request, emit, onOverflow)
 	if final.StopReason == "" {

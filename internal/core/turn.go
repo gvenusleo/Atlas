@@ -213,6 +213,9 @@ func (s *session) finishTurn(t *turn, state protocol.RunStateUpdate) *turn {
 	s.busy = nil
 	state.Version = s.core.versions.Add(1)
 	s.runState = state
+	if state.Invalidated {
+		s.invalidateSideChatLocked()
+	}
 	saved := s.saved
 	s.mu.Unlock()
 	if state.Invalidated {

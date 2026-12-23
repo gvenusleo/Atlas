@@ -531,6 +531,16 @@ func TestAllUpdateTypesAndAuthHook(t *testing.T) {
 		protocol.SessionListUpdate{
 			SessionID: "s1", Deleted: true,
 		},
+		protocol.SideChatUpdate{Cleared: true},
+		protocol.SideChatUpdate{Update: protocol.RequestRetryUpdate{
+			MessageID: "s1", Attempt: 1, Max: 2, Delay: 500 * time.Millisecond, Error: "503",
+		}},
+		protocol.SideChatUpdate{Update: protocol.AssistantMessageSaved{
+			MessageID: "s1",
+			Updates: []protocol.Update{
+				protocol.AgentMessageChunk{MessageID: "s1", Content: protocol.Text("side"), At: now},
+			},
+		}},
 	}
 
 	subCh := make(chan protocol.Subscriber, 1)
@@ -1001,4 +1011,115 @@ func probePhysicalDefaultIPv4() string {
 		}
 	}
 	return ""
+}
+
+func TestSideChatRoundTrip(t *testing.T) {
+	_, wsURL, _, workDir := setupStack(t, func(w http.ResponseWriter, r *http.Request) {
+		var raw map[string]any
+		_ = json.UnmarshalRead(r.Body, &raw)
+		encoded, _ := json.Marshal(raw)
+		if strings.Contains(string(encoded), "【只读旁白说明】") {
+			writeSSEText(w, "远端旁白答复")
+			return
+		}
+		writeSSEText(w, "远端主答复")
+	}, ws.ServerOptions{})
+
+	recA := newRecorder()
+	cliA, err := ws.Dial(t.Context(), wsURL, recA, ws.ClientOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cliA.Close() })
+
+	created, err := cliA.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: workDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !created.State.Capabilities.SideChat {
+		t.Fatal("经 ws 返回的内置会话应支持 SideChat")
+	}
+
+	// 先发一轮主消息让会话落库，随后发旁白，确保另一连接可通过 OpenSession 打开并同步旁白快照。
+	if _, err := cliA.SendPrompt(t.Context(), protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("远端主问题")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if end := recA.waitEnd(t); end.Error != "" {
+		t.Fatalf("远端主对话失败：%s", end.Error)
+	}
+
+	if _, err := cliA.SendSidePrompt(t.Context(), protocol.SendSidePromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("经 ws 旁白提问")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitSideDone := func(r *recorder) protocol.RunStateUpdate {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case n := <-r.got:
+				if su, ok := n.Update.(protocol.SideChatUpdate); ok {
+					if rs, ok := su.Update.(protocol.RunStateUpdate); ok && !rs.Running {
+						return rs
+					}
+				}
+			case <-deadline:
+				t.Fatal("等待远端旁白结束通知超时")
+				return protocol.RunStateUpdate{}
+			}
+		}
+	}
+	if end := waitSideDone(recA); end.Error != "" || end.StopReason != protocol.StopEndTurn {
+		t.Fatalf("远端旁白终态应为 StopEndTurn，实际：%+v", end)
+	}
+
+	// 第二个远程连接打开同一会话时，应通过 wireOpenSessionResponse 收到完整旁白快照。
+	recB := newRecorder()
+	cliB, err := ws.Dial(t.Context(), wsURL, recB, ws.ClientOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cliB.Close() })
+	opened, err := cliB.OpenSession(t.Context(), protocol.OpenSessionRequest{
+		SessionID: created.SessionID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundReply := false
+	for _, u := range opened.State.SideChat.Updates {
+		if saved, ok := u.(protocol.AssistantMessageSaved); ok {
+			for _, sub := range saved.Updates {
+				if msg, ok := sub.(protocol.AgentMessageChunk); ok && msg.Content.Text == "远端旁白答复" {
+					foundReply = true
+				}
+			}
+		}
+	}
+	if !foundReply {
+		t.Fatalf("第二远程连接 OpenSession 未还原旁白快照：%#v", opened.State.SideChat.Updates)
+	}
+
+	// 清空旁白应广播 SideChatUpdate{Cleared: true} 给远端订阅者。
+	if err := cliA.ClearSideChat(t.Context(), protocol.ClearSideChatRequest{
+		SessionID: created.SessionID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case n := <-recB.got:
+			if su, ok := n.Update.(protocol.SideChatUpdate); ok && su.Cleared {
+				return
+			}
+		case <-deadline:
+			t.Fatal("等待远端旁白清空广播超时")
+		}
+	}
 }

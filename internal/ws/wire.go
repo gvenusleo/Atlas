@@ -36,6 +36,9 @@ const (
 	methodPromptQueueDelete = "prompt.queue.delete"
 	methodPromptQueueResume = "prompt.queue.resume"
 	methodTurnCancel        = "turn.cancel"
+	methodSidePromptSend    = "side.prompt.send"
+	methodSideTurnCancel    = "side.turn.cancel"
+	methodSideClear         = "side.clear"
 	methodConfigSet         = "config.set"
 	methodHistoryList       = "history.list"
 	methodHistoryUsers      = "history.user_messages"
@@ -90,6 +93,16 @@ type wireAssistantMessageSaved struct {
 type wireListHistoryResponse struct {
 	Updates []wireUpdate `json:"updates"`
 	Oldest  int64        `json:"oldest"`
+}
+
+type wireOpenSessionResponse struct {
+	protocol.OpenSessionResponse
+	SideChatUpdates []wireUpdate `json:"sideChatUpdates,omitempty"`
+}
+
+type wireSideChatUpdate struct {
+	Cleared bool        `json:"cleared,omitzero"`
+	Update  *wireUpdate `json:"update,omitempty"`
 }
 
 // wireRequestRetryUpdate 将 time.Duration 显式编成纳秒整数，满足 encoding/json/v2 要求。
@@ -175,6 +188,20 @@ func encodeUpdate(u protocol.Update) (wireUpdate, error) {
 			return wireUpdate{}, err
 		}
 		return wireUpdate{Type: u.Type(), Data: raw}, nil
+	case protocol.SideChatUpdate:
+		wireSide := wireSideChatUpdate{Cleared: v.Cleared}
+		if v.Update != nil {
+			nested, err := encodeUpdate(v.Update)
+			if err != nil {
+				return wireUpdate{}, err
+			}
+			wireSide.Update = &nested
+		}
+		raw, err := json.Marshal(wireSide)
+		if err != nil {
+			return wireUpdate{}, err
+		}
+		return wireUpdate{Type: u.Type(), Data: raw}, nil
 	}
 	raw, err := json.Marshal(u)
 	if err != nil {
@@ -204,18 +231,7 @@ func decodeUpdate(w wireUpdate) (protocol.Update, error) {
 	case "agent_thought_chunk":
 		return decodeConcrete[protocol.AgentThoughtChunk](w.Data)
 	case "assistant_message_saved":
-		var raw wireAssistantMessageSaved
-		if err := json.Unmarshal(w.Data, &raw); err != nil {
-			return nil, err
-		}
-		nested, err := decodeUpdates(raw.Updates)
-		if err != nil {
-			return nil, err
-		}
-		return protocol.AssistantMessageSaved{
-			MessageID: raw.MessageID,
-			Updates:   nested,
-		}, nil
+		return decodeAssistantSaved(w.Data)
 	case "tool_call":
 		return decodeConcrete[protocol.ToolCall](w.Data)
 	case "tool_call_update":
@@ -235,17 +251,7 @@ func decodeUpdate(w wireUpdate) (protocol.Update, error) {
 	case "prompt_queue_update":
 		return decodeConcrete[protocol.PromptQueueUpdate](w.Data)
 	case "request_retry":
-		var raw wireRequestRetryUpdate
-		if err := json.Unmarshal(w.Data, &raw); err != nil {
-			return nil, err
-		}
-		return protocol.RequestRetryUpdate{
-			MessageID: raw.MessageID,
-			Attempt:   raw.Attempt,
-			Max:       raw.Max,
-			Delay:     time.Duration(raw.Delay),
-			Error:     raw.Error,
-		}, nil
+		return decodeRequestRetry(w.Data)
 	case "plan_update":
 		return decodeConcrete[protocol.PlanUpdate](w.Data)
 	case "available_commands_update":
@@ -254,9 +260,53 @@ func decodeUpdate(w wireUpdate) (protocol.Update, error) {
 		return decodeConcrete[protocol.AgentStateUpdate](w.Data)
 	case "session_list":
 		return decodeConcrete[protocol.SessionListUpdate](w.Data)
+	case "side_chat_update":
+		return decodeSideChatUpdate(w.Data)
 	default:
 		return nil, fmt.Errorf("ws: 未知更新类型 %q", w.Type)
 	}
+}
+
+func decodeAssistantSaved(data jsontext.Value) (protocol.Update, error) {
+	var raw wireAssistantMessageSaved
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+	nested, err := decodeUpdates(raw.Updates)
+	if err != nil {
+		return nil, err
+	}
+	return protocol.AssistantMessageSaved{MessageID: raw.MessageID, Updates: nested}, nil
+}
+
+func decodeRequestRetry(data jsontext.Value) (protocol.Update, error) {
+	var raw wireRequestRetryUpdate
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+	return protocol.RequestRetryUpdate{
+		MessageID: raw.MessageID,
+		Attempt:   raw.Attempt,
+		Max:       raw.Max,
+		Delay:     time.Duration(raw.Delay),
+		Error:     raw.Error,
+	}, nil
+}
+
+func decodeSideChatUpdate(data jsontext.Value) (protocol.Update, error) {
+	var raw wireSideChatUpdate
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+	out := protocol.SideChatUpdate{Cleared: raw.Cleared}
+	if raw.Update != nil {
+		u, err := decodeUpdate(*raw.Update)
+		if err != nil {
+			return nil, err
+		}
+		out.Update = u
+	}
+	return out, nil
 }
 
 func decodeUpdates(raw []wireUpdate) ([]protocol.Update, error) {
@@ -269,6 +319,20 @@ func decodeUpdates(raw []wireUpdate) ([]protocol.Update, error) {
 		out[i] = u
 	}
 	return out, nil
+}
+
+// decodeUpdatesBestEffort 解码旁白快照，遇到未知更新类型时跳过以保持前向兼容。
+func decodeUpdatesBestEffort(raw []wireUpdate) []protocol.Update {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]protocol.Update, 0, len(raw))
+	for _, w := range raw {
+		if u, err := decodeUpdate(w); err == nil {
+			out = append(out, u)
+		}
+	}
+	return out
 }
 
 func decodeConcrete[T protocol.Update](data jsontext.Value) (protocol.Update, error) {

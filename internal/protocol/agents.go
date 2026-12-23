@@ -33,6 +33,7 @@ type SessionCapabilities struct {
 	Images        bool `json:"images,omitzero"`
 	Compact       bool `json:"compact,omitzero"`
 	Quota         bool `json:"quota,omitzero"`
+	SideChat      bool `json:"sideChat,omitzero"`
 }
 
 // BuiltinCapabilities 返回内置 Atlas 会话支持的全部能力。
@@ -46,6 +47,7 @@ func BuiltinCapabilities() SessionCapabilities {
 		CanReload:     true,
 		Images:        true,
 		Compact:       true,
+		SideChat:      true,
 	}
 }
 
