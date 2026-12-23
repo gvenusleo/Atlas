@@ -272,8 +272,10 @@ type SessionListUpdate struct {
 	Running   *bool  `json:"running,omitzero"`
 }
 
-// SideChatUpdate 报告会话旁白的清空、流式增量、定稿或运行态变化。
+// SideChatUpdate 报告会话旁白的清空、流式增量、定稿或运行态变化，并携带单调代次与序号水位。
 type SideChatUpdate struct {
+	Gen     uint64 `json:"gen,omitzero"`
+	Seq     uint64 `json:"seq,omitzero"`
 	Cleared bool   `json:"cleared,omitzero"`
 	Update  Update `json:"update,omitempty"`
 }

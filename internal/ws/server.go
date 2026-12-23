@@ -659,7 +659,6 @@ func (c *serverConn) dispatchSession(
 				return nil, err
 			}
 			c.trackSession(out.SessionID, true)
-			out.State.SideChat.Updates = nil
 			return out, nil
 		})
 	case methodSessionOpen:
@@ -671,9 +670,10 @@ func (c *serverConn) dispatchSession(
 			c.trackSession(in.SessionID, true)
 			encoded, err := encodeUpdates(out.State.SideChat.Updates)
 			if err != nil {
+				c.trackSession(in.SessionID, false)
+				_ = c.svc.CloseSession(ctx, protocol.CloseSessionRequest{SessionID: in.SessionID})
 				return nil, err
 			}
-			out.State.SideChat.Updates = nil
 			return wireOpenSessionResponse{OpenSessionResponse: out, SideChatUpdates: encoded}, nil
 		})
 	case methodSessionList:

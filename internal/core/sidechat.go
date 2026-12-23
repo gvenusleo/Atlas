@@ -16,6 +16,10 @@ import (
 // sideMaxRequests 限制单轮旁白最多请求模型的次数，避免旁白演变成失控的长循环。
 const sideMaxRequests = 15
 
+// sideMaxHistoryBytes 限制单个会话在内存中保留的旁白回放历史体积上限，
+// 避免长对话或大段工具输出无限增长，并保证远程 OpenSession 单帧远低于 WS 读限。
+const sideMaxHistoryBytes = 4 << 20
+
 // sidePromptPreamble 注入在首条旁白用户消息之前，约束模型优先直接作答且严禁写操作。
 const sidePromptPreamble = "【只读旁白说明】这是与主会话并行的临时旁白对话，不会写入主对话历史。" +
 	"请优先直接基于已有上下文回答，尽量不调用工具；仅在必须核实上下文未覆盖的代码或历史事实时，" +
@@ -23,29 +27,37 @@ const sidePromptPreamble = "【只读旁白说明】这是与主会话并行的�
 
 // sideChat 保存单个会话内存中的旁白状态，与主会话并行运行且不落盘。
 type sideChat struct {
-	gen      uint64
-	hasBase  bool
-	base     []agent.Message
-	messages []agent.Message
-	history  []protocol.Update
-	turn     *turn
-	runState protocol.RunStateUpdate
-	runMu    sync.Mutex
+	gen          uint64
+	seq          uint64
+	active       int // 尚未退出的 runSideTurn 协程数，避免 ClearSideChat 后重入或提前卸载
+	hasBase      bool
+	base         []agent.Message
+	messages     []agent.Message
+	history      []protocol.Update
+	historyBytes int
+	turn         *turn
+	runState     protocol.RunStateUpdate
+	runMu        sync.Mutex
 }
 
 // sendSidePrompt 在会话的只读旁白中启动一轮并行对话。
-func (s *session) sendSidePrompt(blocks []protocol.ContentBlock) error {
+func (s *session) sendSidePrompt(blocks []protocol.ContentBlock) (protocol.RunStateUpdate, error) {
+	for _, b := range blocks {
+		if b.Type == protocol.ContentImage {
+			return protocol.RunStateUpdate{}, errors.New("旁白暂不支持图片")
+		}
+	}
 	if strings.TrimSpace(agent.TextOf(userMessage(blocks).Content)) == "" {
-		return errors.New("请输入旁白内容")
+		return protocol.RunStateUpdate{}, errors.New("请输入旁白内容")
 	}
 	s.mu.Lock()
 	switch {
 	case s.runState.Invalidated:
 		s.mu.Unlock()
-		return protocol.ErrNotFound
-	case s.side.turn != nil || (s.busy != nil && s.busy.turn == nil):
+		return protocol.RunStateUpdate{}, protocol.ErrNotFound
+	case s.side.turn != nil || s.side.active > 0 || (s.busy != nil && s.busy.turn == nil):
 		s.mu.Unlock()
-		return protocol.ErrBusy
+		return protocol.RunStateUpdate{}, protocol.ErrBusy
 	}
 	ctx, cancel := context.WithCancel(s.core.ctx)
 	t := &turn{
@@ -59,15 +71,15 @@ func (s *session) sendSidePrompt(blocks []protocol.ContentBlock) error {
 	displayUser, err := s.prepareSidePrompt(t, blocks)
 	if err != nil {
 		s.abortSideTurn(t)
-		return err
+		return protocol.RunStateUpdate{}, err
 	}
-	in, modelUser, ok := s.activateSideTurn(t, gen, displayUser)
+	in, modelUser, state, ok := s.activateSideTurn(t, gen, displayUser)
 	if !ok {
 		s.abortSideTurn(t)
-		return context.Canceled
+		return protocol.RunStateUpdate{}, context.Canceled
 	}
 	s.core.working.Go(func() { s.runSideTurn(t, gen, in, modelUser, displayUser) })
-	return nil
+	return state, nil
 }
 
 func (s *session) abortSideTurn(t *turn) {
@@ -103,14 +115,14 @@ func (s *session) prepareSidePrompt(
 // activateSideTurn 在同一临界区内校验代次、冻结主会话上下文快照并发布运行态。
 func (s *session) activateSideTurn(
 	t *turn, gen uint64, displayUser agent.UserMessage,
-) (agent.Input, agent.UserMessage, bool) {
+) (agent.Input, agent.UserMessage, protocol.RunStateUpdate, bool) {
 	s.side.runMu.Lock()
 	defer s.side.runMu.Unlock()
 
 	s.mu.Lock()
 	if s.side.gen != gen || s.side.turn != t || s.runState.Invalidated || t.ctx.Err() != nil {
 		s.mu.Unlock()
-		return agent.Input{}, agent.UserMessage{}, false
+		return agent.Input{}, agent.UserMessage{}, protocol.RunStateUpdate{}, false
 	}
 	if !s.side.hasBase {
 		s.side.base = slices.Clone(s.messages)
@@ -138,6 +150,8 @@ func (s *session) activateSideTurn(
 		Since:   t.since,
 	}
 	s.side.runState = state
+	s.side.active++
+	wrapped := s.wrapSideLocked(gen, state)
 	subs := slices.Clone(s.subscribers)
 	s.mu.Unlock()
 
@@ -148,8 +162,8 @@ func (s *session) activateSideTurn(
 			displayUser.Content...,
 		)
 	}
-	s.deliverSide(subs, state)
-	return in, modelUser, true
+	s.deliverRaw(subs, wrapped...)
+	return in, modelUser, state, true
 }
 
 // sideTools 原样保留主会话工具声明以命中提示词缓存，仅在执行层白名单放行只读工具与 shell。
@@ -162,7 +176,8 @@ func sideTools(list []agent.Tool) []agent.Tool {
 		out[i].Execute = func(
 			context.Context, string, jsontext.Value,
 		) (agent.ToolResult, error) {
-			return agent.ToolResult{}, errors.New("当前是只读旁白，禁止修改文件")
+			return agent.ToolResult{},
+				errors.New("当前是只读旁白，禁止修改文件；请勿通过 shell 执行写入或变更操作")
 		}
 	}
 	return out
@@ -171,7 +186,12 @@ func sideTools(list []agent.Tool) []agent.Tool {
 func (s *session) runSideTurn(
 	t *turn, gen uint64, in agent.Input, modelUser, displayUser agent.UserMessage,
 ) {
-	defer s.core.unloadIfIdle(s)
+	defer func() {
+		s.mu.Lock()
+		s.side.active--
+		s.mu.Unlock()
+		s.core.unloadIfIdle(s)
+	}()
 
 	limited := false
 	firstUser := true
@@ -206,7 +226,7 @@ func (s *session) runSideTurn(
 	s.finishSideTurn(t, gen, state)
 }
 
-// commitAndBroadcastSide 在同一锁边界写入旁白历史并拍下订阅者，避免与 OpenSession 重复投递。
+// commitAndBroadcastSide 在同一锁边界写入旁白历史、推进水位并拍下订阅者，避免与 OpenSession 重复投递。
 func (s *session) commitAndBroadcastSide(
 	gen uint64, stored agent.Message, updates []protocol.Update,
 ) {
@@ -219,11 +239,12 @@ func (s *session) commitAndBroadcastSide(
 		return
 	}
 	s.side.messages = agent.Fold(s.side.messages, stored)
-	s.side.history = append(s.side.history, updates...)
+	s.appendSideHistoryLocked(updates)
+	wrapped := s.wrapSideLocked(gen, updates...)
 	subs := slices.Clone(s.subscribers)
 	s.mu.Unlock()
 
-	s.deliverSide(subs, updates...)
+	s.deliverRaw(subs, wrapped...)
 }
 
 func (s *session) sideGenMatches(gen uint64) bool {
@@ -248,9 +269,10 @@ func (s *session) finishSideTurn(t *turn, gen uint64, state protocol.RunStateUpd
 	s.side.turn = nil
 	state.Version = s.core.versions.Add(1)
 	s.side.runState = state
+	wrapped := s.wrapSideLocked(gen, state)
 	subs := slices.Clone(s.subscribers)
 	s.mu.Unlock()
-	s.deliverSide(subs, state)
+	s.deliverRaw(subs, wrapped...)
 }
 
 func (s *session) cancelSideTurn(id uint64) {
@@ -262,12 +284,32 @@ func (s *session) cancelSideTurn(id uint64) {
 }
 
 // invalidateSideChatLocked 在主会话删除或失效摘除时中止在途旁白；调用方持有 s.mu。
-func (s *session) invalidateSideChatLocked() {
+// 若旁白当时处于运行态，返回需在释放 s.mu 后推送给订阅者的终态通知，避免客户端永久卡在运行中。
+func (s *session) invalidateSideChatLocked() ([]*conn, *protocol.SideChatUpdate) {
 	s.side.gen++
+	s.side.seq = 0
+	wasRunning := s.side.runState.Running || s.side.turn != nil
+	var prevID uint64
 	if s.side.turn != nil {
+		prevID = s.side.turn.id
 		s.side.turn.cancel()
 		s.side.turn = nil
+	} else if s.side.runState.Running {
+		prevID = s.side.runState.RunID
 	}
+	if !wasRunning {
+		return nil, nil
+	}
+	state := protocol.RunStateUpdate{
+		Version:       s.core.versions.Add(1),
+		Running:       false,
+		PreviousRunID: prevID,
+		StopReason:    protocol.StopCancelled,
+	}
+	s.side.runState = state
+	s.side.seq = 1
+	u := protocol.SideChatUpdate{Gen: s.side.gen, Seq: s.side.seq, Update: state}
+	return slices.Clone(s.subscribers), &u
 }
 
 func (s *session) clearSideChat() {
@@ -275,6 +317,8 @@ func (s *session) clearSideChat() {
 	defer s.side.runMu.Unlock()
 	s.mu.Lock()
 	s.side.gen++
+	s.side.seq = 1
+	gen := s.side.gen
 	if s.side.turn != nil {
 		s.side.turn.cancel()
 		s.side.turn = nil
@@ -283,14 +327,17 @@ func (s *session) clearSideChat() {
 	s.side.base = nil
 	s.side.messages = nil
 	s.side.history = nil
+	s.side.historyBytes = 0
 	s.side.runState = protocol.RunStateUpdate{Version: s.core.versions.Add(1)}
 	subs := slices.Clone(s.subscribers)
 	s.mu.Unlock()
-	s.deliverRaw(subs, protocol.SideChatUpdate{Cleared: true})
+	s.deliverRaw(subs, protocol.SideChatUpdate{Gen: gen, Seq: 1, Cleared: true})
 }
 
 func (s *session) sideStateLocked() protocol.SideChatState {
 	return protocol.SideChatState{
+		Gen:     s.side.gen,
+		Seq:     s.side.seq,
 		Updates: slices.Clone(s.side.history),
 		Run:     s.side.runState,
 	}
@@ -307,20 +354,89 @@ func (s *session) broadcastSideGen(gen uint64, updates ...protocol.Update) {
 		s.mu.Unlock()
 		return
 	}
+	wrapped := s.wrapSideLocked(gen, updates...)
 	subs := slices.Clone(s.subscribers)
 	s.mu.Unlock()
-	s.deliverSide(subs, updates...)
+	s.deliverRaw(subs, wrapped...)
 }
 
-func (s *session) deliverSide(subs []*conn, updates ...protocol.Update) {
+// wrapSideLocked 为同代旁白更新依次分配单调序号水位；调用方持有 s.mu。
+func (s *session) wrapSideLocked(gen uint64, updates ...protocol.Update) []protocol.Update {
 	if len(updates) == 0 {
-		return
+		return nil
 	}
 	wrapped := make([]protocol.Update, len(updates))
 	for i, u := range updates {
-		wrapped[i] = protocol.SideChatUpdate{Update: u}
+		s.side.seq++
+		wrapped[i] = protocol.SideChatUpdate{Gen: gen, Seq: s.side.seq, Update: u}
 	}
-	s.deliverRaw(subs, wrapped...)
+	return wrapped
+}
+
+// appendSideHistoryLocked 追加旁白回放记录并在超过体积上限时按最早轮次裁剪；调用方持有 s.mu。
+func (s *session) appendSideHistoryLocked(updates []protocol.Update) {
+	for _, u := range updates {
+		s.side.history = append(s.side.history, u)
+		s.side.historyBytes += sideUpdateBytes(u)
+	}
+	for s.side.historyBytes > sideMaxHistoryBytes && len(s.side.history) > 1 {
+		cut := nextSideUserIndex(s.side.history, 1)
+		if cut <= 0 {
+			cut = 1
+		}
+		for _, dropped := range s.side.history[:cut] {
+			s.side.historyBytes -= sideUpdateBytes(dropped)
+		}
+		s.side.history = slices.Clone(s.side.history[cut:])
+	}
+	if s.side.historyBytes < 0 {
+		s.side.historyBytes = 0
+	}
+}
+
+func nextSideUserIndex(list []protocol.Update, from int) int {
+	for i := from; i < len(list); i++ {
+		if _, ok := list[i].(protocol.UserMessageChunk); ok {
+			return i
+		}
+	}
+	return -1
+}
+
+func sideUpdateBytes(u protocol.Update) int {
+	const baseOverhead = 128
+	switch v := u.(type) {
+	case protocol.UserMessageChunk:
+		return baseOverhead + len(v.Content.Text) + len(v.Content.Data)
+	case protocol.AgentMessageChunk:
+		return baseOverhead + len(v.Content.Text) + len(v.Content.Data)
+	case protocol.AgentThoughtChunk:
+		return baseOverhead + len(v.Content.Text)
+	case protocol.AssistantMessageSaved:
+		n := baseOverhead
+		for _, sub := range v.Updates {
+			n += sideUpdateBytes(sub)
+		}
+		return n
+	case protocol.ToolCall:
+		return baseOverhead + len(v.RawInput) + len(v.Title)
+	case protocol.ToolCallUpdate:
+		n := baseOverhead + len(v.InputDelta) + len(v.RawOutput)
+		for _, c := range v.Content {
+			n += len(c.Content.Text) + len(c.Content.Data)
+			if c.Diff != nil {
+				n += len(c.Diff.NewText)
+				if c.Diff.OldText != nil {
+					n += len(*c.Diff.OldText)
+				}
+			}
+		}
+		return n
+	case protocol.Notice:
+		return baseOverhead + len(v.Title)
+	default:
+		return baseOverhead
+	}
 }
 
 func (s *session) deliverRaw(subs []*conn, updates ...protocol.Update) {

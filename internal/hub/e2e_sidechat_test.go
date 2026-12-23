@@ -22,6 +22,7 @@ import (
 	"github.com/gvenusleo/atlas/internal/config"
 	"github.com/gvenusleo/atlas/internal/hub"
 	"github.com/gvenusleo/atlas/internal/protocol"
+	"github.com/gvenusleo/atlas/internal/store"
 )
 
 type sideRecorder struct {
@@ -377,7 +378,16 @@ func TestSideChatCancelClearAndNoCompaction(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. 高水位 + 超限错误：只请求一次模型直接返回错误，不触发摘要压缩。
+	// 1. 高水位 + 超限错误：只请求一次模型直接返回错误，不触发摘要压缩；同时校验拒绝图片块。
+	if _, err := svc.SendSidePrompt(t.Context(), protocol.SendSidePromptRequest{
+		SessionID: created.SessionID,
+		Prompt: []protocol.ContentBlock{
+			protocol.Text("带图提问"),
+			protocol.Image("iVBORw0KGgo=", "image/png"),
+		},
+	}); err == nil {
+		t.Fatal("旁白应拒绝携带图片块的消息")
+	}
 	if _, err := svc.SendSidePrompt(t.Context(), protocol.SendSidePromptRequest{
 		SessionID: created.SessionID,
 		Prompt:    []protocol.ContentBlock{protocol.Text("触发超限")},
@@ -391,11 +401,15 @@ func TestSideChatCancelClearAndNoCompaction(t *testing.T) {
 	}
 
 	// 2. 旁白运行中：并发 SendSidePrompt 与 DeleteSession 均返回 ErrBusy；CancelSideTurn 生效。
-	if _, err := svc.SendSidePrompt(t.Context(), protocol.SendSidePromptRequest{
+	runResp, err := svc.SendSidePrompt(t.Context(), protocol.SendSidePromptRequest{
 		SessionID: created.SessionID,
 		Prompt:    []protocol.ContentBlock{protocol.Text("阻塞旁白一")},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !runResp.Run.Running || runResp.Run.RunID == 0 {
+		t.Fatalf("SendSidePrompt 应返回已激活运行态：%+v", runResp.Run)
 	}
 	<-inFlight
 	if _, err := svc.SendSidePrompt(t.Context(), protocol.SendSidePromptRequest{
@@ -418,21 +432,168 @@ func TestSideChatCancelClearAndNoCompaction(t *testing.T) {
 		t.Fatalf("取消旁白应返回 StopCancelled，实际：%+v", end)
 	}
 
-	// 3. 旁白运行中并发 ClearSideChat：取消在途旁白、屏蔽旧代次终态、广播清空。
-	if _, err := svc.SendSidePrompt(t.Context(), protocol.SendSidePromptRequest{
-		SessionID: created.SessionID,
-		Prompt:    []protocol.ContentBlock{protocol.Text("阻塞旁白二")},
+	// 3. 旁白运行中并发 ClearSideChat：实际取消上游请求、屏蔽旧代次终态、广播清空，
+	// 且未落库内存会话仍支持第二连接 OpenSession 还原旁白快照与水位。
+	canceled := make(chan struct{}, 2)
+	cancelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw map[string]any
+		_ = json.UnmarshalRead(r.Body, &raw)
+		encoded, _ := json.Marshal(raw)
+		if strings.Contains(string(encoded), "清空后验证") {
+			writeSSEText(w, "清空后新答复", 30, 10)
+			return
+		}
+		inFlight <- struct{}{}
+		<-r.Context().Done()
+		canceled <- struct{}{}
+	}))
+	t.Cleanup(cancelSrv.Close)
+	cancelDir, cancelDB := setupE2EEnv(t, cancelSrv.URL, 6000, 1)
+	cancelHub, _ := openE2EHub(t, cancelDir, cancelDB)
+	cancelRec := newSideRecorder()
+	cancelSvc := cancelHub.Connect(cancelRec)
+	cancelSess, err := cancelSvc.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: workDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cancelSvc.SendSidePrompt(t.Context(), protocol.SendSidePromptRequest{
+		SessionID: cancelSess.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("阻塞待清")},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	<-inFlight
-	if err := svc.ClearSideChat(t.Context(), protocol.ClearSideChatRequest{
-		SessionID: created.SessionID,
+	if err := cancelSvc.ClearSideChat(t.Context(), protocol.ClearSideChatRequest{
+		SessionID: cancelSess.SessionID,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	<-rec.sideCleared
+	<-cancelRec.sideCleared
+	select {
+	case <-canceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("ClearSideChat 应取消在途旁白上游请求")
+	}
+	// 等待旧协程完全退出后再发一轮，验证收到的首条终态属于新轮次（无旧代次终态泄漏）。
+	var nextResp protocol.SendSidePromptResponse
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		nextResp, err = cancelSvc.SendSidePrompt(t.Context(), protocol.SendSidePromptRequest{
+			SessionID: cancelSess.SessionID,
+			Prompt:    []protocol.ContentBlock{protocol.Text("清空后验证")},
+		})
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, protocol.ErrBusy) || time.Now().After(deadline) {
+			t.Fatalf("清空后重新发起旁白失败：%v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	nextEnd := waitRunEnd(t, cancelRec.sideEnds, "清空后新旁白")
+	if nextEnd.PreviousRunID != nextResp.Run.RunID || nextEnd.StopReason != protocol.StopEndTurn {
+		t.Fatalf("ClearSideChat 后旧代次泄漏终态或新轮次异常：got=%+v wantRunID=%d",
+			nextEnd, nextResp.Run.RunID)
+	}
+	// 未落库但仍在内存中的会话应允许 OpenSession 重新订阅并带回旁白快照与水位。
+	reopenSvc := cancelHub.Connect(newSideRecorder())
+	reopened, err := reopenSvc.OpenSession(t.Context(), protocol.OpenSessionRequest{
+		SessionID: cancelSess.SessionID,
+	})
+	if err != nil {
+		t.Fatalf("未落库内存会话 OpenSession 失败：%v", err)
+	}
+	if reopened.State.SideChat.Gen == 0 || reopened.State.SideChat.Seq == 0 ||
+		!historyContainsReply(reopened.State.SideChat.Updates, "清空后新答复") {
+		t.Fatalf("未落库会话旁白快照或水位异常：%+v", reopened.State.SideChat)
+	}
 	close(release)
+}
+
+func TestSideChatMainInvalidationBroadcastsEnd(t *testing.T) {
+	workDir := t.TempDir()
+	sideStarted := make(chan struct{}, 2)
+	sideCanceled := make(chan struct{}, 2)
+	mainStarted := make(chan struct{}, 2)
+	releaseMain := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw map[string]any
+		_ = json.UnmarshalRead(r.Body, &raw)
+		encoded, _ := json.Marshal(raw)
+		body := string(encoded)
+		switch {
+		case strings.Contains(body, "【只读旁白说明】"):
+			sideStarted <- struct{}{}
+			<-r.Context().Done()
+			sideCanceled <- struct{}{}
+		case strings.Contains(body, "触发冲突"):
+			mainStarted <- struct{}{}
+			<-releaseMain
+			writeSSEText(w, "主会话二轮答复", 30, 10)
+		default:
+			writeSSEText(w, "主会话首轮答复", 30, 10)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	atlasDir, dbPath := setupE2EEnv(t, srv.URL, 64000, 1800)
+	h, _ := openE2EHub(t, atlasDir, dbPath)
+	extDB, err := store.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = extDB.Close() })
+	rec := newSideRecorder()
+	svc := h.Connect(rec)
+	created, err := svc.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: workDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 先落库一轮主对话。
+	if _, err := svc.SendPrompt(t.Context(), protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("首轮落库")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if end := waitRunEnd(t, rec.mainEnds, "首轮落库"); end.Error != "" {
+		t.Fatalf("首轮落库失败：%+v", end)
+	}
+
+	// 启动主会话二轮与并行旁白，并在主会话写回前直接删除库记录制造 Invalidated。
+	if _, err := svc.SendPrompt(t.Context(), protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("触发冲突")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-mainStarted
+	if _, err := svc.SendSidePrompt(t.Context(), protocol.SendSidePromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("失效时在途旁白")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-sideStarted
+	if err := extDB.Delete(t.Context(), created.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseMain)
+
+	mainEnd := waitRunEnd(t, rec.mainEnds, "主会话失效")
+	if !mainEnd.Invalidated {
+		t.Fatalf("主会话应以 Invalidated 结束：%+v", mainEnd)
+	}
+	sideEnd := waitRunEnd(t, rec.sideEnds, "主会话失效联动旁白终态")
+	if sideEnd.Running || sideEnd.StopReason != protocol.StopCancelled {
+		t.Fatalf("主会话失效时旁白应广播 StopCancelled 终态：%+v", sideEnd)
+	}
+	select {
+	case <-sideCanceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("主会话失效时应取消在途旁白上游请求")
+	}
 }
 
 func TestSideChatExternalUnsupported(t *testing.T) {

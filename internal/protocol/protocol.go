@@ -148,9 +148,12 @@ type SessionState struct {
 	SideChat     SideChatState       `json:"sideChat,omitzero"`
 }
 
-// SideChatState 是会话内存中的旁白快照与当前运行态，随 OpenSession / NewSession 返回。
+// SideChatState 是会话内存中的旁白快照、水位与当前运行态，随 OpenSession / NewSession 返回。
+// Updates 包含接口切片，不直接经 JSON 序列化，由远程适配层在 wire 结构中显式编解码。
 type SideChatState struct {
-	Updates []Update       `json:"updates,omitempty"`
+	Gen     uint64         `json:"gen,omitzero"`
+	Seq     uint64         `json:"seq,omitzero"`
+	Updates []Update       `json:"-"`
 	Run     RunStateUpdate `json:"run,omitzero"`
 }
 
@@ -280,7 +283,9 @@ type SendSidePromptRequest struct {
 	Prompt    []ContentBlock `json:"prompt"`
 }
 
-type SendSidePromptResponse struct{}
+type SendSidePromptResponse struct {
+	Run RunStateUpdate `json:"run,omitzero"`
+}
 
 type CancelSideTurnRequest struct {
 	SessionID string `json:"sessionId"`

@@ -320,7 +320,7 @@ func (s *session) subscribed(cn *conn) bool {
 func (s *session) idle() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.subscribers) == 0 && s.busy == nil && s.side.turn == nil &&
+	return len(s.subscribers) == 0 && s.busy == nil && s.side.turn == nil && s.side.active == 0 &&
 		!s.configuring && len(s.queue.Items) == 0
 }
 
@@ -457,7 +457,7 @@ func (s *session) begin() (end func(), err error) {
 	if s.runState.Invalidated {
 		return nil, protocol.ErrNotFound
 	}
-	if s.busy != nil || s.side.turn != nil {
+	if s.busy != nil || s.side.turn != nil || s.side.active > 0 {
 		return nil, protocol.ErrBusy
 	}
 	s.busy = &busy{}

@@ -95,12 +95,18 @@ type wireListHistoryResponse struct {
 	Oldest  int64        `json:"oldest"`
 }
 
+// maxUpdateDepth 限制更新嵌套的最大层数（side_chat_update -> assistant_message_saved -> 叶子块），
+// 防止恶意或异常嵌套帧引发深递归与二次方 JSON 解析开销。
+const maxUpdateDepth = 2
+
 type wireOpenSessionResponse struct {
 	protocol.OpenSessionResponse
 	SideChatUpdates []wireUpdate `json:"sideChatUpdates,omitempty"`
 }
 
 type wireSideChatUpdate struct {
+	Gen     uint64      `json:"gen,omitzero"`
+	Seq     uint64      `json:"seq,omitzero"`
 	Cleared bool        `json:"cleared,omitzero"`
 	Update  *wireUpdate `json:"update,omitempty"`
 }
@@ -159,12 +165,19 @@ func decodeError(we *wireError) error {
 }
 
 func encodeUpdate(u protocol.Update) (wireUpdate, error) {
+	return encodeUpdateDepth(u, 0)
+}
+
+func encodeUpdateDepth(u protocol.Update, depth int) (wireUpdate, error) {
 	if u == nil {
 		return wireUpdate{}, errors.New("ws: 空更新无法编码")
 	}
+	if depth > maxUpdateDepth {
+		return wireUpdate{}, errors.New("ws: 更新嵌套深度超限")
+	}
 	switch v := u.(type) {
 	case protocol.AssistantMessageSaved:
-		nested, err := encodeUpdates(v.Updates)
+		nested, err := encodeUpdatesDepth(v.Updates, depth+1)
 		if err != nil {
 			return wireUpdate{}, err
 		}
@@ -189,9 +202,12 @@ func encodeUpdate(u protocol.Update) (wireUpdate, error) {
 		}
 		return wireUpdate{Type: u.Type(), Data: raw}, nil
 	case protocol.SideChatUpdate:
-		wireSide := wireSideChatUpdate{Cleared: v.Cleared}
+		if depth > 0 {
+			return wireUpdate{}, errors.New("ws: 不允许嵌套 side_chat_update")
+		}
+		wireSide := wireSideChatUpdate{Gen: v.Gen, Seq: v.Seq, Cleared: v.Cleared}
 		if v.Update != nil {
-			nested, err := encodeUpdate(v.Update)
+			nested, err := encodeUpdateDepth(v.Update, depth+1)
 			if err != nil {
 				return wireUpdate{}, err
 			}
@@ -211,9 +227,13 @@ func encodeUpdate(u protocol.Update) (wireUpdate, error) {
 }
 
 func encodeUpdates(updates []protocol.Update) ([]wireUpdate, error) {
+	return encodeUpdatesDepth(updates, 0)
+}
+
+func encodeUpdatesDepth(updates []protocol.Update, depth int) ([]wireUpdate, error) {
 	out := make([]wireUpdate, len(updates))
 	for i, u := range updates {
-		w, err := encodeUpdate(u)
+		w, err := encodeUpdateDepth(u, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -223,6 +243,13 @@ func encodeUpdates(updates []protocol.Update) ([]wireUpdate, error) {
 }
 
 func decodeUpdate(w wireUpdate) (protocol.Update, error) {
+	return decodeUpdateDepth(w, 0)
+}
+
+func decodeUpdateDepth(w wireUpdate, depth int) (protocol.Update, error) {
+	if depth > maxUpdateDepth {
+		return nil, errors.New("ws: 更新嵌套深度超限")
+	}
 	switch w.Type {
 	case "user_message_chunk":
 		return decodeConcrete[protocol.UserMessageChunk](w.Data)
@@ -231,7 +258,7 @@ func decodeUpdate(w wireUpdate) (protocol.Update, error) {
 	case "agent_thought_chunk":
 		return decodeConcrete[protocol.AgentThoughtChunk](w.Data)
 	case "assistant_message_saved":
-		return decodeAssistantSaved(w.Data)
+		return decodeAssistantSaved(w.Data, depth+1)
 	case "tool_call":
 		return decodeConcrete[protocol.ToolCall](w.Data)
 	case "tool_call_update":
@@ -261,18 +288,21 @@ func decodeUpdate(w wireUpdate) (protocol.Update, error) {
 	case "session_list":
 		return decodeConcrete[protocol.SessionListUpdate](w.Data)
 	case "side_chat_update":
-		return decodeSideChatUpdate(w.Data)
+		if depth > 0 {
+			return nil, errors.New("ws: 不允许嵌套 side_chat_update")
+		}
+		return decodeSideChatUpdate(w.Data, depth+1)
 	default:
 		return nil, fmt.Errorf("ws: 未知更新类型 %q", w.Type)
 	}
 }
 
-func decodeAssistantSaved(data jsontext.Value) (protocol.Update, error) {
+func decodeAssistantSaved(data jsontext.Value, depth int) (protocol.Update, error) {
 	var raw wireAssistantMessageSaved
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, err
 	}
-	nested, err := decodeUpdates(raw.Updates)
+	nested, err := decodeUpdatesDepth(raw.Updates, depth)
 	if err != nil {
 		return nil, err
 	}
@@ -293,14 +323,14 @@ func decodeRequestRetry(data jsontext.Value) (protocol.Update, error) {
 	}, nil
 }
 
-func decodeSideChatUpdate(data jsontext.Value) (protocol.Update, error) {
+func decodeSideChatUpdate(data jsontext.Value, depth int) (protocol.Update, error) {
 	var raw wireSideChatUpdate
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, err
 	}
-	out := protocol.SideChatUpdate{Cleared: raw.Cleared}
+	out := protocol.SideChatUpdate{Gen: raw.Gen, Seq: raw.Seq, Cleared: raw.Cleared}
 	if raw.Update != nil {
-		u, err := decodeUpdate(*raw.Update)
+		u, err := decodeUpdateDepth(*raw.Update, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -310,9 +340,13 @@ func decodeSideChatUpdate(data jsontext.Value) (protocol.Update, error) {
 }
 
 func decodeUpdates(raw []wireUpdate) ([]protocol.Update, error) {
+	return decodeUpdatesDepth(raw, 0)
+}
+
+func decodeUpdatesDepth(raw []wireUpdate, depth int) ([]protocol.Update, error) {
 	out := make([]protocol.Update, len(raw))
 	for i, w := range raw {
-		u, err := decodeUpdate(w)
+		u, err := decodeUpdateDepth(w, depth)
 		if err != nil {
 			return nil, err
 		}

@@ -165,9 +165,12 @@ func (c *conn) DeleteSession(ctx context.Context, req protocol.DeleteSessionRequ
 	if s != nil {
 		s.mu.Lock()
 		s.runState.Invalidated = true
-		s.invalidateSideChatLocked()
+		sideSubs, sideTerm := s.invalidateSideChatLocked()
 		s.mu.Unlock()
 		c.core.forget(s)
+		if sideTerm != nil {
+			s.deliverRaw(sideSubs, *sideTerm)
+		}
 	}
 	return nil
 }
@@ -269,7 +272,11 @@ func (c *conn) SendSidePrompt(
 	if err != nil {
 		return protocol.SendSidePromptResponse{}, err
 	}
-	return protocol.SendSidePromptResponse{}, s.sendSidePrompt(req.Prompt)
+	run, err := s.sendSidePrompt(req.Prompt)
+	if err != nil {
+		return protocol.SendSidePromptResponse{}, err
+	}
+	return protocol.SendSidePromptResponse{Run: run}, nil
 }
 
 func (c *conn) CancelSideTurn(_ context.Context, req protocol.CancelSideTurnRequest) error {

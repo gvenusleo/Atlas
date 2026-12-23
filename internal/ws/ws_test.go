@@ -531,11 +531,11 @@ func TestAllUpdateTypesAndAuthHook(t *testing.T) {
 		protocol.SessionListUpdate{
 			SessionID: "s1", Deleted: true,
 		},
-		protocol.SideChatUpdate{Cleared: true},
-		protocol.SideChatUpdate{Update: protocol.RequestRetryUpdate{
+		protocol.SideChatUpdate{Gen: 2, Seq: 1, Cleared: true},
+		protocol.SideChatUpdate{Gen: 2, Seq: 2, Update: protocol.RequestRetryUpdate{
 			MessageID: "s1", Attempt: 1, Max: 2, Delay: 500 * time.Millisecond, Error: "503",
 		}},
-		protocol.SideChatUpdate{Update: protocol.AssistantMessageSaved{
+		protocol.SideChatUpdate{Gen: 2, Seq: 3, Update: protocol.AssistantMessageSaved{
 			MessageID: "s1",
 			Updates: []protocol.Update{
 				protocol.AgentMessageChunk{MessageID: "s1", Content: protocol.Text("side"), At: now},
@@ -1014,15 +1014,21 @@ func probePhysicalDefaultIPv4() string {
 }
 
 func TestSideChatRoundTrip(t *testing.T) {
+	cancelStarted := make(chan struct{}, 2)
 	_, wsURL, _, workDir := setupStack(t, func(w http.ResponseWriter, r *http.Request) {
 		var raw map[string]any
 		_ = json.UnmarshalRead(r.Body, &raw)
 		encoded, _ := json.Marshal(raw)
-		if strings.Contains(string(encoded), "【只读旁白说明】") {
+		body := string(encoded)
+		switch {
+		case strings.Contains(body, "远端取消旁白"):
+			cancelStarted <- struct{}{}
+			<-r.Context().Done()
+		case strings.Contains(body, "【只读旁白说明】"):
 			writeSSEText(w, "远端旁白答复")
-			return
+		default:
+			writeSSEText(w, "远端主答复")
 		}
-		writeSSEText(w, "远端主答复")
 	}, ws.ServerOptions{})
 
 	recA := newRecorder()
@@ -1051,11 +1057,15 @@ func TestSideChatRoundTrip(t *testing.T) {
 		t.Fatalf("远端主对话失败：%s", end.Error)
 	}
 
-	if _, err := cliA.SendSidePrompt(t.Context(), protocol.SendSidePromptRequest{
+	sideResp, err := cliA.SendSidePrompt(t.Context(), protocol.SendSidePromptRequest{
 		SessionID: created.SessionID,
 		Prompt:    []protocol.ContentBlock{protocol.Text("经 ws 旁白提问")},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !sideResp.Run.Running || sideResp.Run.RunID == 0 {
+		t.Fatalf("经 ws SendSidePrompt 应返回运行态：%+v", sideResp.Run)
 	}
 	waitSideDone := func(r *recorder) protocol.RunStateUpdate {
 		t.Helper()
@@ -1078,7 +1088,7 @@ func TestSideChatRoundTrip(t *testing.T) {
 		t.Fatalf("远端旁白终态应为 StopEndTurn，实际：%+v", end)
 	}
 
-	// 第二个远程连接打开同一会话时，应通过 wireOpenSessionResponse 收到完整旁白快照。
+	// 第二个远程连接打开同一会话时，应通过 wireOpenSessionResponse 收到完整旁白快照与水位。
 	recB := newRecorder()
 	cliB, err := ws.Dial(t.Context(), wsURL, recB, ws.ClientOptions{})
 	if err != nil {
@@ -1090,6 +1100,9 @@ func TestSideChatRoundTrip(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if opened.State.SideChat.Seq == 0 {
+		t.Fatalf("OpenSession 应携带非零旁白序号水位：%+v", opened.State.SideChat)
 	}
 	foundReply := false
 	for _, u := range opened.State.SideChat.Updates {
@@ -1105,7 +1118,24 @@ func TestSideChatRoundTrip(t *testing.T) {
 		t.Fatalf("第二远程连接 OpenSession 未还原旁白快照：%#v", opened.State.SideChat.Updates)
 	}
 
-	// 清空旁白应广播 SideChatUpdate{Cleared: true} 给远端订阅者。
+	// 验证经 ws CancelSideTurn 取消在途旁白。
+	if _, err := cliA.SendSidePrompt(t.Context(), protocol.SendSidePromptRequest{
+		SessionID: created.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("远端取消旁白")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-cancelStarted
+	if err := cliA.CancelSideTurn(t.Context(), protocol.CancelSideTurnRequest{
+		SessionID: created.SessionID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if end := waitSideDone(recA); end.StopReason != protocol.StopCancelled {
+		t.Fatalf("经 ws CancelSideTurn 应收到 StopCancelled，实际：%+v", end)
+	}
+
+	// 清空旁白应广播带递增 Gen 水位的 SideChatUpdate{Cleared: true} 给远端订阅者。
 	if err := cliA.ClearSideChat(t.Context(), protocol.ClearSideChatRequest{
 		SessionID: created.SessionID,
 	}); err != nil {
@@ -1116,10 +1146,39 @@ func TestSideChatRoundTrip(t *testing.T) {
 		select {
 		case n := <-recB.got:
 			if su, ok := n.Update.(protocol.SideChatUpdate); ok && su.Cleared {
+				if su.Gen == 0 || su.Seq == 0 {
+					t.Fatalf("清空广播应携带非零 Gen/Seq 水位：%+v", su)
+				}
 				return
 			}
 		case <-deadline:
 			t.Fatal("等待远端旁白清空广播超时")
 		}
+	}
+}
+
+func TestSideChatRejectsNestedUpdate(t *testing.T) {
+	nested := []protocol.Update{
+		protocol.SideChatUpdate{
+			Gen: 1, Seq: 1,
+			Update: protocol.SideChatUpdate{Gen: 1, Seq: 2, Cleared: true},
+		},
+	}
+	srv := ws.NewServer(func(protocol.Subscriber) protocol.Service {
+		return &stubService{history: nested, closed: make(chan struct{})}
+	}, ws.ServerOptions{})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + ws.Path
+
+	cli, err := ws.Dial(t.Context(), wsURL, newRecorder(), ws.ClientOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	if _, err := cli.ListHistory(t.Context(), protocol.ListHistoryRequest{
+		SessionID: "s1", Limit: 10,
+	}); err == nil {
+		t.Fatal("嵌套 side_chat_update 应被线协议编解码拒绝")
 	}
 }
