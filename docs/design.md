@@ -138,7 +138,7 @@ SendPrompt ───────────► 受理：独占会话，预检�
 - **订阅边界**：`SendPrompt`、`CancelTurn`、队列操作、`SendSidePrompt`、`CancelSideTurn`、`ClearSideChat`、`SetConfigOption`、`CloseSession` 仅对当前连接已订阅的会话有效；`DeleteSession`、`RenameSession`、`ListHistory`、`ListUserMessages` 可直接按会话标识调用。
 - **实时与回放同源**：后端用同一套更新结构承载流式增量与历史回放；打开会话在同一临界区订阅并记录历史边界，客户端先读历史再衔接实时更新。
 - **多 Agent 与能力声明**：`Service` 提供 `ListAgents`、`ReconnectAgent`、`AuthenticateAgent`、`ReloadAgents`、`TestAgent` 与按需查询订阅额度的 `GetAgentQuota`；`NewSessionRequest` 携带 `AgentID`（空表示内置 Atlas），`SessionInfo` 与 `SessionState` 携带 `AgentID`、`AgentName` 与 `Capabilities`（分页、重命名、删除、插队与下一轮排队、可重载、图片、压缩、订阅额度、旁白），`SessionInfo` 另携带当前进程内的运行态 `Running`，客户端按能力降级而不硬编码判断后端种类。`Usage` 除已用与窗口总量外，可选携带自动压缩预留量与分类明细（系统提示词、技能、工具、消息），外部 Agent 未提供分类时留空。
-- **旁白通道**：`Service` 提供 `SendSidePrompt`、`CancelSideTurn` 与 `ClearSideChat`；`SessionState` 携带当前会话内存中的旁白快照与运行态（`SideChat`），实时增量、定稿、运行态变化与清空经 `SideChatUpdate` 推送给订阅者。不支持旁白的后端（如当前外部 ACP Agent）返回 `ErrUnsupported`。
+- **旁白通道**：`Service` 提供 `SendSidePrompt`（返回已激活的运行态，拒绝图片块）、`CancelSideTurn` 与 `ClearSideChat`；`SessionState` 携带当前会话内存中的旁白快照、代次与序号水位及运行态（`SideChat`），实时增量、定稿、运行态变化与清空经带 `Gen`/`Seq` 水位的 `SideChatUpdate` 推送给订阅者，用于重开去重与代次收敛。不支持旁白的后端（如当前外部 ACP Agent）返回 `ErrUnsupported`。
 - **配置项、工具与计划**：`ConfigOption` 支持通用 `Category`（如 `mode`、`model`、`thought_level`、`speed`、`model_config`）与 `Type`（`select`、`boolean`）；`ToolCallUpdate` 支持增量更新标题、类型与 `Locations`，`ToolCallContent` 支持文本/图片、`diff` 与 `terminal`；新增 `PlanUpdate`（支持条目清单、Markdown 与移除）及鉴权状态字段。`Subscriber.Receive` 由后端同步调用且必须快速返回，远程适配包需自行维护有界队列与断连恢复。
 
 ### `hub` 与 `acpclient`
@@ -157,8 +157,8 @@ SendPrompt ───────────► 受理：独占会话，预检�
 - **加载与模型解析**：新会话仅存在于内存，首条用户消息落库时才创建数据库记录并写入系统提示词快照；已有会话先检查工作目录，再从 `context_from` 重放上下文，系统提示词变化时追加新快照。模型按「上次保存 → 默认模型 → 首个可用」解析，思考深度不兼容时回退到模型默认档。
 - **单轮运行与技能展开**：受理前校验工作目录与可用模型；单独发送 `/compact` 触发手动压缩；其余消息中以空白或边界分隔的 `/技能名` 展开为独立内容块（带引号的文件引用不触发技能识别），仅自动追加的技能块记录技能名供回放展示。单轮固定 `MaxRequests = 200`，工具内 panic 收敛为错误结果，其余 panic 以错误结束该轮并卸载失效会话。
 - **待发队列**：待发项仅存在于当前进程，实际发送时才落库。空闲时立即发送；运行中可按 `in_turn`（插在本轮下一次请求前）或 `next_turn`（自然结束后按序交接下一轮）排队，手动压缩期间允许排下一轮。修改、删除与领取在同一会话锁内按版本校验；异常、取消、达到上限或压缩失败时暂停自动发送并保留未发项。
-- **旁白运行**：与主会话并行运行，不占用主会话运行锁、不写库、不推进主会话上下文与用量。首次发起旁白时拍摄主会话当前上下文快照，后续追问在同一快照上续接以复用提示词缓存；工具定义与系统提示词原样复用主会话，执行层硬拦截 `write` 与 `edit`、放行只读工具与 `shell`，并在首条旁白消息中约束模型优先不调工具且禁止任何修改；单轮上限 `15` 次请求且不触发压缩与队列；`ClearSideChat` 递增代次、取消在途旁白并清空快照与内存历史。
-- **卸载条件**：会话无订阅者、主会话与旁白均空闲且队列为空时从内存卸载。
+- **旁白运行**：与主会话并行运行，不占用主会话运行锁、不写库、不推进主会话上下文与用量。首次发起旁白时拍摄主会话当前上下文快照，后续追问在同一快照上续接以复用提示词缓存；工具定义与系统提示词原样复用主会话，执行层硬拦截 `write` 与 `edit`、放行只读工具与 `shell`（`shell` 由首条旁白提示词约束禁写，不做操作系统级沙箱），拒绝图片块且为内存旁白历史设体积上限；单轮上限 `15` 次请求且不触发压缩与队列；主会话失效时同步中止并广播旁白终态；`ClearSideChat` 递增代次、取消在途旁白并清空快照与内存历史，在途旁白协程全部退出前会话不卸载也不允许删除或并发重入。
+- **卸载条件**：会话无订阅者、主会话与旁白均空闲（含无收尾中的旁白协程）且队列为空时从内存卸载。
 
 ### `agent` 与 `llm`
 
@@ -166,17 +166,18 @@ SendPrompt ───────────► 受理：独占会话，预检�
 
 ```go
 type Input struct {
-	Model           Model
-	Thinking        ThinkingLevel
-	SystemPrompt    string
-	Tools           []Tool
-	Messages        []Message
-	MaxRequests     int
-	CacheTTL        time.Duration
-	ReadModel       func() (Model, ThinkingLevel)
-	PollPrompts     func(acceptsImages, ending, atLimit bool) (prompts []UserMessage, waiting bool)
-	CompactionRange func(start, end int) (fromSeq, toSeq int64)
-	Now             func() time.Time
+	Model                     Model
+	Thinking                  ThinkingLevel
+	SystemPrompt              string
+	Tools                     []Tool
+	Messages                  []Message
+	MaxRequests               int
+	CacheTTL                  time.Duration
+	DisableContextMaintenance bool
+	ReadModel                 func() (Model, ThinkingLevel)
+	PollPrompts               func(acceptsImages, ending, atLimit bool) (prompts []UserMessage, waiting bool)
+	CompactionRange           func(start, end int) (fromSeq, toSeq int64)
+	Now                       func() time.Time
 }
 ```
 
