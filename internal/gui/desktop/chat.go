@@ -205,10 +205,15 @@ func (ch *chat) focusComposerEnd() {
 	}
 }
 
-// fresh 报告会话是不是还没发过消息的新会话：它还没写进库，换工作目录就是换一个新会话。
-func (ch *chat) fresh() bool {
+// unsavedDraft 报告会话是否尚未写库且没有主对话历史（离开时应释放，避免成为侧栏不可达的孤立会话）。
+func (ch *chat) unsavedDraft() bool {
 	return ch.job == nil && !ch.saved && !ch.loading && !ch.run.Running &&
 		len(ch.submissions) == 0 && ch.stream.Oldest == 0 && len(ch.stream.Items) == 0
+}
+
+// fresh 报告会话是不是还没发过消息或旁白的新会话：它还没写进库，换工作目录就是换一个新会话。
+func (ch *chat) fresh() bool {
+	return ch.unsavedDraft() && !ch.side.HasContent()
 }
 
 // isLazyExternal 报告该会话是否处于外部 Agent 懒启动等待态（首次发消息时再建会话）。

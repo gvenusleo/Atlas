@@ -524,13 +524,19 @@ func (a *App) finishBoot() {
 
 // post 把后台结果安全投递回主线程。
 func (a *App) post(fn func()) {
+	_ = a.postOK(fn)
+}
+
+func (a *App) postOK(fn func()) bool {
 	if a.win != nil {
 		a.win.Update(fn)
-		return
+		return true
 	}
 	if a.mainCtx != nil {
 		a.mainCtx.Post(fn)
+		return true
 	}
+	return false
 }
 
 func (a *App) savePrefs() {

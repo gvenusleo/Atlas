@@ -972,6 +972,9 @@ func (a *App) composerFolderPill(ch *chatSession) {
 	}
 	keyFn := func() folderKey {
 		ch.rev.Get()
+		ch.side.Rev.Get()
+		ch.side.RunSig.Get()
+		ch.side.Stream.BlocksSig.Get()
 		a.sessionsRev.Get()
 		return folderKey{fresh: ch.fresh(), cwd: ch.cwd}
 	}
@@ -1014,6 +1017,9 @@ func (a *App) composerAgentPill(ch *chatSession) {
 	}
 	keyFn := func() agentKey {
 		ch.rev.Get()
+		ch.side.Rev.Get()
+		ch.side.RunSig.Get()
+		ch.side.Stream.BlocksSig.Get()
 		a.sessionsRev.Get()
 		if !ch.fresh() || !a.hasExternalAgents() {
 			return agentKey{}

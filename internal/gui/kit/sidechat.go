@@ -57,6 +57,8 @@ func ParseBTW(raw string) (string, bool) {
 // SideChat 维护单会话内存旁白的界面状态，由桌面端与移动端共同使用。
 type SideChat struct {
 	Stream      *Stream
+	Gen         uint64 // 服务端旁白代次水位，用于丢弃旧代次增量与重复清空
+	Seq         uint64 // 服务端同代旁白序号水位，用于重开快照后对 pending 通知去重
 	Run         protocol.RunStateUpdate
 	RunSig      *ui.Signal[protocol.RunStateUpdate]
 	OpenSig     *ui.Signal[bool]
@@ -64,6 +66,7 @@ type SideChat struct {
 	Rev         *ui.Signal[int]
 	OpGen       uint64 // 本地操作代次，重置或清空时递增以丢弃过期的在途发送回调
 	Sending     bool
+	Clearing    bool
 	Err         string
 	Retry       string
 	LastRunText string
@@ -87,17 +90,16 @@ func (sc *SideChat) Bump() {
 	}
 }
 
-// Attach 使用 OpenSession / NewSession 返回的旁白快照同步本地状态。
-// 若本地正处于首条旁白在途发送（Sending 为真且远端为空），保留在途与展开态。
+// Attach 使用 OpenSession / NewSession 返回的旁白快照同步本地状态与水位。
 func (sc *SideChat) Attach(state protocol.SideChatState) {
-	if sc.Sending && len(state.Updates) == 0 && !state.Run.Running && state.Run.Error == "" {
-		return
-	}
 	sc.OpGen++
+	sc.Gen = state.Gen
+	sc.Seq = state.Seq
 	sc.Stream.Load(state.Updates, 0)
 	sc.Run = state.Run
 	sc.RunSig.Set(state.Run)
 	sc.Sending = false
+	sc.Clearing = false
 	sc.Retry = ""
 	sc.Err = state.Run.Error
 	sc.LastRunText = ""
@@ -107,25 +109,90 @@ func (sc *SideChat) Attach(state protocol.SideChatState) {
 	sc.Bump()
 }
 
-// Reset 清空旁白流、在途标记与错误状态。
+// Reset 在切换或重建会话时彻底重置旁白状态与水位。
 func (sc *SideChat) Reset() {
 	sc.OpGen++
+	sc.Gen = 0
+	sc.Seq = 0
 	sc.Stream.Load(nil, 0)
 	sc.Run = protocol.RunStateUpdate{}
 	sc.RunSig.Set(protocol.RunStateUpdate{})
 	sc.Sending = false
+	sc.Clearing = false
 	sc.Err = ""
 	sc.Retry = ""
 	sc.LastRunText = ""
 	sc.Bump()
 }
 
+// ClearLocal 在会话已失效或服务端确认不存在时仅清空本地展示并保留版本水位，防止旧通知回弹。
+func (sc *SideChat) ClearLocal() {
+	sc.OpGen++
+	sc.Stream.Load(nil, 0)
+	sc.Run = protocol.RunStateUpdate{Version: sc.Run.Version}
+	sc.RunSig.Set(sc.Run)
+	sc.Sending = false
+	sc.Clearing = false
+	sc.Err = ""
+	sc.Retry = ""
+	sc.LastRunText = ""
+	sc.OpenSig.Set(false)
+	sc.Bump()
+}
+
+// SettleInvalidated 在主会话失效或未落库会话于重连后消失时收尾旁白运行态，避免转圈锁死。
+func (sc *SideChat) SettleInvalidated() {
+	if !sc.Run.Running && !sc.Sending && !sc.Clearing {
+		return
+	}
+	sc.Run.Running = false
+	sc.RunSig.Set(sc.Run)
+	sc.Sending = false
+	sc.Clearing = false
+	sc.Retry = ""
+	sc.Stream.Settle("已中断")
+	sc.Bump()
+}
+
+// ApplyRunStart 应用 SendSidePrompt 响应带回的运行态，避免远程响应早于通知时短暂闪回空闲态。
+func (sc *SideChat) ApplyRunStart(run protocol.RunStateUpdate) {
+	sc.Sending = false
+	if run.Running && AcceptsRunState(sc.Run, run) {
+		sc.Run = run
+		sc.RunSig.Set(run)
+		sc.Err = ""
+		sc.Retry = ""
+	}
+	sc.Bump()
+}
+
 // Apply 应用核心推送的一条旁白更新。
 func (sc *SideChat) Apply(u protocol.SideChatUpdate) {
+	if u.Gen != 0 {
+		if u.Gen < sc.Gen {
+			return
+		}
+		if u.Gen == sc.Gen && u.Seq != 0 && u.Seq <= sc.Seq {
+			return
+		}
+		if u.Gen == sc.Gen && u.Cleared {
+			return
+		}
+	}
 	if u.Cleared {
-		sc.Reset()
-		sc.OpenSig.Set(false)
+		if u.Gen > sc.Gen {
+			sc.Gen = u.Gen
+		}
+		sc.Seq = u.Seq
+		sc.ClearLocal()
 		return
+	}
+	if u.Gen > sc.Gen {
+		sc.Gen = u.Gen
+		sc.Seq = 0
+	}
+	if u.Seq > sc.Seq {
+		sc.Seq = u.Seq
 	}
 	if u.Update == nil {
 		return
@@ -151,6 +218,8 @@ func (sc *SideChat) Apply(u protocol.SideChatUpdate) {
 		sc.Run = run
 		sc.RunSig.Set(run)
 		if run.Running {
+			sc.Sending = false
+			sc.Clearing = false
 			sc.Err = ""
 			sc.Retry = ""
 		}

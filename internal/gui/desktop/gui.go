@@ -526,6 +526,7 @@ func (a *App) applyNotification(ch *chat, n protocol.Notification) {
 		a.setSessionInfoRunning(ch.id, u.Running)
 		a.bumpNav()
 		if u.Invalidated {
+			ch.side.SettleInvalidated()
 			ch.recoverQueue()
 			a.askReopen(ch)
 		}

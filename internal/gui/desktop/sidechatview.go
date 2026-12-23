@@ -16,6 +16,7 @@ const (
 
 var sideCardShellStyle = s.Of(
 	overlayPanelStyle,
+	s.Background(tokenSurfaceElevated),
 	upwardPopoverAnimStyle,
 	s.Width(s.Fill), s.MaxWidth(contentWidth),
 	s.MaxHeight(s.Percent(100)),
@@ -104,7 +105,7 @@ func (a *App) sideChatBody(ch *chat) {
 				kit.PanelEmpty(
 					scrollIcon,
 					"在旁白中快速追问当前会话上下文",
-					"与主会话并行运行，不修改文件也不写入主历史",
+					"与主会话并行运行，不调用写工具也不写入主历史",
 					iconMD, uiSize, captionSize, nil,
 				)
 			})
@@ -249,7 +250,7 @@ func (a *App) sideChatComposer(ch *chat) {
 		disabled := func() bool {
 			ch.side.Rev.Get()
 			ch.stateRev.Get()
-			return !a.canSideChat(ch) || ch.side.Sending ||
+			return !a.canSideChat(ch) || ch.side.Sending || ch.side.Clearing ||
 				strings.TrimSpace(ch.side.InputSig.Get()) == ""
 		}
 		kit.SideChatActionButton(ch.side, kit.SideActionOptions{

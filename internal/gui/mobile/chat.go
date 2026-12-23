@@ -138,6 +138,7 @@ func (ch *chatSession) resetInFlight() {
 	ch.pagingErr = ""
 	ch.sending = false
 	ch.side.Sending = false
+	ch.side.Clearing = false
 	ch.side.Bump()
 	ch.resuming = false
 	ch.choosing = false
@@ -168,9 +169,13 @@ func (ch *chatSession) noImagesHint() string {
 	return "当前模型不接受图片"
 }
 
-func (ch *chatSession) fresh() bool {
+func (ch *chatSession) unsavedDraft() bool {
 	return !ch.saved && !ch.loading && !ch.sending && !ch.run.Running &&
-		len(ch.stream.Items) == 0 && ch.stream.Oldest == 0 && !ch.side.HasContent()
+		len(ch.stream.Items) == 0 && ch.stream.Oldest == 0
+}
+
+func (ch *chatSession) fresh() bool {
+	return ch.unsavedDraft() && !ch.side.HasContent()
 }
 
 func (ch *chatSession) setRun(u protocol.RunStateUpdate) {
@@ -250,7 +255,7 @@ func (a *App) evictIdleChats() {
 func (a *App) startBlankSession(cwd, agentID string) {
 	a.drawerOpen.Set(false)
 	a.closeAllPickers()
-	if a.current != nil && a.current.fresh() && a.current.id != "" {
+	if a.current != nil && a.current.unsavedDraft() && a.current.id != "" {
 		a.closeUnusedDraft(a.current)
 	}
 	ch := a.newChatSession("", protocol.SessionInfo{
@@ -273,11 +278,15 @@ func (a *App) closeUnusedDraft(ch *chatSession) {
 	if id == "" || ch.saved || len(ch.stream.Items) > 0 {
 		return
 	}
+	cancelSide := ch.side.Run.Running || ch.side.Sending
 	delete(a.chats, id)
 	ch.id = ""
 	if cli := a.client; cli != nil {
 		go func() {
 			ctx, cancel := withTimeout()
+			if cancelSide {
+				_ = cli.CancelSideTurn(ctx, protocol.CancelSideTurnRequest{SessionID: id})
+			}
 			_ = cli.CloseSession(ctx, protocol.CloseSessionRequest{SessionID: id})
 			cancel()
 		}()
@@ -425,7 +434,7 @@ func (a *App) selectAgent(agentID string) {
 func (a *App) openSessionInfo(info protocol.SessionInfo) {
 	a.drawerOpen.Set(false)
 	a.closeAllPickers()
-	if a.current != nil && a.current.fresh() && a.current.id != "" &&
+	if a.current != nil && a.current.unsavedDraft() && a.current.id != "" &&
 		a.current.id != info.SessionID {
 		a.closeUnusedDraft(a.current)
 	}
@@ -489,6 +498,17 @@ func (a *App) openSavedChat(ch *chatSession) {
 			}
 			ch.loading = false
 			if openErr != nil {
+				if errors.Is(openErr, protocol.ErrNotFound) && !ch.saved {
+					// 未落库的内存会话（如仅发过旁白的空白会话）在断连卸载后恢复为可发送空白态，避免锁死工作区。
+					delete(a.chats, id)
+					ch.id = ""
+					ch.err = ""
+					ch.ready = false
+					ch.side.SettleInvalidated()
+					ch.pending = nil
+					bump(ch.rev)
+					return
+				}
 				ch.err = "打开会话失败：" + openErr.Error()
 			} else {
 				ch.attach(openResp.ConfigOptions, openResp.State)
@@ -571,7 +591,7 @@ func (a *App) loadOlderHistory(ch *chatSession) {
 	}()
 }
 
-func (ch *chatSession) attach(options []protocol.ConfigOption, state protocol.SessionState) {
+func (ch *chatSession) attachMeta(options []protocol.ConfigOption, state protocol.SessionState) {
 	ch.options = slices.Clone(options)
 	ch.syncOptionSignals()
 	ch.epoch = state.Epoch
@@ -594,6 +614,10 @@ func (ch *chatSession) attach(options []protocol.ConfigOption, state protocol.Se
 	ch.setRun(state.Run)
 	ch.queue = state.Queue
 	ch.plans = slices.Clone(state.Plans)
+}
+
+func (ch *chatSession) attach(options []protocol.ConfigOption, state protocol.SessionState) {
+	ch.attachMeta(options, state)
 	ch.side.Attach(state.SideChat)
 }
 
@@ -822,6 +846,7 @@ func (a *App) applyRunStateUpdate(ch *chatSession, u protocol.RunStateUpdate) {
 		}
 	}
 	if u.Invalidated {
+		ch.side.SettleInvalidated()
 		ch.invalidated = true
 		ch.ready = false
 	}
@@ -864,7 +889,8 @@ func (a *App) buildPromptRequest(
 }
 
 func (a *App) canSendChat(ch *chatSession) bool {
-	if ch == nil || a.client == nil || ch.sending || ch.side.Sending || ch.loading {
+	if ch == nil || a.client == nil || ch.sending || ch.side.Sending || ch.side.Clearing ||
+		ch.loading {
 		return false
 	}
 	if ch.id != "" {
@@ -923,12 +949,12 @@ func (a *App) sendPrompt(ch *chatSession) {
 		ch.starts++
 		ch.starting = false
 	}
-	cwd, agentID := ch.cwd, ch.agentID
-	go a.dispatchSendPrompt(cli, cgen, ch, req, needCreate, cwd, agentID, text, atts)
+	starts, cwd, agentID := ch.starts, ch.cwd, ch.agentID
+	go a.dispatchSendPrompt(cli, cgen, ch, starts, req, needCreate, cwd, agentID, text, atts)
 }
 
 func (a *App) dispatchSendPrompt(
-	cli protocol.Service, cgen int, ch *chatSession, req protocol.SendPromptRequest,
+	cli protocol.Service, cgen int, ch *chatSession, starts int, req protocol.SendPromptRequest,
 	needCreate bool, cwd, agentID, text string, atts []pendingAttachment,
 ) {
 	ctx, cancel := withTimeout()
@@ -947,8 +973,15 @@ func (a *App) dispatchSendPrompt(
 		}
 		created = &resp
 		req.SessionID = resp.SessionID
-		a.post(func() {
-			if a.connGen != cgen {
+		adopted := make(chan bool, 1)
+		closeCreated := func() {
+			closeCtx, closeCancel := withTimeout()
+			_ = cli.CloseSession(closeCtx, protocol.CloseSessionRequest{SessionID: resp.SessionID})
+			closeCancel()
+		}
+		if !a.postOK(func() {
+			if a.connGen != cgen || ch.starts != starts || ch.id != "" {
+				adopted <- false
 				return
 			}
 			ch.id = resp.SessionID
@@ -956,7 +989,21 @@ func (a *App) dispatchSendPrompt(
 			ch.attach(resp.ConfigOptions, resp.State)
 			ch.ready = true
 			bump(ch.rev)
-		})
+			adopted <- true
+		}) {
+			closeCreated()
+			return
+		}
+		select {
+		case ok := <-adopted:
+			if !ok {
+				closeCreated()
+				return
+			}
+		case <-ctx.Done():
+			closeCreated()
+			return
+		}
 	}
 	_, err := cli.SendPrompt(ctx, req)
 	a.post(func() {

@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -26,7 +27,7 @@ func (a *App) ensureSideChatReady(ch *chat) bool {
 	case ch.needsReopen:
 		a.askReopen(ch)
 		return false
-	case ch.agentID != "" && !ch.caps.SideChat:
+	case ch.ready && !ch.caps.SideChat:
 		a.showToast("当前 Agent 暂不支持旁白")
 		return false
 	case !a.canSideChat(ch):
@@ -89,7 +90,15 @@ func (a *App) sendSidePrompt(ch *chat, raw string) bool {
 	if text == "" || !a.ensureSideChatReady(ch) {
 		return false
 	}
-	if ch.side.Run.Running || ch.side.Sending {
+	if a.branchSwitchPending(ch.cwd, ch.branch.dir) {
+		a.showToast(branchSwitchWait)
+		return false
+	}
+	if a.worktreeBlocked(ch.cwd) {
+		a.showToast("工作树正在维护，请稍后再试")
+		return false
+	}
+	if ch.side.Run.Running || ch.side.Sending || ch.side.Clearing {
 		a.showToast("旁白正在回复中，请稍候")
 		return false
 	}
@@ -105,19 +114,21 @@ func (a *App) sendSidePrompt(ch *chat, raw string) bool {
 		Prompt:    []protocol.ContentBlock{protocol.Text(text)},
 	}
 	go func() {
-		_, err := service.SendSidePrompt(context.Background(), req)
+		resp, err := service.SendSidePrompt(context.Background(), req)
 		a.post(func() {
 			if ch.starts != starts || ch.id != id || ch.side.OpGen != opGen {
 				return
 			}
-			ch.side.Sending = false
 			if err != nil {
+				ch.side.Sending = false
 				ch.side.Err = err.Error()
 				if strings.TrimSpace(ch.side.InputSig.Peek()) == "" {
 					ch.side.InputSig.Set(text)
 				}
+				ch.side.Bump()
+				return
 			}
-			ch.side.Bump()
+			ch.side.ApplyRunStart(resp.Run)
 		})
 	}()
 	return true
@@ -133,33 +144,52 @@ func (a *App) cancelSideTurn(ch *chat) {
 }
 
 func (a *App) clearSideChat(ch *chat) {
-	if ch == nil {
+	if ch == nil || ch.side.Clearing {
 		return
 	}
 	wasOpen := ch.side.OpenSig.Peek()
-	ch.side.OpenSig.Set(false)
 	ch.side.InputSig.Set("")
-	ch.side.Reset()
 	ch.sideScroll = nil
-	if ch.id != "" && ch.caps.SideChat {
-		id, starts, opGen := ch.id, ch.starts, ch.side.OpGen
-		service := a.service
-		req := protocol.ClearSideChatRequest{SessionID: id}
-		go func() {
-			err := service.ClearSideChat(context.Background(), req)
-			a.post(func() {
-				if ch.starts != starts || ch.id != id || ch.side.OpGen != opGen {
+	// 未打开或已失效的会话仅清理本地状态，避免反复请求远端触发 ErrNotFound 死循环。
+	if ch.id == "" || !ch.caps.SideChat || !ch.ready || ch.needsReopen || ch.cwdGone {
+		ch.side.ClearLocal()
+		if wasOpen {
+			ui.Flush()
+			ch.focusComposerNow()
+		}
+		return
+	}
+	ch.side.Clearing = true
+	ch.side.Err = ""
+	ch.side.Bump()
+	id, starts, opGen := ch.id, ch.starts, ch.side.OpGen
+	service := a.service
+	req := protocol.ClearSideChatRequest{SessionID: id}
+	go func() {
+		err := service.ClearSideChat(context.Background(), req)
+		a.post(func() {
+			if ch.starts != starts || ch.id != id {
+				return
+			}
+			if err != nil {
+				if ch.side.OpGen != opGen {
 					return
 				}
-				if err != nil {
+				ch.side.Clearing = false
+				if errors.Is(err, protocol.ErrNotFound) {
+					ch.side.ClearLocal()
+				} else {
 					ch.side.Err = err.Error()
 					ch.side.Bump()
 				}
-			})
-		}()
-	}
-	if wasOpen {
-		ui.Flush()
-		ch.focusComposerNow()
-	}
+				return
+			}
+			ch.side.Clearing = false
+			ch.side.Bump()
+			if wasOpen && a.current == ch && !ch.side.OpenSig.Peek() {
+				ui.Flush()
+				ch.focusComposerNow()
+			}
+		})
+	}()
 }

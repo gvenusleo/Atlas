@@ -100,7 +100,7 @@ func (a *App) sideChatMessages(ch *chatSession) {
 			kit.PanelEmpty(
 				kit.ScrollIcon,
 				"在旁白中快速追问当前会话上下文",
-				"与主会话并行运行，不修改文件也不写入主历史",
+				"与主会话并行运行，不调用写工具也不写入主历史",
 				mIconLG, mUISize, mCaptionSize, nil,
 			)
 		}, func() {
@@ -210,7 +210,7 @@ func (a *App) sideChatComposer(ch *chatSession) {
 				ch.side.Rev.Get()
 				ch.rev.Get()
 				a.connRev.Get()
-				return !a.canSendSideChat(ch) || ch.side.Sending ||
+				return !a.canSendSideChat(ch) || ch.side.Sending || ch.side.Clearing ||
 					strings.TrimSpace(ch.side.InputSig.Get()) == ""
 			}
 			kit.SideChatActionButton(ch.side, kit.SideActionOptions{

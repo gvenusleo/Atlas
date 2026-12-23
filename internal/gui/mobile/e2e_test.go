@@ -3399,7 +3399,7 @@ func TestMobileSideChatJourney(t *testing.T) {
 	_, tt := mountMobileApp(t)
 	pairFromLanding(t, tt, stack.newPairingURI(t))
 
-	// 1. 空白新建会话即可直接 /btw 发起首条旁白（覆盖 NewSession + SendSidePrompt 链路）。
+	// 1. 空白草稿会话即可直接 /btw 发起首条旁白。
 	waitForUI(t, tt, "新建会话主页就绪", func() bool {
 		_, ok := tt.Find(mobilePromptPlaceholder)
 		return ok

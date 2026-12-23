@@ -2159,7 +2159,7 @@ func assertFileTabDragThresholdAndReorder(t *testing.T, tt *ui.Tester) {
 
 func TestDesktopSideChatJourney(t *testing.T) {
 	mainBlocked, releaseMain := make(chan struct{}), make(chan struct{})
-	var releaseOnce sync.Once
+	var blockOnce, releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(releaseMain) }) }
 	t.Cleanup(release)
 
@@ -2173,8 +2173,10 @@ func TestDesktopSideChatJourney(t *testing.T) {
 			writeGUISSEText(w, "桌面旁白第二轮答复")
 		case strings.Contains(body, "【只读旁白说明】"):
 			writeGUISSEText(w, "桌面旁白首轮答复")
+		case strings.Contains(body, "桌面旁白首轮答复"):
+			writeGUISSEText(w, "主对话收到回填答复")
 		case strings.Contains(body, "主长任务"):
-			close(mainBlocked)
+			blockOnce.Do(func() { close(mainBlocked) })
 			select {
 			case <-r.Context().Done():
 				return
@@ -2251,9 +2253,9 @@ func TestDesktopSideChatJourney(t *testing.T) {
 	waitForUI(t, tt, "旁白显示第二轮答复", func() bool { return tt.HasText("桌面旁白第二轮答复") })
 
 	// 4. 悬停旁白回复正文触发操作栏并点击「填入主输入框」回填并收起。
-	replyBox, ok := tt.Find("桌面旁白第二轮答复")
+	replyBox, ok := tt.Find("桌面旁白首轮答复")
 	if !ok {
-		t.Fatal("未找到旁白第二轮答复元素")
+		t.Fatal("未找到旁白首轮答复元素")
 	}
 	tt.MoveTo(replyBox.Center())
 	tt.Advance(200 * time.Millisecond)
@@ -2263,13 +2265,19 @@ func TestDesktopSideChatJourney(t *testing.T) {
 	waitForUI(t, tt, "填入主输入框后收起旁白并保留折叠条", func() bool {
 		return tt.HasText("旁白 · 2 轮") && !tt.HasText("只读并行 · 不写入主历史")
 	})
+	// 直接回车发送已回填且聚焦的主输入框，端到端验证回填文本确为旁白答复。
+	tt.Key(0, ui.KeyEnter)
+	waitForUI(t, tt, "主对话发出回填的旁白答复", func() bool {
+		return tt.HasText("桌面旁白首轮答复") && tt.HasText("主对话收到回填答复")
+	})
 
 	// 5. 清空旁白后折叠条消失，主对话完好。
 	if err := tt.Click("清空旁白"); err != nil {
 		t.Fatalf("点击清空旁白失败：%v", err)
 	}
 	waitForUI(t, tt, "清空旁白后隐藏折叠条", func() bool {
-		return !tt.HasText("旁白 · 2 轮") && tt.HasText("主长任务完成")
+		return !tt.HasText("旁白 · 2 轮") && tt.HasText("主长任务完成") &&
+			tt.HasText("主对话收到回填答复")
 	})
 	assertUIReactiveHealth(t, tt)
 }
