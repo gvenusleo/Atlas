@@ -200,6 +200,49 @@ func (a *App) openActionMenu(sessionID, title, subtitle string, actions []menuAc
 func (a *App) openSessionMenu(info protocol.SessionInfo) {
 	title := cmp.Or(strings.TrimSpace(info.Title), "新会话")
 	subtitle := a.sessionSubtitle(info)
+	a.openActionMenu(info.SessionID, title, subtitle, a.sessionMenuActions(info))
+}
+
+func (a *App) openCurrentSessionMenu(ch *chatSession) {
+	if ch == nil {
+		return
+	}
+	info := protocol.SessionInfo{
+		SessionID:    ch.id,
+		Title:        ch.title,
+		Cwd:          ch.cwd,
+		AgentID:      ch.agentID,
+		AgentName:    ch.agentName,
+		Capabilities: ch.caps,
+	}
+	title := cmp.Or(strings.TrimSpace(info.Title), "新会话")
+	subtitle := a.sessionSubtitle(info)
+	actions := make([]menuAction, 0, 4)
+	if a.canOpenSideChat(ch) {
+		actions = append(actions, menuAction{
+			icon:  kit.ScrollIcon,
+			label: "旁白",
+			onTap: func() { a.openSideChat(ch) },
+		})
+	}
+	persisted := ch.id != "" && (ch.saved || len(ch.stream.Items) > 0)
+	if persisted {
+		actions = append(actions, a.sessionMenuActions(info)...)
+	} else if info.Cwd != "" {
+		cwd := info.Cwd
+		actions = append(actions, menuAction{
+			icon:  kit.CopyIcon,
+			label: "复制目录路径",
+			onTap: func() { a.copyText(cwd) },
+		})
+	}
+	if len(actions) == 0 {
+		return
+	}
+	a.openActionMenu(info.SessionID, title, subtitle, actions)
+}
+
+func (a *App) sessionMenuActions(info protocol.SessionInfo) []menuAction {
 	actions := make([]menuAction, 0, 3)
 	if info.AgentID == "" || info.Capabilities.Rename {
 		actions = append(actions, menuAction{
@@ -227,21 +270,7 @@ func (a *App) openSessionMenu(info protocol.SessionInfo) {
 		danger: true,
 		onTap:  func() { a.askDeleteSession(info.SessionID, removeOnly) },
 	})
-	a.openActionMenu(info.SessionID, title, subtitle, actions)
-}
-
-func (a *App) openCurrentSessionMenu(ch *chatSession) {
-	if ch == nil || ch.id == "" {
-		return
-	}
-	a.openSessionMenu(protocol.SessionInfo{
-		SessionID:    ch.id,
-		Title:        ch.title,
-		Cwd:          ch.cwd,
-		AgentID:      ch.agentID,
-		AgentName:    ch.agentName,
-		Capabilities: ch.caps,
-	})
+	return actions
 }
 
 func newAgentActionLabel(ag protocol.AgentInfo) string {

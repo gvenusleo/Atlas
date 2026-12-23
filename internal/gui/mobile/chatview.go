@@ -40,8 +40,11 @@ func (a *App) workspaceView(ch *chatSession) {
 	})
 	isWelcome := ui.NewMemo(func() bool {
 		ch.rev.Get()
+		ch.side.Rev.Get()
+		ch.side.RunSig.Get()
+		ch.side.Stream.BlocksSig.Get()
 		return len(ch.stream.BlocksSig.Get()) == 0 && !ch.loading &&
-			!ch.runSig.Get().Running && !showRun.Get()
+			!ch.runSig.Get().Running && !showRun.Get() && !ch.side.HasContent()
 	})
 
 	ui.Column().Key(ch.key).Style(
@@ -112,8 +115,12 @@ func (a *App) workspaceTopBar(ch *chatSession, isWelcome *ui.Memo[bool]) {
 			if !showChatChrome() {
 				return false
 			}
+			a.connRev.Get()
 			ch.rev.Get()
-			return ch.id != "" && (ch.saved || len(ch.stream.Items) > 0)
+			ch.side.Rev.Get()
+			ch.side.RunSig.Get()
+			ch.side.Stream.BlocksSig.Get()
+			return ch.id != "" && (ch.saved || len(ch.stream.Items) > 0 || a.canOpenSideChat(ch))
 		}
 		ui.Row().Style(s.Align(s.Center), s.Gap(0), s.NoShrink(true)).Children(func() {
 			ui.Show(showInspectorBtns, func() {
@@ -399,6 +406,7 @@ func (a *App) composerInner(ch *chatSession) {
 		ui.Column().Key("m-composer-stack").Style(s.Width(s.Fill)).Children(func() {
 			a.contextBanners(ch)
 			a.chatPlanCard(ch)
+			a.sideChatBar(ch)
 			a.queuedPromptsStrip(ch)
 			a.composerCard(ch)
 		})
@@ -842,6 +850,7 @@ func (a *App) composerSendOrStop(ch *chatSession) {
 		ui.Show(showSend, func() {
 			canSend := func() bool {
 				ch.rev.Get()
+				ch.side.Rev.Get()
 				a.connRev.Get()
 				return a.canSendChat(ch) && hasContent()
 			}

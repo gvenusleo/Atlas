@@ -85,16 +85,20 @@ type chatSession struct {
 	preparingImgs int
 
 	stream  *kit.Stream
+	side    *kit.SideChat
 	pending []protocol.Notification // 历史加载期间到达的实时通知
 
 	rev          *ui.Signal[int]
 	inputSig     *ui.Signal[string]
 	composerEl   ui.Element
+	sideInputEl  ui.Element
 	attachments  []pendingAttachment
 	attachRev    *ui.Signal[int]
 	planOpen     *ui.Signal[bool]
 	listEl       *ui.ListElement[*kit.ChatBlock, int]
 	listScroll   *ui.ScrollState
+	sideListEl   *ui.ListElement[*kit.ChatBlock, int]
+	sideScroll   *ui.ScrollState
 	inspector    *mobileInspector
 	hasRepos     bool
 	repoProbed   bool
@@ -116,11 +120,13 @@ func (a *App) newChatSession(id string, info protocol.SessionInfo) *chatSession 
 		thinkingIdx: ui.NewSignal(0),
 		runSig:      ui.NewSignal(protocol.RunStateUpdate{}),
 		stream:      st,
+		side:        kit.NewSideChat(),
 		rev:         ui.NewSignal(0),
 		inputSig:    ui.NewSignal(""),
 		attachRev:   ui.NewSignal(0),
 		planOpen:    ui.NewSignal(false),
 		listScroll:  ui.NewScrollState(),
+		sideScroll:  ui.NewScrollState(),
 	}
 }
 
@@ -131,6 +137,8 @@ func (ch *chatSession) resetInFlight() {
 	ch.paging = false
 	ch.pagingErr = ""
 	ch.sending = false
+	ch.side.Sending = false
+	ch.side.Bump()
 	ch.resuming = false
 	ch.choosing = false
 	ch.reconnecting = false
@@ -162,7 +170,7 @@ func (ch *chatSession) noImagesHint() string {
 
 func (ch *chatSession) fresh() bool {
 	return !ch.saved && !ch.loading && !ch.sending && !ch.run.Running &&
-		len(ch.stream.Items) == 0 && ch.stream.Oldest == 0
+		len(ch.stream.Items) == 0 && ch.stream.Oldest == 0 && !ch.side.HasContent()
 }
 
 func (ch *chatSession) setRun(u protocol.RunStateUpdate) {
@@ -208,8 +216,9 @@ func (a *App) touchChat(ch *chatSession) {
 func (a *App) evictIdleChats() {
 	var idle []*chatSession
 	for _, ch := range a.chats {
+		sideBusy := ch.side.Run.Running || ch.side.Sending
 		if ch == a.current || ch.id == "" || (ch.ready && ch.run.Running) ||
-			ch.sending || ch.loading || len(ch.queue.Items) > 0 {
+			sideBusy || ch.sending || ch.loading || len(ch.queue.Items) > 0 {
 			continue
 		}
 		idle = append(idle, ch)
@@ -374,6 +383,8 @@ func (a *App) selectWorkspace(cwd string) {
 	ch.starting = false
 	ch.ready = false
 	ch.err = ""
+	ch.side.Reset()
+	a.closeSideChat()
 	bump(ch.rev)
 	if a.client != nil {
 		a.startDraftSession(ch)
@@ -402,6 +413,8 @@ func (a *App) selectAgent(agentID string) {
 	ch.starting = false
 	ch.ready = false
 	ch.err = ""
+	ch.side.Reset()
+	a.closeSideChat()
 	bump(ch.rev)
 	if ch.cwd != "" && a.client != nil {
 		a.startDraftSession(ch)
@@ -581,6 +594,7 @@ func (ch *chatSession) attach(options []protocol.ConfigOption, state protocol.Se
 	ch.setRun(state.Run)
 	ch.queue = state.Queue
 	ch.plans = slices.Clone(state.Plans)
+	ch.side.Attach(state.SideChat)
 }
 
 func (ch *chatSession) syncOptionSignals() {
@@ -758,6 +772,9 @@ func (a *App) applyUpdate(ch *chatSession, u protocol.Update) {
 		return
 	}
 	switch u := u.(type) {
+	case protocol.SideChatUpdate:
+		ch.side.Apply(u)
+		return
 	case protocol.SessionInfoUpdate:
 		ch.title = u.Title
 		ch.saved = true
@@ -847,7 +864,7 @@ func (a *App) buildPromptRequest(
 }
 
 func (a *App) canSendChat(ch *chatSession) bool {
-	if ch == nil || a.client == nil || ch.sending || ch.loading {
+	if ch == nil || a.client == nil || ch.sending || ch.side.Sending || ch.loading {
 		return false
 	}
 	if ch.id != "" {
@@ -868,6 +885,23 @@ func (a *App) sendPrompt(ch *chatSession) {
 	text := strings.TrimSpace(ch.inputSig.Peek())
 	atts := slices.Clone(ch.attachments)
 	if text == "" && len(atts) == 0 {
+		return
+	}
+	if q, ok := kit.ParseBTW(text); ok {
+		if len(atts) > 0 {
+			a.showToast("旁白暂不支持附件")
+			return
+		}
+		if q == "" {
+			if a.canOpenSideChat(ch) {
+				ch.inputSig.Set("")
+			}
+			a.openSideChat(ch)
+			return
+		}
+		if a.sendSidePrompt(ch, q) {
+			ch.inputSig.Set("")
+		}
 		return
 	}
 	req, ok := a.buildPromptRequest(ch, text, atts)

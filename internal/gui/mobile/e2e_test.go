@@ -3377,3 +3377,109 @@ func TestMobileDrawerGroupCollapsedSwitchServer(t *testing.T) {
 	})
 	assertReactiveHealth(t, tt2)
 }
+
+func TestMobileSideChatJourney(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw map[string]any
+		_ = json.UnmarshalRead(r.Body, &raw)
+		encoded, _ := json.Marshal(raw)
+		body := string(encoded)
+		switch {
+		case strings.Contains(body, "空白快捷旁白"):
+			writeSSEText(w, "手机空白旁白答复")
+		case strings.Contains(body, "【只读旁白说明】"):
+			writeSSEText(w, "手机菜单旁白答复")
+		default:
+			writeSSEText(w, "手机主对话答复")
+		}
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	stack := setupRemoteStack(t, llmSrv.URL)
+	_, tt := mountMobileApp(t)
+	pairFromLanding(t, tt, stack.newPairingURI(t))
+
+	// 1. 空白新建会话即可直接 /btw 发起首条旁白（覆盖 NewSession + SendSidePrompt 链路）。
+	waitForUI(t, tt, "新建会话主页就绪", func() bool {
+		_, ok := tt.Find(mobilePromptPlaceholder)
+		return ok
+	})
+	if err := tt.Focus(mobilePromptPlaceholder); err != nil {
+		t.Fatalf("聚焦主输入框失败：%v", err)
+	}
+	tt.Type("/btw 空白快捷旁白")
+	tt.Frame()
+	if err := tt.Click("发送"); err != nil {
+		t.Fatalf("发送空白 /btw 失败：%v", err)
+	}
+	waitForUI(t, tt, "空白会话 /btw 打开 Sheet 并收到答复", func() bool {
+		return tt.HasText("只读并行 · 不写入主历史") && tt.HasText("手机空白旁白答复")
+	})
+
+	// 2. 收起 Sheet 后显示折叠条且顶栏菜单出现（草稿菜单不含重命名），再清空并发送主消息。
+	if err := tt.Click("收起"); err != nil {
+		t.Fatalf("点击收起失败：%v", err)
+	}
+	waitForUI(t, tt, "收起后显示旁白折叠条与顶栏菜单", func() bool {
+		_, menuOK := tt.Find("会话操作")
+		return menuOK && tt.HasText("旁白 · 1 轮") && !tt.HasText("只读并行 · 不写入主历史")
+	})
+	if err := tt.Click("清空旁白"); err != nil {
+		t.Fatalf("点击清空旁白失败：%v", err)
+	}
+	waitForUI(t, tt, "清空后折叠条消失", func() bool {
+		return !tt.HasText("旁白 · 1 轮")
+	})
+	if err := tt.Focus(mobilePromptPlaceholder); err != nil {
+		t.Fatalf("聚焦主输入框失败：%v", err)
+	}
+	tt.Type("手机主问题")
+	tt.Frame()
+	if err := tt.Click("发送"); err != nil {
+		t.Fatalf("点击发送失败：%v", err)
+	}
+	waitForUI(t, tt, "收到主对话答复", func() bool { return tt.HasText("手机主对话答复") })
+
+	// 3. 通过顶栏会话操作菜单打开旁白 Sheet、提问，并验证另一端清空时 Sheet 自动同步收起。
+	if err := tt.Click("会话操作"); err != nil {
+		t.Fatalf("点击会话操作失败：%v", err)
+	}
+	waitForUI(t, tt, "会话操作菜单显示旁白入口", func() bool { return tt.HasText("旁白") })
+	if err := tt.Click("旁白"); err != nil {
+		t.Fatalf("点击菜单旁白入口失败：%v", err)
+	}
+	waitForUI(t, tt, "旁白底部 Sheet 展开", func() bool {
+		return tt.HasText("只读并行 · 不写入主历史")
+	})
+	if err := tt.Focus("在旁白中提问…"); err != nil {
+		t.Fatalf("聚焦旁白输入框失败：%v", err)
+	}
+	tt.Type("手机菜单旁白问题")
+	tt.Frame()
+	if err := tt.Click("发送旁白"); err != nil {
+		t.Fatalf("点击发送旁白失败：%v", err)
+	}
+	waitForUI(t, tt, "旁白 Sheet 显示答复", func() bool { return tt.HasText("手机菜单旁白答复") })
+
+	// 模拟桌面端清空同一会话的旁白，验证移动端打开的 Sheet 自动同步关闭。
+	deskSvc := stack.hub.Connect(nil)
+	listResp, err := deskSvc.ListSessions(t.Context(), protocol.ListSessionsRequest{All: true})
+	if err != nil || len(listResp.Sessions) == 0 {
+		t.Fatalf("查询远端会话失败：err=%v len=%d", err, len(listResp.Sessions))
+	}
+	sid := listResp.Sessions[0].SessionID
+	if _, err := deskSvc.OpenSession(t.Context(), protocol.OpenSessionRequest{
+		SessionID: sid,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := deskSvc.ClearSideChat(t.Context(), protocol.ClearSideChatRequest{
+		SessionID: sid,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForUI(t, tt, "跨端清空后移动端 Sheet 自动收起", func() bool {
+		return !tt.HasText("只读并行 · 不写入主历史") && !tt.HasText("旁白 · 1 轮")
+	})
+	assertReactiveHealth(t, tt)
+}

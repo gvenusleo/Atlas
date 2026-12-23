@@ -57,6 +57,7 @@ func (a *App) view() {
 			a.changeScopeSheet()
 			a.changeOptionsSheet()
 			a.usageSheet()
+			a.sideChatSheet()
 			a.actionMenuSheet()
 			a.renameSheet()
 			a.deleteConfirmSheet()

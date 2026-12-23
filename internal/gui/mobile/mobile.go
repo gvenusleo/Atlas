@@ -187,6 +187,7 @@ type App struct {
 	changeBaseQuery   *ui.Signal[string]
 	changeOptionsOpen *ui.Signal[bool]
 	usageOpen         *ui.Signal[bool]
+	sideChatOpen      *ui.Signal[bool]
 	quotas            *kit.QuotaStore
 	lightboxSig       *ui.Signal[*ui.Bitmap]
 	lightboxZoom      *ui.Signal[uimobile.Zoom]
@@ -303,6 +304,7 @@ func newAppWithPrefs(
 		chats:              make(map[string]*chatSession),
 		currentSig:         ui.NewSignal[*chatSession](nil),
 		usageOpen:          ui.NewSignal(false),
+		sideChatOpen:       ui.NewSignal(false),
 		quotas:             kit.NewQuotaStore(),
 		lightboxSig:        ui.NewSignal[*ui.Bitmap](nil),
 		lightboxZoom:       ui.NewSignal(uimobile.Zoom{Scale: 1}),
@@ -416,6 +418,10 @@ func (a *App) closeAllPickers() {
 	a.modelPickerOpen.Set(false)
 	a.configPickerOpen.Set(false)
 	a.usageOpen.Set(false)
+	a.sideChatOpen.Set(false)
+	if ch := a.current; ch != nil {
+		ch.side.OpenSig.Set(false)
+	}
 	a.menuOpen.Set(false)
 	a.menuSessionID = ""
 	a.lightboxSig.Set(nil)
@@ -661,10 +667,12 @@ func (a *App) refreshOpenToolThemes(sc kit.Scheme) {
 	canvasTheme := kit.CanvasCodeTheme(sc)
 	for _, ch := range a.chats {
 		kit.RefreshToolThemes(ch.stream, theme, nil)
+		kit.RefreshToolThemes(ch.side.Stream, theme, nil)
 		refreshInspectorThemes(ch, canvasTheme)
 	}
 	if a.current != nil && (a.current.id == "" || a.chats[a.current.id] != a.current) {
 		kit.RefreshToolThemes(a.current.stream, theme, nil)
+		kit.RefreshToolThemes(a.current.side.Stream, theme, nil)
 		refreshInspectorThemes(a.current, canvasTheme)
 	}
 }
