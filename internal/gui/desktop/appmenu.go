@@ -69,6 +69,9 @@ func (a *App) installAppMenu() {
 					}
 				}),
 			}
+			a.menuSideChat = &mygo.MenuItem{
+				Label: "旁白", Accelerator: "Cmd+;", Click: onMain(a.toggleSideChat),
+			}
 			viewItems := []*mygo.MenuItem{
 				{Label: "搜索…", Click: onMain(a.openLauncher)},
 				mygo.Separator(),
@@ -77,6 +80,7 @@ func (a *App) installAppMenu() {
 				{Label: "文件", Accelerator: "Cmd+Shift+E", Click: onMain(a.toggleFiles)},
 				{Label: "终端", Accelerator: "Ctrl+`", Click: onMain(a.toggleTerminal)},
 				a.menuOutline,
+				a.menuSideChat,
 				{Label: "定时任务", Click: onMain(a.openTasks)},
 				mygo.Separator(),
 				{Role: mygo.RoleToggleFullScreen},
@@ -103,6 +107,12 @@ func (a *App) syncMenuState(ch *chat) {
 		enabled := !a.showTasks && ch.hasOutline()
 		if a.menuOutline.IsEnabled() != enabled {
 			a.menuOutline.SetEnabled(enabled)
+		}
+	}
+	if a.menuSideChat != nil {
+		enabled := !a.showTasks && a.canSideChat(ch)
+		if a.menuSideChat.IsEnabled() != enabled {
+			a.menuSideChat.SetEnabled(enabled)
 		}
 	}
 }

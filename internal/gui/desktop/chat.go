@@ -63,6 +63,7 @@ type chat struct {
 	loadingRetry bool
 	queue        protocol.PromptQueue
 	stream       *kit.Stream
+	side         *kit.SideChat
 	retry        string // 正在重试时的提示，下一个增量或这一轮结束时清掉
 	next         int    // 本地附件与待发草稿的自增键
 
@@ -85,13 +86,17 @@ type chat struct {
 	paging         bool // 正在加载更早的记录
 	// seekSeq 是大纲要跳到的提问的记录序号：它还没加载时，一路加载到它为止，到了就滚过去；
 	// 0 表示没有。
-	seekSeq    int64
-	listEl     *ui.ListElement[*chatBlock, int]
-	listScroll *ui.ScrollState
-	mainBox    ui.Element // 当前会话主区容器，用于读取精确可用宽度
-	sideFocus  ui.Element // 当前会话右侧检查器焦点容器
-	outline    outline    // 会话大纲
-	mdImages   markdownImages
+	seekSeq     int64
+	listEl      *ui.ListElement[*chatBlock, int]
+	listScroll  *ui.ScrollState
+	sideListEl  *ui.ListElement[*chatBlock, int]
+	sideScroll  *ui.ScrollState
+	sideCardEl  ui.Element
+	sideInputEl *ui.TextAreaElement
+	mainBox     ui.Element // 当前会话主区容器，用于读取精确可用宽度
+	sideFocus   ui.Element // 当前会话右侧检查器焦点容器
+	outline     outline    // 会话大纲
+	mdImages    markdownImages
 
 	lastWheelUp          time.Time
 	ignoreScrollMomentum bool // 点击「回到最新」后，忽略上一段滚动的惯性
@@ -141,6 +146,7 @@ func newChat(key, id, cwd, agentID, agentName string) *chat {
 		agentID:              agentID,
 		agentName:            agentName,
 		stream:               st,
+		side:                 kit.NewSideChat(),
 		inspectorTab:         changesPanel,
 		stateRev:             ui.NewSignal(0),
 		titleSig:             ui.NewSignal(""),
@@ -183,6 +189,12 @@ func (ch *chat) setInspectorTab(tab sidePanel) {
 func (ch *chat) focusComposerNow() {
 	if ch.composerEl != nil && !ch.loading {
 		ch.composerEl.Focus()
+	}
+}
+
+func (ch *chat) focusSideInput() {
+	if ch.sideInputEl != nil {
+		ch.sideInputEl.Focus()
 	}
 }
 
@@ -242,6 +254,7 @@ func (ch *chat) attach(options []protocol.ConfigOption, state protocol.SessionSt
 	ch.auth = state.Auth
 	ch.caps = state.Capabilities
 	ch.plans = slices.Clone(state.Plans)
+	ch.side.Attach(state.SideChat)
 	ch.usage = state.Usage
 	joinedMidRun := state.Run.Running && state.Run.RunID != ch.run.RunID
 	ch.apply(state.Run)
@@ -310,6 +323,9 @@ func (ch *chat) apply(u protocol.Update) {
 		return
 	}
 	switch u := u.(type) {
+	case protocol.SideChatUpdate:
+		ch.side.Apply(u)
+		return
 	case protocol.PlanUpdate:
 		ch.applyPlan(u)
 	case protocol.AvailableCommandsUpdate:

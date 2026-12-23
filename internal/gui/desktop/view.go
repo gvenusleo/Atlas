@@ -91,8 +91,18 @@ func (a *App) view() {
 		}
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyL, a.focusComposer)
+	ui.Shortcut(ui.Cmd, ui.KeySemicolon, a.toggleSideChat)
 	ui.Shortcut(ui.Cmd, ui.KeyPeriod, func() {
-		if !a.showTasks && a.current != nil && a.current.run.Running {
+		if a.showTasks || a.current == nil {
+			return
+		}
+		if a.sideFocused(a.current) {
+			if a.current.side.Run.Running {
+				a.cancelSideTurn(a.current)
+			}
+			return
+		}
+		if a.current.run.Running {
 			a.cancelTurn(a.current)
 		}
 	})
@@ -584,7 +594,11 @@ func (a *App) conversation(ch *chat, navShown *ui.Animated) {
 	})
 	isWelcome := ui.NewMemo(func() bool {
 		ch.stateRev.Get()
-		return len(ch.stream.BlocksSig.Get()) == 0 && !ch.loading && !ch.runSig.Get().Running && !showRun.Get()
+		ch.side.Rev.Get()
+		ch.side.RunSig.Get()
+		ch.side.Stream.BlocksSig.Get()
+		return len(ch.stream.BlocksSig.Get()) == 0 && !ch.loading && !ch.runSig.Get().Running &&
+			!showRun.Get() && !ch.side.OpenSig.Get() && !ch.side.HasContent()
 	})
 
 	ui.Column().Key(ch.key).Style(
@@ -597,6 +611,7 @@ func (a *App) conversation(ch *chat, navShown *ui.Animated) {
 			a.titleBar(ch, navShown, true)
 			ui.Box().Style(s.Grow(1), s.MinHeight(0)).Children(func() {
 				a.messages(ch, showRun, runAlpha)
+				a.sideChatOverlay(ch)
 			})
 			column(0, func() { a.composer(ch) })
 			ui.Column().Style(s.Height(space3))

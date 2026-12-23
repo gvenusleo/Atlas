@@ -15,6 +15,7 @@ import (
 
 	"github.com/egoist/mygo"
 
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
@@ -53,6 +54,10 @@ func (a *App) leave() bool {
 	}
 	if ch.choosing {
 		a.showToast("请等待模型配置完成")
+		return false
+	}
+	if ch.side.Run.Running || ch.side.Sending {
+		a.showToast("旁白正在回复中，请稍候")
 		return false
 	}
 	if n := ch.dirtyTabs(); n > 0 {
@@ -801,6 +806,8 @@ func (a *App) restartWith(ch *chat, lazy bool) {
 	ch.id, ch.ready, ch.err, ch.options, ch.commands = "", false, "", nil, nil
 	ch.starting, ch.plans = false, nil
 	setSig(ch.planOpen, false)
+	ch.side.Reset()
+	setSig(ch.side.OpenSig, false)
 	ch.cwdGone = false
 	ch.usage = protocol.Usage{}
 	setSig(ch.usageOpen, false)
@@ -865,7 +872,8 @@ func (a *App) refreshOptions() {
 
 // refreshDraftOptions 用最新设置重建还未发送的会话，建成之前保留原会话。
 func (a *App) refreshDraftOptions(ch *chat) {
-	if !ch.ready || !ch.fresh() || ch.choosing || a.worktreeBlocked(ch.cwd) {
+	if !ch.ready || !ch.fresh() || ch.side.HasContent() ||
+		ch.choosing || a.worktreeBlocked(ch.cwd) {
 		return
 	}
 	id, starts, gen := ch.id, ch.starts, a.optionsRefresh
@@ -881,7 +889,7 @@ func (a *App) refreshDraftOptions(ch *chat) {
 				ch.refreshingOptions = 0
 			}
 			if gen != a.optionsRefresh || a.chats[id] != ch || ch.starts != starts ||
-				!ch.ready || !ch.fresh() {
+				!ch.ready || !ch.fresh() || ch.side.HasContent() {
 				if err == nil {
 					a.closeSession(resp.SessionID)
 				}
@@ -980,6 +988,20 @@ func (a *App) cancelTurn(ch *chat) {
 
 // send 记下按键时看到的轮次。运行中仍可继续输入，由 sendNext 按提交顺序交给核心。
 func (a *App) send(ch *chat, text string, nextTurn bool) bool {
+	if q, ok := kit.ParseBTW(text); ok {
+		if !a.ensureSideChatReady(ch) {
+			return false
+		}
+		if len(ch.attachments) > 0 {
+			a.showToast("旁白暂不支持附件")
+			return false
+		}
+		if q == "" {
+			a.openSideChat(ch)
+			return true
+		}
+		return a.sendSidePrompt(ch, q)
+	}
 	draft := promptDraft{input: text, attachments: ch.attachments}
 	prompt := draftPrompt(strings.TrimSpace(text), draft.attachments)
 	if !a.submitPrompt(ch, draft, prompt, nextTurn) {

@@ -105,6 +105,7 @@ type App struct {
 	sideWidthSig    *ui.Signal[float32] // 右侧检查器槽宽度（含右缘空隙）
 	menuChanges     *mygo.MenuItem
 	menuOutline     *mygo.MenuItem
+	menuSideChat    *mygo.MenuItem
 	shells          int // 已创建的终端数，用作终端标签的标识
 	hasUpdateSig    *ui.Signal[bool]
 	errSig          *ui.Signal[string]
@@ -393,6 +394,7 @@ func (a *App) refreshOpenEditorsAndTerminals(sc scheme) {
 			}
 		}
 		kit.RefreshToolThemes(ch.stream, ct, &codeFont)
+		kit.RefreshToolThemes(ch.side.Stream, ct, &codeFont)
 	}
 	if a.mermaidPreview != nil {
 		if p := a.mermaidPreview.Peek(); p != nil && p.source != nil {
@@ -413,6 +415,11 @@ func (a *App) refreshOpenEditorScrollbars() {
 			}
 		}
 		for _, it := range ch.stream.Items {
+			if it.Call != nil && it.Call.Code != nil {
+				it.Call.Code.Refresh()
+			}
+		}
+		for _, it := range ch.side.Stream.Items {
 			if it.Call != nil && it.Call.Code != nil {
 				it.Call.Code.Refresh()
 			}

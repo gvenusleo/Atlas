@@ -45,6 +45,7 @@ func (a *App) composer(ch *chat) {
 		ui.Column().Key("composer-stack").Children(func() {
 			a.contextBanner(ch)
 			a.planPanel(ch)
+			a.sideChatBar(ch)
 			a.promptQueuePanel(ch)
 			card := a.composerInput(ch)
 			a.completionMenu(ch, card)
@@ -349,17 +350,22 @@ func (a *App) composerText(
 			bump(ch.menu.rev)
 			return false
 		})
-	if !a.sidebarKeyNav() && !a.inspectorFocused() && !ch.panelOpen(termPanel) && !ch.loading {
+	if !a.sidebarKeyNav() && !a.inspectorFocused() && !ch.panelOpen(termPanel) &&
+		!ch.loading && !ch.side.OpenSig.Peek() {
 		input.AutoFocus()
 	}
 	ui.Watch(func() bool {
 		ch.stateRev.Get()
 		return a.currentSig.Get() == ch && !a.showTasksSig.Get() && !ch.loading
 	}, func(active, prev bool) {
-		if active && !prev && !a.sidebarKeyNav() && !a.inspectorFocused() &&
-			!ch.panelOpen(termPanel) {
-			input.Focus()
+		if !active || prev || a.sidebarKeyNav() || a.inspectorFocused() || ch.panelOpen(termPanel) {
+			return
 		}
+		if ch.side.OpenSig.Peek() {
+			ch.focusSideInput()
+			return
+		}
+		input.Focus()
 	})
 	return input
 }

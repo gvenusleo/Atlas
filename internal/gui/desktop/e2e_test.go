@@ -2156,3 +2156,120 @@ func assertFileTabDragThresholdAndReorder(t *testing.T, tt *ui.Tester) {
 		return okA && okB && curA.Bounds.X > curB.Bounds.X
 	})
 }
+
+func TestDesktopSideChatJourney(t *testing.T) {
+	mainBlocked, releaseMain := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseMain) }) }
+	t.Cleanup(release)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw map[string]any
+		_ = json.UnmarshalRead(r.Body, &raw)
+		encoded, _ := json.Marshal(raw)
+		body := string(encoded)
+		switch {
+		case strings.Contains(body, "旁白追问二"):
+			writeGUISSEText(w, "桌面旁白第二轮答复")
+		case strings.Contains(body, "【只读旁白说明】"):
+			writeGUISSEText(w, "桌面旁白首轮答复")
+		case strings.Contains(body, "主长任务"):
+			close(mainBlocked)
+			select {
+			case <-r.Context().Done():
+				return
+			case <-releaseMain:
+			}
+			writeGUISSEText(w, "主长任务完成")
+		default:
+			writeGUISSEText(w, "桌面主对话答复")
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	_, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "欢迎页与模型就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("今天想做点什么？") && tt.HasText("m")
+	})
+
+	// 1. 验证 /btw 补全菜单不误标 Skill，随后完成首轮主对话。
+	if err := tt.Focus(composerPlaceholder); err != nil {
+		t.Fatalf("聚焦输入框失败：%v", err)
+	}
+	tt.Type("/bt")
+	waitForUI(t, tt, "/btw 命令补全不含 Skill 标签", func() bool {
+		return tt.HasText("/btw") && !tt.HasText("Skill")
+	})
+	tt.Key(0, ui.KeyEscape)
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Key(0, ui.KeyBackspace)
+	sendComposerPrompt(t, tt, "桌面主问题")
+	waitForUI(t, tt, "主对话答复出现", func() bool { return tt.HasText("桌面主对话答复") })
+
+	// 2. 启动阻塞主任务期间，通过 /btw 并行发起旁白并收到回复。
+	sendComposerPrompt(t, tt, "主长任务")
+	select {
+	case <-mainBlocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待主长任务阻塞超时")
+	}
+	const runningPlaceholder = "Enter 下一轮发送 · ⌘Enter 插入本轮"
+	waitForUI(t, tt, "主输入框切入运行态", func() bool {
+		_, ok := tt.Find(runningPlaceholder)
+		return ok
+	})
+	if err := tt.Focus(runningPlaceholder); err != nil {
+		t.Fatalf("聚焦运行中主输入框失败：%v", err)
+	}
+	tt.Type("/btw 旁白首问")
+	tt.Key(0, ui.KeyEnter)
+	waitForUI(t, tt, "旁白悬浮卡片在主任务运行中显示首轮答复", func() bool {
+		return tt.HasText("只读并行 · 不写入主历史") && tt.HasText("桌面旁白首轮答复")
+	})
+	release()
+	waitForUI(t, tt, "主长任务完成", func() bool { return tt.HasText("主长任务完成") })
+
+	// 3. 按 Esc 收起旁白为折叠条，点击折叠条重新展开并在旁白内追问第二轮。
+	tt.Key(0, ui.KeyEscape)
+	waitForUI(t, tt, "Esc 收起后出现旁白折叠条", func() bool {
+		return tt.HasText("旁白 · 1 轮") && !tt.HasText("只读并行 · 不写入主历史")
+	})
+	if err := tt.Click("旁白 · 1 轮"); err != nil {
+		t.Fatalf("点击折叠条展开旁白失败：%v", err)
+	}
+	waitForUI(t, tt, "折叠条重新展开旁白卡片", func() bool {
+		return tt.HasText("只读并行 · 不写入主历史")
+	})
+	const sidePlaceholder = "在旁白中提问…（Enter 发送 · Esc 收起）"
+	if err := tt.Focus(sidePlaceholder); err != nil {
+		t.Fatalf("聚焦旁白输入框失败：%v", err)
+	}
+	tt.Type("旁白追问二")
+	tt.Key(0, ui.KeyEnter)
+	waitForUI(t, tt, "旁白显示第二轮答复", func() bool { return tt.HasText("桌面旁白第二轮答复") })
+
+	// 4. 悬停旁白回复正文触发操作栏并点击「填入主输入框」回填并收起。
+	replyBox, ok := tt.Find("桌面旁白第二轮答复")
+	if !ok {
+		t.Fatal("未找到旁白第二轮答复元素")
+	}
+	tt.MoveTo(replyBox.Center())
+	tt.Advance(200 * time.Millisecond)
+	if err := tt.Click("填入主输入框"); err != nil {
+		t.Fatalf("点击旁白填入主输入框失败：%v", err)
+	}
+	waitForUI(t, tt, "填入主输入框后收起旁白并保留折叠条", func() bool {
+		return tt.HasText("旁白 · 2 轮") && !tt.HasText("只读并行 · 不写入主历史")
+	})
+
+	// 5. 清空旁白后折叠条消失，主对话完好。
+	if err := tt.Click("清空旁白"); err != nil {
+		t.Fatalf("点击清空旁白失败：%v", err)
+	}
+	waitForUI(t, tt, "清空旁白后隐藏折叠条", func() bool {
+		return !tt.HasText("旁白 · 2 轮") && tt.HasText("主长任务完成")
+	})
+	assertUIReactiveHealth(t, tt)
+}

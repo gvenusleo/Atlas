@@ -176,6 +176,12 @@ func (a *App) actionResults(terms []string) []result {
 			run: func() { a.newChatWithAgent(a.newCwd, id) },
 		})
 	}
+	if !a.showTasks && a.current != nil && a.canSideChat(a.current) {
+		actions = slices.Insert(actions, 6, result{
+			name: "旁白", icon: scrollIcon, trail: "⌘;",
+			run: a.toggleSideChat,
+		})
+	}
 	if !a.showTasks && a.current != nil && a.current.hasOutline() {
 		actions = slices.Insert(actions, 6, result{
 			name: "会话大纲", icon: listIcon, trail: "⌘⇧O",
