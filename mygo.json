@@ -5,6 +5,9 @@
   "version": "2.0.0",
   "copyright": "© 2026 liuyuxin",
   "out": "build",
+  "resourcesExclude": [
+    "icon-android-foreground.png"
+  ],
   "macos": {
     "minimumSystemVersion": "13.0",
     "signingIdentity": "FA69ED0C1AE020718C546994B3AB48450341180F"
@@ -30,8 +33,13 @@
   },
   "android": {
     "minSdk": 26,
+    "adaptiveIcon": {
+      "foreground": "resources/icon-android-foreground.png",
+      "background": "#FFFFFF"
+    },
     "splash": "#FCFCFD",
     "splashDark": "#16171A",
+    "hideSplashIcon": true,
     "keystore": "android-release.keystore",
     "keyAlias": "atlas"
   },
