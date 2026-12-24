@@ -236,7 +236,7 @@ func (a *App) fileHeader(ch *chat, tb *fileTab) {
 	ui.Row().Style(
 		s.Height(controlHeightMD+space1), s.NoShrink(true), s.Align(s.Center), s.Gap(space1),
 		s.Padding(0, space2, 0, space3),
-		s.When(hasPDF, s.Padding(0, space2)),
+		s.When(hasPDF, s.Padding(0, tabInset)),
 		s.BorderColor(tokenBorderSubtle), s.BorderWidth(0, 0, 1, 0),
 	).Children(func() {
 		pdfOutlineToggle(tb)

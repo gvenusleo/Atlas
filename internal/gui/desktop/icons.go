@@ -27,6 +27,7 @@ var (
 	trashIcon            = kit.TrashIcon
 	checkIcon            = kit.CheckIcon
 	listIcon             = kit.ListIcon
+	outlineIcon          = kit.OutlineIcon
 	codeIcon             = kit.CodeIcon
 	eyeIcon              = kit.EyeIcon
 	eyeOffIcon           = kit.EyeOffIcon
