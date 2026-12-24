@@ -624,21 +624,57 @@ func (c *serverConn) dispatch(
 	ctx context.Context, method string, params jsontext.Value,
 ) (any, error) {
 	switch method {
+	case methodSessionNew, methodSessionOpen, methodSessionList,
+		methodSessionDelete, methodSessionClose, methodSessionRename:
+		return c.dispatchSession(ctx, method, params)
+	case methodPromptSend, methodPromptQueueUpdate, methodPromptQueueDelete,
+		methodPromptQueueResume, methodTurnCancel, methodSidePromptSend,
+		methodSideTurnCancel, methodSideClear, methodConfigSet:
+		return c.dispatchTurn(ctx, method, params)
+	case methodHistoryList:
+		return c.handleListHistory(ctx, params)
+	case methodHistoryUsers:
+		return decodeAndCall(params, func(in protocol.ListUserMessagesRequest) (any, error) {
+			return c.svc.ListUserMessages(ctx, in)
+		})
+	case methodAgentList, methodAgentReconnect, methodAgentAuthenticate, methodAgentQuota:
+		return c.dispatchAgent(ctx, method, params)
+	case methodWorkspaceList, methodWorkspaceTree, methodWorkspaceSearch,
+		methodWorkspaceRead, methodWorkspaceChanges, methodWorkspaceDiff,
+		methodWorkspaceBranches, methodWorkspaceHasRepos:
+		return c.dispatchWorkspace(ctx, method, params)
+	default:
+		return nil, fmt.Errorf("%w: %s", protocol.ErrUnsupported, method)
+	}
+}
+
+func (c *serverConn) dispatchSession(
+	ctx context.Context, method string, params jsontext.Value,
+) (any, error) {
+	switch method {
 	case methodSessionNew:
 		return decodeAndCall(params, func(in protocol.NewSessionRequest) (any, error) {
 			out, err := c.svc.NewSession(ctx, in)
-			if err == nil {
-				c.trackSession(out.SessionID, true)
+			if err != nil {
+				return nil, err
 			}
-			return out, err
+			c.trackSession(out.SessionID, true)
+			return out, nil
 		})
 	case methodSessionOpen:
 		return decodeAndCall(params, func(in protocol.OpenSessionRequest) (any, error) {
 			out, err := c.svc.OpenSession(ctx, in)
-			if err == nil {
-				c.trackSession(in.SessionID, true)
+			if err != nil {
+				return nil, err
 			}
-			return out, err
+			c.trackSession(in.SessionID, true)
+			encoded, err := encodeUpdates(out.State.SideChat.Updates)
+			if err != nil {
+				c.trackSession(in.SessionID, false)
+				_ = c.svc.CloseSession(ctx, protocol.CloseSessionRequest{SessionID: in.SessionID})
+				return nil, err
+			}
+			return wireOpenSessionResponse{OpenSessionResponse: out, SideChatUpdates: encoded}, nil
 		})
 	case methodSessionList:
 		return decodeAndCall(params, func(in protocol.ListSessionsRequest) (any, error) {
@@ -660,27 +696,10 @@ func (c *serverConn) dispatch(
 			}
 			return nil, err
 		})
-	case methodSessionRename:
+	default:
 		return decodeAndCall(params, func(in protocol.RenameSessionRequest) (any, error) {
 			return nil, c.svc.RenameSession(ctx, in)
 		})
-	case methodPromptSend, methodPromptQueueUpdate, methodPromptQueueDelete,
-		methodPromptQueueResume, methodTurnCancel, methodConfigSet:
-		return c.dispatchTurn(ctx, method, params)
-	case methodHistoryList:
-		return c.handleListHistory(ctx, params)
-	case methodHistoryUsers:
-		return decodeAndCall(params, func(in protocol.ListUserMessagesRequest) (any, error) {
-			return c.svc.ListUserMessages(ctx, in)
-		})
-	case methodAgentList, methodAgentReconnect, methodAgentAuthenticate, methodAgentQuota:
-		return c.dispatchAgent(ctx, method, params)
-	case methodWorkspaceList, methodWorkspaceTree, methodWorkspaceSearch,
-		methodWorkspaceRead, methodWorkspaceChanges, methodWorkspaceDiff,
-		methodWorkspaceBranches, methodWorkspaceHasRepos:
-		return c.dispatchWorkspace(ctx, method, params)
-	default:
-		return nil, fmt.Errorf("%w: %s", protocol.ErrUnsupported, method)
 	}
 }
 
@@ -707,6 +726,18 @@ func (c *serverConn) dispatchTurn(
 	case methodTurnCancel:
 		return decodeAndCall(params, func(in protocol.CancelTurnRequest) (any, error) {
 			return nil, c.svc.CancelTurn(ctx, in)
+		})
+	case methodSidePromptSend:
+		return decodeAndCall(params, func(in protocol.SendSidePromptRequest) (any, error) {
+			return c.svc.SendSidePrompt(ctx, in)
+		})
+	case methodSideTurnCancel:
+		return decodeAndCall(params, func(in protocol.CancelSideTurnRequest) (any, error) {
+			return nil, c.svc.CancelSideTurn(ctx, in)
+		})
+	case methodSideClear:
+		return decodeAndCall(params, func(in protocol.ClearSideChatRequest) (any, error) {
+			return nil, c.svc.ClearSideChat(ctx, in)
 		})
 	default:
 		return decodeAndCall(params, func(in protocol.SetConfigOptionRequest) (any, error) {

@@ -53,6 +53,12 @@ type Service interface {
 	ResumePromptQueue(ctx context.Context, req ResumePromptQueueRequest) error
 	// CancelTurn 取消指定的一轮。该轮已结束或没有正在运行的一轮时不报错。
 	CancelTurn(ctx context.Context, req CancelTurnRequest) error
+	// SendSidePrompt 在会话的只读旁白中发送一条用户消息，与主会话并行运行且不写库。
+	SendSidePrompt(ctx context.Context, req SendSidePromptRequest) (SendSidePromptResponse, error)
+	// CancelSideTurn 取消指定的一轮旁白运行；已结束或未运行时不报错。
+	CancelSideTurn(ctx context.Context, req CancelSideTurnRequest) error
+	// ClearSideChat 取消在途旁白并清空会话内存中的旁白历史与上下文快照。
+	ClearSideChat(ctx context.Context, req ClearSideChatRequest) error
 	// SetConfigOption 更换模型或思考深度，保存后返回完整的配置项。
 	SetConfigOption(
 		ctx context.Context, req SetConfigOptionRequest,
@@ -139,6 +145,16 @@ type SessionState struct {
 	Run          RunStateUpdate      `json:"run"`
 	Queue        PromptQueue         `json:"queue"`
 	Plans        []PlanState         `json:"plans,omitempty"`
+	SideChat     SideChatState       `json:"sideChat,omitzero"`
+}
+
+// SideChatState 是会话内存中的旁白快照、水位与当前运行态，随 OpenSession / NewSession 返回。
+// Updates 包含接口切片，不直接经 JSON 序列化，由远程适配层在 wire 结构中显式编解码。
+type SideChatState struct {
+	Gen     uint64         `json:"gen,omitzero"`
+	Seq     uint64         `json:"seq,omitzero"`
+	Updates []Update       `json:"-"`
+	Run     RunStateUpdate `json:"run,omitzero"`
 }
 
 type ListSessionsRequest struct {
@@ -258,6 +274,26 @@ const (
 type CancelTurnRequest struct {
 	SessionID string `json:"sessionId"`
 	RunID     uint64 `json:"runId,omitzero"` // 省略时取消当前运行
+}
+
+// ---- 旁白 ----
+
+type SendSidePromptRequest struct {
+	SessionID string         `json:"sessionId"`
+	Prompt    []ContentBlock `json:"prompt"`
+}
+
+type SendSidePromptResponse struct {
+	Run RunStateUpdate `json:"run,omitzero"`
+}
+
+type CancelSideTurnRequest struct {
+	SessionID string `json:"sessionId"`
+	RunID     uint64 `json:"runId,omitzero"` // 省略时取消当前旁白运行
+}
+
+type ClearSideChatRequest struct {
+	SessionID string `json:"sessionId"`
 }
 
 // ---- 配置项 ----

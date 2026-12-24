@@ -58,6 +58,7 @@ type session struct {
 	seqs        []int64
 	subscribers []*conn // 订阅该会话的连接
 	ids         int     // 已分配的消息 ID 数
+	side        sideChat
 }
 
 // busy 是占用会话的操作。删除不关联可取消的运行。
@@ -94,7 +95,8 @@ func (c *Core) create(req protocol.NewSessionRequest) (*session, error) {
 		tools: toolList, staticUsage: staticUsage,
 		usageRaw:   staticUsage,
 		usageModel: model.Ref, usageValid: true,
-		skills: resources.Skills, diagnostics: resources.Diagnostics}, nil
+		skills: resources.Skills, diagnostics: resources.Diagnostics,
+		side: sideChat{gen: 1}}, nil
 }
 
 // checkSessionType 检查建会话请求里的类型与属主：类型缺省是普通会话；定时任务的会话必须有
@@ -125,7 +127,8 @@ func (c *Core) load(ctx context.Context, id string) (*session, error) {
 		return nil, err
 	}
 	s := &session{id: id, core: c, cwd: info.Cwd, saved: true, seq: info.LastSeq,
-		sessionType: protocol.SessionType(info.Type), ownerID: info.OwnerID}
+		sessionType: protocol.SessionType(info.Type), ownerID: info.OwnerID,
+		side: sideChat{gen: 1}}
 	for _, r := range records {
 		m, err := c.decodeWithImages(ctx, id, r)
 		if err != nil {
@@ -319,7 +322,8 @@ func (s *session) subscribed(cn *conn) bool {
 func (s *session) idle() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.subscribers) == 0 && s.busy == nil && !s.configuring && len(s.queue.Items) == 0
+	return len(s.subscribers) == 0 && s.busy == nil && s.side.turn == nil && s.side.active == 0 &&
+		!s.configuring && len(s.queue.Items) == 0
 }
 
 // broadcast 把更新推送给每个订阅该会话的连接。
@@ -381,6 +385,7 @@ func (s *session) state(title string) protocol.SessionState {
 		Capabilities: protocol.BuiltinCapabilities(), Cwd: s.cwd, Title: title,
 		Commands: commands(s.skills), Diagnostics: s.diagnostics,
 		Usage: s.usage(), Run: s.runState, Queue: s.queueSnapshot(),
+		SideChat: s.sideStateLocked(),
 	}
 }
 
@@ -433,9 +438,12 @@ func (s *session) publishUsage() {
 	s.broadcast(protocol.UsageUpdate{Usage: usageOf(window, modelRef, raw, msgs)})
 }
 
-// commands 是可用的斜杠命令：/compact，加上会话的技能。
+// commands 是可用的斜杠命令：/compact、/btw，加上会话的技能。
 func commands(list []skills.Skill) []protocol.Command {
-	commands := []protocol.Command{{Name: "compact", Description: "把较早的对话压缩成摘要"}}
+	commands := []protocol.Command{
+		{Name: "compact", Description: "把较早的对话压缩成摘要"},
+		{Name: "btw", Description: "在只读旁白中提问", Input: &protocol.CommandInput{Hint: "问题"}},
+	}
 	for _, s := range list {
 		commands = append(commands, protocol.Command{
 			Name: s.Name, Description: s.Description, Input: &protocol.CommandInput{Hint: "参数"},
@@ -451,7 +459,7 @@ func (s *session) begin() (end func(), err error) {
 	if s.runState.Invalidated {
 		return nil, protocol.ErrNotFound
 	}
-	if s.busy != nil {
+	if s.busy != nil || s.side.turn != nil || s.side.active > 0 {
 		return nil, protocol.ErrBusy
 	}
 	s.busy = &busy{}

@@ -372,6 +372,9 @@ type Input struct {
 	MaxRequests int
 	// CacheTTL 是全局默认前缀缓存失效时间；为 0 时不按空闲超时触发批量工具输出折叠。
 	CacheTTL time.Duration
+	// DisableContextMaintenance 为真时跳过工具输出折叠、预压缩与超限恢复压缩，
+	// 供旁白保持主会话上下文快照与前缀缓存不变。
+	DisableContextMaintenance bool
 	// ReadModel 在准备后续对话请求时成对读取模型和思考深度。首个请求使用初始值。
 	ReadModel func() (Model, ThinkingLevel)
 	// PollPrompts 按下一次请求的图片支持情况取本轮的新消息。ending 表示没有工具需要继续，

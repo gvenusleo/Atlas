@@ -61,6 +61,7 @@ func (a *App) statusRow(ch *chat) {
 func (a *App) agentPicker(ch *chat) {
 	show := func() bool {
 		ch.stateRev.Get()
+		ch.side.Rev.Get()
 		a.agentsRev.Get()
 		return ch.fresh() && a.hasExternalAgents()
 	}
@@ -432,6 +433,7 @@ func (a *App) folder(ch *chat) {
 	)
 	mode := func() folderMode {
 		ch.stateRev.Get()
+		ch.side.Rev.Get()
 		if !ch.cwdGone && a.inRepo(ch) {
 			return folderGit
 		}
@@ -450,6 +452,7 @@ func (a *App) folder(ch *chat) {
 		case folderGit:
 			label := func() string {
 				ch.stateRev.Get()
+				ch.side.Rev.Get()
 				if ch.fresh() {
 					return "选择工作目录"
 				}

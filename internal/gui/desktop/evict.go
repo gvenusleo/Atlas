@@ -3,6 +3,7 @@ package desktop
 import (
 	"cmp"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -82,12 +83,14 @@ func (a *App) canEvictChat(ch *chat) bool {
 	if ch.agentID != "" && !ch.caps.CanReload {
 		return false
 	}
-	if ch.run.Running || ch.loading || ch.paging || ch.choosing || ch.loadingRetry ||
+	if ch.run.Running || ch.side.Run.Running || ch.side.Sending ||
+		ch.loading || ch.paging || ch.choosing || ch.loadingRetry ||
 		ch.refreshingOptions != 0 || ch.resuming || ch.preparing != 0 {
 		return false
 	}
 	if len(ch.submissions) != 0 || len(ch.failedDrafts) != 0 ||
-		len(ch.queue.Items) != 0 || ch.queueEditing != nil || ch.hasDraft() {
+		len(ch.queue.Items) != 0 || ch.queueEditing != nil || ch.hasDraft() ||
+		strings.TrimSpace(ch.side.InputSig.Peek()) != "" {
 		return false
 	}
 	if ch.job != nil && (ch.job.sending || !ch.job.titled && ch.err == "") {

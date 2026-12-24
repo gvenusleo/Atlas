@@ -12,6 +12,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"net/http"
 	"slices"
@@ -187,7 +188,22 @@ func (c *Core) open(
 	defer done()
 	info, err := c.db.Get(ctx, id)
 	if err != nil {
-		return response, mapStoreError(err)
+		if !errors.Is(err, store.ErrNotFound) {
+			return response, mapStoreError(err)
+		}
+		// 未落库但仍在内存中的草稿会话（例如移动端仅发过旁白后断连重连）允许直接重新订阅。
+		s, lookErr := c.lookup(id)
+		if lookErr != nil {
+			return response, protocol.ErrNotFound
+		}
+		options, optErr := s.options()
+		if optErr != nil {
+			return response, optErr
+		}
+		state, seq, subErr := s.subscribe(cn, "")
+		return protocol.OpenSessionResponse{
+			ConfigOptions: options, State: state, LastSeq: seq,
+		}, subErr
 	}
 	s, err := c.lookup(id)
 	if err != nil {

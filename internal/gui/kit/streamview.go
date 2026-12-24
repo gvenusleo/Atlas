@@ -113,6 +113,7 @@ type StreamViewOptions struct {
 	RenderPictures func(pics []*Picture, user bool)
 	OnOpenFile     func(path string, line int)
 	OnRefillInput  func(text string)
+	OnRefillReply  func(text string)
 }
 
 func (o *StreamViewOptions) holdPlace() {
@@ -509,16 +510,8 @@ func renderUserActions(it *Item, opts *StreamViewOptions) {
 			ui.Show(func() bool { return it.TextSig.Get() != "" }, func() {
 				CopyActionButton(func() string { return it.TextSig.Peek() }, btnSize)
 				if opts.OnRefillInput != nil {
-					ui.ButtonBase().Key("refill-input").Label("填入输入框").Tooltip("填入输入框").
-						OnClick(func() { opts.OnRefillInput(it.TextSig.Peek()) }).
-						Style(
-							s.Width(btnSize), s.Height(btnSize), s.Radius(RadiusSM),
-							s.Align(s.Center), s.Justify(s.Center),
-							s.Hover(s.Background(TokenFillHover)),
-							s.Pressed(s.Background(TokenFillPressed)),
-						).Children(func() {
-						ui.Icon(PencilIcon).Style(s.FontSize(IconSM), s.TextColor(s.Palette.TextMuted))
-					})
+					refillActionButton("填入输入框", func() string { return it.TextSig.Peek() },
+						btnSize, opts.OnRefillInput)
 				}
 			})
 		})
@@ -567,7 +560,29 @@ func renderAssistantActions(rg *ReplyGroup, opts *StreamViewOptions) {
 				return text
 			}
 			CopyActionButton(getText, btnSize)
+			if opts.OnRefillReply != nil {
+				refillActionButton("填入主输入框", getText, btnSize, opts.OnRefillReply)
+			}
 		})
+	})
+}
+
+func refillActionButton(
+	label string, getText func() string, btnSize float32, onRefill func(string),
+) {
+	ui.ButtonBase().Key("refill-input").Label(label).Tooltip(label).
+		OnClick(func() {
+			if text := getText(); text != "" {
+				onRefill(text)
+			}
+		}).
+		Style(
+			s.Width(btnSize), s.Height(btnSize), s.Radius(RadiusSM),
+			s.Align(s.Center), s.Justify(s.Center),
+			s.Hover(s.Background(TokenFillHover)),
+			s.Pressed(s.Background(TokenFillPressed)),
+		).Children(func() {
+		ui.Icon(PencilIcon).Style(s.FontSize(IconSM), s.TextColor(s.Palette.TextMuted))
 	})
 }
 

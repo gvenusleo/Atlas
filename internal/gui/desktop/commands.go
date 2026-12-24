@@ -48,15 +48,19 @@ func (ch *chat) findCommandCompletion(text string, caret, end int) completion {
 		if !strings.HasPrefix(strings.ToLower(name), prefix) {
 			continue
 		}
+		isBTW := cmd.Name == "btw" && ch.caps.SideChat
 		builtinNoInput := ch.agentID == "" && cmd.Input == nil
 		if builtinNoInput && (!standalone || len(ch.attachments) != 0 || editingInTurn) {
+			continue
+		}
+		if isBTW && (!standalone || len(ch.attachments) != 0 || ch.queueEditing != nil) {
 			continue
 		}
 		opt := option{name: name, hint: cmd.Description, insert: name + separator}
 		if !builtinNoInput {
 			opt.insert = name + cmp.Or(separator, " ")
 		}
-		if ch.agentID == "" && cmd.Input != nil {
+		if ch.agentID == "" && cmd.Input != nil && !isBTW {
 			opt.tag = "Skill"
 		} else if cmd.Input != nil && cmd.Input.Hint != "" {
 			opt.tag = cmd.Input.Hint

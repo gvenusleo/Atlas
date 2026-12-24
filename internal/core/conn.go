@@ -165,8 +165,12 @@ func (c *conn) DeleteSession(ctx context.Context, req protocol.DeleteSessionRequ
 	if s != nil {
 		s.mu.Lock()
 		s.runState.Invalidated = true
+		sideSubs, sideTerm := s.invalidateSideChatLocked()
 		s.mu.Unlock()
 		c.core.forget(s)
+		if sideTerm != nil {
+			s.deliverRaw(sideSubs, *sideTerm)
+		}
 	}
 	return nil
 }
@@ -253,6 +257,53 @@ func (c *conn) CancelTurn(_ context.Context, req protocol.CancelTurnRequest) err
 		return err
 	}
 	s.cancelTurn(req.RunID)
+	return nil
+}
+
+func (c *conn) SendSidePrompt(
+	_ context.Context, req protocol.SendSidePromptRequest,
+) (protocol.SendSidePromptResponse, error) {
+	end, err := c.core.begin()
+	if err != nil {
+		return protocol.SendSidePromptResponse{}, err
+	}
+	defer end()
+	s, err := c.session(req.SessionID)
+	if err != nil {
+		return protocol.SendSidePromptResponse{}, err
+	}
+	run, err := s.sendSidePrompt(req.Prompt)
+	if err != nil {
+		return protocol.SendSidePromptResponse{}, err
+	}
+	return protocol.SendSidePromptResponse{Run: run}, nil
+}
+
+func (c *conn) CancelSideTurn(_ context.Context, req protocol.CancelSideTurnRequest) error {
+	end, err := c.core.begin()
+	if err != nil {
+		return err
+	}
+	defer end()
+	s, err := c.session(req.SessionID)
+	if err != nil {
+		return err
+	}
+	s.cancelSideTurn(req.RunID)
+	return nil
+}
+
+func (c *conn) ClearSideChat(_ context.Context, req protocol.ClearSideChatRequest) error {
+	end, err := c.core.begin()
+	if err != nil {
+		return err
+	}
+	defer end()
+	s, err := c.session(req.SessionID)
+	if err != nil {
+		return err
+	}
+	s.clearSideChat()
 	return nil
 }
 

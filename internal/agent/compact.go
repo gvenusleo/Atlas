@@ -112,6 +112,9 @@ type compactor struct {
 
 // prepareRequest 按需要执行批处理工具结果折叠，再按上下文大小决定是否预压缩。
 func (c *compactor) prepareRequest(ctx context.Context, keepMessages int) {
+	if c.r.DisableContextMaintenance {
+		return
+	}
 	window := c.r.Model.ContextWindow
 	maybeMask(c.r, keepMessages, !c.failed && window > 0)
 	if c.failed || window <= 0 {

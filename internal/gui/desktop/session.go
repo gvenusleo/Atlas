@@ -15,6 +15,7 @@ import (
 
 	"github.com/egoist/mygo"
 
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
@@ -48,11 +49,15 @@ func (a *App) leave() bool {
 		return true
 	}
 	setSig(ch.usageOpen, false)
-	if !ch.fresh() {
+	if !ch.unsavedDraft() {
 		return true
 	}
 	if ch.choosing {
 		a.showToast("请等待模型配置完成")
+		return false
+	}
+	if ch.side.Run.Running || ch.side.Sending || ch.side.Clearing {
+		a.showToast("旁白正在回复中，请稍候")
 		return false
 	}
 	if n := ch.dirtyTabs(); n > 0 {
@@ -801,6 +806,8 @@ func (a *App) restartWith(ch *chat, lazy bool) {
 	ch.id, ch.ready, ch.err, ch.options, ch.commands = "", false, "", nil, nil
 	ch.starting, ch.plans = false, nil
 	setSig(ch.planOpen, false)
+	ch.side.Reset()
+	setSig(ch.side.OpenSig, false)
 	ch.cwdGone = false
 	ch.usage = protocol.Usage{}
 	setSig(ch.usageOpen, false)
@@ -980,6 +987,25 @@ func (a *App) cancelTurn(ch *chat) {
 
 // send 记下按键时看到的轮次。运行中仍可继续输入，由 sendNext 按提交顺序交给核心。
 func (a *App) send(ch *chat, text string, nextTurn bool) bool {
+	if q, ok := kit.ParseBTW(text); ok {
+		externalBTW := !ch.caps.SideChat && slices.ContainsFunc(ch.commands, func(c protocol.Command) bool {
+			return c.Name == "btw"
+		})
+		if !externalBTW {
+			if !a.ensureSideChatReady(ch) {
+				return false
+			}
+			if len(ch.attachments) > 0 {
+				a.showToast("旁白暂不支持附件")
+				return false
+			}
+			if q == "" {
+				a.openSideChat(ch)
+				return true
+			}
+			return a.sendSidePrompt(ch, q)
+		}
+	}
 	draft := promptDraft{input: text, attachments: ch.attachments}
 	prompt := draftPrompt(strings.TrimSpace(text), draft.attachments)
 	if !a.submitPrompt(ch, draft, prompt, nextTurn) {

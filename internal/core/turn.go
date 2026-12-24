@@ -213,10 +213,18 @@ func (s *session) finishTurn(t *turn, state protocol.RunStateUpdate) *turn {
 	s.busy = nil
 	state.Version = s.core.versions.Add(1)
 	s.runState = state
+	var sideSubs []*conn
+	var sideTerm *protocol.SideChatUpdate
+	if state.Invalidated {
+		sideSubs, sideTerm = s.invalidateSideChatLocked()
+	}
 	saved := s.saved
 	s.mu.Unlock()
 	if state.Invalidated {
 		s.core.forget(s)
+	}
+	if sideTerm != nil {
+		s.deliverRaw(sideSubs, *sideTerm)
 	}
 	if queue != nil {
 		s.broadcast(*queue)

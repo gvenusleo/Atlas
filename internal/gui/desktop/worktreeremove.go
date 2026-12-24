@@ -108,7 +108,8 @@ func chatWorktreeUseReason(ch *chat, root string) string {
 		switch {
 		case ch.loading || ch.paging:
 			return "请等待会话或历史记录加载完成"
-		case ch.run.Running || len(ch.submissions) > 0 || len(ch.queue.Items) > 0 || ch.resuming:
+		case ch.run.Running || ch.side.Run.Running || ch.side.Sending ||
+			len(ch.submissions) > 0 || len(ch.queue.Items) > 0 || ch.resuming:
 			return "这棵工作树有运行中的会话或待发消息"
 		case len(ch.terms) > 0:
 			return "请先关闭这棵工作树中的终端"

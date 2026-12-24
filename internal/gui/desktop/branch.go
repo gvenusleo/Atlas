@@ -120,7 +120,8 @@ func (a *App) branchHasWrites(cwd string) bool {
 
 func (a *App) branchBusySession(ch *chat) (string, bool) {
 	busy := func(other *chat) bool {
-		if !other.run.Running && len(other.submissions) == 0 && !other.resuming &&
+		if !other.run.Running && !other.side.Run.Running && !other.side.Sending &&
+			len(other.submissions) == 0 && !other.resuming &&
 			(other.job == nil || !other.inFlight()) {
 			return false
 		}

@@ -52,6 +52,7 @@ func (a *App) worktreeMenu(ch *chat, anchor ui.Element) {
 			menuState := ui.NewMemoFunc(func() wtMenuState {
 				_ = a.wtRev.Get()
 				ch.stateRev.Get()
+				ch.side.Rev.Get()
 				st := wtMenuState{
 					fresh:  ch.fresh(),
 					busy:   a.worktreeBusy(),
