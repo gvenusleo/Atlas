@@ -148,8 +148,8 @@ func (a *App) sideChatRow(
 		})
 		return
 	}
-	colPad := chatRowPadding(cb, r, rows)
-	col := ui.Column().Style(marginAttr, s.Padding(0, space3), colPad)
+	colPad := chatRowPadding(cb, r, rows, space3)
+	col := ui.Column().Style(marginAttr, colPad)
 	if cb.Reply != nil {
 		bindReplyRow(col, cb.Reply, cb.ID)
 	}

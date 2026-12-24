@@ -19,16 +19,21 @@ var (
 		s.Background(TokenFillSubtle), s.BorderWidth(1),
 		s.BorderColor(TokenBorderSubtle), s.Overflow(s.Clip),
 		s.Align(s.Center),
+		s.Hover(s.Background(TokenFillHover)),
+		s.Pressed(s.Background(TokenFillPressed)),
 	)
 	sideBarMainBtnStyle = s.Of(
 		s.NoShrink(false), s.Shrink(1), s.Grow(1), s.MinWidth(0),
 		s.Align(s.Center), s.Gap(Space2), s.Padding(Space2, Space3),
-		s.Hover(s.Background(TokenFillHover)),
-		s.Pressed(s.Background(TokenFillPressed)),
 	)
 	sideBarMainTouchBtnStyle = s.Of(
 		sideBarMainBtnStyle,
 		s.MinHeight(planTouchMinH),
+	)
+	sideBarClearStyle = s.Of(
+		s.Radius(RadiusSM), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+		s.Hover(s.Background(TokenFillSelected)),
+		s.Pressed(s.Background(TokenFillPressed)),
 	)
 	sideBannerCloseStyle = s.Of(
 		s.Radius(RadiusSM), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
@@ -355,7 +360,7 @@ func drawSideChatBarRow(sc *SideChat, touchMode bool, onOpen, onClear func()) {
 		})
 		ui.ButtonBase().Key("side-chat-bar-clear").Label("清空旁白").Tooltip("清空旁白").
 			OnClick(onClear).
-			Style(sideBannerCloseStyle, s.Width(clearSize), s.Height(clearSize),
+			Style(sideBarClearStyle, s.Width(clearSize), s.Height(clearSize),
 				s.Margin(0, Space1, 0, 0)).Children(func() {
 			ui.Icon(CloseIcon).Style(s.FontSize(iconSize), s.TextColor(s.Palette.TextMuted))
 		})

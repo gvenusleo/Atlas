@@ -717,8 +717,10 @@ func chatRowMargin(r ui.ListRow, rows *ui.Memo[[]*chatBlock], edge float32) s.At
 	})
 }
 
-// chatRowPadding 统一主对话与旁白各消息块的垂直内边距，避免同一回复相邻段落间产生悬停空隙。
-func chatRowPadding(cb *chatBlock, r ui.ListRow, rows *ui.Memo[[]*chatBlock]) s.Attr {
+// chatRowPadding 统一主对话与旁白各消息块的内边距，避免同一回复相邻段落间产生悬停空隙。
+func chatRowPadding(
+	cb *chatBlock, r ui.ListRow, rows *ui.Memo[[]*chatBlock], padX float32,
+) s.Attr {
 	switch cb.Kind {
 	case kit.BlockReplyPart:
 		return s.Padding(func() s.Edges {
@@ -728,12 +730,12 @@ func chatRowPadding(cb *chatBlock, r ui.ListRow, rows *ui.Memo[[]*chatBlock]) s.
 					padTop = space2 + 2
 				}
 			}
-			return s.Pad(padTop, 0, 0, 0)
+			return s.Pad(padTop, padX, 0, padX)
 		})
 	case kit.BlockReplyActions:
-		return s.Padding(0, 0, space1+1, 0)
+		return s.Padding(0, padX, space1+1, padX)
 	default:
-		return s.Padding(space1+1, 0)
+		return s.Padding(space1+1, padX)
 	}
 }
 
@@ -759,7 +761,7 @@ func (a *App) messageRow(
 		})
 		return
 	}
-	colPad := chatRowPadding(cb, r, rows)
+	colPad := chatRowPadding(cb, r, rows, 0)
 	ui.Row().Style(s.Justify(s.Center), marginAttr, s.Padding(0, gutter)).Children(func() {
 		col := ui.Column().Style(s.Grow(1), s.MinWidth(0), s.MaxWidth(contentWidth), colPad)
 		if cb.Reply != nil {
