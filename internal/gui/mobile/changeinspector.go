@@ -43,14 +43,12 @@ type mobileDiffView struct {
 	diff             *editor.DiffState
 	firstHunkPending bool
 	rev              *ui.Signal[int]
-	hunkRev          *ui.Signal[int]
 }
 
 func newMobileDiffView(rel string) *mobileDiffView {
 	return &mobileDiffView{
-		rel:     rel,
-		rev:     ui.NewSignal(0),
-		hunkRev: ui.NewSignal(0),
+		rel: rel,
+		rev: ui.NewSignal(0),
 	}
 }
 

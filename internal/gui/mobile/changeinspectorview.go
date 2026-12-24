@@ -644,12 +644,7 @@ func (a *App) inspectorDiffWSNoDiffCard(
 func (a *App) inspectorDiffText(c *ui.Context, dv *mobileDiffView) {
 	dv.diff.Theme = kit.CanvasCodeTheme(a.peekScheme())
 	dv.diff.Font = editor.Font{Family: mCodeFontFamily, Size: mCodeSize}
-	el := editor.DiffView(dv.diff).Style(s.Width(s.Fill), s.Height(s.Fill))
-	el.OnPointer(func(ev ui.PointerEvent) {
-		if ev.Kind == ui.PointerRelease {
-			c.Post(func() { bump(dv.hunkRev) })
-		}
-	})
+	editor.DiffView(dv.diff).Style(s.Width(s.Fill), s.Height(s.Fill))
 	ui.Watch(func() bool {
 		return !dv.diff.Comparing()
 	}, func(ready, _ bool) {
@@ -657,7 +652,6 @@ func (a *App) inspectorDiffText(c *ui.Context, dv *mobileDiffView) {
 			dv.firstHunkPending = false
 			dv.diff.GoToHunk(0)
 			bump(dv.rev)
-			bump(dv.hunkRev)
 		}
 	})
 	if dv.firstHunkPending {
@@ -666,7 +660,6 @@ func (a *App) inspectorDiffText(c *ui.Context, dv *mobileDiffView) {
 				dv.firstHunkPending = false
 				dv.diff.GoToHunk(0)
 				bump(dv.rev)
-				bump(dv.hunkRev)
 			}
 		})
 	}
@@ -782,19 +775,16 @@ func (a *App) inspectorDiffNavButtons(
 			func() { a.stepInspectorChange(ch, 1) })
 		ui.Show(func() bool {
 			dv.rev.Get()
-			dv.hunkRev.Get()
 			return dv.diff != nil && !dv.diff.Comparing() && len(dv.diff.Hunks()) > 1
 		}, func() {
 			diffFooterIconBtn("上一处改动", kit.ArrowUpIcon, false, func() {
 				if dv.diff != nil {
 					dv.diff.Run(editor.PreviousHunk)
-					bump(dv.hunkRev)
 				}
 			})
 			diffFooterIconBtn("下一处改动", kit.ArrowDownIcon, false, func() {
 				if dv.diff != nil {
 					dv.diff.Run(editor.NextHunk)
-					bump(dv.hunkRev)
 				}
 			})
 		})
