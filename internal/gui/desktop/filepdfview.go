@@ -59,7 +59,7 @@ func pdfOutlineToggle(tb *fileTab) {
 		}
 		noDoc := func() bool { return pt.stateSig.Get().PageCount == 0 }
 		outlineOpen := func() bool { return !pt.outlineHiddenSig.Get() }
-		uiIconButton(listIcon, "文档大纲", barButton, outlineOpen, noDoc, pt.toggleOutline).
+		uiIconButton(outlineIcon, "文档大纲", barButton, outlineOpen, noDoc, pt.toggleOutline).
 			Key("pdf-outline-toggle").Style(s.NoShrink(true))
 	})
 }
