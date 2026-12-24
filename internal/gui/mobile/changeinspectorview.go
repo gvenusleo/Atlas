@@ -155,7 +155,7 @@ func (a *App) inspectorChangeBodySwitch(
 func (a *App) inspectorChangeToolbar(ins *mobileInspector) {
 	ui.Column().Style(
 		s.Width(s.Fill), s.NoShrink(true),
-		s.Padding(kit.Space2, kit.Space4, kit.Space2, kit.Space4), s.Gap(kit.Space2),
+		s.Padding(kit.Space3, kit.Space4, kit.Space2, kit.Space4), s.Gap(kit.Space2),
 	).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(kit.Space2)).Children(func() {
 			a.inspectorScopeTrigger(ins)
@@ -167,7 +167,9 @@ func (a *App) inspectorChangeToolbar(ins *mobileInspector) {
 			ins.changeListRev.Get()
 			return len(ins.set.Files) > 0
 		}, func() {
-			mSearchField(ins.changeFilter, "筛选更改路径…", "筛选更改路径")
+			mSearchField(ins.changeFilter, "筛选更改路径…", "筛选更改路径").Style(
+				s.Height(mCompactBtnH), s.Radius(kit.RadiusSM),
+			)
 		})
 	})
 }
@@ -192,13 +194,10 @@ func (a *App) inspectorScopeTrigger(ins *mobileInspector) {
 				a.changeBasePicking.Set(false)
 				a.changeScopeOpen.Set(true)
 			}).Style(
-			s.Height(mPillHeight), s.Padding(0, kit.Space3), s.Radius(kit.RadiusMD),
-			s.Background(kit.TokenFillSubtle),
-			s.BorderWidth(1), s.BorderColor(kit.TokenBorderSubtle),
-			s.Align(s.Center), s.Gap(kit.Space1), s.MinWidth(0),
+			mInspectorCtrlStyle,
+			s.Padding(0, kit.Space2),
+			s.Gap(kit.Space1), s.MinWidth(0),
 			s.NoShrink(false), s.Shrink(1),
-			s.Hover(s.Background(kit.TokenFillHover)),
-			s.Pressed(s.Background(kit.TokenFillPressed)),
 		).Children(func() {
 			ui.Text(labelFn).Style(
 				s.FontSize(mCaptionSize), s.FontWeight(s.Medium),
@@ -216,46 +215,51 @@ func (a *App) inspectorChangeSummaryBadges(ins *mobileInspector) {
 		ins.changeListRev.Get()
 		return len(ins.set.Files) > 0
 	}, func() {
-		ui.Row().Style(
-			s.Height(mBadgeHeight), s.Padding(0, kit.Space2),
-			s.Radius(kit.RadiusXS), s.Background(kit.TokenFillSubtle),
-			s.Align(s.Center), s.NoShrink(true),
-		).Children(func() {
-			ui.Text(func() string {
+		ui.Row().Style(s.Align(s.Center), s.Gap(kit.Space1), s.NoShrink(true)).Children(func() {
+			ui.Row().Style(
+				s.Height(mInspectorBarH), s.Padding(0, kit.Space2),
+				s.Radius(kit.RadiusXS), s.Background(kit.TokenFillSubtle),
+				s.Align(s.Center), s.NoShrink(true),
+			).Children(func() {
+				ui.Text(func() string {
+					ins.changeListRev.Get()
+					return strconv.Itoa(len(ins.set.Files))
+				}).Style(
+					s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
+					s.SingleLine(true),
+				)
+			})
+			ui.Show(func() bool {
 				ins.changeListRev.Get()
-				return strconv.Itoa(len(ins.set.Files))
-			}).Style(
-				s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
-			)
+				return ins.set.TotalAdded+ins.set.TotalRemoved > 0
+			}, func() {
+				kit.DiffPillSized(func() (int, int) {
+					ins.changeListRev.Get()
+					return ins.set.TotalAdded, ins.set.TotalRemoved
+				}, mInspectorBarH, mCaptionSize)
+			})
 		})
-	})
-	ui.Show(func() bool {
-		ins.changeListRev.Get()
-		return ins.set.TotalAdded+ins.set.TotalRemoved > 0
-	}, func() {
-		kit.DiffPillSized(func() (int, int) {
-			ins.changeListRev.Get()
-			return ins.set.TotalAdded, ins.set.TotalRemoved
-		}, mBadgeHeight, mCaptionSize)
 	})
 }
 
 func (a *App) inspectorFlatListToggle(ins *mobileInspector) {
-	ui.ButtonBase().Label(func() string {
+	isFlat := func() bool {
 		ins.changeListRev.Get()
-		if ins.flatList {
+		return ins.flatList
+	}
+	ui.ButtonBase().Label(func() string {
+		if isFlat() {
 			return "切换为目录树"
 		}
 		return "切换为平铺列表"
 	}).OnClick(func() {
 		ins.flatList = !ins.flatList
 		bump(ins.changeListRev)
-	}).Style(mCompactIconBtnStyle).Children(func() {
+	}).Style(mInspectorToggleBtnStyle, s.When(isFlat, kit.ActiveFillStyle)).Children(func() {
 		ui.Icon(kit.ListIcon).Style(
 			s.FontSize(mIconSM),
 			s.TextColor(func() s.Color {
-				ins.changeListRev.Get()
-				if ins.flatList {
+				if isFlat() {
 					return s.Palette.Accent
 				}
 				return s.Palette.TextMuted
@@ -368,7 +372,6 @@ func (a *App) inspectorChangeListRows(
 		s.Padding(func() s.Edges {
 			return s.Pad(0, kit.Space2, max(kit.Space4, safe.Get().Bottom), kit.Space2)
 		}),
-		s.Gap(kit.Space1),
 	).Children(func() {
 		ui.Show(isFlat, func() {
 			ui.For(orderMemo, func(rel string) string { return rel }, func(rel string) {
@@ -400,9 +403,9 @@ func (a *App) renderCompactChangeNodes(
 				ins.changeOpenDirs.Add(node)
 			}
 		}).Style(
-			s.Width(s.Fill), s.MinHeight(mDrawerRowH),
+			s.Width(s.Fill), s.MinHeight(mTreeRowH),
 			s.Padding(kit.Space1, kit.Space2, kit.Space1, kit.Space2+indent),
-			s.Radius(kit.RadiusMD), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),
+			s.Radius(kit.RadiusSM), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),
 			s.Hover(s.Background(kit.TokenFillHover)),
 			s.Pressed(s.Background(kit.TokenFillPressed)),
 		).Children(func() {
@@ -443,9 +446,9 @@ func (a *App) inspectorChangeRow(
 	ui.ButtonBase().Key("chg-file-"+rel).Label(rel).OnClick(func() {
 		a.openInspectorChange(ch, rel)
 	}).Style(
-		s.Width(s.Fill), s.MinHeight(mRowHeight),
+		s.Width(s.Fill), s.MinHeight(mTreeRowH),
 		s.Padding(kit.Space1, kit.Space2, kit.Space1, kit.Space2+indent),
-		s.Radius(kit.RadiusMD), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),
+		s.Radius(kit.RadiusSM), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),
 		s.Hover(s.Background(kit.TokenFillHover)),
 		s.Pressed(s.Background(kit.TokenFillPressed)),
 	).Children(func() {
@@ -477,7 +480,7 @@ func (a *App) inspectorChangeRow(
 			kit.DiffPillSized(func() (int, int) {
 				chg := chgFn()
 				return chg.Added, chg.Removed
-			}, mBadgeHeight, mCaptionSize)
+			}, mRowBadgeH, kit.CaptionSize)
 		})
 		ui.Text(func() string { return chgFn().Kind.Letter() }).Style(
 			s.FontSize(mCaptionSize), s.FontWeight(s.Semibold),
