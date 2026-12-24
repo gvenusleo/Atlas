@@ -137,9 +137,11 @@ func (a *App) inspectorFilesListBody(
 	root.Children(func() {
 		ui.Box().Style(
 			s.Width(s.Fill), s.NoShrink(true),
-			s.Padding(kit.Space2, kit.Space4, kit.Space2, kit.Space4),
+			s.Padding(kit.Space3, kit.Space4, kit.Space2, kit.Space4),
 		).Children(func() {
-			mSearchField(ins.fileFilter, "搜索工作区文件…", "搜索工作区文件")
+			mSearchField(ins.fileFilter, "搜索工作区文件…", "搜索工作区文件").Style(
+				s.Height(mCompactBtnH), s.Radius(kit.RadiusSM),
+			)
 		})
 		ui.Show(func() bool {
 			return strings.TrimSpace(ins.fileFilter.Get()) != ""
@@ -184,7 +186,6 @@ func (a *App) inspectorFileSearchList(
 					s.Padding(func() s.Edges {
 						return s.Pad(0, kit.Space2, max(kit.Space4, safe.Get().Bottom), kit.Space2)
 					}),
-					s.Gap(kit.Space1),
 				).Children(func() {
 					for _, rel := range ins.searchResults {
 						a.inspectorFileSearchRow(ch, rel)
@@ -200,9 +201,9 @@ func (a *App) inspectorFileSearchRow(ch *chatSession, rel string) {
 	ui.ButtonBase().Key("file-hit-"+rel).Label(rel).OnClick(func() {
 		a.openInspectorFile(ch, rel, 0)
 	}).Style(
-		s.Width(s.Fill), s.MinHeight(mRowHeight),
+		s.Width(s.Fill), s.MinHeight(mTreeRowH),
 		s.Padding(kit.Space1, kit.Space2, kit.Space1, kit.Space2),
-		s.Radius(kit.RadiusMD), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),
+		s.Radius(kit.RadiusSM), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),
 		s.Hover(s.Background(kit.TokenFillHover)),
 		s.Pressed(s.Background(kit.TokenFillPressed)),
 	).Children(func() {
@@ -275,7 +276,6 @@ func (a *App) inspectorFileTreeList(
 								0, kit.Space2, max(kit.Space4, safe.Get().Bottom), kit.Space2,
 							)
 						}),
-						s.Gap(kit.Space1),
 					).Children(func() {
 						a.renderInspectorDirChildren(ch, ins, "", 0)
 					})
@@ -327,9 +327,9 @@ func (a *App) renderInspectorDirRow(
 		ui.ButtonBase().Key("ft-dir-"+p).Label(path.Base(p)).OnClick(func() {
 			a.toggleInspectorDir(ch, p)
 		}).Style(
-			s.Width(s.Fill), s.MinHeight(mDrawerRowH),
+			s.Width(s.Fill), s.MinHeight(mTreeRowH),
 			s.Padding(kit.Space1, kit.Space2, kit.Space1, kit.Space2+indent),
-			s.Radius(kit.RadiusMD), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),
+			s.Radius(kit.RadiusSM), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),
 			s.Hover(s.Background(kit.TokenFillHover)),
 			s.Pressed(s.Background(kit.TokenFillPressed)),
 		).Children(func() {
@@ -361,9 +361,9 @@ func (a *App) renderInspectorFileRow(ch *chatSession, p string, depth int) {
 	ui.ButtonBase().Key("ft-file-"+p).Label(path.Base(p)).OnClick(func() {
 		a.openInspectorFile(ch, p, 0)
 	}).Style(
-		s.Width(s.Fill), s.MinHeight(mDrawerRowH),
+		s.Width(s.Fill), s.MinHeight(mTreeRowH),
 		s.Padding(kit.Space1, kit.Space2, kit.Space1, kit.Space2+indent+kit.IconSM+kit.Space2),
-		s.Radius(kit.RadiusMD), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),
+		s.Radius(kit.RadiusSM), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),
 		s.Hover(s.Background(kit.TokenFillHover)),
 		s.Pressed(s.Background(kit.TokenFillPressed)),
 	).Children(func() {

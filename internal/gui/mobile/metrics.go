@@ -52,7 +52,10 @@ const (
 	mInspectorEdgeHotW = 24  // 详情态左缘右滑关闭热区宽度
 	mInspectorSegW     = 84  // 工作区顶栏「更改 / 文件」分段单项宽
 	mInspectorSegH     = 32  // 工作区顶栏分段控件高度（对齐 mPillHeight）
-	mBadgeHeight       = 24  // 移动端计数与增删行徽标统一高度
+	mInspectorBarH     = 28  // 更改工具栏控件与统计徽标统一高度（对齐 kit.ControlHeightMD）
+	mTreeRowH          = 36  // 更改与文件目录树紧凑行高
+	mBadgeHeight       = 24  // 更改详情顶栏增删徽标高度
+	mRowBadgeH         = 20  // 更改列表紧凑行尾增删徽标高度
 	mDiffFooterIconBtn = 36  // 更改详情底栏紧凑纯图标导航按钮边长
 	mDiffImageMaxH     = 280 // 更改对比图片卡片预览最大高度
 	mFileImageMaxH     = 420 // 文件图片预览最大高度
@@ -131,6 +134,19 @@ var (
 		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
 		s.Hover(s.Background(kit.TokenFillHover)),
 		s.Pressed(s.Background(kit.TokenFillPressed)),
+	)
+
+	mInspectorCtrlStyle = s.Of(
+		s.Height(mInspectorBarH), s.Radius(kit.RadiusSM),
+		s.Background(kit.TokenFillSubtle),
+		s.Align(s.Center),
+		s.Hover(s.Background(kit.TokenFillHover)),
+		s.Pressed(s.Background(kit.TokenFillPressed)),
+	)
+
+	mInspectorToggleBtnStyle = s.Of(
+		mInspectorCtrlStyle,
+		s.Width(mInspectorBarH), s.Justify(s.Center), s.NoShrink(true),
 	)
 
 	mComposerActions           = kit.NewComposerActionStyles(mComposerBtn)
