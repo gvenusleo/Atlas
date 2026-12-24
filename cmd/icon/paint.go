@@ -54,6 +54,22 @@ func (c *canvas) fill(src image.Image, shapes []poly, holes ...poly) {
 	c.z.Draw(c.img, c.img.Bounds(), src, image.Point{})
 }
 
+// erase 按 shapes 的覆盖率从画布上抹去对应区域，露出透明。
+func (c *canvas) erase(shapes ...poly) {
+	m := c.mask(shapes...)
+	for i, a := range m.Pix {
+		if a == 0 {
+			continue
+		}
+		keep := 255 - uint32(a)
+		p := c.img.Pix[i*4 : i*4+4]
+		p[0] = uint8((uint32(p[0])*keep + 127) / 255)
+		p[1] = uint8((uint32(p[1])*keep + 127) / 255)
+		p[2] = uint8((uint32(p[2])*keep + 127) / 255)
+		p[3] = uint8((uint32(p[3])*keep + 127) / 255)
+	}
+}
+
 // mask 把形状画成覆盖率遮罩。
 func (c *canvas) mask(shapes ...poly) *image.Alpha {
 	m := image.NewAlpha(c.img.Bounds())
