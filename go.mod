@@ -9,7 +9,7 @@ require (
 	github.com/caelyreth/untie v0.5.3
 	github.com/coder/acp-go-sdk v0.20.1-0.20261124145003-35272678141a
 	github.com/coder/websocket v1.8.17
-	github.com/egoist/mygo v1.0.0-beta.15.0.20261224061650-0e27f3b87aba
+	github.com/egoist/mygo v1.0.0-beta.15.0.20261224142124-7a209cbe2d04
 	github.com/firede/limu v0.6.0
 	github.com/gvenusleo/mygo-pdf v0.7.0
 	github.com/openai/openai-go/v3 v3.111.0
