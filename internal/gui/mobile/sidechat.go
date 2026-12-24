@@ -24,14 +24,14 @@ func (a *App) sideSupported(ch *chatSession) bool {
 
 // canSendSideChat 报告当前是否可向远端发起旁白请求。
 func (a *App) canSendSideChat(ch *chatSession) bool {
-	if ch == nil || a.client == nil || ch.loading || ch.sending || ch.side.Clearing ||
+	if ch == nil || a.client == nil || ch.loading || ch.side.Clearing ||
 		ch.invalidated || !a.sideSupported(ch) {
 		return false
 	}
 	if ch.id != "" {
 		return ch.ready
 	}
-	return strings.TrimSpace(ch.cwd) != ""
+	return !ch.sending && strings.TrimSpace(ch.cwd) != ""
 }
 
 // canOpenSideChat 报告当前是否允许展开旁白 Sheet（断连时允许查看已有缓存内容）。

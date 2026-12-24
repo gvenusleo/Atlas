@@ -133,24 +133,14 @@ func (a *App) sideChatRow(
 	ch *chat, cb *chatBlock, r ui.ListRow,
 	rows *ui.Memo[[]*chatBlock], attachedRun *ui.Memo[bool], runAlpha *ui.Animated,
 ) {
-	marginAttr := s.Margin(func() s.Edges {
-		i, n := r.Index(), len(rows.Get())
-		var top, bottom float32
-		if i == 0 {
-			top = space2
-		}
-		if i == n-1 {
-			bottom = space2
-		}
-		return s.Pad(top, 0, bottom, 0)
-	})
+	marginAttr := chatRowMargin(r, rows, space2)
 	if cb == runStatusRow {
 		ui.Column().Style(marginAttr, s.Padding(func() s.Edges {
-			padTop := float32(space1)
+			padTop := float32(space1 + 1)
 			if attachedRun.Get() {
 				padTop = 0
 			}
-			return s.Pad(padTop, space3, space1, space3)
+			return s.Pad(padTop, space3, space1+1, space3)
 		})).Children(func() {
 			kit.RunStatusView(ch.side.RunSig, &ch.side.LastRunText, func() bool {
 				return a.currentSig.Get() == ch && !a.showTasksSig.Get() && ch.side.OpenSig.Get()
@@ -158,7 +148,7 @@ func (a *App) sideChatRow(
 		})
 		return
 	}
-	colPad := sideRowPadding(cb, r, rows)
+	colPad := chatRowPadding(cb, r, rows)
 	col := ui.Column().Style(marginAttr, s.Padding(0, space3), colPad)
 	if cb.Reply != nil {
 		bindReplyRow(col, cb.Reply, cb.ID)
@@ -166,25 +156,6 @@ func (a *App) sideChatRow(
 	col.Children(func() {
 		kit.RenderBlock(cb, a.sideStreamViewOptions(ch))
 	})
-}
-
-func sideRowPadding(cb *chatBlock, r ui.ListRow, rows *ui.Memo[[]*chatBlock]) s.Attr {
-	switch cb.Kind {
-	case kit.BlockReplyPart:
-		return s.Padding(func() s.Edges {
-			padTop := float32(space1)
-			if i := r.Index(); i > 0 {
-				if all := rows.Get(); i < len(all) && all[i-1].Reply == cb.Reply {
-					padTop = space2
-				}
-			}
-			return s.Pad(padTop, 0, 0, 0)
-		})
-	case kit.BlockReplyActions:
-		return s.Padding(0, 0, space1, 0)
-	default:
-		return s.Padding(space1, 0)
-	}
 }
 
 func (a *App) sideStreamViewOptions(ch *chat) *kit.StreamViewOptions {

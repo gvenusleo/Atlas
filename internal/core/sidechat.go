@@ -65,6 +65,9 @@ func (s *session) sendSidePrompt(blocks []protocol.ContentBlock) (protocol.RunSt
 		since: time.Now(), ctx: ctx, cancel: cancel,
 	}
 	s.side.turn = t
+	if s.side.gen == 0 {
+		s.side.gen = 1
+	}
 	gen := s.side.gen
 	s.mu.Unlock()
 
@@ -76,7 +79,13 @@ func (s *session) sendSidePrompt(blocks []protocol.ContentBlock) (protocol.RunSt
 	in, modelUser, state, ok := s.activateSideTurn(t, gen, displayUser)
 	if !ok {
 		s.abortSideTurn(t)
-		return protocol.RunStateUpdate{}, context.Canceled
+		s.mu.Lock()
+		invalidated := s.runState.Invalidated
+		s.mu.Unlock()
+		if invalidated {
+			return protocol.RunStateUpdate{}, protocol.ErrNotFound
+		}
+		return protocol.RunStateUpdate{}, errors.New("旁白请求已取消")
 	}
 	s.core.working.Go(func() { s.runSideTurn(t, gen, in, modelUser, displayUser) })
 	return state, nil
@@ -99,6 +108,9 @@ func (s *session) prepareSidePrompt(
 		return agent.UserMessage{}, err
 	}
 	if err := s.ensureModel(t.ctx); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return agent.UserMessage{}, errors.New("旁白请求已取消")
+		}
 		return agent.UserMessage{}, err
 	}
 	s.mu.Lock()
@@ -106,8 +118,8 @@ func (s *session) prepareSidePrompt(
 	s.mu.Unlock()
 
 	displayUser, err := s.prepareUserPrompt(blocks, !acceptsImages)
-	if err == nil {
-		err = t.ctx.Err()
+	if err == nil && t.ctx.Err() != nil {
+		err = errors.New("旁白请求已取消")
 	}
 	return displayUser, err
 }
@@ -335,8 +347,12 @@ func (s *session) clearSideChat() {
 }
 
 func (s *session) sideStateLocked() protocol.SideChatState {
+	gen := s.side.gen
+	if gen == 0 {
+		gen = 1
+	}
 	return protocol.SideChatState{
-		Gen:     s.side.gen,
+		Gen:     gen,
 		Seq:     s.side.seq,
 		Updates: slices.Clone(s.side.history),
 		Run:     s.side.runState,
@@ -373,21 +389,27 @@ func (s *session) wrapSideLocked(gen uint64, updates ...protocol.Update) []proto
 	return wrapped
 }
 
-// appendSideHistoryLocked 追加旁白回放记录并在超过体积上限时按最早轮次裁剪；调用方持有 s.mu。
+// appendSideHistoryLocked 追加旁白回放记录并在超过体积上限时优先按最早完整轮次裁剪；
+// 若仅剩单轮仍超限，保留首条用户提问并从其后最旧的中间步骤开始裁剪。调用方持有 s.mu。
 func (s *session) appendSideHistoryLocked(updates []protocol.Update) {
 	for _, u := range updates {
 		s.side.history = append(s.side.history, u)
 		s.side.historyBytes += sideUpdateBytes(u)
 	}
 	for s.side.historyBytes > sideMaxHistoryBytes && len(s.side.history) > 1 {
-		cut := nextSideUserIndex(s.side.history, 1)
-		if cut <= 0 {
-			cut = 1
+		if cut := nextSideUserIndex(s.side.history, 1); cut > 0 {
+			for _, dropped := range s.side.history[:cut] {
+				s.side.historyBytes -= sideUpdateBytes(dropped)
+			}
+			s.side.history = slices.Clone(s.side.history[cut:])
+			continue
 		}
-		for _, dropped := range s.side.history[:cut] {
-			s.side.historyBytes -= sideUpdateBytes(dropped)
+		// 单轮内超限时保留 index 0 的用户提问，从紧随其后的最旧步骤裁剪。
+		if len(s.side.history) <= 2 {
+			break
 		}
-		s.side.history = slices.Clone(s.side.history[cut:])
+		s.side.historyBytes -= sideUpdateBytes(s.side.history[1])
+		s.side.history = slices.Delete(s.side.history, 1, 2)
 	}
 	if s.side.historyBytes < 0 {
 		s.side.historyBytes = 0

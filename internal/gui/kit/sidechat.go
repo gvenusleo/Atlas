@@ -168,16 +168,14 @@ func (sc *SideChat) ApplyRunStart(run protocol.RunStateUpdate) {
 
 // Apply 应用核心推送的一条旁白更新。
 func (sc *SideChat) Apply(u protocol.SideChatUpdate) {
-	if u.Gen != 0 {
-		if u.Gen < sc.Gen {
-			return
-		}
-		if u.Gen == sc.Gen && u.Seq != 0 && u.Seq <= sc.Seq {
-			return
-		}
-		if u.Gen == sc.Gen && u.Cleared {
-			return
-		}
+	if u.Gen < sc.Gen {
+		return
+	}
+	if u.Gen == sc.Gen && u.Seq != 0 && u.Seq <= sc.Seq {
+		return
+	}
+	if u.Gen == sc.Gen && u.Cleared {
+		return
 	}
 	if u.Cleared {
 		if u.Gen > sc.Gen {

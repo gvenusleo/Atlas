@@ -703,22 +703,45 @@ func (a *App) messages(ch *chat, showRun *ui.Memo[bool], runAlpha *ui.Animated) 
 	})
 }
 
+func chatRowMargin(r ui.ListRow, rows *ui.Memo[[]*chatBlock], edge float32) s.Attr {
+	return s.Margin(func() s.Edges {
+		i, n := r.Index(), len(rows.Get())
+		var top, bottom float32
+		if i == 0 {
+			top = edge
+		}
+		if i == n-1 {
+			bottom = edge
+		}
+		return s.Pad(top, 0, bottom, 0)
+	})
+}
+
+// chatRowPadding 统一主对话与旁白各消息块的垂直内边距，避免同一回复相邻段落间产生悬停空隙。
+func chatRowPadding(cb *chatBlock, r ui.ListRow, rows *ui.Memo[[]*chatBlock]) s.Attr {
+	switch cb.Kind {
+	case kit.BlockReplyPart:
+		return s.Padding(func() s.Edges {
+			padTop := float32(space1 + 1)
+			if i := r.Index(); i > 0 {
+				if all := rows.Get(); i < len(all) && all[i-1].Reply == cb.Reply {
+					padTop = space2 + 2
+				}
+			}
+			return s.Pad(padTop, 0, 0, 0)
+		})
+	case kit.BlockReplyActions:
+		return s.Padding(0, 0, space1+1, 0)
+	default:
+		return s.Padding(space1+1, 0)
+	}
+}
+
 func (a *App) messageRow(
 	ch *chat, cb *chatBlock, r ui.ListRow,
 	rows *ui.Memo[[]*chatBlock], attachedRun *ui.Memo[bool], runAlpha *ui.Animated,
 ) {
-	marginAttr := s.Margin(func() s.Edges {
-		i := r.Index()
-		n := len(rows.Get())
-		var top, bottom float32
-		if i == 0 {
-			top = edgePad
-		}
-		if i == n-1 {
-			bottom = edgePad
-		}
-		return s.Pad(top, 0, bottom, 0)
-	})
+	marginAttr := chatRowMargin(r, rows, edgePad)
 	if cb == runStatusRow {
 		ui.Row().Style(
 			s.Justify(s.Center), marginAttr,
@@ -736,24 +759,7 @@ func (a *App) messageRow(
 		})
 		return
 	}
-	// 垂直间距放在挂载悬停监听的内容列上，避免同一回复相邻段落间的空隙导致底栏闪烁。
-	var colPad s.Attr
-	switch cb.Kind {
-	case kit.BlockReplyPart:
-		colPad = s.Padding(func() s.Edges {
-			padTop := float32(space1 + 1)
-			if i := r.Index(); i > 0 {
-				if all := rows.Get(); i < len(all) && all[i-1].Reply == cb.Reply {
-					padTop = space2 + 2
-				}
-			}
-			return s.Pad(padTop, 0, 0, 0)
-		})
-	case kit.BlockReplyActions:
-		colPad = s.Padding(0, 0, space1+1, 0)
-	default:
-		colPad = s.Padding(space1+1, 0)
-	}
+	colPad := chatRowPadding(cb, r, rows)
 	ui.Row().Style(s.Justify(s.Center), marginAttr, s.Padding(0, gutter)).Children(func() {
 		col := ui.Column().Style(s.Grow(1), s.MinWidth(0), s.MaxWidth(contentWidth), colPad)
 		if cb.Reply != nil {

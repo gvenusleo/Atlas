@@ -95,7 +95,8 @@ func (c *Core) create(req protocol.NewSessionRequest) (*session, error) {
 		tools: toolList, staticUsage: staticUsage,
 		usageRaw:   staticUsage,
 		usageModel: model.Ref, usageValid: true,
-		skills: resources.Skills, diagnostics: resources.Diagnostics}, nil
+		skills: resources.Skills, diagnostics: resources.Diagnostics,
+		side: sideChat{gen: 1}}, nil
 }
 
 // checkSessionType 检查建会话请求里的类型与属主：类型缺省是普通会话；定时任务的会话必须有
@@ -126,7 +127,8 @@ func (c *Core) load(ctx context.Context, id string) (*session, error) {
 		return nil, err
 	}
 	s := &session{id: id, core: c, cwd: info.Cwd, saved: true, seq: info.LastSeq,
-		sessionType: protocol.SessionType(info.Type), ownerID: info.OwnerID}
+		sessionType: protocol.SessionType(info.Type), ownerID: info.OwnerID,
+		side: sideChat{gen: 1}}
 	for _, r := range records {
 		m, err := c.decodeWithImages(ctx, id, r)
 		if err != nil {

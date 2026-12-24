@@ -889,14 +889,13 @@ func (a *App) buildPromptRequest(
 }
 
 func (a *App) canSendChat(ch *chatSession) bool {
-	if ch == nil || a.client == nil || ch.sending || ch.side.Sending || ch.side.Clearing ||
-		ch.loading {
+	if ch == nil || a.client == nil || ch.sending || ch.loading {
 		return false
 	}
 	if ch.id != "" {
 		return ch.ready
 	}
-	return strings.TrimSpace(ch.cwd) != ""
+	return !ch.side.Sending && strings.TrimSpace(ch.cwd) != ""
 }
 
 func (a *App) sendPrompt(ch *chatSession) {

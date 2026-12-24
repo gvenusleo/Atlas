@@ -3483,3 +3483,290 @@ func TestMobileSideChatJourney(t *testing.T) {
 	})
 	assertReactiveHealth(t, tt)
 }
+
+// gatedOpenService 在真实 protocol.Service 外包一层显式同步点，用于确定性复现
+// 已订阅会话重开 OpenSession 期间到达旁白 pending 通知的竞态窗口。
+type gatedOpenService struct {
+	protocol.Service
+	mu         sync.Mutex
+	gateTarget string
+	entered    chan struct{}
+	release    chan struct{}
+}
+
+func (g *gatedOpenService) armOpen(sessionID string) (entered <-chan struct{}, release func()) {
+	g.mu.Lock()
+	g.gateTarget = sessionID
+	ent := make(chan struct{}, 1)
+	rel := make(chan struct{})
+	g.entered = ent
+	g.release = rel
+	g.mu.Unlock()
+	var once sync.Once
+	return ent, func() { once.Do(func() { close(rel) }) }
+}
+
+func (g *gatedOpenService) OpenSession(
+	ctx context.Context, req protocol.OpenSessionRequest,
+) (protocol.OpenSessionResponse, error) {
+	g.mu.Lock()
+	var ent chan struct{}
+	var rel chan struct{}
+	if g.gateTarget != "" && req.SessionID == g.gateTarget {
+		g.gateTarget = ""
+		ent, rel = g.entered, g.release
+	}
+	g.mu.Unlock()
+	if ent != nil {
+		ent <- struct{}{}
+		select {
+		case <-rel:
+		case <-ctx.Done():
+			return protocol.OpenSessionResponse{}, ctx.Err()
+		}
+	}
+	return g.Service.OpenSession(ctx, req)
+}
+
+func TestMobileSideChatReopenDedupAndStaleGen(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw map[string]any
+		_ = json.UnmarshalRead(r.Body, &raw)
+		encoded, _ := json.Marshal(raw)
+		body := string(encoded)
+		switch {
+		case strings.Contains(body, "第一代旁白问题"):
+			writeSSEText(w, "第一代旁白答复")
+		case strings.Contains(body, "清空前旧问题"):
+			writeSSEText(w, "清空前旧答复")
+		case strings.Contains(body, "会话二首问"):
+			writeSSEText(w, "会话二答复")
+		default:
+			writeSSEText(w, "会话一答复")
+		}
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	atlasDir := filepath.Join(homeDir, ".atlas")
+	if err := os.MkdirAll(atlasDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	settings := fmt.Sprintf(`{
+		"default_model": "p/m1",
+		"providers": {
+			"p": {
+				"api": "openai-responses",
+				"base_url": %q,
+				"models": {"m1": {"name": "Model One", "context_window": 64000}}
+			}
+		}
+	}`, llmSrv.URL)
+	for name, content := range map[string]string{
+		"settings.json": settings,
+		"auth.json":     `{"p":"test-key"}`,
+	} {
+		if err := os.WriteFile(filepath.Join(atlasDir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	db, err := store.Open(t.Context(), filepath.Join(atlasDir, "atlas.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := core.New(db, core.Options{})
+	h := hub.New(c.Connect, hub.Options{ConfigDir: atlasDir})
+	auth, err := ws.OpenAuthStore(atlasDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gatedMu sync.Mutex
+	var mobileGate *gatedOpenService
+	srv := ws.NewServer(func(sub protocol.Subscriber) protocol.Service {
+		g := &gatedOpenService{Service: h.Connect(sub)}
+		gatedMu.Lock()
+		mobileGate = g
+		gatedMu.Unlock()
+		return g
+	}, ws.ServerOptions{
+		CertDir:    atlasDir,
+		Auth:       auth,
+		DefaultCwd: func() string { return homeDir },
+	})
+	st, err := srv.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = srv.Close(context.Background())
+		_ = h.Close(context.Background())
+		_ = c.Close(context.Background())
+	})
+	p, err := auth.CreatePairing(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, tt := mountMobileApp(t)
+	pairFromLanding(t, tt, ws.BuildPairingURI(st.URLs[0], st.Fingerprint, p.Code))
+
+	// 1. 建立会话一并切到新建会话二，使会话一保持在移动端缓存与服务端订阅中。
+	sendMobilePrompt(t, tt, "会话一首问")
+	waitForUI(t, tt, "会话一收到答复", func() bool { return tt.HasText("会话一答复") })
+
+	openDrawer(t, tt)
+	if err := tt.Click("新建会话"); err != nil {
+		t.Fatalf("新建会话二失败：%v", err)
+	}
+	waitForUI(t, tt, "会话二就绪", func() bool {
+		_, ok := tt.Find(mobilePromptPlaceholder)
+		return ok && tt.HasText("今天想做点什么？")
+	})
+	sendMobilePrompt(t, tt, "会话二首问")
+	waitForUI(t, tt, "会话二收到答复", func() bool { return tt.HasText("会话二答复") })
+
+	sideDone := make(chan protocol.RunStateUpdate, 8)
+	deskSvc := h.Connect(mobileSubFunc(func(n protocol.Notification) {
+		if su, ok := n.Update.(protocol.SideChatUpdate); ok {
+			if rs, ok := su.Update.(protocol.RunStateUpdate); ok && !rs.Running {
+				sideDone <- rs
+			}
+		}
+	}))
+	listResp, err := deskSvc.ListSessions(t.Context(), protocol.ListSessionsRequest{All: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sid1 string
+	for _, info := range listResp.Sessions {
+		if strings.Contains(info.Title, "会话一首问") {
+			sid1 = info.SessionID
+			break
+		}
+	}
+	if sid1 == "" {
+		t.Fatalf("未找到会话一：%#v", listResp.Sessions)
+	}
+	if _, err := deskSvc.OpenSession(t.Context(), protocol.OpenSessionRequest{
+		SessionID: sid1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. 卡住移动端切回会话一时的 OpenSession；在 loading 窗口内由桌面端跑完第一代旁白，
+	// 使同代通知同时进入 ch.pending 与 OpenSession 快照，验证重放不重复。
+	gatedMu.Lock()
+	gate := mobileGate
+	gatedMu.Unlock()
+	entered, release := gate.armOpen(sid1)
+	t.Cleanup(release)
+
+	openDrawer(t, tt)
+	if err := tt.Click("会话一首问"); err != nil {
+		t.Fatalf("切回会话一失败：%v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待移动端 OpenSession 进入同步点超时")
+	}
+	if _, err := deskSvc.SendSidePrompt(t.Context(), protocol.SendSidePromptRequest{
+		SessionID: sid1,
+		Prompt:    []protocol.ContentBlock{protocol.Text("第一代旁白问题")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case rs := <-sideDone:
+		if rs.Error != "" {
+			t.Fatalf("桌面端第一代旁白失败：%+v", rs)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待桌面端第一代旁白结束超时")
+	}
+	// 稍微驱动帧循环让已到达的 WS 通知进入 ch.pending，再放行 OpenSession。
+	tt.Frame()
+	release()
+
+	waitForUI(t, tt, "重开后旁白折叠条只计 1 轮", func() bool {
+		return tt.HasText("旁白 · 1 轮")
+	})
+	if err := tt.Click("旁白 · 1 轮"); err != nil {
+		t.Fatalf("展开旁白失败：%v", err)
+	}
+	waitForUI(t, tt, "旁白 Sheet 展示第一代答复", func() bool {
+		return tt.HasText("第一代旁白答复")
+	})
+	if tt.HasText("第一代旁白问题\n第一代旁白问题") || tt.HasText("旁白 · 2 轮") {
+		t.Fatalf("第一代旁白重开回放出现重复内容，可见文本：%q", tt.Texts())
+	}
+	if countText(tt.Texts(), "第一代旁白问题") != 1 {
+		t.Fatalf("第一代旁白用户消息应仅出现 1 次，实际可见文本：%q", tt.Texts())
+	}
+	if err := tt.Click("收起"); err != nil {
+		t.Fatalf("收起旁白失败：%v", err)
+	}
+	waitForUI(t, tt, "旁白 Sheet 收起", func() bool {
+		return !tt.HasText("只读并行 · 不写入主历史")
+	})
+
+	// 3. 再次切回会话一并在 loading 窗口内执行「旧代发送 + ClearSideChat」，
+	// 验证空快照回放滞后旧代通知不会把已清空内容回灌回来。
+	openDrawer(t, tt)
+	if err := tt.Click("会话二首问"); err != nil {
+		t.Fatalf("切回会话二失败：%v", err)
+	}
+	waitForUI(t, tt, "回到会话二", func() bool { return tt.HasText("会话二答复") })
+
+	entered2, release2 := gate.armOpen(sid1)
+	t.Cleanup(release2)
+	openDrawer(t, tt)
+	if err := tt.Click("会话一首问"); err != nil {
+		t.Fatalf("二次切回会话一失败：%v", err)
+	}
+	select {
+	case <-entered2:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待二次 OpenSession 进入同步点超时")
+	}
+	if _, err := deskSvc.SendSidePrompt(t.Context(), protocol.SendSidePromptRequest{
+		SessionID: sid1,
+		Prompt:    []protocol.ContentBlock{protocol.Text("清空前旧问题")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-sideDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待清空前旁白结束超时")
+	}
+	if err := deskSvc.ClearSideChat(t.Context(), protocol.ClearSideChatRequest{
+		SessionID: sid1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	release2()
+
+	waitForUI(t, tt, "清空后重开会话一不应回灌旧旁白", func() bool {
+		return tt.HasText("会话一答复") && !tt.HasText("旁白 · 1 轮") &&
+			!tt.HasText("旁白 · 2 轮") && !tt.HasText("清空前旧问题")
+	})
+	assertReactiveHealth(t, tt)
+}
+
+type mobileSubFunc func(protocol.Notification)
+
+func (f mobileSubFunc) Receive(n protocol.Notification) { f(n) }
+
+func countText(list []string, target string) int {
+	n := 0
+	for _, s := range list {
+		if s == target {
+			n++
+		}
+	}
+	return n
+}
