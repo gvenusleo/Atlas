@@ -1220,7 +1220,8 @@ func TestGUIHeadlessMarkdownTOCAndConflictDiffE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	var guideBuf strings.Builder
-	guideBuf.WriteString("# 文档总览\n\n导语内容。\n\n## \n\n## 架构说明\n\n")
+	guideBuf.WriteString("<a id=\"lead\"></a>\n\n# 文档总览\n\n")
+	guideBuf.WriteString("导语内容，见[直达架构](#arch)。\n\n## \n\n## 架构说明<a id=\"arch\"></a>\n\n")
 	guideBuf.WriteString(strings.Repeat("正文行填充。\n\n", 18))
 	for i := 1; i <= 26; i++ {
 		fmt.Fprintf(&guideBuf, "##### 第 %02d 节超长标题用于验证横向截断与缩进上限不溢出窄面板\n\n小节正文。\n\n", i)
@@ -1261,6 +1262,11 @@ func TestGUIHeadlessMarkdownTOCAndConflictDiffE2E(t *testing.T) {
 		_, ok := tt.AccessNamed("文档目录")
 		return ok
 	})
+	for _, s := range tt.Texts() {
+		if strings.Contains(s, `id="arch"`) || strings.Contains(s, `id="lead"`) {
+			t.Fatalf("Markdown 预览不应显示原始 HTML 锚点标签：%q", s)
+		}
+	}
 	rail, ok := tt.AccessNamed("文档目录")
 	if !ok {
 		t.Fatal("未找到文档目录轨道")
@@ -1334,6 +1340,23 @@ func TestGUIHeadlessMarkdownTOCAndConflictDiffE2E(t *testing.T) {
 	})
 	tt.MoveTo(ui.Point{X: 10, Y: 10})
 	waitForUI(t, tt, "再次移出后目录卡片收起", func() bool {
+		_, open := tt.AccessByRole(ui.RoleButton, "架构说明")
+		return !open
+	})
+	// 点击导语中的 HTML 锚点链接 #arch，应滚动到「架构说明」并同步目录高亮。
+	if err := tt.Click("直达架构"); err != nil {
+		t.Fatalf("点击 HTML 锚点链接失败：%v", err)
+	}
+	if err := tt.Hover("文档目录"); err != nil {
+		t.Fatalf("点击锚点后悬停文档目录轨道失败：%v", err)
+	}
+	waitForUI(t, tt, "点击 #arch 锚点链接后目录高亮切换为架构说明", func() bool {
+		curSec, ok1 := tt.AccessByRole(ui.RoleButton, "架构说明")
+		curTop, ok2 := tt.AccessByRole(ui.RoleButton, "文档总览")
+		return ok1 && ok2 && curSec.Selected && !curTop.Selected
+	})
+	tt.MoveTo(ui.Point{X: 10, Y: 10})
+	waitForUI(t, tt, "移出后目录卡片再次收起", func() bool {
 		_, open := tt.AccessByRole(ui.RoleButton, "架构说明")
 		return !open
 	})
