@@ -314,7 +314,7 @@ func TestMobileRemoteConnectCreateStreamAndToolE2E(t *testing.T) {
 	if err := tt.Click("设置"); err != nil {
 		t.Fatalf("打开独立设置页失败：%v", err)
 	}
-	tt.Advance(300 * time.Millisecond)
+	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "独立全屏设置页打开", func() bool {
 		_, hasBack := tt.Find("返回")
 		return hasBack && tt.HasText("远程连接") && tt.HasText("重新配对") && tt.HasText("外观")
@@ -713,7 +713,7 @@ func TestMobileDesktopParityAndAutoHistoryE2E(t *testing.T) {
 	if err := tt.Click("设置"); err != nil {
 		t.Fatalf("打开独立设置页失败：%v", err)
 	}
-	tt.Advance(350 * time.Millisecond)
+	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "设置页展示外观分段与配色卡片", func() bool {
 		return tt.HasText("深色") && tt.HasText("Flexoki")
 	})
@@ -982,6 +982,7 @@ func TestMobileConnRevPreservesFocusClearPairingConfirmAndLocalOnlyE2E(t *testin
 	if err := tt.Click("外部只读会话"); err != nil {
 		t.Fatalf("点击外部只读会话失败：%v", err)
 	}
+	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "进入外部只读会话且顶栏不显示 Agent 徽章", func() bool {
 		return tt.HasText("外部提问") && !tt.HasText("ExtAgent")
 	})
@@ -1039,7 +1040,7 @@ func TestMobileConnRevPreservesFocusClearPairingConfirmAndLocalOnlyE2E(t *testin
 	if err := tt.Click("设置"); err != nil {
 		t.Fatalf("打开设置页失败：%v", err)
 	}
-	tt.Advance(350 * time.Millisecond)
+	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "设置页展示清除配对", func() bool { return tt.HasText("清除配对…") })
 	if err := tt.Click("清除配对…"); err != nil {
 		t.Fatalf("点击清除配对失败：%v", err)
@@ -1220,6 +1221,7 @@ func TestMobileDrawerShowsDesktopRunningSessionE2E(t *testing.T) {
 	if err := tt.Click("桌面运行中的会话"); err != nil {
 		t.Fatalf("打开运行中会话失败：%v", err)
 	}
+	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "进入运行中会话并显示停止按钮", func() bool {
 		_, hasStop := tt.Find("停止当前轮")
 		return hasStop
@@ -1228,6 +1230,7 @@ func TestMobileDrawerShowsDesktopRunningSessionE2E(t *testing.T) {
 	if err := tt.Click("新建会话"); err != nil {
 		t.Fatalf("切回新建空白主页失败：%v", err)
 	}
+	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "回到空白主页，原会话留在后台缓存", func() bool {
 		return tt.HasText("今天想做点什么？")
 	})
@@ -1425,10 +1428,9 @@ func TestMobileUXLongPressSearchAndPickersE2E(t *testing.T) {
 	tt.FingerDown(ui.Point{X: 240, Y: 400})
 	tt.FingerMove(ui.Point{X: 40, Y: 400})
 	tt.FingerUp(ui.Point{X: 40, Y: 400})
-	tt.Advance(400 * time.Millisecond)
+	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "左滑拖拽关闭抽屉", func() bool {
-		_, hasClose := tt.Find("关闭会话列表")
-		return !hasClose
+		return !tt.HasText("新建会话") && !tt.HasText("设置")
 	})
 
 	// 4. 验证独立全屏搜索页：自动聚焦、展示最近会话、多词过滤、打开会话并清空搜索词。
@@ -1436,7 +1438,7 @@ func TestMobileUXLongPressSearchAndPickersE2E(t *testing.T) {
 	if err := tt.Click("搜索"); err != nil {
 		t.Fatalf("进入独立搜索页失败：%v", err)
 	}
-	tt.Advance(350 * time.Millisecond)
+	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "独立全屏搜索页展示最近会话", func() bool {
 		_, hasField := tt.Find("搜索会话")
 		return hasField && tt.HasText("最近会话") && tt.HasText("移动端架构设计")
@@ -1458,7 +1460,7 @@ func TestMobileUXLongPressSearchAndPickersE2E(t *testing.T) {
 	if err := tt.Click("搜索"); err != nil {
 		t.Fatalf("再次进入搜索页失败：%v", err)
 	}
-	tt.Advance(350 * time.Millisecond)
+	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "再次进入搜索页已自动清空上次查询词", func() bool {
 		return tt.HasText("最近会话") && tt.HasText("发布脚本排查-1")
 	})
@@ -1472,7 +1474,7 @@ func TestMobileUXLongPressSearchAndPickersE2E(t *testing.T) {
 	if err := tt.Click("新建会话"); err != nil {
 		t.Fatalf("新建空白会话失败：%v", err)
 	}
-	tt.Advance(300 * time.Millisecond)
+	tt.Advance(450 * time.Millisecond)
 	if err := tt.Click("工作目录"); err != nil {
 		t.Fatalf("打开工作目录选择面板失败：%v", err)
 	}
@@ -2165,7 +2167,7 @@ func TestMobileExternalAgentAndConfigPickersE2E(t *testing.T) {
 	if err := tt.Click("设置"); err != nil {
 		t.Fatalf("打开设置页失败：%v", err)
 	}
-	tt.Advance(350 * time.Millisecond)
+	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "位于设置页", func() bool {
 		_, hasBack := tt.Find("返回")
 		return hasBack && tt.HasText("外观")
@@ -2387,7 +2389,7 @@ func TestMobileConsistencyAndResilienceE2E(t *testing.T) {
 	if err := tt.Click("设置"); err != nil {
 		t.Fatalf("进入设置页失败：%v", err)
 	}
-	tt.Advance(350 * time.Millisecond)
+	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "已配对设置页默认收起扫码配对与证书指纹", func() bool {
 		return tt.HasText("断开") && tt.HasText("重新配对") && tt.HasText("连接详情") &&
 			tt.HasText("清除配对…") && !tt.HasText("扫码配对") && !tt.HasText("TLS 证书指纹")
@@ -3242,7 +3244,7 @@ func TestMobileDrawerGroupCollapsedPersistence(t *testing.T) {
 	if err := tt3.Click("设置"); err != nil {
 		t.Fatalf("进入设置页失败：%v", err)
 	}
-	tt3.Advance(350 * time.Millisecond)
+	tt3.Advance(450 * time.Millisecond)
 	waitForUI(t, tt3, "设置页展示清除配对", func() bool { return tt3.HasText("清除配对…") })
 	if err := tt3.Click("清除配对…"); err != nil {
 		t.Fatalf("点击清除配对失败：%v", err)
@@ -3274,7 +3276,7 @@ func repairFromDrawer(t *testing.T, tt *ui.Tester, pairingURI string) {
 	if err := tt.Click("设置"); err != nil {
 		t.Fatalf("进入设置页失败：%v", err)
 	}
-	tt.Advance(350 * time.Millisecond)
+	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "设置页展示重新配对", func() bool { return tt.HasText("重新配对") })
 	if err := tt.Click("重新配对"); err != nil {
 		t.Fatalf("展开重新配对表单失败：%v", err)
@@ -3415,11 +3417,13 @@ func TestMobileSideChatJourney(t *testing.T) {
 	waitForUI(t, tt, "空白会话 /btw 打开 Sheet 并收到答复", func() bool {
 		return tt.HasText("只读并行 · 不写入主历史") && tt.HasText("手机空白旁白答复")
 	})
+	tt.Advance(400 * time.Millisecond)
 
 	// 2. 收起 Sheet 后显示折叠条且顶栏菜单出现（草稿菜单不含重命名），再清空并发送主消息。
 	if err := tt.Click("收起"); err != nil {
 		t.Fatalf("点击收起失败：%v", err)
 	}
+	tt.Advance(400 * time.Millisecond)
 	waitForUI(t, tt, "收起后显示旁白折叠条与顶栏菜单", func() bool {
 		_, menuOK := tt.Find("会话操作")
 		return menuOK && tt.HasText("旁白 · 1 轮") && !tt.HasText("只读并行 · 不写入主历史")
@@ -3444,10 +3448,12 @@ func TestMobileSideChatJourney(t *testing.T) {
 	if err := tt.Click("会话操作"); err != nil {
 		t.Fatalf("点击会话操作失败：%v", err)
 	}
+	tt.Advance(400 * time.Millisecond)
 	waitForUI(t, tt, "会话操作菜单显示旁白入口", func() bool { return tt.HasText("旁白") })
 	if err := tt.Click("旁白"); err != nil {
 		t.Fatalf("点击菜单旁白入口失败：%v", err)
 	}
+	tt.Advance(400 * time.Millisecond)
 	waitForUI(t, tt, "旁白底部 Sheet 展开", func() bool {
 		return tt.HasText("只读并行 · 不写入主历史")
 	})
@@ -3620,6 +3626,7 @@ func TestMobileSideChatReopenDedupAndStaleGen(t *testing.T) {
 	if err := tt.Click("新建会话"); err != nil {
 		t.Fatalf("新建会话二失败：%v", err)
 	}
+	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "会话二就绪", func() bool {
 		_, ok := tt.Find(mobilePromptPlaceholder)
 		return ok && tt.HasText("今天想做点什么？")
@@ -3689,6 +3696,7 @@ func TestMobileSideChatReopenDedupAndStaleGen(t *testing.T) {
 	// 稍微驱动帧循环让已到达的 WS 通知进入 ch.pending，再放行 OpenSession。
 	tt.Frame()
 	release()
+	tt.Advance(450 * time.Millisecond)
 
 	waitForUI(t, tt, "重开后旁白折叠条只计 1 轮", func() bool {
 		return tt.HasText("旁白 · 1 轮")
@@ -3696,6 +3704,7 @@ func TestMobileSideChatReopenDedupAndStaleGen(t *testing.T) {
 	if err := tt.Click("旁白 · 1 轮"); err != nil {
 		t.Fatalf("展开旁白失败：%v", err)
 	}
+	tt.Advance(400 * time.Millisecond)
 	waitForUI(t, tt, "旁白 Sheet 展示第一代答复", func() bool {
 		return tt.HasText("第一代旁白答复")
 	})
@@ -3718,6 +3727,7 @@ func TestMobileSideChatReopenDedupAndStaleGen(t *testing.T) {
 	if err := tt.Click("会话二首问"); err != nil {
 		t.Fatalf("切回会话二失败：%v", err)
 	}
+	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "回到会话二", func() bool { return tt.HasText("会话二答复") })
 
 	entered2, release2 := gate.armOpen(sid1)

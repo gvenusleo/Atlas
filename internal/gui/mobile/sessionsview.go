@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/egoist/mygo/plugins/loading"
 	s "github.com/egoist/mygo/style"
@@ -48,195 +47,27 @@ func (a *App) disconnectedLanding() {
 		})
 }
 
-// drawerOverlay 渲染从左边缘滑出的会话抽屉栏，支持手指左滑跟手拖关、Esc 与点遮罩关闭，
-// 视觉结构与桌面端左侧边栏保持一致：顶部「新建会话 / 搜索」、按目录分组列表与底部设置入口。
+// drawerOverlay 复用 uimobile.Drawer 渲染从左边缘滑出的会话抽屉栏，支持手指左滑跟手拖关、
+// Esc 与点遮罩关闭，顶部与底部安全区由 Drawer 自动留白。
 func (a *App) drawerOverlay() {
 	c := ui.Current()
-	safe := c.SafeArea()
-	in := ui.NewSignal(false)
-	shown := ui.NewSignal(false)
-	dragX := ui.NewSignal[float32](0)
-	dragging := ui.NewSignal(false)
-	stopTimer := func() {}
-	ui.OnCleanup(func() { stopTimer() })
-	ui.Watch(a.drawerOpen.Get, func(open, _ bool) {
-		stopTimer()
-		if open {
-			shown.Set(true)
-			stopTimer = c.After(0, func() {
-				if a.drawerOpen.Peek() {
-					in.Set(true)
-				}
-			})
-			return
-		}
-		dragging.Set(false)
-		dragX.Set(0)
-		in.Set(false)
-		if shown.Peek() {
-			stopTimer = c.After(350*time.Millisecond, func() {
-				if !a.drawerOpen.Peek() {
-					shown.Set(false)
-				}
-			})
-		}
-	})
-	drawerW := func() float32 {
+	wFn := func() float32 {
 		if w := c.Size().Get().Width; w > 0 {
 			return min(drawerMaxW, w*0.84)
 		}
 		return drawerMaxW
 	}
-	ui.Show(shown, func() {
-		a.drawerOverlayLayer(c, safe, in, dragX, dragging, drawerW)
-	})
-}
-
-func (a *App) drawerOverlayLayer(
-	c *ui.Context, safe ui.Reader[ui.Insets],
-	in *ui.Signal[bool], dragX *ui.Signal[float32], dragging *ui.Signal[bool],
-	drawerW func() float32,
-) {
-	transition := func() *ui.Transition {
-		if dragging.Get() {
-			return nil
-		}
-		return &ui.Transition{Animation: ui.Snappy, Pose: true, Opacity: true}
-	}
-	ui.Overlay(func() {
-		ui.Box().
-			IgnoreInput(func() bool { return !a.drawerOpen.Get() }).
-			AccessHidden(func() bool { return !a.drawerOpen.Get() }).
-			OverlayShortcut(0, ui.KeyEscape, func() { a.drawerOpen.Set(false) }).
-			Style(
-				s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
+	ui.DynamicOn(wFn, func(w float32) {
+		uimobile.Drawer(a.drawerOpen, uimobile.DrawerOptions{Width: w}, func() {
+			ui.Column().Style(
+				s.Width(s.Fill), s.Grow(1), s.MinHeight(0),
+				s.Padding(kit.Space2, 0, 0, 0),
 			).Children(func() {
-			// 关闭瞬间通过 Hidden 立即解除 layerModal，让退场动画不阻塞底层点击与焦点。
-			ui.Box().Hidden(func() bool { return !a.drawerOpen.Get() }).Modal()
-			ui.ButtonBase().Label("关闭会话列表").
-				OnClick(func() { a.drawerOpen.Set(false) }).
-				Style(s.Dynamic(func() s.Attr {
-					w := max(drawerW(), 1)
-					alpha := float32(0)
-					if in.Get() {
-						alpha = max(0, 1+dragX.Get()/w)
-					}
-					return s.Of(
-						s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
-						s.Background(kit.TokenOverlayBackdrop), s.Opacity(alpha),
-						ui.Animate(transition()),
-					)
-				}))
-
-			// 左侧抽屉面板（Overlay 占全屏，显式适配上下 SafeArea）。
-			a.drawerPanel(c, safe, in, dragX, dragging, drawerW, transition)
+				a.drawerEntries()
+				a.drawerSessionList()
+				a.drawerFooter()
+			})
 		})
-	})
-}
-
-func (a *App) drawerPanel(
-	c *ui.Context, safe ui.Reader[ui.Insets],
-	in *ui.Signal[bool], dragX *ui.Signal[float32], dragging *ui.Signal[bool],
-	drawerW func() float32, transition func() *ui.Transition,
-) {
-	panel := ui.Column().Style(s.Dynamic(func() s.Attr {
-		w := drawerW()
-		x := dragX.Get()
-		if !in.Get() {
-			x = -w
-		}
-		return s.Of(
-			s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Left(0),
-			s.Width(w), s.Background(s.Palette.Surface),
-			s.BorderWidth(0, 1, 0, 0), s.BorderColor(kit.TokenBorderSubtle),
-			kit.PopoverShadowAttr, s.X(x), s.Scale(1), ui.Animate(transition()),
-		)
-	}))
-	a.bindDrawerDrag(c, panel, drawerW, dragX, dragging)
-	panel.Children(func() {
-		ui.Box().Style(s.Dynamic(func() s.Attr {
-			return s.Of(s.Height(safe.Get().Top+kit.Space2), s.NoShrink(true))
-		}))
-		a.drawerEntries()
-		a.drawerSessionList()
-		a.drawerFooter(safe)
-	})
-}
-
-type drawerDragSample struct {
-	t time.Time
-	x float32
-}
-
-// drawerDragTracker 记录最近触控采样点并计算水平甩动速度，供左右边缘抽屉共享。
-type drawerDragTracker struct {
-	samples [4]drawerDragSample
-	n       int
-}
-
-func (d *drawerDragTracker) reset(now time.Time, x float32) {
-	d.n = 0
-	d.record(now, x)
-}
-
-func (d *drawerDragTracker) record(now time.Time, x float32) {
-	copy(d.samples[1:], d.samples[:len(d.samples)-1])
-	d.samples[0] = drawerDragSample{t: now, x: x}
-	d.n = min(d.n+1, len(d.samples))
-}
-
-func (d *drawerDragTracker) velocity(now time.Time) float32 {
-	if d.n < 2 || now.Sub(d.samples[0].t) > 80*time.Millisecond {
-		return 0
-	}
-	last, first := d.samples[0], d.samples[0]
-	for i := 1; i < d.n; i++ {
-		if now.Sub(d.samples[i].t) > 100*time.Millisecond {
-			break
-		}
-		first = d.samples[i]
-	}
-	if dt := float32(last.t.Sub(first.t).Seconds()); dt > 0 {
-		return (last.x - first.x) / dt
-	}
-	return 0
-}
-
-func (a *App) bindDrawerDrag(
-	c *ui.Context, panel ui.Element, drawerW func() float32,
-	dragX *ui.Signal[float32], dragging *ui.Signal[bool],
-) {
-	var startX float32
-	var tracker drawerDragTracker
-	panel.DragAxis(s.Horizontal).OnPointer(func(ev ui.PointerEvent) {
-		now := c.Now()
-		w := drawerW()
-		switch ev.Kind {
-		case ui.PointerPress:
-			if ev.Button != 0 {
-				return
-			}
-			startX = ev.Window.X - dragX.Peek()
-			tracker.reset(now, ev.Window.X)
-			dragging.Set(true)
-		case ui.PointerMove:
-			if !dragging.Peek() {
-				return
-			}
-			tracker.record(now, ev.Window.X)
-			dragX.Set(min(float32(0), max(-w, ev.Window.X-startX)))
-		case ui.PointerRelease, ui.PointerCancel:
-			if !dragging.Peek() {
-				return
-			}
-			dx := dragX.Peek()
-			v := tracker.velocity(now)
-			dragging.Set(false)
-			dragX.Set(0)
-			if ev.Kind == ui.PointerRelease && (dx < -w*0.32 || v < -420) {
-				a.drawerOpen.Set(false)
-			}
-		}
 	})
 }
 
@@ -245,7 +76,7 @@ func (a *App) bindDrawerDrag(
 func (a *App) drawerEntries() {
 	ui.Column().Style(
 		s.Width(s.Fill), s.Padding(0, kit.Space2, kit.Space1, kit.Space2),
-		s.Gap(kit.Space1/2), s.NoShrink(true),
+		s.NoShrink(true),
 	).Children(func() {
 		drawerEntryButton(kit.PlusIcon, "新建会话", true, func() {
 			a.startBlankSession(a.preferredWorkspace(), "")
@@ -257,7 +88,7 @@ func (a *App) drawerEntries() {
 func drawerEntryButton(icon *ui.SVG, label string, primary bool, onClick func()) ui.Element {
 	return ui.ButtonBase().Label(label).OnClick(onClick).Style(
 		s.Width(s.Fill), s.MinHeight(mDrawerRowH), s.Padding(kit.Space1, kit.Space2),
-		s.Radius(kit.RadiusMD), s.Direction(s.Horizontal),
+		s.Radius(kit.RadiusSM), s.Direction(s.Horizontal),
 		s.Justify(s.Start), s.Align(s.Center), s.Gap(kit.Space2),
 		s.Hover(s.Background(kit.TokenFillHover)),
 		s.Pressed(s.Background(kit.TokenFillPressed)),
@@ -294,16 +125,14 @@ func (a *App) drawerSessionList() {
 		})
 }
 
-func (a *App) drawerFooter(safe ui.Reader[ui.Insets]) {
-	ui.Column().Style(s.Dynamic(func() s.Attr {
-		return s.Of(
-			s.Width(s.Fill), s.NoShrink(true),
-			s.Padding(kit.Space2, kit.Space2, max(kit.Space2, safe.Get().Bottom), kit.Space2),
-		)
-	})).Children(func() {
+func (a *App) drawerFooter() {
+	ui.Column().Style(
+		s.Width(s.Fill), s.NoShrink(true),
+		s.Padding(kit.Space2),
+	).Children(func() {
 		ui.ButtonBase().OnClick(a.openSettings).Label("设置").Style(
 			s.Width(s.Fill), s.MinHeight(mDrawerRowH), s.Padding(kit.Space1, kit.Space2),
-			s.Radius(kit.RadiusMD), s.Direction(s.Horizontal),
+			s.Radius(kit.RadiusSM), s.Direction(s.Horizontal),
 			s.Align(s.Center), s.Gap(kit.Space2),
 			s.Hover(s.Background(kit.TokenFillHover)),
 			s.Pressed(s.Background(kit.TokenFillPressed)),
@@ -450,11 +279,11 @@ func (a *App) drawerWorkspaceGroup(cwd string, groupsMemo *ui.Memo[[]workspaceGr
 			open.Set(want)
 		}
 	})
-	ui.Column().Key(cwd).Style(s.Width(s.Fill), s.Gap(kit.Space1/2)).Children(func() {
+	ui.Column().Key(cwd).Style(s.Width(s.Fill)).Children(func() {
 		co := ui.CollapsibleBase(open)
 		a.drawerGroupTrigger(co.Trigger, cwd, open, findGroup)
 		co.Panel(func(panel ui.Element) {
-			panel.Style(s.NoShrink(true), s.Gap(kit.Space1/2), kit.CollapsiblePanelAttr)
+			panel.Style(s.NoShrink(true), kit.CollapsiblePanelAttr)
 			a.drawerGroupRows(cwd, findGroup)
 		})
 	})
@@ -540,8 +369,8 @@ func (a *App) drawerGroupRows(cwd string, findGroup func() (workspaceGroup, bool
 			ui.ButtonBase().Label(label).OnClick(func() {
 				a.expandedGroups.Toggle(cwd)
 			}).Style(
-				s.Width(s.Fill), s.MinHeight(mCompactBtnH), s.Padding(kit.Space1, kit.Space2),
-				s.Radius(kit.RadiusMD), s.Justify(s.Start), s.Align(s.Center),
+				s.Width(s.Fill), s.MinHeight(mDrawerRowH), s.Padding(kit.Space1, kit.Space2),
+				s.Radius(kit.RadiusSM), s.Justify(s.Start), s.Align(s.Center),
 				s.Hover(s.Background(kit.TokenFillHover)),
 				s.Pressed(s.Background(kit.TokenFillPressed)),
 			).Children(func() {
@@ -563,7 +392,7 @@ func (a *App) sessionRow(info protocol.SessionInfo, showAgents bool) {
 		Label(title).
 		Style(
 			s.Width(s.Fill), s.MinHeight(mDrawerRowH), s.Padding(kit.Space1, kit.Space2),
-			s.Radius(kit.RadiusMD), s.Direction(s.Horizontal),
+			s.Radius(kit.RadiusSM), s.Direction(s.Horizontal),
 			s.Align(s.Center), s.Gap(kit.Space2),
 			s.Hover(s.Background(kit.TokenFillHover)),
 			s.Pressed(s.Background(kit.TokenFillPressed)),

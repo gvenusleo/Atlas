@@ -278,6 +278,9 @@ func BuildTheme(sc Scheme, dark bool, uiFont string) *ui.Theme {
 	t.Selection, t.Focus = p.Accent.Alpha(0.25), p.Accent
 	t.FocusRingWidth, t.FocusRingOffset = 2, 1
 	t.Inverse, t.InverseText = p.Text, p.Canvas
+	// 窗口内自绘菜单与下拉选项沿用中性悬停高亮，与按钮及选中态的强调色区分；
+	// MyGo 菜单对比度检测按不透明 RGB 计算，须将半透明 SurfaceHover 预合成到面板底色上。
+	t.MenuHighlight, t.MenuHighlightText = t.SurfaceHover.Over(t.Background), p.Text
 	t.Scrollbar, t.ScrollbarWidth = p.Text.Alpha(0.32), 6
 	t.Radius, t.Spacing, t.FontSize = RadiusSM, Space1, UISize
 	t.DisabledOpacity = DisabledAlpha

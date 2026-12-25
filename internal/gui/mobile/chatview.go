@@ -827,6 +827,7 @@ func (a *App) composerCard(ch *chatSession) {
 					return ch.loading
 				}).
 				FocusRing(false).
+				Scrollbars(false).
 				Style(
 					s.Grow(1), s.MinWidth(0), s.NoShrink(false), s.Shrink(1),
 					s.Padding(kit.Space1, 0), s.FontSize(mBodySize),

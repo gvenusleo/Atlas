@@ -216,7 +216,7 @@ func (a *App) sideChatComposer(ch *chat) {
 				ch.sideInputEl = nil
 			}
 		})
-		input.Key("side-input-"+ch.key).FocusRing(false).AutoFocus().
+		input.Key("side-input-"+ch.key).FocusRing(false).AutoFocus().Scrollbars(false).
 			Style(s.Grow(1), s.MinWidth(0), s.Padding(space1, 0))
 		disabled := func() bool {
 			ch.side.Rev.Get()

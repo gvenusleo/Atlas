@@ -201,6 +201,7 @@ func (a *App) sideChatComposer(ch *chatSession) {
 				Lines(1, 5).
 				Key("m-side-input-"+ch.key).
 				FocusRing(false).
+				Scrollbars(false).
 				Style(
 					s.Grow(1), s.MinWidth(0), s.NoShrink(false), s.Shrink(1),
 					s.Padding(kit.Space1, 0), s.FontSize(mBodySize),

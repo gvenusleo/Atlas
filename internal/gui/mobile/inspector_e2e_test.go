@@ -371,3 +371,79 @@ func TestMobileInspectorNonGitAndWorkspaceSwitch(t *testing.T) {
 	})
 	assertReactiveHealth(t, tt)
 }
+
+func TestMobileDrawersSlideInOnOpen(t *testing.T) {
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "ok")
+	}))
+	t.Cleanup(llm.Close)
+
+	stack := setupRemoteStack(t, llm.URL)
+	_, tt := mountMobileApp(t)
+	pairFromLanding(t, tt, stack.newPairingURI(t))
+
+	waitForUI(t, tt, "顶栏出现会话列表与文件入口", func() bool {
+		_, hasNav := tt.Find("会话列表")
+		_, hasFiles := tt.Find("文件")
+		return hasNav && hasFiles
+	})
+
+	// 1. 左侧会话抽屉应从屏外左侧平滑滑入，而非打开瞬间直达展开位置。
+	if err := tt.Click("会话列表"); err != nil {
+		t.Fatalf("打开左侧会话抽屉失败：%v", err)
+	}
+	var leftXs []float32
+	for range 30 {
+		if r, ok := tt.Find("新建会话"); ok {
+			leftXs = append(leftXs, r.X)
+		}
+		tt.Advance(16 * time.Millisecond)
+	}
+	if len(leftXs) < 2 {
+		t.Fatalf("未采集到左侧抽屉帧轨迹：%v", leftXs)
+	}
+	leftFirst, leftLast := leftXs[0], leftXs[len(leftXs)-1]
+	leftMid := false
+	for _, x := range leftXs {
+		if x > leftFirst+20 && x < leftLast-20 {
+			leftMid = true
+			break
+		}
+	}
+	if leftFirst >= -100 || leftLast < 0 || !leftMid {
+		t.Fatalf("左侧会话抽屉未从屏外平滑滑入：首帧=%.1f 末帧=%.1f 轨迹=%v",
+			leftFirst, leftLast, leftXs)
+	}
+
+	// 关闭左侧抽屉并等待退场完成，再验证右侧工作区抽屉。
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(450 * time.Millisecond)
+
+	// 2. 右侧工作区抽屉应从屏外右侧平滑滑入，而非打开瞬间直达展开位置。
+	if err := tt.Click("文件"); err != nil {
+		t.Fatalf("打开右侧工作区抽屉失败：%v", err)
+	}
+	var rightXs []float32
+	for range 30 {
+		if r, ok := tt.Find("关闭工作区面板"); ok {
+			rightXs = append(rightXs, r.X)
+		}
+		tt.Advance(16 * time.Millisecond)
+	}
+	if len(rightXs) < 2 {
+		t.Fatalf("未采集到右侧抽屉帧轨迹：%v", rightXs)
+	}
+	rightFirst, rightLast := rightXs[0], rightXs[len(rightXs)-1]
+	rightMid := false
+	for _, x := range rightXs {
+		if x < rightFirst-20 && x > rightLast+20 {
+			rightMid = true
+			break
+		}
+	}
+	if rightFirst <= 200 || rightLast > 40 || !rightMid {
+		t.Fatalf("右侧工作区抽屉未从屏外平滑滑入：首帧=%.1f 末帧=%.1f 轨迹=%v",
+			rightFirst, rightLast, rightXs)
+	}
+	assertReactiveHealth(t, tt)
+}
