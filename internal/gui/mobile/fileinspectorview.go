@@ -98,7 +98,6 @@ func (a *App) inspectorFileDetailActions(
 
 func (a *App) inspectorFilesBody(
 	c *ui.Context, ch *chatSession, ins *mobileInspector,
-	safe ui.Reader[ui.Insets], drag *rightDrawerDrag, drawerW func() float32,
 ) {
 	activeFn := func() string {
 		ins.rev.Get()
@@ -106,16 +105,15 @@ func (a *App) inspectorFilesBody(
 	}
 	ui.DynamicOn(activeFn, func(rel string) {
 		if rel != "" {
-			a.inspectorFileDetailBody(c, ch, ins, rel, safe, drag, drawerW)
+			a.inspectorFileDetailBody(c, ch, ins, rel)
 			return
 		}
-		a.inspectorFilesListBody(c, ch, ins, safe, drag, drawerW)
+		a.inspectorFilesListBody(c, ch, ins)
 	})
 }
 
 func (a *App) inspectorFilesListBody(
 	c *ui.Context, ch *chatSession, ins *mobileInspector,
-	safe ui.Reader[ui.Insets], drag *rightDrawerDrag, drawerW func() float32,
 ) {
 	mounted := false
 	ui.Watch(ins.fileFilter.Get, func(q, _ string) {
@@ -131,10 +129,7 @@ func (a *App) inspectorFilesListBody(
 	}
 	showSpinner := delayedFlag(c, loadingNow, mLoadingDelay)
 
-	root := ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), mPageFadeAttr)
-	// 仅在文件列表态整面绑定水平右滑关闭，详情态释放全部水平滑动给代码与表格。
-	drag.bind(c, root, 2, drawerW, a.closeInspector)
-	root.Children(func() {
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), mPageFadeAttr).Children(func() {
 		ui.Box().Style(
 			s.Width(s.Fill), s.NoShrink(true),
 			s.Padding(kit.Space3, kit.Space4, kit.Space2, kit.Space4),
@@ -146,16 +141,14 @@ func (a *App) inspectorFilesListBody(
 		ui.Show(func() bool {
 			return strings.TrimSpace(ins.fileFilter.Get()) != ""
 		}, func() {
-			a.inspectorFileSearchList(ch, ins, safe)
+			a.inspectorFileSearchList(ch, ins)
 		}, func() {
-			a.inspectorFileTreeList(ch, ins, showSpinner, safe)
+			a.inspectorFileTreeList(ch, ins, showSpinner)
 		})
 	})
 }
 
-func (a *App) inspectorFileSearchList(
-	ch *chatSession, ins *mobileInspector, safe ui.Reader[ui.Insets],
-) {
+func (a *App) inspectorFileSearchList(ch *chatSession, ins *mobileInspector) {
 	ui.Dynamic(func() {
 		ins.searchRev.Get()
 		if ins.searchLoading && len(ins.searchResults) == 0 {
@@ -183,9 +176,7 @@ func (a *App) inspectorFileSearchList(
 			Children(func() {
 				ui.Column().Style(
 					s.Width(s.Fill),
-					s.Padding(func() s.Edges {
-						return s.Pad(0, kit.Space2, max(kit.Space4, safe.Get().Bottom), kit.Space2)
-					}),
+					s.Padding(0, kit.Space2, kit.Space4, kit.Space2),
 				).Children(func() {
 					for _, rel := range ins.searchResults {
 						a.inspectorFileSearchRow(ch, rel)
@@ -222,7 +213,6 @@ func (a *App) inspectorFileSearchRow(ch *chatSession, rel string) {
 
 func (a *App) inspectorFileTreeList(
 	ch *chatSession, ins *mobileInspector, showSpinner *ui.Signal[bool],
-	safe ui.Reader[ui.Insets],
 ) {
 	type treeMode uint8
 	const (
@@ -271,11 +261,7 @@ func (a *App) inspectorFileTreeList(
 				Children(func() {
 					ui.Column().Style(
 						s.Width(s.Fill),
-						s.Padding(func() s.Edges {
-							return s.Pad(
-								0, kit.Space2, max(kit.Space4, safe.Get().Bottom), kit.Space2,
-							)
-						}),
+						s.Padding(0, kit.Space2, kit.Space4, kit.Space2),
 					).Children(func() {
 						a.renderInspectorDirChildren(ch, ins, "", 0)
 					})
@@ -378,7 +364,6 @@ func (a *App) renderInspectorFileRow(ch *chatSession, p string, depth int) {
 
 func (a *App) inspectorFileDetailBody(
 	c *ui.Context, ch *chatSession, ins *mobileInspector, rel string,
-	safe ui.Reader[ui.Insets], drag *rightDrawerDrag, drawerW func() float32,
 ) {
 	fvFn := func() *mobileFileView {
 		ins.rev.Get()
@@ -401,9 +386,8 @@ func (a *App) inspectorFileDetailBody(
 		).Children(func() {
 			ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
 				a.inspectorFileContent(fv)
-				a.inspectorDetailEdgeStrip(c, drag, drawerW)
 			})
-			a.inspectorFileFooter(ch, fv, safe)
+			a.inspectorFileFooter(ch, fv)
 		})
 	})
 }
@@ -578,18 +562,14 @@ func (a *App) inspectorSVGPreview(fv *mobileFileView) {
 	})
 }
 
-func (a *App) inspectorFileFooter(
-	ch *chatSession, fv *mobileFileView, safe ui.Reader[ui.Insets],
-) {
-	ui.Row().Style(s.Dynamic(func() s.Attr {
-		return s.Of(
-			s.Width(s.Fill), s.NoShrink(true),
-			s.Padding(kit.Space2, kit.Space3, max(kit.Space2, safe.Get().Bottom), kit.Space3),
-			s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(kit.Space2),
-			s.Background(s.Palette.Surface),
-			s.BorderWidth(1, 0, 0, 0), s.BorderColor(kit.TokenBorderSubtle),
-		)
-	})).Children(func() {
+func (a *App) inspectorFileFooter(ch *chatSession, fv *mobileFileView) {
+	ui.Row().Style(
+		s.Width(s.Fill), s.NoShrink(true),
+		s.Padding(kit.Space2, kit.Space3),
+		s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(kit.Space2),
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1, 0, 0, 0), s.BorderColor(kit.TokenBorderSubtle),
+	).Children(func() {
 		ui.Text(func() string {
 			fv.rev.Get()
 			if fv.stat.Size > 0 {

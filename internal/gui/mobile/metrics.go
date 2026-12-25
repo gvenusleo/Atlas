@@ -26,9 +26,9 @@ const (
 	mTopBarHeight      = 52  // 移动端顶栏高度
 	mTouchTarget       = 44  // 图标按钮触控热区边长
 	mRowHeight         = 48  // 标准列表与设置行高
-	mDrawerRowH        = 44  // 抽屉内会话与新建行高
+	mDrawerRowH        = 36  // 抽屉内会话与入口行高（对齐右侧面板 mTreeRowH）
 	mGroupHeaderH      = 32  // 抽屉目录组头最小高度
-	mSlotIconBox       = 28  // 抽屉入口与设置行图标槽边长
+	mSlotIconBox       = 24  // 抽屉入口与设置行图标槽边长
 	mPillHeight        = 32  // 输入区底部环境胶囊高度
 	mComposerBtn       = 36  // 输入卡 `+` 与发送/停止圆按钮直径
 	mSegmentHeight     = 40  // 分段选择与次级操作按钮高度
@@ -49,7 +49,6 @@ const (
 	mQueueMaxH         = 180 // 待发队列最大滚动高度
 
 	mInspectorDefaultW = 390 // 抽屉首帧未测得视口宽时的默认宽度
-	mInspectorEdgeHotW = 24  // 详情态左缘右滑关闭热区宽度
 	mInspectorSegW     = 84  // 工作区顶栏「更改 / 文件」分段单项宽
 	mInspectorSegH     = 32  // 工作区顶栏分段控件高度（对齐 mPillHeight）
 	mInspectorBarH     = 28  // 更改工具栏控件与统计徽标统一高度（对齐 kit.ControlHeightMD）

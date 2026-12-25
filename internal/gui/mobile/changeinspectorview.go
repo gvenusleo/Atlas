@@ -59,7 +59,6 @@ func (a *App) inspectorChangeDetailBar(ch *chatSession, ins *mobileInspector, re
 
 func (a *App) inspectorChangesBody(
 	c *ui.Context, ch *chatSession, ins *mobileInspector,
-	safe ui.Reader[ui.Insets], drag *rightDrawerDrag, drawerW func() float32,
 ) {
 	selectedFn := func() string {
 		ins.rev.Get()
@@ -67,16 +66,15 @@ func (a *App) inspectorChangesBody(
 	}
 	ui.DynamicOn(selectedFn, func(rel string) {
 		if rel != "" {
-			a.inspectorChangeDetailBody(c, ch, ins, rel, safe, drag, drawerW)
+			a.inspectorChangeDetailBody(c, ch, ins, rel)
 			return
 		}
-		a.inspectorChangesListBody(c, ch, ins, safe, drag, drawerW)
+		a.inspectorChangesListBody(c, ch, ins)
 	})
 }
 
 func (a *App) inspectorChangesListBody(
 	c *ui.Context, ch *chatSession, ins *mobileInspector,
-	safe ui.Reader[ui.Insets], drag *rightDrawerDrag, drawerW func() float32,
 ) {
 	mounted := false
 	ui.Watch(ins.changeFilter.Get, func(_, _ string) {
@@ -95,19 +93,15 @@ func (a *App) inspectorChangesListBody(
 	}
 	showSpinner := delayedFlag(c, loadingNow, mLoadingDelay)
 
-	root := ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), mPageFadeAttr)
-	// 仅在列表态整面绑定水平右滑关闭，彻底避免详情态抢占横向代码滚动。
-	drag.bind(c, root, 2, drawerW, a.closeInspector)
-	root.Children(func() {
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), mPageFadeAttr).Children(func() {
 		a.inspectorChangeToolbar(ins)
 		a.inspectorChangeBanners(ins)
-		a.inspectorChangeBodySwitch(ch, ins, showSpinner, safe)
+		a.inspectorChangeBodySwitch(ch, ins, showSpinner)
 	})
 }
 
 func (a *App) inspectorChangeBodySwitch(
 	ch *chatSession, ins *mobileInspector, showSpinner *ui.Signal[bool],
-	safe ui.Reader[ui.Insets],
 ) {
 	type listMode uint8
 	const (
@@ -147,7 +141,7 @@ func (a *App) inspectorChangeBodySwitch(
 		case cmEmpty:
 			a.inspectorChangeEmpty(ch, ins)
 		case cmList:
-			a.inspectorChangeFileList(ch, ins, safe)
+			a.inspectorChangeFileList(ch, ins)
 		}
 	})
 }
@@ -327,9 +321,7 @@ func (a *App) inspectorChangeEmpty(ch *chatSession, ins *mobileInspector) {
 	})
 }
 
-func (a *App) inspectorChangeFileList(
-	ch *chatSession, ins *mobileInspector, safe ui.Reader[ui.Insets],
-) {
+func (a *App) inspectorChangeFileList(ch *chatSession, ins *mobileInspector) {
 	ui.ScrollView().
 		KeyboardDismiss().
 		TrackScroll(ins.changeListScroll).
@@ -345,7 +337,7 @@ func (a *App) inspectorChangeFileList(
 			}, slices.Equal)
 			hasMatches := func() bool { return len(orderMemo.Get()) > 0 }
 			ui.Show(hasMatches, func() {
-				a.inspectorChangeListRows(ch, ins, orderMemo, safe)
+				a.inspectorChangeListRows(ch, ins, orderMemo)
 			}, func() {
 				kit.PanelEmpty(
 					kit.SearchIcon, "没有匹配的更改", "", mIconLG, mBodySize, mCaptionSize,
@@ -361,7 +353,6 @@ func (a *App) inspectorChangeFileList(
 
 func (a *App) inspectorChangeListRows(
 	ch *chatSession, ins *mobileInspector, orderMemo *ui.Memo[[]string],
-	safe ui.Reader[ui.Insets],
 ) {
 	isFlat := func() bool {
 		ins.changeListRev.Get()
@@ -369,9 +360,7 @@ func (a *App) inspectorChangeListRows(
 	}
 	ui.Column().Style(
 		s.Width(s.Fill),
-		s.Padding(func() s.Edges {
-			return s.Pad(0, kit.Space2, max(kit.Space4, safe.Get().Bottom), kit.Space2)
-		}),
+		s.Padding(0, kit.Space2, kit.Space4, kit.Space2),
 	).Children(func() {
 		ui.Show(isFlat, func() {
 			ui.For(orderMemo, func(rel string) string { return rel }, func(rel string) {
@@ -507,7 +496,6 @@ func changeKindColor(k ws.ChangeKind) s.Color {
 
 func (a *App) inspectorChangeDetailBody(
 	c *ui.Context, ch *chatSession, ins *mobileInspector, rel string,
-	safe ui.Reader[ui.Insets], drag *rightDrawerDrag, drawerW func() float32,
 ) {
 	dvFn := func() *mobileDiffView {
 		ins.rev.Get()
@@ -536,9 +524,8 @@ func (a *App) inspectorChangeDetailBody(
 		).Children(func() {
 			ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
 				a.inspectorDiffContent(c, ch, ins, dv, chgFn)
-				a.inspectorDetailEdgeStrip(c, drag, drawerW)
 			})
-			a.inspectorDiffFooter(ch, ins, dv, chgFn, safe)
+			a.inspectorDiffFooter(ch, ins, dv, chgFn)
 		})
 	})
 }
@@ -728,17 +715,15 @@ func (a *App) inspectorDiffImageCard(label string, img *mobileDiffImage) {
 
 func (a *App) inspectorDiffFooter(
 	ch *chatSession, ins *mobileInspector, dv *mobileDiffView,
-	chgFn func() ws.FileChange, safe ui.Reader[ui.Insets],
+	chgFn func() ws.FileChange,
 ) {
-	ui.Row().Style(s.Dynamic(func() s.Attr {
-		return s.Of(
-			s.Width(s.Fill), s.NoShrink(true),
-			s.Padding(kit.Space2, kit.Space3, max(kit.Space2, safe.Get().Bottom), kit.Space3),
-			s.Align(s.Center), s.Gap(kit.Space2),
-			s.Background(s.Palette.Surface),
-			s.BorderWidth(1, 0, 0, 0), s.BorderColor(kit.TokenBorderSubtle),
-		)
-	})).Children(func() {
+	ui.Row().Style(
+		s.Width(s.Fill), s.NoShrink(true),
+		s.Padding(kit.Space2, kit.Space3),
+		s.Align(s.Center), s.Gap(kit.Space2),
+		s.Background(s.Palette.Surface),
+		s.BorderWidth(1, 0, 0, 0), s.BorderColor(kit.TokenBorderSubtle),
+	).Children(func() {
 		a.inspectorDiffNavButtons(ch, ins, dv)
 		ui.Box().Style(s.Grow(1), s.MinWidth(0))
 		ui.Row().Style(s.Align(s.Center), s.Gap(kit.Space2), s.NoShrink(true)).Children(func() {
