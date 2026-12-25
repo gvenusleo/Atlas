@@ -675,7 +675,7 @@ func bindOutlineKeys(ch *chat, panel ui.Element, prompts *ui.Memo[[]prompt]) {
 func (ch *chat) jump(p prompt) {
 	if ch.listEl != nil {
 		if row := rowOf(ch.stream.BlocksSig.Peek(), p); row >= 0 {
-			ch.listEl.ScrollTo(row, s.Start)
+			ch.listEl.ScrollTo(row, s.Start, ui.Smooth)
 			return
 		}
 	}
@@ -689,7 +689,7 @@ func (ch *chat) seek(blocks []*chatBlock) {
 		return
 	}
 	if row := rowOf(blocks, prompt{seq: ch.seekSeq}); row >= 0 {
-		ch.listEl.ScrollTo(row, s.Start)
+		ch.listEl.ScrollTo(row, s.Start, ui.Smooth)
 		ch.seekSeq = 0
 	}
 }

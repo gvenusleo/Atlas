@@ -673,7 +673,8 @@ func (a *App) messages(ch *chat, showRun *ui.Memo[bool], runAlpha *ui.Animated) 
 			list := ui.List(rows, func(cb *chatBlock) int { return cb.ID },
 				func(cb *chatBlock, r ui.ListRow) {
 					a.messageRow(ch, cb, r, rows, attachedRun, runAlpha)
-				}).FollowEnd().FollowAnimation(ui.Smooth).Style(s.Grow(1))
+				}).EstimatedRowHeight(chatEstimatedRowHeight).
+				FollowEnd().FollowAnimation(ui.Smooth).Style(s.Grow(1))
 			ch.listEl = list
 			list.TrackScroll(ch.listScroll)
 			list.ScrollbarInsets(s.Pad(edgeHeight, 0, edgeHeight, 0))
