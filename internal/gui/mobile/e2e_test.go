@@ -1,6 +1,7 @@
 package mobile_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -32,6 +33,7 @@ import (
 	"github.com/gvenusleo/atlas/internal/core"
 	"github.com/gvenusleo/atlas/internal/gui/mobile"
 	"github.com/gvenusleo/atlas/internal/hub"
+	"github.com/gvenusleo/atlas/internal/imaging"
 	"github.com/gvenusleo/atlas/internal/protocol"
 	"github.com/gvenusleo/atlas/internal/store"
 	"github.com/gvenusleo/atlas/internal/ws"
@@ -3978,5 +3980,128 @@ func TestMobileConnectFailureLandingNoAutoRetryFlickerE2E(t *testing.T) {
 	if got := proxy.connCount.Load(); got != baseConns+3 {
 		t.Fatalf("退避重连达到上限 3 次后应停止，期望连接数=%d 实际=%d", baseConns+3, got)
 	}
+	assertReactiveHealth(t, tt)
+}
+
+// 移动端黑盒回归测试：点开已发送的消息图片查看大图时，应按需以发给 Agent 的完整清晰度解码，
+// 不应直接复用 640px 缩略图。
+func TestMobileMessageImageLightboxClarityE2E(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "移动端收到高清截图")
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	stack := setupRemoteStack(t, llmSrv.URL)
+	settings := fmt.Sprintf(`{
+		"default_model": "p/m1",
+		"providers": {
+			"p": {
+				"api": "openai-responses",
+				"base_url": %q,
+				"models": {
+					"m1": {
+						"name": "Model One",
+						"context_window": 64000,
+						"modalities": {"input": ["text", "image"]}
+					}
+				}
+			}
+		}
+	}`, llmSrv.URL)
+	if err := os.WriteFile(filepath.Join(stack.atlasDir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 构造 1200×600 PNG（≤ 2048 且 ≤ 1 MiB，发给 Agent 时原样保留 1200×600），
+	// 画 1px 黑白交替竖纹：若被压成 640px 缩略图，Catmull-Rom 低通滤波会将其混成中灰；
+	// 以完整清晰度 1:1 渲染时则保留清晰黑白对比。
+	srcImg := image.NewRGBA(image.Rect(0, 0, 1200, 600))
+	for y := range 600 {
+		for x := range 1200 {
+			v := uint8(255)
+			if x%2 == 0 {
+				v = 0
+			}
+			srcImg.SetRGBA(x, y, color.RGBA{R: v, G: v, B: v, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, srcImg); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := imaging.PrepareBytes(pngBuf.Bytes())
+	if err != nil {
+		t.Fatalf("整理测试图片失败：%v", err)
+	}
+
+	doneCh := make(chan struct{}, 2)
+	desktop := stack.hub.Connect(subFunc(func(n protocol.Notification) {
+		if u, ok := n.Update.(protocol.RunStateUpdate); ok && !u.Running {
+			doneCh <- struct{}{}
+		}
+	}))
+	created, err := desktop.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: stack.homeDir})
+	if err != nil {
+		t.Fatalf("新建会话失败：%v", err)
+	}
+	if _, err := desktop.SendPrompt(t.Context(), protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt: []protocol.ContentBlock{
+			protocol.Text("移动端高清图消息"),
+			protocol.Image(prepared.Data, prepared.MIMEType),
+		},
+	}); err != nil {
+		t.Fatalf("发送带图消息失败：%v", err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待回复超时")
+	}
+
+	// 使用 1224×900 视口挂载（扣除两侧留白 24 后 maxW=1200），使 1200×600 原图以 1:1 清晰度展示。
+	app := mobile.New()
+	tt := ui.NewTester(app.View(), 1224, 900)
+	t.Cleanup(func() {
+		app.Close()
+		tt.Close()
+	})
+	tt.Frame()
+
+	pairFromLanding(t, tt, stack.newPairingURI(t))
+	openDrawer(t, tt)
+	waitForUI(t, tt, "抽屉出现带图会话", func() bool { return tt.HasText("移动端高清图消息") })
+	if err := tt.Click("移动端高清图消息"); err != nil {
+		t.Fatalf("点击会话失败：%v", err)
+	}
+	waitForUI(t, tt, "消息图片加载完成", func() bool {
+		_, ok := tt.AccessByRole(ui.RoleButton, "查看大图")
+		return ok && tt.HasText("移动端收到高清截图")
+	})
+
+	if err := tt.Click("查看大图"); err != nil {
+		t.Fatalf("点击查看大图失败：%v", err)
+	}
+
+	// 等淡入动画与后台高清位图解码完成，验证中心区域渲染出清晰黑白条纹（缩略图会被低通滤波混成灰）。
+	waitForUI(t, tt, "移动端大图预览渲染出清晰原图条纹", func() bool {
+		tt.Advance(50 * time.Millisecond)
+		if _, ok := tt.AccessByRole(ui.RoleImage, "大图预览"); !ok {
+			return false
+		}
+		img := tt.Image()
+		minR, maxR := uint8(255), uint8(0)
+		for y := 440; y < 460; y++ {
+			for x := 592; x < 632; x++ {
+				r := img.RGBAAt(x, y).R
+				minR = min(minR, r)
+				maxR = max(maxR, r)
+			}
+		}
+		return maxR-minR > 200
+	})
+
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(300 * time.Millisecond)
 	assertReactiveHealth(t, tt)
 }

@@ -11,7 +11,6 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
-	uimobile "github.com/egoist/mygo/ui/mobile"
 
 	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/ws"
@@ -521,8 +520,7 @@ func (a *App) inspectorRasterPreview(fv *mobileFileView) {
 		s.Justify(s.Center), s.Align(s.Center), s.Padding(kit.Space4), s.Gap(kit.Space3),
 	).Children(func() {
 		ui.ButtonBase().Label("查看大图").OnClick(func() {
-			a.lightboxZoom.Set(uimobile.Zoom{Scale: 1})
-			a.lightboxSig.Set(fv.img)
+			a.openLightbox(fv.img)
 		}).Style(s.Radius(kit.RadiusMD)).Children(func() {
 			frame := ui.Box().Style(
 				s.Radius(kit.RadiusMD), s.BorderWidth(1),

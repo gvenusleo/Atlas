@@ -530,7 +530,7 @@ func (a *App) clearServerState(resetCollapsed bool) {
 	a.deleteConfirmOpen.Set(false)
 	a.deleteConfirmID = ""
 	a.clearPairOpen.Set(false)
-	a.lightboxSig.Set(nil)
+	a.closeLightbox()
 	a.mermaidOpen.Set(false)
 	a.goHome()
 	bump(a.sessionsRev)

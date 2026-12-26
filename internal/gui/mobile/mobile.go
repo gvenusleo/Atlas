@@ -192,6 +192,9 @@ type App struct {
 	quotas            *kit.QuotaStore
 	lightboxSig       *ui.Signal[*ui.Bitmap]
 	lightboxZoom      *ui.Signal[uimobile.Zoom]
+	lightboxGen       uint64
+	lightboxW         int // 大图预览预设完整像素宽，避免宽屏后台高清图替换时尺寸跳动
+	lightboxH         int
 	mermaidOpen       *ui.Signal[bool]
 	mermaidJob        *ui.Signal[*kit.MermaidLayout]
 	mermaidMode       *ui.Signal[int]
@@ -425,7 +428,7 @@ func (a *App) closeAllPickers() {
 	}
 	a.menuOpen.Set(false)
 	a.menuSessionID = ""
-	a.lightboxSig.Set(nil)
+	a.closeLightbox()
 	a.mermaidOpen.Set(false)
 }
 

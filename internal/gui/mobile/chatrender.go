@@ -111,8 +111,7 @@ func (a *App) renderStreamPictures(pics []*kit.Picture, user bool) {
 					scale := min(1, limit/float32(max(pw, 1)), limit/float32(max(ph, 1)))
 					w, h := float32(pw)*scale, float32(ph)*scale
 					ui.ButtonBase().Label("查看大图").OnClick(func() {
-						a.lightboxZoom.Set(uimobile.Zoom{Scale: 1})
-						a.lightboxSig.Set(p.Bitmap)
+						a.openPictureLightbox(p)
 					}).Style(s.Radius(kit.RadiusMD)).Children(func() {
 						ui.Image(p.Bitmap).Style(s.Width(w), s.Height(h), s.Radius(kit.RadiusMD))
 					})
@@ -139,10 +138,54 @@ func (a *App) renderPicturePlaceholder(p *kit.Picture) {
 	})
 }
 
+func (a *App) openLightbox(bmp *ui.Bitmap) {
+	a.openLightboxSized(bmp, 0, 0)
+}
+
+func (a *App) openLightboxSized(bmp *ui.Bitmap, fullW, fullH int) {
+	if bmp == nil {
+		return
+	}
+	a.lightboxGen++
+	a.lightboxW, a.lightboxH = fullW, fullH
+	a.lightboxZoom.Set(uimobile.Zoom{Scale: 1})
+	a.lightboxSig.Set(bmp)
+}
+
+func (a *App) closeLightbox() {
+	a.lightboxGen++
+	a.lightboxW, a.lightboxH = 0, 0
+	a.lightboxSig.Set(nil)
+}
+
+// openPictureLightbox 打开消息图片大图预览，并在需要时后台按完整清晰度解码替换缩略图。
+func (a *App) openPictureLightbox(p *kit.Picture) {
+	if p == nil || p.Bitmap == nil {
+		return
+	}
+	a.openLightboxSized(p.Bitmap, p.FullW, p.FullH)
+	if !p.NeedsFullDecode() {
+		return
+	}
+	gen := a.lightboxGen
+	raw := p.Raw
+	go func() {
+		full, err := kit.DecodeFullBitmap(raw)
+		if err != nil {
+			return
+		}
+		a.post(func() {
+			if a.lightboxGen == gen && a.lightboxSig.Peek() != nil {
+				a.lightboxSig.Set(full)
+			}
+		})
+	}()
+}
+
 func (a *App) imagePreviewOverlay() {
 	c := ui.Current()
 	safe := c.SafeArea()
-	closePreview := func() { a.lightboxSig.Set(nil) }
+	closePreview := a.closeLightbox
 	var lastBmp *ui.Bitmap
 	alpha := ui.AnimateTo(func() float32 {
 		if bmp := a.lightboxSig.Get(); bmp != nil {
@@ -213,9 +256,12 @@ func (a *App) imagePreviewZoomBody(
 				in := safe.Get()
 				maxW := max(mPreviewMinEdge, sz.Width-kit.Space6)
 				maxH := max(mPreviewMinEdge, sz.Height-in.Top-in.Bottom-mTopBarHeight-kit.Space6)
-				pw, ph := bmp.Size()
+				pw, ph := a.lightboxW, a.lightboxH
+				if pw <= 0 || ph <= 0 {
+					pw, ph = bmp.Size()
+				}
 				scale := min(1, maxW/float32(max(pw, 1)), maxH/float32(max(ph, 1)))
-				ui.Image(bmp).Style(
+				ui.Image(bmp).Label("大图预览").Style(
 					s.Width(float32(pw)*scale), s.Height(float32(ph)*scale),
 					s.Radius(kit.RadiusMD),
 				)
