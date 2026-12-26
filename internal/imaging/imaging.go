@@ -26,10 +26,11 @@ type Image struct {
 
 // 图片的限制。每次请求都会把历史里的图片重传一遍，所以进来时就要缩小。
 const (
-	maxSource   = 20 << 20   // 原始数据的大小上限
-	maxPixels   = 40_000_000 // 解码前按尺寸拦下像素太多的图，免得一张压得很小的巨幅图占满内存
-	maxEdge     = 2048       // 交给模型的图片的长边上限（像素）
-	keepBytes   = 1 << 20    // 长边不超限、不超过这个大小、方向正确的图原样保留
+	maxSource = 20 << 20   // 原始数据的大小上限
+	maxPixels = 40_000_000 // 解码前按尺寸拦下像素太多的图，免得一张压得很小的巨幅图占满内存
+	// MaxEdge 是交给模型的图片的长边上限（像素），也是大图预览保持一致清晰度的上限。
+	MaxEdge     = 2048
+	keepBytes   = 1 << 20 // 长边不超限、不超过这个大小、方向正确的图原样保留
 	jpegQuality = 85
 )
 
@@ -40,7 +41,7 @@ var formats = []string{"png", "jpeg", "webp", "gif"}
 var ErrUnsupported = errors.New("不支持的图片格式，只收 PNG、JPEG、WebP 与 GIF")
 
 // Prepare 把用户给的图片整理成可直接使用的图片数据：只收 PNG、JPEG、WebP 与 GIF。
-// 太大的图缩到长边 maxEdge 以内，不透明的编成 JPEG，有透明度的编成 PNG；带旋转标记的
+// 太大的图缩到长边 MaxEdge 以内，不透明的编成 JPEG，有透明度的编成 PNG；带旋转标记的
 // JPEG 转正；GIF 只取首帧。不需要处理的图原样保留。
 func Prepare(r io.Reader) (Image, error) {
 	data, err := io.ReadAll(io.LimitReader(r, maxSource+1))
@@ -52,7 +53,7 @@ func Prepare(r io.Reader) (Image, error) {
 
 // PrepareBytes 直接从已有字节切片整理图片，避免调用方已经读入内存后再次整份拷贝。
 func PrepareBytes(data []byte) (Image, error) {
-	out, mime, _, _, err := fitBytes(data, maxEdge, false)
+	out, mime, _, _, err := fitBytes(data, MaxEdge, false)
 	if err != nil {
 		return Image{}, err
 	}
@@ -62,11 +63,39 @@ func PrepareBytes(data []byte) (Image, error) {
 // FitPreview 为远程预览整理图片：按 EXIF 转正并把长边缩到 edge 以内，返回紧凑编码字节与
 // 原始像素尺寸（已按 EXIF 方向校正）。小图且无需旋转时校验完整性后保留原字节避免无谓重编码。
 func FitPreview(data []byte, edge int) (encoded []byte, width, height int, err error) {
-	if edge <= 0 || edge > maxEdge {
-		edge = maxEdge
+	if edge <= 0 || edge > MaxEdge {
+		edge = MaxEdge
 	}
 	encoded, _, width, height, err = fitBytes(data, edge, true)
 	return encoded, width, height, err
+}
+
+// FitDimensions 读取图片头部并返回按 EXIF 方向校正且长边约束到 edge 以内后的像素宽高，不解码像素。
+func FitDimensions(data []byte, edge int) (width, height int, err error) {
+	size, _, err := decodeConfig(data)
+	if err != nil {
+		return 0, 0, err
+	}
+	width, height = size.Width, size.Height
+	if ori := exifOrientation(data); ori >= 5 && ori <= 8 {
+		width, height = height, width
+	}
+	width, height = fitSize(width, height, edge)
+	return width, height, nil
+}
+
+func decodeConfig(data []byte) (image.Config, string, error) {
+	size, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if errors.Is(err, image.ErrFormat) {
+		return image.Config{}, "", ErrUnsupported
+	}
+	if err != nil {
+		return image.Config{}, "", fmt.Errorf("无法读取图片: %w", err)
+	}
+	if size.Width <= 0 || size.Height <= 0 || int64(size.Width)*int64(size.Height) > maxPixels {
+		return image.Config{}, "", fmt.Errorf("图片 %d×%d 太大", size.Width, size.Height)
+	}
+	return size, format, nil
 }
 
 func fitBytes(
@@ -75,18 +104,12 @@ func fitBytes(
 	if len(data) > maxSource {
 		return nil, "", 0, 0, fmt.Errorf("图片超过 %d MB", maxSource>>20)
 	}
-	size, format, err := image.DecodeConfig(bytes.NewReader(data))
-	if errors.Is(err, image.ErrFormat) {
-		return nil, "", 0, 0, ErrUnsupported
-	}
+	size, format, err := decodeConfig(data)
 	if err != nil {
-		return nil, "", 0, 0, fmt.Errorf("无法读取图片: %w", err)
+		return nil, "", 0, 0, err
 	}
 	if !slices.Contains(formats, format) {
 		return nil, "", 0, 0, ErrUnsupported
-	}
-	if size.Width <= 0 || size.Height <= 0 || int64(size.Width)*int64(size.Height) > maxPixels {
-		return nil, "", 0, 0, fmt.Errorf("图片 %d×%d 太大", size.Width, size.Height)
 	}
 	ori := exifOrientation(data)
 	width, height = size.Width, size.Height
@@ -114,12 +137,8 @@ func fitBytes(
 
 // Decode 解码图片：按 EXIF 方向转正，长边缩到 edge 以内，不放大。
 func Decode(data []byte, edge int) (image.Image, error) {
-	size, _, err := image.DecodeConfig(bytes.NewReader(data))
-	if err != nil {
-		return nil, fmt.Errorf("无法读取图片: %w", err)
-	}
-	if size.Width <= 0 || size.Height <= 0 || int64(size.Width)*int64(size.Height) > maxPixels {
-		return nil, fmt.Errorf("图片 %d×%d 太大", size.Width, size.Height)
+	if _, _, err := decodeConfig(data); err != nil {
+		return nil, err
 	}
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
@@ -145,14 +164,22 @@ func reencode(img image.Image) (data []byte, mime string, err error) {
 	return out.Bytes(), "image/png", err
 }
 
+// fitSize 按等比缩放将长边约束到 edge 以内，不放大。
+func fitSize(w, h, edge int) (int, int) {
+	long := max(w, h)
+	if edge <= 0 || long <= edge {
+		return w, h
+	}
+	return max(1, w*edge/long), max(1, h*edge/long)
+}
+
 // fit 把长边缩到 edge 以内，不放大；目标画布为新分配画布，直接用 draw.Src 跳过源图透明度扫描。
 func fit(img image.Image, edge int) image.Image {
 	b := img.Bounds()
-	long := max(b.Dx(), b.Dy())
-	if long <= edge {
+	w, h := fitSize(b.Dx(), b.Dy(), edge)
+	if w == b.Dx() && h == b.Dy() {
 		return img
 	}
-	w, h := max(1, b.Dx()*edge/long), max(1, b.Dy()*edge/long)
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
 	draw.CatmullRom.Scale(dst, dst.Bounds(), img, b, draw.Src, nil)
 	return dst

@@ -30,6 +30,7 @@ import (
 	"github.com/gvenusleo/atlas/internal/core"
 	"github.com/gvenusleo/atlas/internal/gui/desktop"
 	"github.com/gvenusleo/atlas/internal/hub"
+	"github.com/gvenusleo/atlas/internal/imaging"
 	"github.com/gvenusleo/atlas/internal/protocol"
 	"github.com/gvenusleo/atlas/internal/schedule"
 	"github.com/gvenusleo/atlas/internal/store"
@@ -2302,5 +2303,144 @@ func TestDesktopSideChatJourney(t *testing.T) {
 		return !tt.HasText("旁白 · 2 轮") && tt.HasText("主长任务完成") &&
 			tt.HasText("主对话收到回填答复")
 	})
+	assertUIReactiveHealth(t, tt)
+}
+
+// 桌面 GUI 黑盒回归测试：点开已发送给 Agent 的消息图片查看大图时，应保持与发给 Agent 一致的完整清晰度，
+// 不应直接复用 640px 缩略图。
+func TestGUIHeadlessMessageImageLightboxClarityE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEText(w, "已收到高清截图")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	// 开启模型的图片输入能力，以便按正常用户流程发送图片消息。
+	settings := fmt.Sprintf(`{
+		"default_model": "p/m",
+		"providers": {
+			"p": {
+				"api": "openai-responses",
+				"base_url": %q,
+				"models": {
+					"m": {
+						"context_window": 64000,
+						"modalities": {"input": ["text", "image"]}
+					}
+				}
+			}
+		}
+	}`, server.URL)
+	if err := os.WriteFile(filepath.Join(atlasDir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 构造 1200×600 PNG（≤ 2048 且 ≤ 1 MiB，发给 Agent 时原样保留 1200×600）；
+	// 画 1px 黑白交替竖纹：若误用 640px 缩略图，Catmull-Rom 低通滤波会将其混成中灰。
+	srcImg := image.NewRGBA(image.Rect(0, 0, 1200, 600))
+	for y := range 600 {
+		for x := range 1200 {
+			v := uint8(255)
+			if x%2 == 0 {
+				v = 0
+			}
+			srcImg.SetRGBA(x, y, color.RGBA{R: v, G: v, B: v, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, srcImg); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := imaging.PrepareBytes(pngBuf.Bytes())
+	if err != nil {
+		t.Fatalf("整理测试图片失败：%v", err)
+	}
+
+	_, tt, h := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "界面就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok
+	})
+
+	doneCh := make(chan struct{}, 1)
+	peer := h.Connect(&guiSubBox{fn: func(n protocol.Notification) {
+		if u, ok := n.Update.(protocol.RunStateUpdate); ok && !u.Running {
+			select {
+			case doneCh <- struct{}{}:
+			default:
+			}
+		}
+	}})
+	created, err := peer.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: homeDir})
+	if err != nil {
+		t.Fatalf("新建会话失败：%v", err)
+	}
+	if _, err := peer.SendPrompt(t.Context(), protocol.SendPromptRequest{
+		SessionID: created.SessionID,
+		Prompt: []protocol.ContentBlock{
+			protocol.Text("请查看这张高清截图"),
+			protocol.Image(prepared.Data, prepared.MIMEType),
+		},
+	}); err != nil {
+		t.Fatalf("发送带图消息失败：%v", err)
+	}
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待模型回复超时")
+	}
+
+	waitForUI(t, tt, "侧栏出现带图会话", func() bool { return tt.HasText("请查看这张高清截图") })
+	if err := tt.Click("请查看这张高清截图"); err != nil {
+		t.Fatalf("打开带图会话失败：%v", err)
+	}
+	waitForUI(t, tt, "消息图片加载完成并可点击查看大图", func() bool {
+		_, ok := tt.AccessByRole(ui.RoleButton, "查看大图")
+		return ok && tt.HasText("已收到高清截图")
+	})
+
+	if err := tt.Click("查看大图"); err != nil {
+		t.Fatalf("点击查看大图失败：%v", err)
+	}
+
+	// 在 1280×820 窗口下，1200×600 原图应以完整 1200×600 尺寸展示，而非 640×320 缩略图。
+	var bigRect ui.Rect
+	waitForUI(t, tt, "大图弹窗展开为完整尺寸并完成进场动画", func() bool {
+		tt.Advance(50 * time.Millisecond)
+		if tt.Animating() {
+			return false
+		}
+		for _, a := range tt.AccessAll() {
+			if a.Role == ui.RoleImage && a.Bounds.W > 1000 && a.Bounds.H > 500 {
+				bigRect = a.Bounds
+				return true
+			}
+		}
+		return false
+	})
+	assertRectNear(t, "大图弹窗图片", bigRect, 1200, 600)
+
+	// 验证真实渲染像素已由后台解码的高清位图替换，中心区域保留清晰的黑白高对比条纹。
+	waitForUI(t, tt, "高清位图渲染出清晰黑白条纹", func() bool {
+		center := ui.Rect{
+			X: bigRect.X + bigRect.W/2 - 20,
+			Y: bigRect.Y + bigRect.H/2 - 10,
+			W: 40,
+			H: 20,
+		}
+		pix := cropRectRGBA(tt.Image(), center)
+		if len(pix) == 0 {
+			return false
+		}
+		minR, maxR := uint8(255), uint8(0)
+		for i := 0; i+3 < len(pix); i += 4 {
+			minR = min(minR, pix[i])
+			maxR = max(maxR, pix[i])
+		}
+		return maxR-minR > 200
+	})
+
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(300 * time.Millisecond)
 	assertUIReactiveHealth(t, tt)
 }

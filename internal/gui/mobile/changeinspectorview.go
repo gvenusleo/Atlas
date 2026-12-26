@@ -693,8 +693,7 @@ func (a *App) inspectorDiffImageCard(label string, img *mobileDiffImage) {
 			)
 		})
 		ui.ButtonBase().Label("查看"+label+"大图").OnClick(func() {
-			a.lightboxZoom.Set(uimobile.Zoom{Scale: 1})
-			a.lightboxSig.Set(img.bmp)
+			a.openLightbox(img.bmp)
 		}).Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 			frame := ui.Box().Style(
 				s.Radius(kit.RadiusMD), s.BorderWidth(1),

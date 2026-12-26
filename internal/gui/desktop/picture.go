@@ -22,8 +22,10 @@ const (
 )
 
 type imageLightbox struct {
-	src   ui.ImageSource
-	title string
+	src    *ui.Signal[ui.ImageSource]
+	title  string
+	width  float32 // 完整清晰度像素宽；非零时预先定框，避免后台高清图替换时弹窗尺寸跳动
+	height float32
 }
 
 // picture 复用 kit.Picture，并在桌面端扩展显示后自动回收像素缓冲的能力。
@@ -34,7 +36,7 @@ func decodePicture(img protocol.ContentBlock, edge int) (*ui.Bitmap, error) {
 }
 
 func releasePictureAfterShow(c *ui.Context, p *picture) {
-	if p.Bitmap == nil || len(p.Raw) == 0 {
+	if !p.CanReleasePixels() {
 		return
 	}
 	raw, edge := p.Raw, p.Edge
@@ -52,7 +54,39 @@ func (a *App) openLightbox(src ui.ImageSource, title string) {
 	if title == "" {
 		title = "图片预览"
 	}
-	a.lightbox.Set(&imageLightbox{src: src, title: title})
+	a.lightbox.Set(&imageLightbox{src: ui.NewSignal(src), title: title})
+}
+
+// openPictureLightbox 打开消息或工具图片大图预览：先用缩略图与完整尺寸秒开，再按需后台解码完整清晰度位图。
+func (a *App) openPictureLightbox(p *picture, title string) {
+	if p == nil || p.Bitmap == nil {
+		return
+	}
+	if title == "" {
+		title = "图片预览"
+	}
+	lb := &imageLightbox{
+		src:    ui.NewSignal[ui.ImageSource](p.Bitmap),
+		title:  title,
+		width:  float32(p.FullW),
+		height: float32(p.FullH),
+	}
+	a.lightbox.Set(lb)
+	if !p.NeedsFullDecode() {
+		return
+	}
+	raw := p.Raw
+	go func() {
+		full, err := kit.DecodeFullBitmap(raw)
+		if err != nil {
+			return
+		}
+		a.post(func() {
+			if a.lightbox.Peek() == lb {
+				lb.src.Set(full)
+			}
+		})
+	}()
 }
 
 func (a *App) userPicture(p *picture) {
@@ -80,7 +114,7 @@ func (a *App) userPicture(p *picture) {
 		scale := min(1, userPictureWidth/float32(pixelsW), userPictureHeight/float32(pixelsH))
 		w, h := float32(pixelsW)*scale, float32(pixelsH)*scale
 		ui.ButtonBase().Style(s.Radius(radiusMD)).Label("查看大图").Tooltip("点击查看大图").
-			OnClick(func() { a.openLightbox(p.Bitmap, "消息图片") }).
+			OnClick(func() { a.openPictureLightbox(p, "消息图片") }).
 			Children(func() {
 				ui.Image(p.Bitmap).Style(s.Width(w), s.Height(h), s.Radius(radiusMD))
 			})
@@ -124,7 +158,7 @@ func (a *App) picturePreview(p *picture) {
 					s.Position(s.Absolute), s.Top(0), s.Left(0),
 					s.Width(wFn), s.Height(hFn), s.Radius(radiusMD),
 				).Label("查看大图").Tooltip("点击查看大图").
-					OnClick(func() { a.openLightbox(p.Bitmap, "图片预览") }).
+					OnClick(func() { a.openPictureLightbox(p, "图片预览") }).
 					Children(func() {
 						ui.Image(p.Bitmap).Style(s.Width(wFn), s.Height(hFn), s.Radius(radiusMD))
 					})
@@ -147,6 +181,14 @@ func (a *App) showImageLightbox() {
 		if lb.src == nil {
 			return
 		}
+		// 退场销毁弹窗内容后释放高清位图引用，避免关闭预览后大图常驻内存。
+		ui.OnCleanup(func() {
+			c.Post(func() {
+				if a.lightbox.Peek() != lb {
+					lb.src.Set(nil)
+				}
+			})
+		})
 		maxW := func() float32 { return max(120, c.Size().Get().Width-4*gutter) }
 		maxH := func() float32 { return max(120, c.Size().Get().Height-4*gutter-controlHeightMD-space4) }
 		panel.Style(
@@ -166,8 +208,13 @@ func (a *App) showImageLightbox() {
 		ui.Column().Style(
 			s.Grow(1), s.MinHeight(0), s.Justify(s.Center), s.Align(s.Center),
 		).Children(func() {
-			img := ui.Image(func() ui.ImageSource { return lb.src }).Fit(ui.Contain)
-			if pw, ph := ui.ImageSize(lb.src); pw > 0 && ph > 0 {
+			img := ui.Image(func() ui.ImageSource { return lb.src.Get() }).
+				Fit(ui.Contain).Label(lb.title)
+			pw, ph := lb.width, lb.height
+			if pw <= 0 || ph <= 0 {
+				pw, ph = ui.ImageSize(lb.src.Peek())
+			}
+			if pw > 0 && ph > 0 {
 				img.Style(
 					s.Width(func() float32 {
 						scale := min(1, maxW()/pw, maxH()/ph)
