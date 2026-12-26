@@ -55,14 +55,14 @@ func (a *App) connectCurrent() {
 	a.autoRetryAttempt = 0
 	a.hapticOnConnect = true
 	a.connectGoHome = true
-	a.connectWith(a.serverURL, a.fingerprint, a.token, a.deviceID)
+	a.connectWith(a.serverURL, a.fingerprint, a.token, a.deviceID, false)
 }
 
 func (a *App) connectBackground() {
 	a.stopReconnectTimer()
 	a.hapticOnConnect = false
 	a.connectGoHome = false
-	a.connectWith(a.serverURL, a.fingerprint, a.token, a.deviceID)
+	a.connectWith(a.serverURL, a.fingerprint, a.token, a.deviceID, true)
 }
 
 func validateConnectTarget(rawURL, rawFP string) (target, fp string, err error) {
@@ -82,9 +82,11 @@ func validateConnectTarget(rawURL, rawFP string) (target, fp string, err error) 
 
 // connectWith 校验地址与指纹并在后台建立到桌面端的 WebSocket 连接。
 // 每次调用递增 connGen，连接返回时若代次已过期则立刻关闭新连接，避免旧请求覆盖当前状态。
-func (a *App) connectWith(rawURL, rawFP, rawToken, deviceID string) {
+// background 为 true 且当前已在 connError 时保持静默探测，不切 connState、不清空 connErr，防止页面闪烁。
+func (a *App) connectWith(rawURL, rawFP, rawToken, deviceID string, background bool) {
 	target, fp, err := validateConnectTarget(rawURL, rawFP)
 	if err != nil {
+		a.dialing = false
 		a.connState = connError
 		a.connErr = err.Error()
 		a.silentReconnecting = false
@@ -96,13 +98,13 @@ func (a *App) connectWith(rawURL, rawFP, rawToken, deviceID string) {
 	diffHost := a.fingerprint != "" && fp != "" && a.fingerprint != fp
 	switchingServer := a.serverURL != "" && (a.serverURL != target || diffHost)
 	sameHost := a.fingerprint != "" && fp != "" && a.fingerprint == fp
+	tok := strings.TrimSpace(rawToken)
+	// 同主机同令牌失败态下保留错误横幅，重新配对换新令牌或切服时清空旧错误。
+	sameCreds := !switchingServer && !a.authRevoked && a.token == tok
 	a.manualDisconnect = false
 	a.authRevoked = false
 	a.applyCredentials(remoteCredentials{
-		ServerURL:   target,
-		Fingerprint: fp,
-		Token:       strings.TrimSpace(rawToken),
-		DeviceID:    deviceID,
+		ServerURL: target, Fingerprint: fp, Token: tok, DeviceID: deviceID,
 	}, true)
 	if switchingServer {
 		a.clearServerState(!sameHost)
@@ -111,15 +113,23 @@ func (a *App) connectWith(rawURL, rawFP, rawToken, deviceID string) {
 	a.connGen++
 	gen := a.connGen
 	a.probing = false
+	a.dialing = true
 	a.stopReconnectTimer()
+	hadClient := a.client != nil
 	a.closeActiveClient()
-	a.resetInFlightState()
-	a.connState = connConnecting
-	a.connErr = ""
-	a.pairErr = ""
-	bump(a.connRev)
+	silentRetry := background && sameCreds && a.connState == connError
+	if !silentRetry {
+		a.resetInFlightState()
+		if !sameCreds || a.connState != connError {
+			a.connErr = ""
+		}
+		a.connState = connConnecting
+		a.pairErr = ""
+		bump(a.connRev)
+	} else if hadClient {
+		a.resetInFlightState()
+	}
 
-	tok := a.token
 	sub := connSubscriber{app: a, gen: gen}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
@@ -146,6 +156,7 @@ func (a *App) finishDial(gen int, cli *ws.Client, err error) {
 		}
 		return
 	}
+	a.dialing = false
 	if err != nil {
 		a.handleDialError(err)
 		return
@@ -176,6 +187,11 @@ func (a *App) finishDial(gen int, cli *ws.Client, err error) {
 }
 
 func (a *App) handleDialError(err error) {
+	prevState := a.connState
+	prevErr := a.connErr
+	prevSilent := a.silentReconnecting
+	prevRevoked := a.authRevoked
+
 	a.connState = connError
 	a.silentReconnecting = false
 	a.hapticOnConnect = false
@@ -192,9 +208,14 @@ func (a *App) handleDialError(err error) {
 	default:
 		a.connErr = friendlyConnError(err, true)
 	}
+	wasBooting := a.booting
 	a.finishBoot()
-	bump(a.connRev)
-	if !fatal && a.canAutoReconnect() {
+	changed := prevState != a.connState || prevErr != a.connErr ||
+		prevSilent != a.silentReconnecting || prevRevoked != a.authRevoked
+	if changed && !wasBooting {
+		bump(a.connRev)
+	}
+	if !fatal && a.canScheduleAutoReconnect() {
 		a.scheduleAutoReconnect()
 	}
 }
@@ -250,7 +271,7 @@ func (a *App) pairWithURI(raw string) {
 			a.connDetailsOpen.Set(false)
 			a.hapticOnConnect = true
 			a.connectGoHome = true
-			a.connectWith(payload.URL, payload.Fingerprint, resp.Token, resp.DeviceID)
+			a.connectWith(payload.URL, payload.Fingerprint, resp.Token, resp.DeviceID, false)
 		})
 	}()
 }
@@ -445,6 +466,7 @@ func (a *App) disconnect() {
 	a.silentReconnecting = false
 	a.hapticOnConnect = false
 	a.probing = false
+	a.dialing = false
 	a.autoRetryAttempt = 0
 	a.manualDisconnect = true
 	a.pairing = false
@@ -533,6 +555,12 @@ func (a *App) canAutoReconnect() bool {
 		!a.pairing && a.serverURL != ""
 }
 
+// canScheduleAutoReconnect 仅在已进入工作区后发生断连时启用前台退避重连，
+// 停留在未连上的连接失败首页时不再循环重试，交由用户操作或回前台/网络恢复触发。
+func (a *App) canScheduleAutoReconnect() bool {
+	return a.canAutoReconnect() && a.current != nil
+}
+
 func (a *App) stopReconnectTimer() {
 	if a.reconnectCancel != nil {
 		a.reconnectCancel()
@@ -542,26 +570,22 @@ func (a *App) stopReconnectTimer() {
 
 func (a *App) startSilentReconnect() {
 	a.silentReconnecting = true
-	a.autoRetryAttempt = 1
+	a.autoRetryAttempt = 0
 	a.connectBackground()
 }
 
 func (a *App) scheduleAutoReconnect() {
-	if a.autoRetryAttempt > len(autoReconnectDelays) {
+	if a.autoRetryAttempt >= len(autoReconnectDelays) {
 		return
 	}
-	idx := max(a.autoRetryAttempt-1, 0)
-	if idx >= len(autoReconnectDelays) {
-		return
-	}
-	delay := autoReconnectDelays[idx]
+	delay := autoReconnectDelays[a.autoRetryAttempt]
 	a.autoRetryAttempt++
 	a.stopReconnectTimer()
 	gen := a.connGen
 	fire := func() {
 		a.reconnectCancel = nil
-		if a.connGen != gen || !a.canAutoReconnect() ||
-			a.connState == connConnected || a.connState == connConnecting {
+		if a.connGen != gen || !a.canScheduleAutoReconnect() ||
+			a.connState == connConnected || a.dialing {
 			return
 		}
 		a.connectBackground()
@@ -608,7 +632,7 @@ func (a *App) ensureConnected() {
 	if a.manualDisconnect || a.authRevoked || a.pairing || a.serverURL == "" {
 		return
 	}
-	if a.connState == connConnecting {
+	if a.dialing || a.connState == connConnecting {
 		return
 	}
 	if a.connState == connConnected {

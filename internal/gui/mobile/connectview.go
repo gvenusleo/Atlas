@@ -162,15 +162,25 @@ func (a *App) remoteConnErrorBanner() {
 
 func (a *App) pairedRemoteActions() {
 	type actionMode struct {
-		active      bool
+		connected   bool
 		authRevoked bool
 	}
 	mode := func() actionMode {
 		a.connRev.Get()
 		return actionMode{
-			active:      a.connState == connConnected || a.connState == connConnecting,
+			connected:   a.connState == connConnected,
 			authRevoked: a.authRevoked,
 		}
+	}
+	connecting := func() bool {
+		a.connRev.Get()
+		return a.connState == connConnecting
+	}
+	reconnectLabel := func() string {
+		if connecting() {
+			return "连接中…"
+		}
+		return "重新连接"
 	}
 	repairLabel := func() string {
 		if a.repairOpen.Get() {
@@ -188,12 +198,12 @@ func (a *App) pairedRemoteActions() {
 			return
 		}
 		ui.Row().Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
-			if m.active {
+			if m.connected {
 				mSegmentButton(kit.BtnSecondary, nil, "断开", false, a.disconnect).
 					Style(equalHalf)
 			} else {
 				mSegmentButton(
-					kit.BtnPrimary, kit.RotateCCWIcon, "重新连接", false, a.connectCurrent,
+					kit.BtnPrimary, kit.RotateCCWIcon, reconnectLabel, connecting, a.connectCurrent,
 				).Style(equalHalf)
 			}
 			mSegmentButton(kit.BtnSecondary, nil, repairLabel, false, toggleRepair).
@@ -222,19 +232,26 @@ func (a *App) pairedRemoteDetails() {
 			}),
 		)
 	})
+	type detailsKey struct {
+		url string
+		fp  string
+	}
+	details := func() detailsKey {
+		a.connRev.Get()
+		return detailsKey{url: a.serverURL, fp: a.fingerprint}
+	}
 	co.Panel(func(panel ui.Element) {
 		panel.Style(s.Width(s.Fill), s.NoShrink(true), kit.CollapsiblePanelAttr)
 		ui.Column().Style(
 			s.Width(s.Fill), s.Padding(0, kit.Space4, kit.Space3, kit.Space4), s.Gap(kit.Space3),
 		).Children(func() {
-			ui.Dynamic(func() {
-				a.connRev.Get()
-				if a.serverURL != "" {
-					a.copyableMetaRow("连接地址", a.serverURL, a.serverURL)
+			ui.DynamicOn(details, func(d detailsKey) {
+				if d.url != "" {
+					a.copyableMetaRow("连接地址", d.url, d.url)
 				}
-				if a.fingerprint != "" {
+				if d.fp != "" {
 					a.copyableMetaRow(
-						"TLS 证书指纹", ws.FormatFingerprint(a.fingerprint), a.fingerprint,
+						"TLS 证书指纹", ws.FormatFingerprint(d.fp), d.fp,
 					)
 				}
 			})
@@ -483,9 +500,23 @@ func (a *App) connStatusDotColor() s.Color {
 	}
 }
 
+type connStatusKey struct {
+	state   connState
+	pairing bool
+	revoked bool
+}
+
+func (a *App) currentConnStatusKey() connStatusKey {
+	a.connRev.Get()
+	return connStatusKey{
+		state:   a.connState,
+		pairing: a.pairing,
+		revoked: a.authRevoked,
+	}
+}
+
 func (a *App) connStatusPill() {
-	ui.Dynamic(func() {
-		a.connRev.Get()
+	ui.DynamicOn(a.currentConnStatusKey, func(connStatusKey) {
 		dotColor := a.connStatusDotColor()
 		ui.Row().Style(
 			s.Align(s.Center), s.Gap(kit.Space2), s.Padding(kit.Space1, kit.Space3),

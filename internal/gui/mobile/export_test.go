@@ -77,6 +77,9 @@ func (a *App) SimulateForeground() { a.onEnterForeground() }
 // SimulateBackground 在测试中模拟应用退到后台，停止退避重连定时器。
 func (a *App) SimulateBackground() { a.onEnterBackground() }
 
+// Dialing 返回当前是否有在途的 WebSocket 建连请求，供 E2E 测试在静默重连后同步等待本轮拨号结束。
+func (a *App) Dialing() bool { return a.dialing }
+
 // SimulateBootCredentials 在测试中模拟钥匙串凭据读取完成后的冷启动流转（空地址表示无已保存凭据）。
 func (a *App) SimulateBootCredentials(serverURL, fingerprint, token string) {
 	a.post(func() {
