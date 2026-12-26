@@ -70,6 +70,7 @@ const (
 	FileText  FileKind = "text"
 	FileImage FileKind = "image"
 	FilePDF   FileKind = "pdf"
+	FileDir   FileKind = "dir"
 	FileNote  FileKind = "note"
 )
 
@@ -183,6 +184,9 @@ func ReadFile(ctx context.Context, p string, maxEdge int, known FileStat) FileCo
 	info, err := os.Stat(p)
 	if err != nil {
 		return FileContent{Kind: FileNote, Note: NoteOf(p, err)}
+	}
+	if info.IsDir() {
+		return FileContent{Kind: FileDir, Note: filepath.Base(p) + " 是目录"}
 	}
 	edge := 0
 	if IsRaster(p) {

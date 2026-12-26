@@ -10,6 +10,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/imaging"
 	"github.com/gvenusleo/atlas/internal/workspace"
 )
@@ -78,18 +79,7 @@ func readImageFile(p string) (ui.ImageSource, fileStat, error) {
 }
 
 func decodePreviewImage(data []byte, svg bool) (ui.ImageSource, error) {
-	if svg {
-		img, err := ui.ParseSVG(data)
-		if err != nil {
-			return nil, fmt.Errorf("无法解析 SVG：%w", err)
-		}
-		return img, nil
-	}
-	img, err := imaging.Decode(data, imageEdge)
-	if err != nil {
-		return nil, err
-	}
-	return ui.NewBitmap(img), nil
+	return kit.DecodePreviewImage(data, svg, imageEdge)
 }
 
 // readImageData 委托 workspace.ReadImageData 限制实际读取大小。

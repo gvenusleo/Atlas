@@ -277,7 +277,7 @@ func (a *App) openInspector(ch *chatSession, tab int) {
 		return
 	}
 	a.drawerOpen.Set(false)
-	a.closeAllPickers()
+	a.closeOverlaysExceptInspector()
 	ins := a.ensureInspector(ch)
 	a.inspectorTab.Set(tab)
 	a.inspectorOpen.Set(true)
@@ -320,17 +320,48 @@ func (a *App) switchInspectorTab(ch *chatSession, tab int) {
 
 // openInspectorFileAt 打开右侧抽屉的文件页签并读取指定路径，line > 0 时定位到源码该行。
 func (a *App) openInspectorFileAt(ch *chatSession, target string, line int) {
-	if ch == nil || ch.cwd == "" || a.client == nil || strings.TrimSpace(target) == "" {
+	a.openInspectorLink(ch, kit.LinkTarget{Path: target, Line: line})
+}
+
+// openInspectorLink 打开右侧抽屉的文件页签并读取链接目标；
+// 指向工作区目录时展开文件树，指向文件时按行列号或 Markdown 标题锚点定位。
+func (a *App) openInspectorLink(ch *chatSession, target kit.LinkTarget) {
+	if ch == nil || ch.cwd == "" || strings.TrimSpace(target.Path) == "" {
 		return
 	}
-	rel := kit.NormalizeRelativePath(ch.cwd, target)
+	if a.client == nil {
+		a.showToast("未连接到桌面端")
+		return
+	}
+	rel := kit.NormalizeRelativePath(ch.cwd, target.Path)
 	a.drawerOpen.Set(false)
-	a.closeAllPickers()
+	a.closeOverlaysExceptInspector()
 	ins := a.ensureInspector(ch)
 	a.inspectorTab.Set(mInspectorFilesTab)
 	a.inspectorOpen.Set(true)
+	if rel == "." {
+		ins.activeFile = ""
+		ins.fileFilter.Set("")
+		bump(ins.rev)
+		a.openInspectorFilesTab(ch, ins, false)
+		return
+	}
+	if isWorkspaceRelPath(rel) && ins.isDir[rel] {
+		a.openInspectorFilesTab(ch, ins, false)
+		a.openInspectorDir(ch, ins, rel)
+		return
+	}
 	a.openInspectorFilesTab(ch, ins, false)
-	a.openInspectorFile(ch, rel, line)
+	var pos *editor.Pos
+	if target.Line > 0 {
+		pos = new(editor.Pos{Line: target.Line - 1, Col: max(target.Col-1, 0)})
+	}
+	a.openInspectorFileTarget(ch, rel, pos, target.Heading)
+}
+
+func isWorkspaceRelPath(rel string) bool {
+	return rel != "" && rel != "." && rel != ".." &&
+		!kit.IsAbsPath(rel) && !strings.HasPrefix(rel, "../")
 }
 
 // refreshInspectorOnReconnect 在断连自动重连后刷新仍处于打开状态的右侧工作区抽屉。

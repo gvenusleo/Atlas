@@ -420,7 +420,7 @@ func (tb *fileTab) load(a *App, content tabContent) {
 	tb.edited.forget() // 新的缓冲区，旧的缓存不能用
 	tb.md = memo[uint64, *markdownPreview]{}
 	tb.diagrams = nil
-	tb.mdImages.forgetLocalImages()
+	tb.mdImages.ForgetLocalImages()
 	tb.svg.forget()
 	tb.csv.forget()
 	setSig(tb.findOpen, false)

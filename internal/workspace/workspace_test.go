@@ -57,6 +57,11 @@ func TestWorkspaceReadDirAndFileCache(t *testing.T) {
 		t.Fatal("不存在目录 ReadDir 应返回错误")
 	}
 
+	dirRes := workspace.ReadFile(t.Context(), dir, 0, workspace.FileStat{})
+	if dirRes.Kind != workspace.FileDir || dirRes.Stat.Mtime != 0 || dirRes.Note == "" {
+		t.Fatalf("读取目录应返回 FileDir 且不回填 Stat：%+v", dirRes)
+	}
+
 	imgPath := filepath.Join(dir, "pic.png")
 	if err := os.WriteFile(imgPath, encodePNG(t, 200, 100), 0o644); err != nil {
 		t.Fatal(err)

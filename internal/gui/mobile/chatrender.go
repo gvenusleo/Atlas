@@ -2,17 +2,18 @@ package mobile
 
 import (
 	"cmp"
-	"strings"
+	"encoding/base64"
+	"errors"
 
 	"github.com/egoist/mygo/plugins/loading"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
-	"github.com/egoist/mygo/ui/markdown/parser"
 	uimobile "github.com/egoist/mygo/ui/mobile"
 
 	"github.com/gvenusleo/atlas/internal/gui/kit"
+	"github.com/gvenusleo/atlas/internal/ws"
 )
 
 func (a *App) streamViewOptions(ch *chatSession) *kit.StreamViewOptions {
@@ -35,7 +36,7 @@ func (a *App) streamViewOptions(ch *chatSession) *kit.StreamViewOptions {
 		},
 		CodeFontFamily: func() string { return mCodeFontFamily },
 		RenderMarkdown: func(it *kit.Item) {
-			a.renderItemMarkdown(it)
+			a.renderItemMarkdown(ch, it)
 		},
 		RenderPictures: func(pics []*kit.Picture, user bool) {
 			a.renderStreamPictures(pics, user)
@@ -52,13 +53,19 @@ func (a *App) streamViewOptions(ch *chatSession) *kit.StreamViewOptions {
 	}
 }
 
-func (a *App) renderItemMarkdown(it *kit.Item) {
+func (a *App) renderItemMarkdown(ch *chatSession, it *kit.Item) {
 	base := &a.mdNote
 	if it.Kind == kit.ItemAssistant {
 		base = &a.md
 	}
+	var images *kit.MarkdownImages
+	baseDir := ""
+	if ch != nil {
+		images = &ch.mdImages
+		baseDir = ch.cwd
+	}
 	ui.DynamicOn(func() string { return a.themeCfg.Get().Palette }, func(palette string) {
-		opts := a.makeMarkdownOptions(base, palette, &it.Mermaid)
+		opts := a.makeMarkdownOptions(base, palette, ch, images, baseDir, nil, &it.Mermaid)
 		if it.Kind == kit.ItemAssistant && !it.DoneSig.Peek() {
 			if it.StreamRendered {
 				opts.Reveal = &markdown.Reveal{Unit: markdown.AtOnce}
@@ -70,21 +77,78 @@ func (a *App) renderItemMarkdown(it *kit.Item) {
 }
 
 func (a *App) makeMarkdownOptions(
-	base *markdown.Options, palette string, layouts *kit.MermaidLayouts,
+	base *markdown.Options, palette string, ch *chatSession, images *kit.MarkdownImages,
+	baseDir string, anchor *ui.Signal[string], layouts *kit.MermaidLayouts,
 ) *markdown.Options {
 	o := kit.CloneMarkdownOptions(base, palette, mCodeFontFamily)
-	o.Block = func(d *parser.Document, i int) bool {
-		b := d.Block(i)
-		if b.Kind == parser.MathBlock && b.Open && base.Math != nil {
-			kit.ShowMathSource(o, strings.TrimRight(d.Lines(i), "\n"))
-			return true
-		}
-		return false
+	cwd := baseDir
+	if ch != nil && ch.cwd != "" {
+		cwd = ch.cwd
 	}
+	kit.BindMarkdownBlocks(o, images, baseDir, kit.MarkdownImageOptions{
+		PrepareLocal: func(p string) (func() (ui.ImageSource, error), error) {
+			cli := a.client
+			if cli == nil {
+				return nil, errors.New("未连接到桌面端")
+			}
+			rel := kit.NormalizeRelativePath(cwd, p)
+			return func() (ui.ImageSource, error) {
+				return fetchRemoteMarkdownImage(cli, cwd, rel)
+			}, nil
+		},
+		MaxEdge:     mImageMaxEdge,
+		CaptionSize: mCaptionSize,
+		OnPreview:   func(src ui.ImageSource, _ string) { a.openLightbox(src) },
+	})
 	if layouts != nil {
 		a.mermaid.UseCodeBlocks(o, layouts, nil, nil)
 	}
+	o.CodeLink = kit.CodeLink
+	o.OnLink = func(dest string) bool { return a.followLink(ch, baseDir, dest) }
+	if anchor != nil {
+		o.Anchor = anchor.Get
+	}
 	return o
+}
+
+func fetchRemoteMarkdownImage(cli *ws.Client, cwd, rel string) (ui.ImageSource, error) {
+	ctx, cancel := withTimeout()
+	res, err := cli.ReadWorkspaceFile(ctx, ws.ReadWorkspaceFileRequest{
+		Cwd:     cwd,
+		Rel:     rel,
+		MaxEdge: mImageMaxEdge,
+	})
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case res.Kind == ws.FileImage && res.ImageData != "":
+		raw, err := base64.StdEncoding.DecodeString(res.ImageData)
+		if err != nil {
+			return nil, err
+		}
+		return kit.DecodePreviewImage(raw, false, mImageMaxEdge)
+	case res.Kind == ws.FileText && ws.IsSVG(rel):
+		return kit.DecodePreviewImage([]byte(res.Text), true, mImageMaxEdge)
+	case res.Note != "":
+		return nil, errors.New(res.Note)
+	default:
+		return nil, errors.New("不支持的图片格式")
+	}
+}
+
+func (a *App) followLink(ch *chatSession, baseDir, dest string) bool {
+	return kit.FollowMarkdownLink(
+		dest,
+		func(d string) (kit.LinkTarget, bool) {
+			return kit.ParseLinkTarget(baseDir, d, nil)
+		},
+		func(t kit.LinkTarget) {
+			a.openInspectorLink(ch, t)
+		},
+		a.showToast,
+	)
 }
 
 func (a *App) renderStreamPictures(pics []*kit.Picture, user bool) {
@@ -138,18 +202,18 @@ func (a *App) renderPicturePlaceholder(p *kit.Picture) {
 	})
 }
 
-func (a *App) openLightbox(bmp *ui.Bitmap) {
-	a.openLightboxSized(bmp, 0, 0)
+func (a *App) openLightbox(src ui.ImageSource) {
+	a.openLightboxSized(src, 0, 0)
 }
 
-func (a *App) openLightboxSized(bmp *ui.Bitmap, fullW, fullH int) {
-	if bmp == nil {
+func (a *App) openLightboxSized(src ui.ImageSource, fullW, fullH int) {
+	if src == nil {
 		return
 	}
 	a.lightboxGen++
 	a.lightboxW, a.lightboxH = fullW, fullH
 	a.lightboxZoom.Set(uimobile.Zoom{Scale: 1})
-	a.lightboxSig.Set(bmp)
+	a.lightboxSig.Set(src)
 }
 
 func (a *App) closeLightbox() {
@@ -186,10 +250,10 @@ func (a *App) imagePreviewOverlay() {
 	c := ui.Current()
 	safe := c.SafeArea()
 	closePreview := a.closeLightbox
-	var lastBmp *ui.Bitmap
+	var lastSrc ui.ImageSource
 	alpha := ui.AnimateTo(func() float32 {
-		if bmp := a.lightboxSig.Get(); bmp != nil {
-			lastBmp = bmp
+		if src := a.lightboxSig.Get(); src != nil {
+			lastSrc = src
 			return 1
 		}
 		return 0
@@ -198,10 +262,10 @@ func (a *App) imagePreviewOverlay() {
 		return a.lightboxSig.Get() != nil || alpha.Get() > 0
 	})
 	ui.Show(visible, func() {
-		// 退场动画结束销毁浮层时释放缓存的位图引用，避免大图常驻内存。
+		// 退场动画结束销毁浮层时释放缓存的图片引用，避免大图常驻内存。
 		ui.OnCleanup(func() {
 			if a.lightboxSig.Peek() == nil {
-				lastBmp = nil
+				lastSrc = nil
 			}
 		})
 		ui.Overlay(func() {
@@ -218,7 +282,7 @@ func (a *App) imagePreviewOverlay() {
 				ui.ButtonBase().Label("关闭大图预览").OnClick(closePreview).Style(
 					s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
 				)
-				a.imagePreviewZoomBody(c, safe, alpha, func() *ui.Bitmap { return lastBmp })
+				a.imagePreviewZoomBody(c, safe, alpha, func() ui.ImageSource { return lastSrc })
 				ui.Row().Style(s.Dynamic(func() s.Attr {
 					return s.Of(
 						s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(0),
@@ -234,7 +298,7 @@ func (a *App) imagePreviewOverlay() {
 }
 
 func (a *App) imagePreviewZoomBody(
-	c *ui.Context, safe ui.Reader[ui.Insets], alpha *ui.Animated, fallback func() *ui.Bitmap,
+	c *ui.Context, safe ui.Reader[ui.Insets], alpha *ui.Animated, fallback func() ui.ImageSource,
 ) {
 	uimobile.Zoomable(a.lightboxZoom, uimobile.ZoomOptions{
 		Min: 1, Max: 4, DoubleTap: 2.2,
@@ -245,24 +309,27 @@ func (a *App) imagePreviewZoomBody(
 			s.Scale(func() float32 { return 0.96 + 0.04*alpha.Get() }),
 		).Children(func() {
 			ui.Dynamic(func() {
-				bmp := a.lightboxSig.Get()
-				if bmp == nil {
-					bmp = fallback()
+				src := a.lightboxSig.Get()
+				if src == nil {
+					src = fallback()
 				}
-				if bmp == nil {
+				if src == nil {
 					return
 				}
 				sz := c.Size().Get()
 				in := safe.Get()
 				maxW := max(mPreviewMinEdge, sz.Width-kit.Space6)
 				maxH := max(mPreviewMinEdge, sz.Height-in.Top-in.Bottom-mTopBarHeight-kit.Space6)
-				pw, ph := a.lightboxW, a.lightboxH
+				pw, ph := float32(a.lightboxW), float32(a.lightboxH)
 				if pw <= 0 || ph <= 0 {
-					pw, ph = bmp.Size()
+					pw, ph = ui.ImageSize(src)
 				}
-				scale := min(1, maxW/float32(max(pw, 1)), maxH/float32(max(ph, 1)))
-				ui.Image(bmp).Label("大图预览").Style(
-					s.Width(float32(pw)*scale), s.Height(float32(ph)*scale),
+				scale := min(maxW/max(pw, 1), maxH/max(ph, 1))
+				if _, isBmp := src.(*ui.Bitmap); isBmp {
+					scale = min(1, scale)
+				}
+				ui.Image(func() ui.ImageSource { return src }).Label("大图预览").Style(
+					s.Width(pw*scale), s.Height(ph*scale),
 					s.Radius(kit.RadiusMD),
 				)
 			})
