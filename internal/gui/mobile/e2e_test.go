@@ -2717,7 +2717,8 @@ func (pp *proxyPair) close() {
 }
 
 // faultyTCPProxy 在真实 wss:// 服务端前提供透明 TCP 代理，用于确定性复现
-// Android 后台掐断 TCP（ECONNABORTED）与半开僵尸连接，不依赖 mock 内部组件。
+// faultyTCPProxy 在移动端与 ws.Server 之间转发 TCP，供 E2E 测试确定性模拟
+// Android 后台掐断 TCP（ECONNABORTED）、半开僵尸连接与在途拨号门闩，不依赖 mock 内部组件。
 type faultyTCPProxy struct {
 	ln     net.Listener
 	target string
@@ -2725,6 +2726,8 @@ type faultyTCPProxy struct {
 	mu        sync.Mutex
 	pairs     []*proxyPair
 	closed    bool
+	dialEnter chan struct{}
+	dialHold  chan struct{}
 	connCount atomic.Int32
 }
 
@@ -2742,6 +2745,17 @@ func newFaultyTCPProxy(t *testing.T, target string) *faultyTCPProxy {
 
 func (p *faultyTCPProxy) addr() string { return p.ln.Addr().String() }
 
+// armDialHold 在下一次收到新 TCP 连接时发信号并阻塞转发，便于在拨号在途瞬间断言界面不闪烁。
+func (p *faultyTCPProxy) armDialHold() (entered <-chan struct{}, release func()) {
+	enterCh := make(chan struct{})
+	holdCh := make(chan struct{})
+	p.mu.Lock()
+	p.dialEnter = enterCh
+	p.dialHold = holdCh
+	p.mu.Unlock()
+	return enterCh, sync.OnceFunc(func() { close(holdCh) })
+}
+
 func (p *faultyTCPProxy) acceptLoop() {
 	for {
 		client, err := p.ln.Accept()
@@ -2749,6 +2763,16 @@ func (p *faultyTCPProxy) acceptLoop() {
 			return
 		}
 		p.connCount.Add(1)
+		p.mu.Lock()
+		enterCh, holdCh := p.dialEnter, p.dialHold
+		p.dialEnter, p.dialHold = nil, nil
+		p.mu.Unlock()
+		if enterCh != nil {
+			close(enterCh)
+		}
+		if holdCh != nil {
+			<-holdCh
+		}
 		upstream, err := net.Dial("tcp", p.target)
 		if err != nil {
 			_ = client.Close()
@@ -3779,4 +3803,180 @@ func countText(list []string, target string) int {
 		}
 	}
 	return n
+}
+
+// 连接失败首页不自动循环重试与后台退避重连静默防闪烁黑盒 E2E 测试（对应 #140）：
+// 1. 已配对冷启动目标不可达进入连接失败页后，不再后台自动退避重试，页面稳定不闪烁；
+// 2. 在失败页手动点击「重新连接」期间保留错误横幅与稳定按钮（不闪「断开」），失败后亦不自动循环重试；
+// 3. 进入工作区后断连，前台退避严格按 1s → 2s → 4s 最多 3 次，且后台退避在途期间顶部横幅不闪「连接中…」。
+func TestMobileConnectFailureLandingNoAutoRetryFlickerE2E(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "ok")
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	stack := setupRemoteStack(t, llmSrv.URL)
+	proxy := newFaultyTCPProxy(t, stack.addr)
+	proxyURL := "wss://" + proxy.addr() + ws.Path
+
+	p, err := stack.auth.CreatePairing(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairResp, err := ws.Pair(t.Context(), proxyURL, stack.fp, p.Code, "iPhone Test")
+	if err != nil {
+		t.Fatalf("配对换取令牌失败：%v", err)
+	}
+
+	// 1. 先停掉桌面端 ws.Server，再模拟已配对冷启动，进入连接失败首页。
+	stopCtx, cancelStop := context.WithTimeout(context.Background(), 2*time.Second)
+	if err := stack.wsServer.Stop(stopCtx); err != nil {
+		cancelStop()
+		t.Fatalf("停止 wsServer 失败：%v", err)
+	}
+	cancelStop()
+
+	app := mobile.NewBooting()
+	tt := ui.NewTester(app.View(), 390, 844)
+	tt.SetInsets(59, 0, 34, 0)
+	t.Cleanup(func() {
+		app.Close()
+		tt.Close()
+	})
+	tt.Frame()
+
+	app.SimulateBootCredentials(proxyURL, stack.fp, pairResp.Token)
+	waitForUI(t, tt, "冷启动失败后停在连接失败首页", func() bool {
+		return tt.HasText("已断开") && tt.HasText("重新连接") && tt.HasText("与桌面端的连接已中断")
+	})
+
+	afterBootConns := proxy.connCount.Load()
+	for _, step := range []time.Duration{
+		1100 * time.Millisecond,
+		1100 * time.Millisecond,
+		2100 * time.Millisecond,
+		4100 * time.Millisecond,
+	} {
+		tt.Advance(step)
+		tt.Frame()
+		if got := proxy.connCount.Load(); got != afterBootConns {
+			t.Fatalf("连接失败首页不应自动退避重试，期望连接数=%d 实际=%d", afterBootConns, got)
+		}
+		if tt.HasExactText("断开") || tt.HasText("连接中…") || !tt.HasText("与桌面端的连接已中断") {
+			t.Fatalf("连接失败首页应保持稳定错误态不闪烁，当前文本：%q", tt.Texts())
+		}
+	}
+
+	// 2. 手动点击「重新连接」在途期间：错误横幅保持可见（卡片不塌缩）、按钮显示「连接中…」且不闪现「断开」。
+	entered, release := proxy.armDialHold()
+	t.Cleanup(release)
+	if err := tt.Click("重新连接"); err != nil {
+		t.Fatalf("点击重新连接失败：%v", err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待手动重连进入代理门闩超时")
+	}
+	tt.Frame()
+	if !tt.HasText("与桌面端的连接已中断") {
+		t.Fatalf("手动重连在途期间不应隐藏错误横幅导致卡片塌缩跳动，当前文本：%q", tt.Texts())
+	}
+	if tt.HasExactText("断开") {
+		t.Fatalf("未连上前的手动重连在途期间不应把主按钮替换成「断开」，当前文本：%q", tt.Texts())
+	}
+	release()
+	waitForUI(t, tt, "手动重连失败后恢复重新连接按钮", func() bool {
+		return tt.HasText("已断开") && tt.HasText("重新连接")
+	})
+	afterManualConns := proxy.connCount.Load()
+	tt.Advance(1500 * time.Millisecond)
+	tt.Frame()
+	if got := proxy.connCount.Load(); got != afterManualConns {
+		t.Fatalf("连接失败首页手动重连失败后不应触发自动循环重试，期望=%d 实际=%d",
+			afterManualConns, got)
+	}
+
+	// 3. 重启桌面端后，回前台自动静默重连进入工作区。
+	if _, err := stack.wsServer.Start(stack.addr); err != nil {
+		t.Fatalf("重启 wsServer 失败：%v", err)
+	}
+	app.SimulateForeground()
+	waitForUI(t, tt, "桌面端恢复后回前台自动进入工作区", func() bool {
+		return tt.HasText("今天想做点什么？")
+	})
+
+	// 4. 工作区断连后：首次静默重连失败弹出顶部横幅；后续退避严格为 1s → 2s → 4s 共 3 次且全程静默不闪烁。
+	stopCtx2, cancelStop2 := context.WithTimeout(context.Background(), 2*time.Second)
+	if err := stack.wsServer.Stop(stopCtx2); err != nil {
+		cancelStop2()
+		t.Fatalf("二次停止 wsServer 失败：%v", err)
+	}
+	cancelStop2()
+	proxy.dropAll()
+	waitForUI(t, tt, "工作区断连后展示重连横幅", func() bool {
+		return tt.HasText("重新连接") && tt.HasText("与桌面端的连接已中断") && !app.Dialing()
+	})
+	baseConns := proxy.connCount.Load()
+
+	// 第 1 次退避（1s）：在途期间顶部横幅不应闪为「正在连接桌面端… / 连接中…」。
+	enter1, release1 := proxy.armDialHold()
+	t.Cleanup(release1)
+	tt.Advance(1050 * time.Millisecond)
+	select {
+	case <-enter1:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待第 1 次 1s 退避重连超时")
+	}
+	tt.Frame()
+	if tt.HasText("正在连接桌面端…") || tt.HasText("连接中…") || !tt.HasText("重新连接") {
+		t.Fatalf("工作区后台退避重连在途期间不应闪烁横幅文案或按钮，当前文本：%q", tt.Texts())
+	}
+	release1()
+	waitForUI(t, tt, "等待第 1 次退避拨号结束", func() bool {
+		return proxy.connCount.Load() == baseConns+1 && !app.Dialing()
+	})
+
+	// 推进 1.1s 仍未到达第 2 次 2s 退避，确认不会连打两次 1s（修复 off-by-one）。
+	tt.Advance(1100 * time.Millisecond)
+	tt.Frame()
+	if got := proxy.connCount.Load(); got != baseConns+1 {
+		t.Fatalf("第 2 次退避应等待 2s 而非 1s，期望连接数=%d 实际=%d", baseConns+1, got)
+	}
+
+	// 再推进 1.0s 触发第 2 次退避（2s）。
+	enter2, release2 := proxy.armDialHold()
+	t.Cleanup(release2)
+	tt.Advance(1000 * time.Millisecond)
+	select {
+	case <-enter2:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待第 2 次 2s 退避重连超时")
+	}
+	release2()
+	waitForUI(t, tt, "等待第 2 次退避拨号结束", func() bool {
+		return proxy.connCount.Load() == baseConns+2 && !app.Dialing()
+	})
+
+	// 再推进 4.1s 触发第 3 次退避（4s）。
+	enter3, release3 := proxy.armDialHold()
+	t.Cleanup(release3)
+	tt.Advance(4100 * time.Millisecond)
+	select {
+	case <-enter3:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待第 3 次 4s 退避重连超时")
+	}
+	release3()
+	waitForUI(t, tt, "等待第 3 次退避拨号结束", func() bool {
+		return proxy.connCount.Load() == baseConns+3 && !app.Dialing()
+	})
+
+	// 第 3 次退避失败后不再继续重试。
+	tt.Advance(8 * time.Second)
+	tt.Frame()
+	if got := proxy.connCount.Load(); got != baseConns+3 {
+		t.Fatalf("退避重连达到上限 3 次后应停止，期望连接数=%d 实际=%d", baseConns+3, got)
+	}
+	assertReactiveHealth(t, tt)
 }

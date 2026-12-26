@@ -100,6 +100,7 @@ type App struct {
 	silentReconnecting bool
 	hapticOnConnect    bool
 	probing            bool
+	dialing            bool
 	autoRetryAttempt   int
 	reconnectCancel    func()
 	client             *ws.Client
@@ -582,7 +583,7 @@ func (a *App) loadCredentialsAndConnect() {
 			return
 		}
 		a.post(func() {
-			busy := a.pairing || a.serverURL != "" ||
+			busy := a.pairing || a.serverURL != "" || a.dialing ||
 				a.connState == connConnected || a.connState == connConnecting
 			if busy {
 				a.finishBoot()

@@ -146,8 +146,7 @@ func (a *App) drawerFooter() {
 				)
 			})
 			ui.Text("设置").Style(s.Grow(1), s.FontSize(mUISize))
-			ui.Dynamic(func() {
-				a.connRev.Get()
+			ui.DynamicOn(a.currentConnStatusKey, func(connStatusKey) {
 				dotColor := a.connStatusDotColor()
 				ui.Row().Style(
 					s.Align(s.Center), s.Gap(kit.Space2), s.NoShrink(true),

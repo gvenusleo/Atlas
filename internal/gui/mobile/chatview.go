@@ -62,16 +62,28 @@ func (a *App) workspaceView(ch *chatSession) {
 }
 
 func (a *App) connStatusBannerSlot() {
+	type bannerKey struct {
+		state   connState
+		err     string
+		revoked bool
+	}
 	disconnected := func() bool {
 		a.connRev.Get()
 		return a.connState != connConnected && !a.silentReconnecting
+	}
+	key := func() bannerKey {
+		a.connRev.Get()
+		return bannerKey{
+			state:   a.connState,
+			err:     a.connErr,
+			revoked: a.authRevoked,
+		}
 	}
 	ui.Show(disconnected, func() {
 		ui.Box().Style(
 			s.Width(s.Fill), s.NoShrink(true), kit.CollapsiblePanelAttr,
 		).Children(func() {
-			ui.Dynamic(func() {
-				a.connRev.Get()
+			ui.DynamicOn(key, func(bannerKey) {
 				if a.connState != connConnected && !a.silentReconnecting {
 					a.reconnectBanner()
 				}
