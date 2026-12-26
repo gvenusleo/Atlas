@@ -84,9 +84,10 @@ type chatSession struct {
 	nextDraftID   int
 	preparingImgs int
 
-	stream  *kit.Stream
-	side    *kit.SideChat
-	pending []protocol.Notification // 历史加载期间到达的实时通知
+	stream   *kit.Stream
+	side     *kit.SideChat
+	mdImages kit.MarkdownImages
+	pending  []protocol.Notification // 历史加载期间到达的实时通知
 
 	rev          *ui.Signal[int]
 	inputSig     *ui.Signal[string]

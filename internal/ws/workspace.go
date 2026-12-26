@@ -47,6 +47,7 @@ const (
 	FileText  = workspace.FileText
 	FileImage = workspace.FileImage
 	FilePDF   = workspace.FilePDF
+	FileDir   = workspace.FileDir
 	FileNote  = workspace.FileNote
 
 	BranchLocal    = workspace.BranchLocal

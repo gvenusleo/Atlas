@@ -190,7 +190,7 @@ type App struct {
 	usageOpen         *ui.Signal[bool]
 	sideChatOpen      *ui.Signal[bool]
 	quotas            *kit.QuotaStore
-	lightboxSig       *ui.Signal[*ui.Bitmap]
+	lightboxSig       *ui.Signal[ui.ImageSource]
 	lightboxZoom      *ui.Signal[uimobile.Zoom]
 	lightboxGen       uint64
 	lightboxW         int // 大图预览预设完整像素宽，避免宽屏后台高清图替换时尺寸跳动
@@ -310,7 +310,7 @@ func newAppWithPrefs(
 		usageOpen:          ui.NewSignal(false),
 		sideChatOpen:       ui.NewSignal(false),
 		quotas:             kit.NewQuotaStore(),
-		lightboxSig:        ui.NewSignal[*ui.Bitmap](nil),
+		lightboxSig:        ui.NewSignal[ui.ImageSource](nil),
 		lightboxZoom:       ui.NewSignal(uimobile.Zoom{Scale: 1}),
 		mermaidOpen:        ui.NewSignal(false),
 		mermaidJob:         ui.NewSignal[*kit.MermaidLayout](nil),
@@ -417,6 +417,12 @@ func (a *App) goHome() {
 
 func (a *App) closeAllPickers() {
 	a.closeInspector()
+	a.closeOverlaysExceptInspector()
+}
+
+func (a *App) closeOverlaysExceptInspector() {
+	a.changeScopeOpen.Set(false)
+	a.changeOptionsOpen.Set(false)
 	a.workspaceOpen.Set(false)
 	a.agentPickerOpen.Set(false)
 	a.modelPickerOpen.Set(false)

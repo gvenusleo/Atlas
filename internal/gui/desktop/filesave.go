@@ -228,7 +228,7 @@ func (tb *fileTab) reload(a *App, content tabContent, force bool) bool {
 		tb.ed.Buffer.Reset(content.text)
 		tb.saveDiverged = false
 		tb.edited.forget()
-		tb.mdImages.forgetLocalImages()
+		tb.mdImages.ForgetLocalImages()
 		tb.stat, tb.changed, tb.gone = content.stat, false, false
 	default: // 以前不能预览现在可以，或现在不能预览了：重新建
 		tb.load(a, content)

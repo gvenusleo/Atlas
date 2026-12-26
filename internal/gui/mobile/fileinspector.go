@@ -11,6 +11,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
+	"github.com/egoist/mygo/ui/markdown"
 
 	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/imaging"
@@ -19,26 +20,30 @@ import (
 
 // mobileFileView 保存移动端只读文件面板里单个打开文件的状态与缓存。
 type mobileFileView struct {
-	rel         string
-	seq         int
-	used        uint64
-	loading     bool
-	loaded      bool
-	contentVer  uint64 // 内容实质变化时递增，驱动 DynamicOn 精确重建预览
-	stat        ws.FileStat
-	kind        ws.FileKind
-	text        string
-	ed          *editor.State
-	img         *ui.Bitmap
-	imgW, imgH  int
-	svg         *ui.SVG
-	csv         kit.CSVTable
-	note        string
-	renderSig   *ui.Signal[bool]
-	sortSig     *ui.Signal[ui.SortOrder]
-	mermaid     kit.MermaidLayouts
-	pendingLine int // 1 起始目标行号，加载完成后自动跳转到源码对应行
-	rev         *ui.Signal[int]
+	rel            string
+	seq            int
+	used           uint64
+	loading        bool
+	loaded         bool
+	contentVer     uint64 // 内容实质变化时递增，驱动 DynamicOn 精确重建预览
+	stat           ws.FileStat
+	kind           ws.FileKind
+	text           string
+	ed             *editor.State
+	img            *ui.Bitmap
+	imgW, imgH     int
+	svg            *ui.SVG
+	csv            kit.CSVTable
+	note           string
+	renderSig      *ui.Signal[bool]
+	sortSig        *ui.Signal[ui.SortOrder]
+	mermaid        kit.MermaidLayouts
+	mdImages       kit.MarkdownImages
+	pendingPos     *editor.Pos           // 0 起始目标源码行列，加载完成后自动定位
+	pendingHeading string                // Markdown 标题锚点，加载完成后在预览中滚动定位
+	anchorSig      *ui.Signal[string]    // 供 markdown.Options.Anchor 监听的当前标题锚点
+	mdView         *markdown.ViewElement // 当前挂载的 Markdown 预览，供重复跳转同一锚点
+	rev            *ui.Signal[int]
 }
 
 func newMobileFileView(rel string) *mobileFileView {
@@ -46,6 +51,7 @@ func newMobileFileView(rel string) *mobileFileView {
 		rel:       rel,
 		renderSig: ui.NewSignal(false),
 		sortSig:   ui.NewSignal(ui.SortOrder{}),
+		anchorSig: ui.NewSignal(""),
 		rev:       ui.NewSignal(0),
 	}
 }
@@ -137,9 +143,11 @@ func (a *App) finishInspectorDir(
 				a.showToast("刷新目录失败：" + err.Error())
 			}
 		} else {
-			// 子目录首次展开失败时清除 opened 标记，便于用户收起再展开重试。
+			// 子目录首次展开失败时清除打开标记与目录缓存，防止后续刷新反复重试并弹错。
 			if _, loaded := ins.kids[rel]; !loaded {
 				delete(ins.opened, rel)
+				ins.openDirs.Delete(rel)
+				delete(ins.isDir, rel)
 			}
 			if a.current == ch {
 				a.showToast("读取目录失败：" + err.Error())
@@ -280,7 +288,40 @@ func (a *App) runInspectorFileSearch(
 	}()
 }
 
+func (a *App) openInspectorDir(ch *chatSession, ins *mobileInspector, rel string) {
+	ins.activeFile = ""
+	ins.fileFilter.Set("")
+	clean := path.Clean(strings.Trim(rel, "/"))
+	if clean != "" && clean != "." {
+		cur := ""
+		for seg := range strings.SplitSeq(clean, "/") {
+			if seg == "" || seg == "." {
+				continue
+			}
+			cur = path.Join(cur, seg)
+			ins.isDir[cur] = true
+			ins.openDirs.Add(cur)
+			if !ins.opened[cur] {
+				ins.opened[cur] = true
+				a.readInspectorDir(ch, cur)
+			}
+		}
+	}
+	bump(ins.treeRev)
+	bump(ins.rev)
+}
+
 func (a *App) openInspectorFile(ch *chatSession, rel string, line int) {
+	var pos *editor.Pos
+	if line > 0 {
+		pos = new(editor.Pos{Line: line - 1})
+	}
+	a.openInspectorFileTarget(ch, rel, pos, "")
+}
+
+func (a *App) openInspectorFileTarget(
+	ch *chatSession, rel string, pos *editor.Pos, heading string,
+) {
 	cli := a.client
 	if cli == nil || ch == nil || rel == "" {
 		return
@@ -298,11 +339,23 @@ func (a *App) openInspectorFile(ch *chatSession, rel string, line int) {
 	ins.fileClock++
 	fv.used = ins.fileClock
 	ins.activeFile = rel
-	if line > 0 {
-		fv.pendingLine = line
+	if pos != nil {
+		fv.pendingPos = new(*pos)
+		fv.pendingHeading = ""
+		fv.anchorSig.Set("")
 		if fv.loaded && fv.ed != nil {
-			fv.jumpToLine(line)
+			fv.applyPendingLocation()
 		}
+	} else if heading != "" {
+		fv.pendingPos = nil
+		fv.pendingHeading = heading
+		if fv.loaded && fv.ed != nil {
+			fv.applyPendingLocation()
+		}
+	} else {
+		fv.pendingPos = nil
+		fv.pendingHeading = ""
+		fv.anchorSig.Set("")
 	}
 	fv.seq++
 	if !fv.loaded {
@@ -342,13 +395,13 @@ func (a *App) fetchInspectorFile(
 				ins.fileGen != fgen || fv.seq != seq {
 				return
 			}
-			a.finishInspectorFile(ins, fv, res, decodedImg, err)
+			a.finishInspectorFile(ch, ins, fv, res, decodedImg, err)
 		})
 	}()
 }
 
 func (a *App) finishInspectorFile(
-	ins *mobileInspector, fv *mobileFileView,
+	ch *chatSession, ins *mobileInspector, fv *mobileFileView,
 	res ws.FileContent, img *ui.Bitmap, err error,
 ) {
 	fv.loading = false
@@ -361,8 +414,15 @@ func (a *App) finishInspectorFile(
 		bump(fv.rev)
 		return
 	}
+	if res.Kind == ws.FileDir && isWorkspaceRelPath(fv.rel) {
+		delete(ins.fileViews, fv.rel)
+		if ins.activeFile == fv.rel {
+			a.openInspectorDir(ch, ins, fv.rel)
+		}
+		return
+	}
 	if res.Unchanged && fv.loaded {
-		fv.applyPendingLine()
+		fv.applyPendingLocation()
 		bump(fv.rev)
 		return
 	}
@@ -385,15 +445,18 @@ func (fv *mobileFileView) applyContent(
 	fv.img, fv.svg, fv.text = nil, nil, ""
 	fv.csv = kit.CSVTable{}
 	fv.mermaid = kit.MermaidLayouts{}
+	fv.mdImages.ForgetLocalImages()
 	switch res.Kind {
 	case ws.FilePDF:
-		fv.ed = nil
+		fv.ed, fv.pendingPos, fv.pendingHeading = nil, nil, ""
+		fv.anchorSig.Set("")
 		fv.stat = res.Stat
 		if fv.note == "" {
 			fv.note = "移动端暂不支持 PDF 预览，请在桌面端查看"
 		}
 	case ws.FileImage:
-		fv.ed = nil
+		fv.ed, fv.pendingPos, fv.pendingHeading = nil, nil, ""
+		fv.anchorSig.Set("")
 		if img == nil {
 			fv.kind = ws.FileNote
 			fv.note = "无法解码图片"
@@ -406,7 +469,8 @@ func (fv *mobileFileView) applyContent(
 		fv.stat = res.Stat
 		fv.applyTextContent(a, wrap, res.Text, wasLoaded, prevRender)
 	default:
-		fv.ed = nil
+		fv.ed, fv.pendingPos, fv.pendingHeading = nil, nil, ""
+		fv.anchorSig.Set("")
 	}
 }
 
@@ -447,30 +511,33 @@ func (fv *mobileFileView) applyTextContent(
 	canRender := ws.IsMarkdown(fv.rel) || ws.IsCSV(fv.rel) ||
 		(ws.IsSVG(fv.rel) && fv.svg != nil)
 	if !wasLoaded {
-		fv.renderSig.Set(canRender && fv.pendingLine <= 0)
+		fv.renderSig.Set(canRender && fv.pendingPos == nil)
 	} else if !canRender {
 		fv.renderSig.Set(false)
-	} else if fv.pendingLine <= 0 {
+	} else if fv.pendingPos == nil {
 		fv.renderSig.Set(prevRender)
 	}
-	fv.applyPendingLine()
+	fv.applyPendingLocation()
 }
 
-func (fv *mobileFileView) jumpToLine(line int) {
-	if line <= 0 || fv.ed == nil {
+func (fv *mobileFileView) applyPendingLocation() {
+	if fv.ed == nil {
 		return
 	}
-	fv.renderSig.Set(false)
-	fv.ed.GoTo(editor.Pos{Line: max(line-1, 0)})
-}
-
-func (fv *mobileFileView) applyPendingLine() {
-	if fv.pendingLine <= 0 || fv.ed == nil {
-		return
+	pos, heading := fv.pendingPos, fv.pendingHeading
+	fv.pendingPos, fv.pendingHeading = nil, ""
+	if pos != nil {
+		fv.renderSig.Set(false)
+		fv.anchorSig.Set("")
+		fv.ed.GoTo(*pos)
+	} else if heading != "" && ws.IsMarkdown(fv.rel) {
+		fv.renderSig.Set(true)
+		if fv.anchorSig.Peek() == heading && fv.mdView != nil {
+			fv.mdView.ScrollToAnchor(heading)
+		} else {
+			fv.anchorSig.Set(heading)
+		}
 	}
-	line := fv.pendingLine
-	fv.pendingLine = 0
-	fv.jumpToLine(line)
 }
 
 func (fv *mobileFileView) selectedLines() (start, end int, hasSel bool) {

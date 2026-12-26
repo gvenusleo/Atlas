@@ -384,7 +384,7 @@ func (a *App) inspectorFileDetailBody(
 			s.Width(s.Fill), s.Height(s.Fill), mPageFadeAttr,
 		).Children(func() {
 			ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
-				a.inspectorFileContent(fv)
+				a.inspectorFileContent(ch, fv)
 			})
 			a.inspectorFileFooter(ch, fv)
 		})
@@ -398,7 +398,7 @@ type mFileBodyKey struct {
 	contentVer uint64 // 内容变化时可靠重建预览，选区变化不重建只读编辑器
 }
 
-func (a *App) inspectorFileContent(fv *mobileFileView) {
+func (a *App) inspectorFileContent(ch *chatSession, fv *mobileFileView) {
 	keyFn := func() mFileBodyKey {
 		fv.rev.Get()
 		render := fv.renderSig.Get()
@@ -434,7 +434,7 @@ func (a *App) inspectorFileContent(fv *mobileFileView) {
 		case 2:
 			a.inspectorRasterPreview(fv)
 		case 3:
-			a.inspectorMarkdownPreview(fv)
+			a.inspectorMarkdownPreview(ch, fv)
 		case 4:
 			a.inspectorCSVPreview(fv)
 		case 5:
@@ -451,12 +451,21 @@ func (a *App) inspectorSourcePreview(fv *mobileFileView) {
 	editor.View(fv.ed).Style(s.Width(s.Fill), s.Height(s.Fill))
 }
 
-func (a *App) inspectorMarkdownPreview(fv *mobileFileView) {
+func (a *App) inspectorMarkdownPreview(ch *chatSession, fv *mobileFileView) {
 	ui.ScrollView().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 		ui.Box().Style(s.Width(s.Fill), s.Padding(kit.Space4)).Children(func() {
 			ui.DynamicOn(func() string { return a.themeCfg.Get().Palette }, func(palette string) {
-				opts := a.makeMarkdownOptions(&a.md, palette, &fv.mermaid)
-				markdown.View(fv.text, opts)
+				baseDir := kit.LinkBaseDir(ch.cwd, fv.rel)
+				opts := a.makeMarkdownOptions(
+					&a.md, palette, ch, &fv.mdImages, baseDir, fv.anchorSig, &fv.mermaid,
+				)
+				view := markdown.View(fv.text, opts)
+				fv.mdView = view
+				ui.OnCleanup(func() {
+					if fv.mdView == view {
+						fv.mdView = nil
+					}
+				})
 			})
 		})
 	})

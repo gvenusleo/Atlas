@@ -637,7 +637,7 @@ func (a *App) chatPlanCard(ch *chatSession) {
 		return ch.plans
 	}, ch.planOpen, func(md string) {
 		ui.DynamicOn(func() string { return a.themeCfg.Get().Palette }, func(palette string) {
-			markdown.View(md, a.makeMarkdownOptions(&a.mdNote, palette, nil))
+			markdown.View(md, a.makeMarkdownOptions(&a.mdNote, palette, ch, &ch.mdImages, ch.cwd, nil, nil))
 		})
 	})
 }

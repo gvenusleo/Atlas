@@ -1,27 +1,20 @@
 package desktop
 
 import (
-	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
+
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 )
 
 // Markdown 里的链接：#标题 返回 false 交回 MyGo 仅滚动当前视图，文件路径在文件面板里
 // 打开，网址只把 ui.SafeToOpen 认可的交给系统，其余返回 true 拦下并提示。
-
-// 链接里指向文件中某一行的两种写法，模型与 GitHub 都常用。
-var (
-	lineFragment = regexp.MustCompile(`^L(\d+)(?:-L?\d+)?$`) // a.go#L12、a.go#L12-L20
-	lineSuffix   = regexp.MustCompile(`:(\d+)(?::(\d+))?$`)  // a.go:12、a.go:12:3
-)
 
 // useLinks 为 Markdown 选项填入链接、锚点与选区右键菜单处理。
 func (a *App) useLinks(o *markdown.Options, anchor *ui.Signal[string], base string) {
@@ -36,33 +29,29 @@ func (a *App) useLinks(o *markdown.Options, anchor *ui.Signal[string], base stri
 			a.quoteMarkdownToComposer(a.current, selection)
 		})
 	}
-	o.CodeLink = codeLink
+	o.CodeLink = kit.CodeLink
 	if anchor != nil {
 		o.Anchor = anchor.Get
 	}
 }
 
-// followLink 处理点击。页内 #标题 返回 false 交回 MyGo 原生滚动当前视图；路径不交给系统
-// 程序打开，网址也只打开 ui.SafeToOpen 认可的，免得模型写的链接运行了程序。
+// followLink 处理点击。复用 kit 共享分流规则：页内锚点交回 MyGo，本地路径打开文件面板，
+// 网址只打开 ui.SafeToOpen 认可的，免得模型写的链接运行了程序。
 func (a *App) followLink(base, dest string) bool {
-	if dest == "" {
-		return true // [文字]() 这样的空链接，按路径解析会落到 base 目录本身
-	}
-	if strings.HasPrefix(dest, "#") {
-		return false
-	}
-	if p, line, col, heading, ok := linkTarget(base, dest); ok {
-		a.openLinkPath(p, line, col, heading)
-		return true
-	}
-	if !ui.SafeToOpen(dest) {
-		a.showToast("不支持打开这类链接：" + dest)
-		return true
-	}
-	if err := mygo.Shell.OpenExternal(dest); err != nil {
-		a.showToast("打开链接失败：" + err.Error())
-	}
-	return true
+	return kit.FollowMarkdownLink(
+		dest,
+		func(d string) (kit.LinkTarget, bool) {
+			p, line, col, heading, ok := linkTarget(base, d)
+			if !ok {
+				return kit.LinkTarget{}, false
+			}
+			return kit.LinkTarget{Path: p, Line: line, Col: col, Heading: heading}, true
+		},
+		func(t kit.LinkTarget) {
+			a.openLinkPath(t.Path, t.Line, t.Col, t.Heading)
+		},
+		a.showToast,
+	)
 }
 
 // openLinkPath 在文件面板打开链接指向的文件，定位到源码或预览。目录在文件管理器中显示。
@@ -119,106 +108,21 @@ func (a *App) urlItems(m *ui.Menu, dest string) {
 	})
 }
 
-// codeLink 只识别带行号的文件引用，文件是否存在留到点击时检查。
-func codeLink(code string) (string, bool) {
-	if !strings.ContainsAny(code, ":#") || strings.ContainsAny(code, " \t\r\n") {
-		return "", false
-	}
-	p, _, line, _ := splitLinkLocation(code)
-	if p == "" || line < 1 {
-		return "", false
-	}
-	if filepath.VolumeName(p) == "" {
-		u, err := url.Parse(p)
-		if err != nil || u.Scheme != "" || u.Host != "" || u.RawQuery != "" {
-			return "", false
-		}
-	}
-	if !os.IsPathSeparator(p[len(p)-1]) &&
-		(filepath.Base(p) != p || editor.LanguageFor(p) != nil) {
-		return code, true
-	}
-	return "", false
-}
-
-// splitLinkLocation 区分源码行号/列号与 Markdown 标题。路径末尾的行号优先。
-func splitLinkLocation(dest string) (p, heading string, line, col int) {
-	p = dest
-	if m := lineSuffix.FindStringSubmatchIndex(p); m != nil {
-		line, _ = strconv.Atoi(p[m[2]:m[3]])
-		if m[4] >= 0 {
-			col, _ = strconv.Atoi(p[m[4]:m[5]])
-		}
-		return p[:m[0]], "", line, col
-	}
-	p, heading, _ = strings.Cut(dest, "#")
-	if m := lineFragment.FindStringSubmatch(heading); m != nil {
-		line, _ = strconv.Atoi(m[1])
-		heading = ""
-	} else if decoded, err := url.PathUnescape(heading); err == nil {
-		heading = decoded
-	}
-	if m := lineSuffix.FindStringSubmatchIndex(p); m != nil {
-		line, _ = strconv.Atoi(p[m[2]:m[3]])
-		if m[4] >= 0 {
-			col, _ = strconv.Atoi(p[m[4]:m[5]])
-		}
-		p, heading = p[:m[0]], ""
-	}
-	return p, heading, line, col
-}
-
-// hasURIScheme 判断字符串是否以标准 URI scheme（如 http:、file:、smb:）开头。
-func hasURIScheme(s string) bool {
-	scheme, _, ok := strings.Cut(s, ":")
-	if !ok || len(scheme) < 2 {
-		return false
-	}
-	for i := range len(scheme) {
-		c := scheme[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
-			continue
-		}
-		if i > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
-// linkTarget 解析文件绝对路径与定位请求。相对路径以 base 为基准，仅对带协议的 URI 做 URL 解析，
-// 避免误伤包含 # 或 % 的本地文件名。
+// linkTarget 解析本地文件绝对路径与定位请求，在 kit 共享解析之上补充本地符号链接展开。
 func linkTarget(base, dest string) (p string, line, col int, heading string, ok bool) {
-	p, heading, line, col = splitLinkLocation(dest)
-	if filepath.VolumeName(p) == "" && hasURIScheme(p) {
-		u, err := url.Parse(p)
-		if err != nil || (u.Scheme != "" && u.Scheme != "file") || u.Host != "" {
-			return "", 0, 0, "", false
-		}
-		p = u.Path
-		if u.Scheme == "file" && strings.HasPrefix(p, "/") &&
-			filepath.VolumeName(p[1:]) != "" {
-			p = p[1:]
-		}
-	} else if filepath.VolumeName(p) == "" && strings.Contains(p, "%") {
-		if decoded, err := url.PathUnescape(p); err == nil {
-			if _, statErr := os.Stat(p); statErr != nil {
-				p = decoded
-			}
-		}
+	target, ok := kit.ParseLinkTarget(base, dest, func(raw string) bool {
+		_, err := os.Stat(raw)
+		return err == nil
+	})
+	if !ok {
+		return "", 0, 0, "", false
 	}
-	if !filepath.IsAbs(p) && base != "" {
-		if !os.IsPathSeparator(base[len(base)-1]) {
-			base += string(os.PathSeparator)
-		}
-		p = base + p
-	}
+	p = target.Path
 	// 符号链接后面的 .. 取决于链接的目标，须先按文件系统解析。
 	if filepath.Clean(p) != p {
 		if resolved, err := filepath.EvalSymlinks(p); err == nil {
 			p = resolved
 		}
 	}
-	return p, line, col, heading, true
+	return p, target.Line, target.Col, target.Heading, true
 }
