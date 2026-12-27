@@ -14,11 +14,18 @@ import (
 var mInspectorTabLabels = [2]string{"更改", "文件"}
 
 // inspectorDrawerOverlay 复用 uimobile.Drawer 渲染从会话右侧滑出的全宽工作区抽屉
-// （承载更改与只读文件面板），上下安全区与嵌套水平滚动仲裁均由 MyGo 原生处理。
+// （承载更改与只读文件面板），支持在主页面向左滑动跟手拉出，上下安全区与嵌套水平滚动仲裁均由 MyGo 原生处理。
 func (a *App) inspectorDrawerOverlay() {
 	c := ui.Current()
 	ui.Watch(a.inspectorOpen.Get, func(open, prev bool) {
-		if !open && prev {
+		if open && !prev {
+			if a.inspectorOpeningByCode {
+				a.inspectorOpeningByCode = false
+				return
+			}
+			a.onInspectorSwipeOpened()
+		} else if !open && prev {
+			a.inspectorOpeningByCode = false
 			a.onInspectorClosed()
 		}
 	})
@@ -28,8 +35,26 @@ func (a *App) inspectorDrawerOverlay() {
 		}
 		return mInspectorDefaultW
 	}
+	swipeDisabled := func() bool {
+		a.connRev.Get()
+		if a.router.Path() != "/" || a.booting || a.connState != connConnected {
+			return true
+		}
+		ch := a.currentSig.Get()
+		if ch == nil {
+			return true
+		}
+		ch.rev.Get()
+		return ch.cwd == ""
+	}
 	ui.DynamicOn(wFn, func(w float32) {
-		uimobile.Drawer(a.inspectorOpen, uimobile.DrawerOptions{Width: w, End: true}, func() {
+		uimobile.Drawer(a.inspectorOpen, uimobile.DrawerOptions{
+			Width:         w,
+			End:           true,
+			SwipeOpen:     true,
+			EdgeSwipe:     true,
+			SwipeDisabled: swipeDisabled,
+		}, func() {
 			ui.Column().
 				OverlayShortcut(0, ui.KeyEscape, a.handleInspectorEscape).
 				Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).
@@ -138,9 +163,13 @@ func (a *App) inspectorListTopBar(ch *chatSession) {
 		})
 		ui.Box().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Justify(s.Center)).
 			Children(func() {
-				kit.Segmented(
+				kit.SegmentedDisabled(
 					"m-inspector-tabs", "工作区面板", a.inspectorTab, len(mInspectorTabLabels),
 					mInspectorSegW, mInspectorSegH,
+					func(i int) bool {
+						ch.rev.Get()
+						return i == mInspectorChangesTab && ch.repoProbed && !ch.hasRepos
+					},
 					func() { a.switchInspectorTab(ch, a.inspectorTab.Peek()) },
 					func(i int) {
 						ui.Text(mInspectorTabLabels[i]).Style(

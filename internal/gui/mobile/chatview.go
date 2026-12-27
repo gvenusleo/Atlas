@@ -103,68 +103,82 @@ func (a *App) workspaceTopBar(ch *chatSession, isWelcome *ui.Memo[bool]) {
 		ch.rev.Get()
 		return cmp.Or(strings.TrimSpace(ch.title), "新会话")
 	}
+	showSessionMenu := func() bool {
+		if !showChatChrome() {
+			return false
+		}
+		a.connRev.Get()
+		ch.rev.Get()
+		ch.side.Rev.Get()
+		ch.side.RunSig.Get()
+		ch.side.Stream.BlocksSig.Get()
+		return ch.id != "" && (ch.saved || len(ch.stream.Items) > 0 || a.canOpenSideChat(ch))
+	}
+	showInspectorBtn := func() bool {
+		a.connRev.Get()
+		if ch == nil || a.connState != connConnected {
+			return false
+		}
+		ch.rev.Get()
+		return ch.cwd != ""
+	}
 	ui.Row().Style(
 		s.Width(s.Fill), s.MinHeight(mTopBarHeight), s.Padding(kit.Space1, kit.Space2),
 		s.Align(s.Center), s.Gap(kit.Space2), s.NoShrink(true),
 		s.Background(s.Palette.Background),
 	).Children(func() {
 		a.workspaceDrawerButton()
-		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center)).Children(func() {
-			ui.Text(titleFn).Style(
-				s.FontSize(mHeadingSize), s.FontWeight(s.Semibold),
-				s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
-			)
-		})
-		showInspectorBtns := func() bool {
-			a.connRev.Get()
-			if ch == nil || a.connState != connConnected {
-				return false
-			}
-			ch.rev.Get()
-			return ch.cwd != ""
-		}
-		showSessionMenu := func() bool {
-			if !showChatChrome() {
-				return false
-			}
-			a.connRev.Get()
-			ch.rev.Get()
-			ch.side.Rev.Get()
-			ch.side.RunSig.Get()
-			ch.side.Stream.BlocksSig.Get()
-			return ch.id != "" && (ch.saved || len(ch.stream.Items) > 0 || a.canOpenSideChat(ch))
-		}
-		ui.Row().Style(s.Align(s.Center), s.Gap(0), s.NoShrink(true)).Children(func() {
-			ui.Show(showInspectorBtns, func() {
-				changesDisabled := func() bool {
-					ch.rev.Get()
-					return ch.repoProbed && !ch.hasRepos
-				}
-				ui.ButtonBase().Key("m-open-changes").Label("更改").
-					Disabled(changesDisabled).
-					OnClick(func() { a.openInspector(ch, mInspectorChangesTab) }).
-					Style(mIconButtonStyle).
-					Children(func() {
-						ui.Icon(kit.DiffIcon).Style(
-							s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted),
-						)
-					})
-				ui.ButtonBase().Key("m-open-files").Label("文件").
-					OnClick(func() { a.openInspector(ch, mInspectorFilesTab) }).
-					Style(mIconButtonStyle).
-					Children(func() {
-						ui.Icon(kit.FolderIcon).Style(
-							s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted),
-						)
-					})
-			})
+		a.workspaceTopBarTitle(ch, showChatChrome, showSessionMenu, titleFn)
+		a.workspaceInspectorButton(ch, showInspectorBtn)
+	})
+}
+
+func (a *App) workspaceTopBarTitle(
+	ch *chatSession,
+	showChatChrome, showSessionMenu func() bool,
+	titleFn func() string,
+) {
+	ui.Row().Style(
+		s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Justify(s.Center),
+	).Children(func() {
+		ui.Show(showChatChrome, func() {
 			ui.Show(showSessionMenu, func() {
-				ui.ButtonBase().OnClick(func() { a.openCurrentSessionMenu(ch) }).
-					Label("会话操作").Style(mIconButtonStyle).Children(func() {
-					ui.Icon(kit.MoreIcon).Style(
-						s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted),
+				ui.ButtonBase().Key("m-session-menu").Label("会话操作").
+					OnClick(func() { a.openCurrentSessionMenu(ch) }).
+					Style(mTitleMenuButtonStyle).Children(func() {
+					ui.Text(titleFn).Style(
+						s.FontSize(mHeadingSize), s.FontWeight(s.Semibold),
+						s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+					)
+					ui.Icon(kit.ChevronDownIcon).Style(
+						s.FontSize(kit.IconSM), s.TextColor(s.Palette.TextMuted),
+						s.NoShrink(true),
 					)
 				})
+			}, func() {
+				ui.Text(titleFn).Style(
+					s.FontSize(mHeadingSize), s.FontWeight(s.Semibold),
+					s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+				)
+			})
+		})
+	})
+}
+
+func (a *App) workspaceInspectorButton(ch *chatSession, show func() bool) {
+	// 右侧保留与左侧抽屉等宽的 44×44 槽位，使居中标题在无工作区入口时也保持几何对称。
+	ui.Box().Style(
+		s.Width(mTouchTarget), s.Height(mTouchTarget), s.NoShrink(true),
+		s.Align(s.Center), s.Justify(s.Center),
+	).Children(func() {
+		ui.Show(show, func() {
+			ui.ButtonBase().Key("m-open-inspector").Label("工作区").
+				OnClick(func() { a.openInspectorDefault(ch) }).
+				OnLongPress(func() { a.openInspectorQuickMenu(ch) }).
+				Style(mIconButtonStyle).Children(func() {
+				ui.Icon(kit.InspectorIcon).Style(
+					s.FontSize(mIconMD), s.TextColor(s.Palette.Text),
+				)
 			})
 		})
 	})

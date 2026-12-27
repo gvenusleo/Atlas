@@ -139,6 +139,7 @@ func (a *App) finishInspectorChanges(
 	bump(ch.rev)
 	bump(ins.changeListRev)
 	bump(ins.rev)
+	a.reconcileInspectorTab(ch)
 	if ins.changesAgain {
 		ins.changesAgain = false
 		a.refreshInspectorChanges(ch, false)

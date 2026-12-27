@@ -94,7 +94,7 @@ func (a *App) inspectorChangesListBody(
 	showSpinner := delayedFlag(c, loadingNow, mLoadingDelay)
 
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), mPageFadeAttr).Children(func() {
-		a.inspectorChangeToolbar(ins)
+		a.inspectorChangeToolbar(ch, ins)
 		a.inspectorChangeBanners(ins)
 		a.inspectorChangeBodySwitch(ch, ins, showSpinner)
 	})
@@ -146,24 +146,33 @@ func (a *App) inspectorChangeBodySwitch(
 	})
 }
 
-func (a *App) inspectorChangeToolbar(ins *mobileInspector) {
-	ui.Column().Style(
-		s.Width(s.Fill), s.NoShrink(true),
-		s.Padding(kit.Space3, kit.Space4, kit.Space2, kit.Space4), s.Gap(kit.Space2),
-	).Children(func() {
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(kit.Space2)).Children(func() {
-			a.inspectorScopeTrigger(ins)
-			a.inspectorChangeSummaryBadges(ins)
-			ui.Box().Style(s.Grow(1), s.MinWidth(0))
-			a.inspectorFlatListToggle(ins)
-		})
-		ui.Show(func() bool {
-			ins.changeListRev.Get()
-			return len(ins.set.Files) > 0
-		}, func() {
-			mSearchField(ins.changeFilter, "筛选更改路径…", "筛选更改路径").Style(
-				s.Height(mCompactBtnH), s.Radius(kit.RadiusSM),
-			)
+func (a *App) inspectorChangeToolbar(ch *chatSession, ins *mobileInspector) {
+	ui.Show(func() bool {
+		ch.rev.Get()
+		ins.changeListRev.Get()
+		if ch.repoProbed && !ch.hasRepos {
+			return false
+		}
+		return !ins.changesLoaded || !ins.set.NoRepo
+	}, func() {
+		ui.Column().Style(
+			s.Width(s.Fill), s.NoShrink(true),
+			s.Padding(kit.Space3, kit.Space4, kit.Space2, kit.Space4), s.Gap(kit.Space2),
+		).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(kit.Space2)).Children(func() {
+				a.inspectorScopeTrigger(ins)
+				a.inspectorChangeSummaryBadges(ins)
+				ui.Box().Style(s.Grow(1), s.MinWidth(0))
+				a.inspectorFlatListToggle(ins)
+			})
+			ui.Show(func() bool {
+				ins.changeListRev.Get()
+				return len(ins.set.Files) > 0
+			}, func() {
+				mSearchField(ins.changeFilter, "筛选更改路径…", "筛选更改路径").Style(
+					s.Height(mCompactBtnH), s.Radius(kit.RadiusSM),
+				)
+			})
 		})
 	})
 }
@@ -297,6 +306,13 @@ func (a *App) inspectorChangeBanners(ins *mobileInspector) {
 func (a *App) inspectorChangeEmpty(ch *chatSession, ins *mobileInspector) {
 	ui.Dynamic(func() {
 		ins.changeListRev.Get()
+		if ins.set.NoRepo {
+			kit.PanelEmpty(
+				kit.DiffIcon, "不是 Git 仓库", "当前工作目录未包含 Git 仓库",
+				mIconLG, mBodySize, mCaptionSize, nil,
+			)
+			return
+		}
 		title, hint := "没有更改", "工作目录与 HEAD 一致"
 		switch ins.scope.Kind {
 		case ws.ScopeStaged:

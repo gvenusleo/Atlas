@@ -67,18 +67,15 @@ func Segmented(
 	SegmentedDisabled(key, label, selected, n, width, height, nil, onChange, content, name)
 }
 
-// SegmentedDisabled 渲染支持禁用态绑定的跨端共享安静分段控件。
+// SegmentedDisabled 渲染支持按项禁用态绑定的跨端共享安静分段控件。
 func SegmentedDisabled(
 	key, label string, selected *ui.Signal[int], n int, width, height float32,
-	disabled func() bool, onChange func(), content func(i int), name func(i int) string,
+	disabled func(i int) bool, onChange func(), content func(i int), name func(i int) string,
 ) {
 	seg := ui.SegmentedBase(selected)
 	seg.Group.Key(key).Style(SegmentedTrackStyle).Label(label)
 	if width == SegmentedFill {
 		seg.Group.Style(s.Width(s.Fill))
-	}
-	if disabled != nil {
-		seg.Group.Disabled(disabled)
 	}
 	if onChange != nil {
 		seg.Group.OnChange(onChange)
@@ -87,7 +84,7 @@ func SegmentedDisabled(
 		for i := range n {
 			item := seg.Segment().Style(SegmentedItemBaseStyle).Label(name(i))
 			if disabled != nil {
-				item.Disabled(disabled)
+				item.Disabled(func() bool { return disabled(i) })
 			}
 			switch {
 			case width > 0:

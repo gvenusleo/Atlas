@@ -248,7 +248,7 @@ func refreshInspectorThemes(ch *chatSession, theme *editor.Theme) {
 	}
 }
 
-// probeSessionRepos 异步探测会话工作目录是否包含 Git 仓库，决定顶栏「更改」入口可用状态。
+// probeSessionRepos 异步探测会话工作目录是否包含 Git 仓库，决定右侧工作区抽屉「更改」页签可用状态。
 func (a *App) probeSessionRepos(ch *chatSession) {
 	cli := a.client
 	if cli == nil || ch == nil || ch.cwd == "" {
@@ -269,9 +269,69 @@ func (a *App) probeSessionRepos(ch *chatSession) {
 				ch.hasRepos = resp.HasRepos
 				ch.repoProbed = true
 				bump(ch.rev)
+				a.reconcileInspectorTab(ch)
 			}
 		})
 	}()
+}
+
+// resolvedInspectorTab 解析打开工作区抽屉时的目标页签：记住上次页签，非 Git 目录自动回退到文件页签。
+func (a *App) resolvedInspectorTab(ch *chatSession) int {
+	tab := a.inspectorTab.Peek()
+	if tab == mInspectorChangesTab && ch != nil && ch.repoProbed && !ch.hasRepos {
+		return mInspectorFilesTab
+	}
+	return tab
+}
+
+// reconcileInspectorTab 在确认当前会话工作目录不含 Git 仓库时，将页签同步迁至「文件」，
+// 避免抽屉打开态或手势拉出途中停留在已禁用的「更改」页签。
+func (a *App) reconcileInspectorTab(ch *chatSession) {
+	if ch == nil || a.current != ch || !ch.repoProbed || ch.hasRepos {
+		return
+	}
+	if a.inspectorTab.Peek() != mInspectorChangesTab {
+		return
+	}
+	a.inspectorTab.Set(mInspectorFilesTab)
+	if a.inspectorOpen.Peek() && a.client != nil && ch.cwd != "" {
+		a.openInspectorFilesTab(ch, a.ensureInspector(ch), true)
+	}
+}
+
+func (a *App) openInspectorSignal() {
+	if !a.inspectorOpen.Peek() {
+		a.inspectorOpeningByCode = true
+	}
+	a.inspectorOpen.Set(true)
+}
+
+// openInspectorDefault 按上次停留页签从会话右侧打开工作区抽屉。
+func (a *App) openInspectorDefault(ch *chatSession) {
+	a.openInspector(ch, a.resolvedInspectorTab(ch))
+}
+
+// openInspectorQuickMenu 长按顶栏「工作区」按钮弹出直达菜单，供一键进入指定检查器页签。
+func (a *App) openInspectorQuickMenu(ch *chatSession) {
+	if ch == nil || ch.cwd == "" || a.client == nil {
+		return
+	}
+	a.openActionMenu("", "工作区", kit.DirShortName(ch.cwd), []menuAction{
+		{
+			icon:  kit.DiffIcon,
+			label: "更改",
+			disabled: func() bool {
+				ch.rev.Get()
+				return ch.repoProbed && !ch.hasRepos
+			},
+			onTap: func() { a.openInspector(ch, mInspectorChangesTab) },
+		},
+		{
+			icon:  kit.FolderIcon,
+			label: "文件",
+			onTap: func() { a.openInspector(ch, mInspectorFilesTab) },
+		},
+	})
 }
 
 // openInspector 从会话右侧打开全宽工作区抽屉并切换到指定页签（0=更改，1=文件）。
@@ -279,16 +339,44 @@ func (a *App) openInspector(ch *chatSession, tab int) {
 	if ch == nil || ch.cwd == "" || a.client == nil {
 		return
 	}
+	if tab == mInspectorChangesTab && ch.repoProbed && !ch.hasRepos {
+		tab = mInspectorFilesTab
+	}
 	a.drawerOpen.Set(false)
 	a.closeOverlaysExceptInspector()
 	ins := a.ensureInspector(ch)
 	a.inspectorTab.Set(tab)
-	a.inspectorOpen.Set(true)
+	a.openInspectorSignal()
 	if tab == mInspectorChangesTab {
 		a.refreshInspectorChanges(ch, false)
 	} else {
 		a.openInspectorFilesTab(ch, ins, true)
 	}
+}
+
+// onInspectorSwipeOpened 在用户通过手势左滑拉出右侧工作区抽屉时同步拉取当前页签数据。
+func (a *App) onInspectorSwipeOpened() {
+	ch := a.current
+	if ch == nil || ch.cwd == "" || a.client == nil {
+		// 经 Post 异步回落关闭，确保 uimobile.Drawer 内部 Watch 先观测到 true 再收到 false，避免残留 shown 状态。
+		a.post(func() {
+			if a.inspectorOpen.Peek() &&
+				(a.current == nil || a.current.cwd == "" || a.client == nil) {
+				a.closeInspector()
+			}
+		})
+		return
+	}
+	ins := a.ensureInspector(ch)
+	tab := a.resolvedInspectorTab(ch)
+	if a.inspectorTab.Peek() != tab {
+		a.inspectorTab.Set(tab)
+	}
+	if tab == mInspectorChangesTab {
+		a.refreshInspectorChanges(ch, false)
+		return
+	}
+	a.openInspectorFilesTab(ch, ins, true)
 }
 
 func (a *App) onInspectorClosed() {
@@ -301,6 +389,7 @@ func (a *App) onInspectorClosed() {
 }
 
 func (a *App) closeInspector() {
+	a.inspectorOpeningByCode = false
 	a.onInspectorClosed()
 	a.inspectorOpen.Set(false)
 }
@@ -350,7 +439,7 @@ func (a *App) openInspectorLink(ch *chatSession, target kit.LinkTarget) {
 	a.closeOverlaysExceptInspector()
 	ins := a.ensureInspector(ch)
 	a.inspectorTab.Set(mInspectorFilesTab)
-	a.inspectorOpen.Set(true)
+	a.openInspectorSignal()
 	if rel == "." {
 		ins.activeFile = ""
 		ins.fileFilter.Set("")

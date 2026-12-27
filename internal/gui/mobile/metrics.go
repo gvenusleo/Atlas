@@ -128,6 +128,14 @@ var (
 		s.Pressed(s.Background(kit.TokenFillPressed)),
 	)
 
+	mTitleMenuButtonStyle = s.Of(
+		s.Height(mTouchTarget), s.Padding(0, kit.Space2), s.Radius(kit.RadiusMD),
+		s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center), s.Gap(kit.Space1),
+		s.MinWidth(0), s.MaxWidth(s.Percent(100)), s.NoShrink(false), s.Shrink(1),
+		s.Hover(s.Background(kit.TokenFillHover)),
+		s.Pressed(s.Background(kit.TokenFillPressed)),
+	)
+
 	mCompactIconBtnStyle = s.Of(
 		s.Width(mDiffFooterIconBtn), s.Height(mDiffFooterIconBtn), s.Radius(kit.RadiusMD),
 		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),

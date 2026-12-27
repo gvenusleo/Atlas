@@ -21,10 +21,11 @@ type workspaceGroup struct {
 }
 
 type menuAction struct {
-	icon   *ui.SVG
-	label  string
-	danger bool
-	onTap  func()
+	icon     *ui.SVG
+	label    string
+	danger   bool
+	disabled func() bool
+	onTap    func()
 }
 
 // refreshSessions 并行拉取桌面端会话列表与可用 Agent；仅在默认目录未知时请求 ListWorkspaces，

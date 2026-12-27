@@ -303,7 +303,7 @@ func (a *App) renderModelThinkingSegment(ch *chatSession) {
 		renderSeg := func() {
 			kit.SegmentedDisabled(
 				"m-thinking-seg", "思考深度", ch.thinkingIdx, len(choices),
-				segWidth, mSegmentHeight, disabled, onChange,
+				segWidth, mSegmentHeight, func(int) bool { return disabled() }, onChange,
 				func(i int) {
 					ui.Text(choices[i].Label).Style(
 						s.FontSize(mUISize), s.FontWeight(s.Medium), s.SingleLine(true),

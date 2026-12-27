@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -83,24 +84,33 @@ func TestMobileInspectorDrawerChangesAndFiles(t *testing.T) {
 	_, tt := mountMobileApp(t)
 	pairFromLanding(t, tt, stack.newPairingURI(t))
 
-	waitForUI(t, tt, "顶栏出现可用的更改与文件入口", func() bool {
-		info, ok := tt.AccessNamed("更改")
+	waitForUI(t, tt, "顶栏出现对称的会话列表与单一工作区入口", func() bool {
+		leftRect, hasNav := tt.Find("会话列表")
+		rightRect, hasWork := tt.Find("工作区")
+		_, hasChanges := tt.Find("更改")
 		_, hasFiles := tt.Find("文件")
-		return ok && !info.Disabled && hasFiles
+		return hasNav && hasWork && !hasChanges && !hasFiles &&
+			leftRect.X < 20 && rightRect.X+rightRect.W > 370
 	})
 
 	// 1. 打开全宽更改抽屉、切换范围、导航上下文件并引用到输入框。
 	verifyMobileChangesFlow(t, tt)
 
-	// 2. 打开只读文件抽屉：目录树、搜索防抖关抽屉不卡死、Markdown 预览/源码与磁盘刷新。
+	// 2. 长按「工作区」直达文件抽屉：目录树、搜索防抖关抽屉不卡死、Markdown 预览/源码与磁盘刷新。
 	verifyMobileFilesFlow(t, tt, repo)
 
-	// 3. 发送含引用的消息，验证完整闭环。
+	// 3. 发送含引用的消息，验证完整闭环及居中可点击标题与左右按钮的对称布局。
 	if err := tt.Click("发送"); err != nil {
 		t.Fatalf("发送引用消息失败：%v", err)
 	}
-	waitForUI(t, tt, "引用消息成功发送并收到回复", func() bool {
-		return tt.HasText("@src/main.go") && tt.HasText("@README.md") && tt.HasText("已收到")
+	waitForUI(t, tt, "引用消息成功发送并显示居中会话操作标题", func() bool {
+		leftRect, hasNav := tt.Find("会话列表")
+		titleRect, hasTitleMenu := tt.Find("会话操作")
+		rightRect, hasWork := tt.Find("工作区")
+		return hasNav && hasTitleMenu && hasWork &&
+			titleRect.X >= leftRect.X+leftRect.W &&
+			titleRect.X+titleRect.W <= rightRect.X &&
+			tt.HasText("@src/main.go") && tt.HasText("@README.md") && tt.HasText("已收到")
 	})
 
 	// 4. 在抽屉保持打开态时断连并重启服务端，验证自动重连后抽屉自动刷新出新增改动。
@@ -111,8 +121,8 @@ func TestMobileInspectorDrawerChangesAndFiles(t *testing.T) {
 
 func verifyMobileChangesFlow(t *testing.T, tt *ui.Tester) {
 	t.Helper()
-	if err := tt.Click("更改"); err != nil {
-		t.Fatalf("点击更改入口失败：%v", err)
+	if err := tt.Click("工作区"); err != nil {
+		t.Fatalf("点击工作区入口失败：%v", err)
 	}
 	tt.Advance(250 * time.Millisecond)
 	waitForUI(t, tt, "右侧全宽更改抽屉加载工作区变更列表", func() bool {
@@ -175,8 +185,15 @@ func verifyMobileChangesFlow(t *testing.T, tt *ui.Tester) {
 
 func verifyMobileFilesFlow(t *testing.T, tt *ui.Tester, repo string) {
 	t.Helper()
+	// 长按顶栏「工作区」弹出快捷直达菜单并直接进入「文件」页签。
+	longPressLabel(t, tt, "工作区")
+	waitForUI(t, tt, "长按工作区弹出直达菜单", func() bool {
+		changes, hasChanges := tt.AccessNamed("更改")
+		_, hasFiles := tt.Find("文件")
+		return hasChanges && !changes.Disabled && hasFiles
+	})
 	if err := tt.Click("文件"); err != nil {
-		t.Fatalf("点击文件入口失败：%v", err)
+		t.Fatalf("点击工作区快捷菜单中的文件失败：%v", err)
 	}
 	tt.Advance(250 * time.Millisecond)
 	waitForUI(t, tt, "文件面板加载根目录条目", func() bool {
@@ -192,7 +209,7 @@ func verifyMobileFilesFlow(t *testing.T, tt *ui.Tester, repo string) {
 		return hasMain
 	})
 
-	// 回归测试：搜索防抖期内立刻关闭抽屉再重开，不应永久卡在「正在搜索文件…」，而应自动补搜。
+	// 回归测试：搜索防抖期内立刻关闭抽屉再单击「工作区」重开，应记住文件页签且自动补搜不卡死。
 	if err := tt.Focus("搜索工作区文件"); err != nil {
 		t.Fatalf("聚焦文件搜索框失败：%v", err)
 	}
@@ -201,8 +218,8 @@ func verifyMobileFilesFlow(t *testing.T, tt *ui.Tester, repo string) {
 		t.Fatalf("防抖期内关闭抽屉失败：%v", err)
 	}
 	tt.Advance(400 * time.Millisecond)
-	if err := tt.Click("文件"); err != nil {
-		t.Fatalf("重开文件抽屉失败：%v", err)
+	if err := tt.Click("工作区"); err != nil {
+		t.Fatalf("重开工作区抽屉失败：%v", err)
 	}
 	tt.Advance(250 * time.Millisecond)
 	waitForUI(t, tt, "重开文件面板后自动完成搜索返回 src/main.go", func() bool {
@@ -258,8 +275,8 @@ func verifyMobileFilesFlow(t *testing.T, tt *ui.Tester, repo string) {
 	})
 
 	writeRepoFile(t, repo, "README.md", "# 项目说明\n\n更新后的第二段正文。\n")
-	if err := tt.Click("文件"); err != nil {
-		t.Fatalf("重开文件面板失败：%v", err)
+	if err := tt.Click("工作区"); err != nil {
+		t.Fatalf("重开工作区面板失败：%v", err)
 	}
 	tt.Advance(250 * time.Millisecond)
 	waitForUI(t, tt, "重开文件面板保持源码模式并可切预览查看最新内容", func() bool {
@@ -282,9 +299,19 @@ func verifyMobileInspectorOpenReconnect(
 	t *testing.T, tt *ui.Tester, stack *remoteStack, repo string,
 ) {
 	t.Helper()
-	// 保持更改列表抽屉处于打开态，切回未提交范围后再触发断连与自动重连。
+	// 保持更改列表抽屉处于打开态，经顶栏「工作区」重开并切回「更改」页签与未提交范围，再触发断连与自动重连。
+	if err := tt.Click("工作区"); err != nil {
+		t.Fatalf("打开工作区抽屉失败：%v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	if _, inFileDetail := tt.Find("返回文件列表"); inFileDetail {
+		if err := tt.Click("返回文件列表"); err != nil {
+			t.Fatalf("返回文件列表失败：%v", err)
+		}
+		tt.Advance(200 * time.Millisecond)
+	}
 	if err := tt.Click("更改"); err != nil {
-		t.Fatalf("打开更改抽屉失败：%v", err)
+		t.Fatalf("切换到更改页签失败：%v", err)
 	}
 	tt.Advance(250 * time.Millisecond)
 	if _, inDetail := tt.Find("返回更改列表"); inDetail {
@@ -332,10 +359,23 @@ func TestMobileInspectorNonGitAndWorkspaceSwitch(t *testing.T) {
 	_, tt := mountMobileApp(t)
 	pairFromLanding(t, tt, stack.newPairingURI(t))
 
-	waitForUI(t, tt, "初始 Git 目录下更改按钮可用", func() bool {
+	waitForUI(t, tt, "顶栏出现工作区入口", func() bool {
+		_, ok := tt.Find("工作区")
+		return ok
+	})
+	// 初始 Git 目录下，打开工作区默认进入可用的「更改」页签。
+	if err := tt.Click("工作区"); err != nil {
+		t.Fatalf("打开工作区抽屉失败：%v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	waitForUI(t, tt, "初始 Git 目录下更改分段项可用", func() bool {
 		info, ok := tt.AccessNamed("更改")
 		return ok && !info.Disabled
 	})
+	if err := tt.Click("关闭工作区面板"); err != nil {
+		t.Fatalf("关闭工作区面板失败：%v", err)
+	}
+	tt.Advance(400 * time.Millisecond)
 
 	// 切换到非 Git 目录。
 	if err := tt.Click("工作目录"); err != nil {
@@ -352,21 +392,26 @@ func TestMobileInspectorNonGitAndWorkspaceSwitch(t *testing.T) {
 	if err := tt.Click("应用"); err != nil {
 		t.Fatalf("应用非 Git 目录失败：%v", err)
 	}
-	tt.Advance(250 * time.Millisecond)
+	tt.Advance(450 * time.Millisecond)
 
-	waitForUI(t, tt, "切换至非 Git 目录后更改按钮置灰禁用且文件面板仍可用", func() bool {
-		info, ok := tt.AccessNamed("更改")
-		_, hasFiles := tt.Find("文件")
-		return ok && info.Disabled && hasFiles
+	// 切换至非 Git 目录后，长按「工作区」中的「更改」响应式置灰，单击「工作区」自动落到文件页签且抽屉内「更改」分段置灰禁用。
+	longPressLabel(t, tt, "工作区")
+	waitForUI(t, tt, "非 Git 目录下长按工作区菜单中更改项置灰而文件可用", func() bool {
+		changes, hasChanges := tt.AccessNamed("更改")
+		files, hasFiles := tt.AccessNamed("文件")
+		return hasChanges && changes.Disabled && hasFiles && !files.Disabled
 	})
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(450 * time.Millisecond)
 
-	if err := tt.Click("文件"); err != nil {
-		t.Fatalf("点击文件入口失败：%v", err)
+	if err := tt.Click("工作区"); err != nil {
+		t.Fatalf("点击工作区入口失败：%v", err)
 	}
 	tt.Advance(250 * time.Millisecond)
-	waitForUI(t, tt, "非 Git 目录可正常浏览只读文件面板", func() bool {
-		_, ok := tt.Find("hello.txt")
-		return ok
+	waitForUI(t, tt, "非 Git 目录单击工作区自动落到文件页签且更改分段置灰", func() bool {
+		info, ok := tt.AccessNamed("更改")
+		_, hasHello := tt.Find("hello.txt")
+		return ok && info.Disabled && hasHello
 	})
 	if err := tt.Click("hello.txt"); err != nil {
 		t.Fatalf("打开 hello.txt 失败：%v", err)
@@ -388,10 +433,10 @@ func TestMobileDrawersSlideInOnOpen(t *testing.T) {
 	_, tt := mountMobileApp(t)
 	pairFromLanding(t, tt, stack.newPairingURI(t))
 
-	waitForUI(t, tt, "顶栏出现会话列表与文件入口", func() bool {
+	waitForUI(t, tt, "顶栏出现会话列表与工作区入口", func() bool {
 		_, hasNav := tt.Find("会话列表")
-		_, hasFiles := tt.Find("文件")
-		return hasNav && hasFiles
+		_, hasWork := tt.Find("工作区")
+		return hasNav && hasWork
 	})
 
 	// 1. 左侧会话抽屉应从屏外左侧平滑滑入，而非打开瞬间直达展开位置。
@@ -426,7 +471,7 @@ func TestMobileDrawersSlideInOnOpen(t *testing.T) {
 	tt.Advance(450 * time.Millisecond)
 
 	// 2. 右侧工作区抽屉应从屏外右侧平滑滑入，而非打开瞬间直达展开位置。
-	if err := tt.Click("文件"); err != nil {
+	if err := tt.Click("工作区"); err != nil {
 		t.Fatalf("打开右侧工作区抽屉失败：%v", err)
 	}
 	var rightXs []float32
@@ -454,6 +499,115 @@ func TestMobileDrawersSlideInOnOpen(t *testing.T) {
 	assertReactiveHealth(t, tt)
 }
 
+func TestMobileDrawerSwipeOpenFromWorkspace(t *testing.T) {
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "ok")
+	}))
+	t.Cleanup(llm.Close)
+
+	stack := setupRemoteStack(t, llm.URL)
+	_, tt := mountMobileApp(t)
+	pairFromLanding(t, tt, stack.newPairingURI(t))
+
+	waitForUI(t, tt, "顶栏出现会话列表与工作区入口", func() bool {
+		_, hasNav := tt.Find("会话列表")
+		_, hasWork := tt.Find("工作区")
+		return hasNav && hasWork
+	})
+	if len(tt.GestureExclusion()) < 2 {
+		t.Fatalf("主页面应同时上报左右两侧边缘手势排除区域，实际：%v", tt.GestureExclusion())
+	}
+
+	// 主页面中部向右滑动应打开左侧会话抽屉。
+	tt.FingerDown(ui.Point{X: 100, Y: 360})
+	for i := 1; i <= 8; i++ {
+		tt.FingerMove(ui.Point{X: 100 + float32(i)*25, Y: 360})
+		tt.Advance(16 * time.Millisecond)
+	}
+	tt.FingerUp(ui.Point{X: 300, Y: 360})
+	tt.Advance(500 * time.Millisecond)
+	if _, ok := tt.Find("新建会话"); !ok {
+		t.Fatal("主页面右滑未打开左侧会话抽屉")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(500 * time.Millisecond)
+
+	// 主页面中部向左滑动应打开右侧工作区抽屉。
+	tt.FingerDown(ui.Point{X: 300, Y: 360})
+	for i := 1; i <= 8; i++ {
+		tt.FingerMove(ui.Point{X: 300 - float32(i)*25, Y: 360})
+		tt.Advance(16 * time.Millisecond)
+	}
+	tt.FingerUp(ui.Point{X: 100, Y: 360})
+	tt.Advance(500 * time.Millisecond)
+	if _, ok := tt.Find("关闭工作区面板"); !ok {
+		t.Fatal("主页面左滑未打开右侧工作区抽屉")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(500 * time.Millisecond)
+
+	// 打开左侧抽屉进入设置子页后，边缘手势排除应清空且左右滑均不再打开抽屉。
+	if err := tt.Click("会话列表"); err != nil {
+		t.Fatalf("打开左侧抽屉失败：%v", err)
+	}
+	tt.Advance(500 * time.Millisecond)
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("进入设置页失败：%v", err)
+	}
+	tt.Advance(500 * time.Millisecond)
+	if got := tt.GestureExclusion(); len(got) != 0 {
+		t.Fatalf("设置子页未清空边缘手势排除区域：%v", got)
+	}
+	tt.FingerDown(ui.Point{X: 12, Y: 360})
+	for i := 1; i <= 8; i++ {
+		tt.FingerMove(ui.Point{X: 12 + float32(i)*25, Y: 360})
+		tt.Advance(16 * time.Millisecond)
+	}
+	tt.FingerUp(ui.Point{X: 212, Y: 360})
+	tt.Advance(500 * time.Millisecond)
+	if _, ok := tt.Find("新建会话"); ok {
+		t.Fatal("设置子页右滑意外打开了左侧会话抽屉")
+	}
+	tt.FingerDown(ui.Point{X: 380, Y: 360})
+	for i := 1; i <= 8; i++ {
+		tt.FingerMove(ui.Point{X: 380 - float32(i)*25, Y: 360})
+		tt.Advance(16 * time.Millisecond)
+	}
+	tt.FingerUp(ui.Point{X: 180, Y: 360})
+	tt.Advance(500 * time.Millisecond)
+	if _, ok := tt.Find("关闭工作区面板"); ok {
+		t.Fatal("设置子页左滑意外打开了右侧工作区抽屉")
+	}
+
+	// 返回主页后在拖拽拉出右侧抽屉途中发生断连，松手后右侧抽屉应自动收回而不卡在断连打开态。
+	if err := tt.Click("返回"); err != nil {
+		t.Fatalf("返回主页失败：%v", err)
+	}
+	tt.Advance(500 * time.Millisecond)
+	waitForUI(t, tt, "回到主页恢复工作区入口", func() bool {
+		_, ok := tt.Find("工作区")
+		return ok
+	})
+	tt.FingerDown(ui.Point{X: 300, Y: 360})
+	for i := 1; i <= 8; i++ {
+		tt.FingerMove(ui.Point{X: 300 - float32(i)*25, Y: 360})
+		tt.Advance(16 * time.Millisecond)
+	}
+	stopCtx, cancelStop := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = stack.wsServer.Stop(stopCtx)
+	cancelStop()
+	waitForUI(t, tt, "拖拽中途服务断开后工作区入口隐藏", func() bool {
+		_, hasWork := tt.Find("工作区")
+		return !hasWork
+	})
+	tt.FingerUp(ui.Point{X: 100, Y: 360})
+	tt.Advance(500 * time.Millisecond)
+	if _, ok := tt.Find("关闭工作区面板"); ok {
+		t.Fatal("拖拽中途断连后松手，右侧工作区抽屉不应保持打开态")
+	}
+	assertReactiveHealth(t, tt)
+}
+
 func TestMobileMarkdownFileLinksAndSideChatJump(t *testing.T) {
 	mainReply := strings.Join([]string{
 		"## 目标章节",
@@ -465,6 +619,8 @@ func TestMobileMarkdownFileLinksAndSideChatJump(t *testing.T) {
 		"行内引用 `src/app.go:3`",
 		"",
 		"[查看文档](docs/guide.md#安装步骤)",
+		"",
+		"[查看新文档行号](docs/fresh.md:5)",
 		"",
 		"[源码目录](src)",
 		"",
@@ -497,6 +653,7 @@ func TestMobileMarkdownFileLinksAndSideChatJump(t *testing.T) {
 		"",
 		"安装正文与 [跳转源码](../src/app.go:3:2)",
 	}, "\n"))
+	writeRepoFile(t, repo, "docs/fresh.md", "# 新文档\n\n第一段\n\n第五行目标\n")
 	writeRepoFile(t, repo, "docs/note.md", "# 旁白笔记\n\n旁白链接目标正文。\n")
 
 	_, tt := mountMobileApp(t)
@@ -565,8 +722,8 @@ func TestMobileMarkdownFileLinksAndSideChatJump(t *testing.T) {
 		t.Fatalf("关闭工作区面板失败：%v", err)
 	}
 	tt.Advance(400 * time.Millisecond)
-	if err := tt.Click("文件"); err != nil {
-		t.Fatalf("重开文件面板失败：%v", err)
+	if err := tt.Click("工作区"); err != nil {
+		t.Fatalf("重开工作区面板失败：%v", err)
 	}
 	tt.Advance(300 * time.Millisecond)
 	if tt.HasText("读取目录失败") {
@@ -620,6 +777,19 @@ func TestMobileMarkdownFileLinksAndSideChatJump(t *testing.T) {
 		_, hasBack := tt.Find("返回文件列表")
 		_, hasCode := tt.Find("查看源码")
 		return hasBack && !hasCode && tt.HasText("app.go") && tt.HasText("只读")
+	})
+	if err := tt.Click("关闭工作区面板"); err != nil {
+		t.Fatalf("关闭工作区面板失败：%v", err)
+	}
+	tt.Advance(400 * time.Millisecond)
+
+	// 6.5 抽屉关闭状态下首次点击带行号的未缓存 Markdown 链接，应保留行号定位并进入源码态，不被手势同步逻辑覆盖。
+	clickText("查看新文档行号")
+	tt.Advance(300 * time.Millisecond)
+	waitForUI(t, tt, "带行号 Markdown 链接关闭抽屉后首次打开应进入源码态", func() bool {
+		_, hasPreview := tt.Find("查看预览")
+		_, hasCode := tt.Find("查看源码")
+		return hasPreview && !hasCode && tt.HasText("fresh.md")
 	})
 	if err := tt.Click("关闭工作区面板"); err != nil {
 		t.Fatalf("关闭工作区面板失败：%v", err)
@@ -830,14 +1000,19 @@ func TestMobileInspectorFileExportAndDownload(t *testing.T) {
 	})
 
 	pairFromLanding(t, tt, stack.newPairingURI(t))
-	waitForUI(t, tt, "顶栏文件入口出现", func() bool {
+	waitForUI(t, tt, "顶栏工作区入口出现", func() bool {
+		_, ok := tt.Find("工作区")
+		return ok
+	})
+	longPressLabel(t, tt, "工作区")
+	waitForUI(t, tt, "长按工作区弹出直达菜单", func() bool {
 		_, ok := tt.Find("文件")
 		return ok
 	})
 	if err := tt.Click("文件"); err != nil {
-		t.Fatalf("打开文件抽屉失败：%v", err)
+		t.Fatalf("从工作区快捷菜单打开文件抽屉失败：%v", err)
 	}
-	tt.Advance(250 * time.Millisecond)
+	tt.Advance(400 * time.Millisecond)
 	waitForUI(t, tt, "根目录列出 PDF、二进制与 Markdown 文件", func() bool {
 		_, hasPDF := tt.Find("manual.pdf")
 		_, hasBin := tt.Find("archive.bin")
@@ -924,6 +1099,7 @@ func TestMobileInspectorFileExportAndDownload(t *testing.T) {
 	// 1.6 桌面端文件在磁盘被修改后，未刷新详情页直接导出应下载新版本并更新缓存版本，二次导出直接命中新缓存。
 	pdfV2 := []byte("%PDF-1.4\nupdated-second-version-payload-longer\n%%EOF\n")
 	writeRepoFile(t, repo, "manual.pdf", string(pdfV2))
+	// 需修改不同文件大小且模拟缓存未命中：返回列表再打开 archive.bin 前先给 manual.pdf 跑一次更新导出。
 	if err := tt.Click("返回文件列表"); err != nil {
 		t.Fatalf("返回文件列表失败：%v", err)
 	}
@@ -934,9 +1110,11 @@ func TestMobileInspectorFileExportAndDownload(t *testing.T) {
 	if err := tt.Click("manual.pdf"); err != nil {
 		t.Fatalf("重开 manual.pdf 失败：%v", err)
 	}
+	wantV2Size := fmt.Sprintf("文件大小 %d B", len(pdfV2))
 	waitForUI(t, tt, "manual.pdf 刷新为新版本大小", func() bool {
-		return tt.HasText("文件大小")
+		return tt.HasText(wantV2Size)
 	})
+	// 重开后再原地改写磁盘内容（未刷新详情页），验证首次导出下载新内容且二次导出复用新缓存路径。
 	pdfV3 := append([]byte("%PDF-1.4\nv3-"), bytes.Repeat([]byte("X"), 2048)...)
 	writeRepoFile(t, repo, "manual.pdf", string(pdfV3))
 	if err := tt.Click("用其他应用打开"); err != nil {
