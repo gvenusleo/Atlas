@@ -176,7 +176,8 @@ func ReadImageData(r io.Reader) ([]byte, error) {
 }
 
 // ReadFile 只读读取目标文件；支持按 known 跳过未变更重传，并对位图按 maxEdge 预缩放。
-// 仅在成功读出有效内容时返回 Stat，避免错误态在修复权限或重试时错误命中 Unchanged。
+// 仅在确认目标为可读或可下载的普通文件时返回 Stat；权限拒绝、读取出错、非普通文件与目录
+// 保持 Stat 为零值，避免错误态在修复权限或重试时误命中 Unchanged，也供远程端据此区分可导出文件。
 func ReadFile(ctx context.Context, p string, maxEdge int, known FileStat) FileContent {
 	if ctx != nil && ctx.Err() != nil {
 		return FileContent{Kind: FileNote, Note: ctx.Err().Error()}
@@ -187,6 +188,9 @@ func ReadFile(ctx context.Context, p string, maxEdge int, known FileStat) FileCo
 	}
 	if info.IsDir() {
 		return FileContent{Kind: FileDir, Note: filepath.Base(p) + " 是目录"}
+	}
+	if !info.Mode().IsRegular() {
+		return FileContent{Kind: FileNote, Note: filepath.Base(p) + " 不是普通文件"}
 	}
 	edge := 0
 	if IsRaster(p) {
@@ -212,6 +216,7 @@ func readTextPreview(ctx context.Context, p string, info fs.FileInfo, stat FileS
 	if info.Size() > TextMaxBytes {
 		return FileContent{
 			Kind: FileNote,
+			Stat: stat,
 			Note: fmt.Sprintf("%s 文件大小超过 %d MiB 限制", filepath.Base(p), TextMaxBytes>>20),
 		}
 	}
@@ -230,11 +235,12 @@ func readTextPreview(ctx context.Context, p string, info fs.FileInfo, stat FileS
 	if len(data) > TextMaxBytes {
 		return FileContent{
 			Kind: FileNote,
+			Stat: stat,
 			Note: fmt.Sprintf("%s 文件大小超过 %d MiB 限制", filepath.Base(p), TextMaxBytes>>20),
 		}
 	}
 	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
-		return FileContent{Kind: FileNote, Note: filepath.Base(p) + " 不是 UTF-8 文本"}
+		return FileContent{Kind: FileNote, Stat: stat, Note: filepath.Base(p) + " 不是 UTF-8 文本"}
 	}
 	return FileContent{Kind: FileText, Text: string(data), Stat: stat}
 }
@@ -248,6 +254,7 @@ func readRasterPreview(
 	if info.Size() > ImageMaxBytes {
 		return FileContent{
 			Kind: FileNote,
+			Stat: stat,
 			Note: fmt.Sprintf("%s 文件大小超过 %d MiB 限制", filepath.Base(p), ImageMaxBytes>>20),
 		}
 	}
@@ -260,6 +267,7 @@ func readRasterPreview(
 	if errors.Is(err, ErrImageTooBig) {
 		return FileContent{
 			Kind: FileNote,
+			Stat: stat,
 			Note: fmt.Sprintf("%s 文件大小超过 %d MiB 限制", filepath.Base(p), ImageMaxBytes>>20),
 		}
 	}
@@ -271,7 +279,7 @@ func readRasterPreview(
 	}
 	encoded, w, h, err := imaging.FitPreview(raw, edge)
 	if err != nil {
-		return FileContent{Kind: FileNote, Note: NoteOf(p, err)}
+		return FileContent{Kind: FileNote, Stat: stat, Note: NoteOf(p, err)}
 	}
 	return FileContent{
 		Kind:      FileImage,

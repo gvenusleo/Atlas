@@ -26,14 +26,15 @@ import (
 )
 
 const (
-	defaultQueueSize      = 512
-	defaultPingInterval   = 20 * time.Second
-	defaultReadLimit      = 32 << 20 // 32 MiB，容纳含图片附件的发送请求与历史页
-	maxConcurrentRequests = 32       // 单连接最大并发 RPC 数量，防止异常客户端无界拉起 goroutine
-	maxWorkspaceOps       = 4        // 限制服务端并发执行重工作区操作（Diff/Changes/大图），避免打满桌面资源
-	compressionThreshold  = 1024     // 1 KiB 以上消息启用 Per-Message Deflate 压缩
-	writeTimeout          = 10 * time.Second
-	cleanupTimeout        = 3 * time.Second
+	defaultQueueSize       = 512
+	defaultPingInterval    = 20 * time.Second
+	defaultReadLimit       = 32 << 20 // 32 MiB，容纳含图片附件的发送请求与历史页
+	maxConcurrentRequests  = 32       // 单连接最大并发 RPC 数量，防止异常客户端无界拉起 goroutine
+	maxWorkspaceOps        = 4        // 限制服务端并发执行重工作区操作（Diff/Changes/大图），避免打满桌面资源
+	maxConcurrentDownloads = 4        // 限制服务端并发流式下载数，独立于工作区 RPC 避免互相阻塞
+	compressionThreshold   = 1024     // 1 KiB 以上消息启用 Per-Message Deflate 压缩
+	writeTimeout           = 10 * time.Second
+	cleanupTimeout         = 3 * time.Second
 )
 
 // ServerOptions 配置 WebSocket 远程服务端的队列上限、心跳、TLS 与鉴权选项。
@@ -70,6 +71,7 @@ type Server struct {
 	opts         ServerOptions
 	pathCache    *workspace.PathCache
 	workspaceSem chan struct{}
+	downloadSem  chan struct{}
 
 	lifecycleMu sync.Mutex // 串行化 Start 与 Stop，防止并发启停交错泄漏监听
 
@@ -81,6 +83,7 @@ type Server struct {
 	fingerprint string
 	stopping    bool
 	conns       map[*serverConn]struct{}
+	downloads   map[*activeDownload]struct{}
 	listeners   map[int]func()
 	nextSub     int
 	wg          sync.WaitGroup
@@ -96,7 +99,9 @@ func NewServer(connect func(protocol.Subscriber) protocol.Service, opts ServerOp
 		opts:         opts,
 		pathCache:    workspace.NewPathCache(),
 		workspaceSem: make(chan struct{}, maxWorkspaceOps),
+		downloadSem:  make(chan struct{}, maxConcurrentDownloads),
 		conns:        make(map[*serverConn]struct{}),
+		downloads:    make(map[*activeDownload]struct{}),
 		listeners:    make(map[int]func()),
 	}
 }
@@ -104,10 +109,11 @@ func NewServer(connect func(protocol.Subscriber) protocol.Service, opts ServerOp
 // Auth 返回关联的设备授权存储；未配置鉴权时返回 nil。
 func (s *Server) Auth() *AuthStore { return s.opts.Auth }
 
-// Handler 返回可直接挂载到 HTTP 服务的处理器（暴露 GET /ws 与配对 POST /pair）。
+// Handler 返回可直接挂载到 HTTP 服务的处理器（暴露 GET /ws、只读下载 GET /file 与配对 POST /pair）。
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+Path, s.handleWS)
+	mux.HandleFunc("GET "+FilePath, s.handleFileDownload)
 	if s.opts.Auth != nil {
 		mux.HandleFunc("POST "+PairPath, s.handlePair)
 	}
@@ -193,15 +199,22 @@ func (s *Server) stopLocked(ctx context.Context) error {
 	s.fingerprint = ""
 	s.stopping = true
 	active := slices.Collect(maps.Keys(s.conns))
+	activeDLs := slices.Collect(maps.Keys(s.downloads))
 	s.mu.Unlock()
 
 	for _, c := range active {
 		c.close(websocket.StatusGoingAway, "server stopping")
 	}
+	for _, dl := range activeDLs {
+		dl.cancel()
+	}
 
 	var err error
 	if httpSrv != nil {
-		err = httpSrv.Shutdown(ctx)
+		if err = httpSrv.Shutdown(ctx); err != nil {
+			// 优雅关闭超时时强制关闭底层连接，避免停滞的流式请求永久占住 handler 与 WaitGroup。
+			_ = httpSrv.Close()
+		}
 	}
 	done := make(chan struct{})
 	go func() {
@@ -236,7 +249,8 @@ func (s *Server) RevokeDevice(deviceID string) error {
 	return nil
 }
 
-// DisconnectDevice 立即以 4003 关闭码断开属于指定设备的全部在线 WebSocket 连接。
+// DisconnectDevice 立即以 4003 关闭码断开属于指定设备的全部在线 WebSocket 连接，
+// 并取消该设备正在进行的 HTTP 文件下载。
 func (s *Server) DisconnectDevice(deviceID string) {
 	if deviceID == "" {
 		return
@@ -248,9 +262,18 @@ func (s *Server) DisconnectDevice(deviceID string) {
 			targets = append(targets, c)
 		}
 	}
+	var dlTargets []*activeDownload
+	for dl := range s.downloads {
+		if dl.deviceID == deviceID {
+			dlTargets = append(dlTargets, dl)
+		}
+	}
 	s.mu.Unlock()
 	for _, c := range targets {
 		c.close(CloseUnauthorized, "device revoked")
+	}
+	for _, dl := range dlTargets {
+		dl.cancel()
 	}
 }
 
@@ -339,20 +362,10 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
-	var deviceID string
-	if s.opts.Auth != nil {
-		id, err := s.opts.Auth.Authenticate(r)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusUnauthorized)
-			return
-		}
-		deviceID = id
-	}
-	if s.opts.Authenticate != nil {
-		if err := s.opts.Authenticate(r); err != nil {
-			http.Error(w, err.Error(), http.StatusUnauthorized)
-			return
-		}
+	deviceID, err := s.authenticateRequest(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusUnauthorized)
+		return
 	}
 	raw, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify:   true, // 移动端与原生客户端不带浏览器 Origin，由 Authenticate 承担鉴权

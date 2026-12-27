@@ -33,11 +33,14 @@ type ClientOptions struct {
 // Client 表示一条到桌面端 Atlas 的 WebSocket 远程连接，实现 protocol.Service。
 // 连接断开后不再隐式重连，调用方通过 Done 与 Err 感知断连并重新 Dial 与 OpenSession 恢复订阅。
 type Client struct {
-	ws     *websocket.Conn
-	sub    protocol.Subscriber
-	opts   ClientOptions
-	ctx    context.Context
-	cancel context.CancelFunc
+	ws          *websocket.Conn
+	sub         protocol.Subscriber
+	opts        ClientOptions
+	endpoint    string
+	httpClient  *http.Client
+	httpCleanup func()
+	ctx         context.Context
+	cancel      context.CancelFunc
 
 	nextID  atomic.Uint64
 	writeCh chan frame
@@ -84,16 +87,16 @@ func Dial(
 	if err != nil {
 		return nil, err
 	}
-	dialOpts, cleanup, err := buildDialOptions(target, opts)
+	dialOpts, httpCli, cleanup, err := buildDialOptions(target, opts)
 	if err != nil {
 		return nil, err
 	}
-	defer cleanup()
 	opts.ReadLimit = cmp.Or(opts.ReadLimit, defaultReadLimit)
 	opts.PingInterval = cmp.Or(opts.PingInterval, defaultPingInterval)
 
 	raw, resp, err := websocket.Dial(ctx, target, dialOpts)
 	if err != nil {
+		cleanup()
 		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
 			return nil, ErrUnauthorized
 		}
@@ -103,27 +106,32 @@ func Dial(
 
 	cctx, cancel := context.WithCancel(context.Background())
 	c := &Client{
-		ws:      raw,
-		sub:     sub,
-		opts:    opts,
-		ctx:     cctx,
-		cancel:  cancel,
-		writeCh: make(chan frame, 64),
-		pending: make(map[uint64]chan frame),
-		done:    make(chan struct{}),
+		ws:          raw,
+		sub:         sub,
+		opts:        opts,
+		endpoint:    target,
+		httpClient:  httpCli,
+		httpCleanup: cleanup,
+		ctx:         cctx,
+		cancel:      cancel,
+		writeCh:     make(chan frame, 64),
+		pending:     make(map[uint64]chan frame),
+		done:        make(chan struct{}),
 	}
 	go c.run()
 	return c, nil
 }
 
-func buildDialOptions(target string, opts ClientOptions) (*websocket.DialOptions, func(), error) {
+func buildDialOptions(
+	target string, opts ClientOptions,
+) (*websocket.DialOptions, *http.Client, func(), error) {
 	noop := func() {}
 	fp, err := NormalizeFingerprint(opts.Fingerprint)
 	if err != nil {
-		return nil, noop, err
+		return nil, nil, noop, err
 	}
 	if fp != "" && strings.HasPrefix(target, "ws://") {
-		return nil, noop, errors.New("配置了证书指纹时必须使用 wss:// 加密连接")
+		return nil, nil, noop, errors.New("配置了证书指纹时必须使用 wss:// 加密连接")
 	}
 	var out websocket.DialOptions
 	if opts.DialOptions != nil {
@@ -136,11 +144,21 @@ func buildDialOptions(target string, opts ClientOptions) (*websocket.DialOptions
 	if fp != "" && out.HTTPClient == nil {
 		tlsCfg, err := PinnedTLSConfig(fp)
 		if err != nil {
-			return nil, noop, err
+			return nil, nil, noop, err
 		}
-		tr := &http.Transport{TLSClientConfig: tlsCfg}
+		var tr *http.Transport
+		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr = base.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
+		tr.TLSClientConfig = tlsCfg
 		out.HTTPClient = &http.Client{Transport: tr}
 		cleanup = tr.CloseIdleConnections
+	}
+	httpCli := out.HTTPClient
+	if httpCli == nil {
+		httpCli = http.DefaultClient
 	}
 	if tok := strings.TrimSpace(opts.Token); tok != "" {
 		hdr := out.HTTPHeader.Clone()
@@ -150,7 +168,7 @@ func buildDialOptions(target string, opts ClientOptions) (*websocket.DialOptions
 		hdr.Set("Authorization", "Bearer "+tok)
 		out.HTTPHeader = hdr
 	}
-	return &out, cleanup, nil
+	return &out, httpCli, cleanup, nil
 }
 
 // Done 在连接关闭后关闭，供上层监听断连并触发重连。
@@ -202,6 +220,9 @@ func (c *Client) finish(err error) {
 		_ = c.ws.Close(websocket.StatusNormalClosure, "")
 	} else {
 		_ = c.ws.CloseNow()
+	}
+	if c.httpCleanup != nil {
+		c.httpCleanup()
 	}
 	fail := cmp.Or(err, errors.New("连接已关闭"))
 	for _, ch := range pending {

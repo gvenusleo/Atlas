@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -765,6 +766,271 @@ func TestMobileMarkdownEmbeddedImagesE2E(t *testing.T) {
 		return hasCode && okGalleryImg && !tt.HasText("正在加载：画廊本地图") &&
 			!tt.HasText("加载失败（点击重试）：画廊本地图")
 	})
+
+	assertReactiveHealth(t, tt)
+}
+
+func TestMobileInspectorFileExportAndDownload(t *testing.T) {
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "ok")
+	}))
+	t.Cleanup(llm.Close)
+
+	stack := setupRemoteStack(t, llm.URL)
+	repo := stack.homeDir
+	pdfPayload := []byte("%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n")
+	binPayload := []byte{0x00, 0x01, 0x02, 0x89, 0x50, 0x4e, 0xff, 'Z'}
+	mdPayload := "# 使用指南\n\n支持导出所有文件。\n"
+	writeRepoFile(t, repo, "manual.pdf", string(pdfPayload))
+	writeRepoFile(t, repo, "archive.bin", string(binPayload))
+	writeRepoFile(t, repo, "README.md", mdPayload)
+
+	app, tt := mountMobileApp(t)
+	cacheDir := t.TempDir()
+	app.SetDownloadCacheDir(func() (string, error) { return cacheDir, nil })
+
+	type exportCall struct {
+		path string
+		name string
+		data []byte
+	}
+	var mu sync.Mutex
+	var openCalls, saveCalls []exportCall
+	var saveStarted, saveRelease chan struct{}
+	app.SetOpenLocalFile(func(p string) error {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		openCalls = append(openCalls, exportCall{path: p, data: data})
+		mu.Unlock()
+		return nil
+	})
+	app.SetSaveLocalFile(func(p, name string) (string, error) {
+		mu.Lock()
+		started, release := saveStarted, saveRelease
+		mu.Unlock()
+		if started != nil {
+			select {
+			case <-started:
+			default:
+				close(started)
+			}
+			<-release
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return "", err
+		}
+		mu.Lock()
+		saveCalls = append(saveCalls, exportCall{path: p, name: name, data: data})
+		mu.Unlock()
+		return filepath.Join(cacheDir, "exported-"+name), nil
+	})
+
+	pairFromLanding(t, tt, stack.newPairingURI(t))
+	waitForUI(t, tt, "顶栏文件入口出现", func() bool {
+		_, ok := tt.Find("文件")
+		return ok
+	})
+	if err := tt.Click("文件"); err != nil {
+		t.Fatalf("打开文件抽屉失败：%v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	waitForUI(t, tt, "根目录列出 PDF、二进制与 Markdown 文件", func() bool {
+		_, hasPDF := tt.Find("manual.pdf")
+		_, hasBin := tt.Find("archive.bin")
+		_, hasMD := tt.Find("README.md")
+		return hasPDF && hasBin && hasMD
+	})
+
+	// 1. 不可预览的 PDF：显示文件大小、在提示卡片直接提供打开与保存入口，并复用本地缓存。
+	if err := tt.Click("manual.pdf"); err != nil {
+		t.Fatalf("打开 manual.pdf 失败：%v", err)
+	}
+	waitForUI(t, tt, "PDF 详情展示提示文案、文件大小及打开/保存按钮", func() bool {
+		_, hasOpen := tt.Find("用其他应用打开")
+		_, hasSave := tt.Find("保存到本机")
+		_, hasMore := tt.Find("文件操作")
+		return tt.HasText("移动端暂不支持 PDF 预览") &&
+			tt.HasText("文件大小") && hasOpen && hasSave && hasMore
+	})
+	if err := tt.Click("用其他应用打开"); err != nil {
+		t.Fatalf("点击 PDF 用其他应用打开失败：%v", err)
+	}
+	waitForUI(t, tt, "PDF 下载完成并触发外部打开", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(openCalls) == 1
+	})
+	mu.Lock()
+	pdfOpen := openCalls[0]
+	mu.Unlock()
+	if filepath.Base(pdfOpen.path) != "manual.pdf" || !bytes.Equal(pdfOpen.data, pdfPayload) {
+		t.Fatalf("PDF 下载结果异常：path=%q len=%d", pdfOpen.path, len(pdfOpen.data))
+	}
+
+	// 同版本 PDF 点击保存到本机应命中相同缓存路径并弹出保存成功提示。
+	if err := tt.Click("保存到本机"); err != nil {
+		t.Fatalf("点击 PDF 保存到本机失败：%v", err)
+	}
+	waitForUI(t, tt, "PDF 保存完成并展示成功 Toast", func() bool {
+		mu.Lock()
+		n := len(saveCalls)
+		mu.Unlock()
+		return n == 1 && tt.HasText("已保存到本机")
+	})
+	mu.Lock()
+	pdfSave := saveCalls[0]
+	mu.Unlock()
+	if pdfSave.path != pdfOpen.path || pdfSave.name != "manual.pdf" ||
+		!bytes.Equal(pdfSave.data, pdfPayload) {
+		t.Fatalf("PDF 保存应复用同缓存文件并保留建议文件名：got=%+v wantPath=%q",
+			pdfSave, pdfOpen.path)
+	}
+
+	// 1.5 原生保存弹窗尚未关闭时，快速重复点击不得并发拉起第二个系统弹窗。
+	mu.Lock()
+	saveStarted = make(chan struct{})
+	saveRelease = make(chan struct{})
+	mu.Unlock()
+	if err := tt.Click("保存到本机"); err != nil {
+		t.Fatalf("再次点击保存到本机失败：%v", err)
+	}
+	waitForUI(t, tt, "原生保存弹窗进入挂起态", func() bool {
+		select {
+		case <-saveStarted:
+			return true
+		default:
+			return false
+		}
+	})
+	// 在保存对话框仍挂起期间再次点击「用其他应用打开」，应被防重入拦截。
+	if err := tt.Click("用其他应用打开"); err != nil {
+		t.Fatalf("重入点击用其他应用打开失败：%v", err)
+	}
+	tt.Advance(100 * time.Millisecond)
+	close(saveRelease)
+	mu.Lock()
+	saveStarted, saveRelease = nil, nil
+	mu.Unlock()
+	waitForUI(t, tt, "挂起的保存完成且重入点击未触发第二次打开", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(saveCalls) == 2 && len(openCalls) == 1
+	})
+
+	// 1.6 桌面端文件在磁盘被修改后，未刷新详情页直接导出应下载新版本并更新缓存版本，二次导出直接命中新缓存。
+	pdfV2 := []byte("%PDF-1.4\nupdated-second-version-payload-longer\n%%EOF\n")
+	writeRepoFile(t, repo, "manual.pdf", string(pdfV2))
+	if err := tt.Click("返回文件列表"); err != nil {
+		t.Fatalf("返回文件列表失败：%v", err)
+	}
+	waitForUI(t, tt, "回到列表准备重开 manual.pdf", func() bool {
+		_, ok := tt.Find("manual.pdf")
+		return ok
+	})
+	if err := tt.Click("manual.pdf"); err != nil {
+		t.Fatalf("重开 manual.pdf 失败：%v", err)
+	}
+	waitForUI(t, tt, "manual.pdf 刷新为新版本大小", func() bool {
+		return tt.HasText("文件大小")
+	})
+	pdfV3 := append([]byte("%PDF-1.4\nv3-"), bytes.Repeat([]byte("X"), 2048)...)
+	writeRepoFile(t, repo, "manual.pdf", string(pdfV3))
+	if err := tt.Click("用其他应用打开"); err != nil {
+		t.Fatalf("点击打开 v3 manual.pdf 失败：%v", err)
+	}
+	waitForUI(t, tt, "下载 v3 manual.pdf 完成", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(openCalls) == 2
+	})
+	if err := tt.Click("保存到本机"); err != nil {
+		t.Fatalf("二次保存 v3 manual.pdf 失败：%v", err)
+	}
+	waitForUI(t, tt, "二次保存 v3 manual.pdf 完成", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(saveCalls) == 3
+	})
+	mu.Lock()
+	v3Open, v3Save := openCalls[1], saveCalls[2]
+	mu.Unlock()
+	if !bytes.Equal(v3Open.data, pdfV3) || v3Save.path != v3Open.path {
+		t.Fatalf("磁盘修改后应同步缓存新版本并复用：openLen=%d want=%d savePath=%q openPath=%q",
+			len(v3Open.data), len(pdfV3), v3Save.path, v3Open.path)
+	}
+
+	// 2. 不可预览的二进制文件：应回填 Stat 显示大小并支持打开。
+	if err := tt.Click("返回文件列表"); err != nil {
+		t.Fatalf("返回文件列表失败：%v", err)
+	}
+	waitForUI(t, tt, "回到文件列表", func() bool {
+		_, ok := tt.Find("archive.bin")
+		return ok
+	})
+	if err := tt.Click("archive.bin"); err != nil {
+		t.Fatalf("打开 archive.bin 失败：%v", err)
+	}
+	waitForUI(t, tt, "二进制文件显示大小与打开/保存按钮", func() bool {
+		_, hasOpen := tt.Find("用其他应用打开")
+		return tt.HasText("不是 UTF-8 文本") && tt.HasText("文件大小") && hasOpen
+	})
+	if err := tt.Click("用其他应用打开"); err != nil {
+		t.Fatalf("点击二进制用其他应用打开失败：%v", err)
+	}
+	waitForUI(t, tt, "二进制文件完成流式下载并触发打开", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(openCalls) == 3
+	})
+	mu.Lock()
+	binOpen := openCalls[2]
+	mu.Unlock()
+	if filepath.Base(binOpen.path) != "archive.bin" || !bytes.Equal(binOpen.data, binPayload) {
+		t.Fatalf("二进制下载内容异常：path=%q data=%x", binOpen.path, binOpen.data)
+	}
+
+	// 3. 可预览的 Markdown 文件：通过顶栏「文件操作」底部 Sheet 同样支持保存到本机。
+	if err := tt.Click("返回文件列表"); err != nil {
+		t.Fatalf("返回文件列表失败：%v", err)
+	}
+	waitForUI(t, tt, "回到文件列表看到 README.md", func() bool {
+		_, ok := tt.Find("README.md")
+		return ok
+	})
+	if err := tt.Click("README.md"); err != nil {
+		t.Fatalf("打开 README.md 失败：%v", err)
+	}
+	waitForUI(t, tt, "Markdown 详情顶栏显示文件操作按钮", func() bool {
+		_, hasMore := tt.Find("文件操作")
+		return tt.HasText("使用指南") && hasMore
+	})
+	if err := tt.Click("文件操作"); err != nil {
+		t.Fatalf("点击顶栏文件操作失败：%v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	waitForUI(t, tt, "文件操作底部 Sheet 弹出并展示文件大小与导出项", func() bool {
+		_, hasOpen := tt.Find("用其他应用打开")
+		_, hasSave := tt.Find("保存到本机")
+		return hasOpen && hasSave && tt.HasText("文件大小")
+	})
+	if err := tt.Click("保存到本机"); err != nil {
+		t.Fatalf("在文件操作 Sheet 中点击保存到本机失败：%v", err)
+	}
+	waitForUI(t, tt, "Markdown 文件完成流式下载并保存", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(saveCalls) == 4
+	})
+	mu.Lock()
+	mdSave := saveCalls[3]
+	mu.Unlock()
+	if mdSave.name != "README.md" || string(mdSave.data) != mdPayload {
+		t.Fatalf("Markdown 导出结果异常：name=%q data=%q", mdSave.name, string(mdSave.data))
+	}
 
 	assertReactiveHealth(t, tt)
 }

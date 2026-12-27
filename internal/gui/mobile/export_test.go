@@ -63,6 +63,21 @@ func (a *App) SetPickChatImages(fn func(context.Context) ([]string, error)) {
 	a.pickChatImages = fn
 }
 
+// SetOpenLocalFile 注入移动端「用其他应用打开」的系统接缝，供端到端测试断言下载路径与内容。
+func (a *App) SetOpenLocalFile(fn func(path string) error) {
+	a.openLocalFile = fn
+}
+
+// SetSaveLocalFile 注入移动端「保存到本机」的系统接缝，供端到端测试断言下载路径与建议文件名。
+func (a *App) SetSaveLocalFile(fn func(path, name string) (string, error)) {
+	a.saveLocalFile = fn
+}
+
+// SetDownloadCacheDir 注入移动端文件下载缓存根目录接缝，避免测试污染宿主机缓存目录。
+func (a *App) SetDownloadCacheDir(fn func() (string, error)) {
+	a.downloadCacheDir = fn
+}
+
 // View 返回移动端根视图函数，供挂载到 ui.NewTester。
 func (a *App) View() func() { return a.view }
 

@@ -17,6 +17,11 @@ var mInspectorTabLabels = [2]string{"更改", "文件"}
 // （承载更改与只读文件面板），上下安全区与嵌套水平滚动仲裁均由 MyGo 原生处理。
 func (a *App) inspectorDrawerOverlay() {
 	c := ui.Current()
+	ui.Watch(a.inspectorOpen.Get, func(open, prev bool) {
+		if !open && prev {
+			a.onInspectorClosed()
+		}
+	})
 	wFn := func() float32 {
 		if w := c.Size().Get().Width; w > 0 {
 			return w
@@ -63,6 +68,10 @@ func (a *App) handleInspectorEscape() {
 		a.changeOptionsOpen.Set(false)
 		return
 	}
+	if a.fileActionsOpen.Peek() {
+		a.fileActionsOpen.Set(false)
+		return
+	}
 	if ch := a.current; ch != nil && ch.inspector != nil {
 		ins := ch.inspector
 		if a.inspectorTab.Peek() == mInspectorChangesTab && ins.selectedChange != "" {
@@ -71,6 +80,8 @@ func (a *App) handleInspectorEscape() {
 			return
 		}
 		if a.inspectorTab.Peek() == mInspectorFilesTab && ins.activeFile != "" {
+			ins.fileViews[ins.activeFile].cancelDownload()
+			a.fileActionsOpen.Set(false)
 			ins.activeFile = ""
 			bump(ins.rev)
 			return

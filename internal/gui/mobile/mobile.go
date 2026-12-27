@@ -113,6 +113,11 @@ type App struct {
 	qrReadGen          int
 	pickQRImage        func(context.Context) ([]string, error)
 	pickChatImages     func(context.Context) ([]string, error)
+	openLocalFile      func(path string) error
+	saveLocalFile      func(path, name string) (string, error)
+	downloadCacheDir   func() (string, error)
+	dlCache            downloadCacheCoord
+	exportingNative    bool
 	pairErr            string
 	serverURL          string
 	fingerprint        string
@@ -188,6 +193,7 @@ type App struct {
 	changeBasePicking *ui.Signal[bool]
 	changeBaseQuery   *ui.Signal[string]
 	changeOptionsOpen *ui.Signal[bool]
+	fileActionsOpen   *ui.Signal[bool]
 	usageOpen         *ui.Signal[bool]
 	sideChatOpen      *ui.Signal[bool]
 	quotas            *kit.QuotaStore
@@ -366,6 +372,7 @@ func (a *App) initPickerSignals() {
 	a.changeBasePicking = ui.NewSignal(false)
 	a.changeBaseQuery = ui.NewSignal("")
 	a.changeOptionsOpen = ui.NewSignal(false)
+	a.fileActionsOpen = ui.NewSignal(false)
 }
 
 func (a *App) openSettings() {
@@ -424,6 +431,7 @@ func (a *App) closeAllPickers() {
 func (a *App) closeOverlaysExceptInspector() {
 	a.changeScopeOpen.Set(false)
 	a.changeOptionsOpen.Set(false)
+	a.fileActionsOpen.Set(false)
 	a.workspaceOpen.Set(false)
 	a.agentPickerOpen.Set(false)
 	a.modelPickerOpen.Set(false)
