@@ -76,3 +76,6 @@ func (a *App) Close() {
 
 // SetPalette 在无头测试中通过正常偏好入口切换配色，用于验证跨配色热更新。
 func (a *App) SetPalette(id string) { a.choosePalette(id) }
+
+// SetOpenImageDialog 注入系统图片选择对话框接缝，供无头端到端测试控制选图时机与返回路径。
+func (a *App) SetOpenImageDialog(fn func() ([]string, error)) { a.openImageDialog = fn }

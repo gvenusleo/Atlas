@@ -4105,3 +4105,275 @@ func TestMobileMessageImageLightboxClarityE2E(t *testing.T) {
 	tt.Advance(300 * time.Millisecond)
 	assertReactiveHealth(t, tt)
 }
+
+// 移动端黑盒回归测试：点击输入框「添加图片」后、系统相册尚未选中图片前，附件栏应保持空白态，
+// 不应提前渲染加载占位块，且重复点击不重入；取消选择后仍为空白，选中图片后才加载出缩略图。
+func TestMobilePickImagesBlankBeforeSelectE2E(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "移动端收到")
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	stack := setupRemoteStack(t, llmSrv.URL)
+	settings := fmt.Sprintf(`{
+		"default_model": "p/m1",
+		"providers": {
+			"p": {
+				"api": "openai-responses",
+				"base_url": %q,
+				"models": {
+					"m1": {
+						"name": "Model One",
+						"context_window": 64000,
+						"modalities": {"input": ["text", "image"]}
+					}
+				}
+			}
+		}
+	}`, llmSrv.URL)
+	if err := os.WriteFile(filepath.Join(stack.atlasDir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	imgPath := filepath.Join(stack.homeDir, "mobile-sample.png")
+	srcImg := image.NewRGBA(image.Rect(0, 0, 32, 32))
+	for y := range 32 {
+		for x := range 32 {
+			srcImg.SetRGBA(x, y, color.RGBA{R: 80, G: 160, B: 90, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, srcImg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(imgPath, pngBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	app := mobile.New()
+	tt := ui.NewTester(app.View(), 390, 844)
+	t.Cleanup(func() {
+		app.Close()
+		tt.Close()
+	})
+	tt.Frame()
+
+	pairFromLanding(t, tt, stack.newPairingURI(t))
+	waitForUI(t, tt, "空白新建页与添加图片按钮就绪", func() bool {
+		_, okAdd := tt.AccessByRole(ui.RoleButton, "添加图片")
+		return okAdd && tt.HasText("Model One")
+	})
+	waitForUI(t, tt, "移动端界面初始动画静止", func() bool {
+		tt.Advance(50 * time.Millisecond)
+		return !tt.Animating() && !tt.FrameRequested()
+	})
+	baseHeading, okHeading := tt.Find("今天想做点什么？")
+	if !okHeading {
+		t.Fatal("无法获取移动端欢迎标题布局基线")
+	}
+
+	type pickResult struct {
+		paths []string
+		err   error
+	}
+	opened := make(chan struct{}, 2)
+	release := make(chan pickResult, 2)
+	var calls atomic.Int32
+	app.SetPickChatImages(func(context.Context) ([]string, error) {
+		calls.Add(1)
+		opened <- struct{}{}
+		res := <-release
+		return res.paths, res.err
+	})
+
+	// 第一次点击「添加图片」：系统相册未返回前，附件栏应保持空白，不得撑开加载占位块。
+	if err := tt.Click("添加图片"); err != nil {
+		t.Fatalf("点击添加图片失败：%v", err)
+	}
+	select {
+	case <-opened:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待打开系统相册超时")
+	}
+	tt.Frame()
+	pickingHeading, _ := tt.Find("今天想做点什么？")
+	if math.Abs(float64(pickingHeading.Y-baseHeading.Y)) > 1 {
+		t.Fatalf("尚未选中图片，输入框却因加载占位块发生布局跳动：heading Y %.1f->%.1f",
+			baseHeading.Y, pickingHeading.Y)
+	}
+	if tt.FrameRequested() {
+		t.Fatal("系统相册尚未选中图片，界面却渲染了持续重绘的加载占位动画")
+	}
+
+	// 相册打开期间连点「添加图片」不应重入。
+	if err := tt.Click("添加图片"); err != nil {
+		t.Fatalf("再次点击添加图片失败：%v", err)
+	}
+	tt.Frame()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("选图期间重复点击触发了 %d 次相册，期望 1 次", got)
+	}
+
+	// 取消选择后仍保持空白态，且回调回到主线程后可再次打开系统相册。
+	release <- pickResult{}
+	waitForUI(t, tt, "取消选择后可再次打开系统相册", func() bool {
+		if tt.FrameRequested() {
+			t.Fatal("取消相册选择后不应残留加载占位动画")
+		}
+		if _, ok := tt.AccessByRole(ui.RoleButton, "移除图片"); ok {
+			t.Fatal("取消相册选择后不应出现图片缩略图")
+		}
+		if calls.Load() < 2 {
+			if err := tt.Click("添加图片"); err != nil {
+				t.Fatalf("第二次点击添加图片失败：%v", err)
+			}
+		}
+		select {
+		case <-opened:
+			return true
+		default:
+			return false
+		}
+	})
+	tt.Frame()
+	pickingHeading2, _ := tt.Find("今天想做点什么？")
+	if math.Abs(float64(pickingHeading2.Y-baseHeading.Y)) > 1 || tt.FrameRequested() {
+		t.Fatalf("第二次选图尚未确认前出现了加载占位块：heading Y %.1f->%.1f frameReq=%v",
+			baseHeading.Y, pickingHeading2.Y, tt.FrameRequested())
+	}
+
+	release <- pickResult{paths: []string{imgPath}}
+	waitForUI(t, tt, "选中图片后展示缩略图", func() bool {
+		_, ok := tt.AccessByRole(ui.RoleButton, "移除图片")
+		return ok && !tt.FrameRequested()
+	})
+	attachedHeading, _ := tt.Find("今天想做点什么？")
+	if baseHeading.Y-attachedHeading.Y < 20 {
+		t.Fatalf("选中图片后附件栏未展开：heading Y %.1f->%.1f", baseHeading.Y, attachedHeading.Y)
+	}
+	assertReactiveHealth(t, tt)
+}
+
+// 移动端黑盒回归测试：断连后进入 connError 并触发静默重连期间打开系统相册选图，
+// 连接代次递增不应导致 pickingImgs 永久卡死或丢弃选中的图片。
+func TestMobilePickImagesDuringSilentReconnectE2E(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "移动端收到")
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	stack := setupRemoteStack(t, llmSrv.URL)
+	settings := fmt.Sprintf(`{
+		"default_model": "p/m1",
+		"providers": {
+			"p": {
+				"api": "openai-responses",
+				"base_url": %q,
+				"models": {
+					"m1": {
+						"name": "Model One",
+						"context_window": 64000,
+						"modalities": {"input": ["text", "image"]}
+					}
+				}
+			}
+		}
+	}`, llmSrv.URL)
+	if err := os.WriteFile(filepath.Join(stack.atlasDir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	imgPath := filepath.Join(stack.homeDir, "reconnect-sample.png")
+	srcImg := image.NewRGBA(image.Rect(0, 0, 32, 32))
+	for y := range 32 {
+		for x := range 32 {
+			srcImg.SetRGBA(x, y, color.RGBA{R: 180, G: 90, B: 60, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, srcImg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(imgPath, pngBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	app := mobile.New()
+	tt := ui.NewTester(app.View(), 390, 844)
+	t.Cleanup(func() {
+		app.Close()
+		tt.Close()
+	})
+	tt.Frame()
+
+	pairFromLanding(t, tt, stack.newPairingURI(t))
+	waitForUI(t, tt, "空白新建页与添加图片按钮就绪", func() bool {
+		_, okAdd := tt.AccessByRole(ui.RoleButton, "添加图片")
+		return okAdd && tt.HasText("Model One")
+	})
+
+	// 关闭远端监听使客户端进入 connError，并暂停自动退避避免在点击前完成重连。
+	if err := stack.wsServer.Close(context.Background()); err != nil {
+		t.Fatalf("关闭 ws.Server 失败：%v", err)
+	}
+	waitForUI(t, tt, "客户端感知断连并展示断连横幅", func() bool {
+		return tt.HasText("重新连接")
+	})
+	app.SimulateBackground()
+	waitForUI(t, tt, "等待在途拨号结束", func() bool {
+		return !app.Dialing()
+	})
+
+	type pickResult struct {
+		paths []string
+		err   error
+	}
+	opened := make(chan struct{}, 2)
+	release := make(chan pickResult, 2)
+	var calls atomic.Int32
+	app.SetPickChatImages(func(context.Context) ([]string, error) {
+		calls.Add(1)
+		opened <- struct{}{}
+		res := <-release
+		return res.paths, res.err
+	})
+
+	// 在 connError 状态下点击「添加图片」进入系统相册。
+	if err := tt.Click("添加图片"); err != nil {
+		t.Fatalf("点击添加图片失败：%v", err)
+	}
+	select {
+	case <-opened:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待打开系统相册超时")
+	}
+
+	// 相册打开期间触发前台静默重连（connState == connError 且 hadClient == false，会递增 connGen 且不调用 resetInFlight）。
+	app.SimulateForeground()
+	waitForUI(t, tt, "静默重连拨号完成", func() bool {
+		return !app.Dialing()
+	})
+
+	// 第一次取消相册后，应能正常再次打开相册（pickingImgs 不得卡死）并成功选中图片。
+	release <- pickResult{}
+	waitForUI(t, tt, "静默重连后取消选图仍可再次打开相册", func() bool {
+		if calls.Load() < 2 {
+			if err := tt.Click("添加图片"); err != nil {
+				t.Fatalf("静默重连后再次点击添加图片失败：%v", err)
+			}
+		}
+		select {
+		case <-opened:
+			return true
+		default:
+			return false
+		}
+	})
+
+	release <- pickResult{paths: []string{imgPath}}
+	waitForUI(t, tt, "再次选中图片后正常显示缩略图", func() bool {
+		_, ok := tt.AccessByRole(ui.RoleButton, "移除图片")
+		return ok && !tt.FrameRequested()
+	})
+	assertReactiveHealth(t, tt)
+}

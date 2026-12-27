@@ -129,11 +129,11 @@ func (a *App) queueEditActions(ch *chat) {
 			canSave := func() bool {
 				ch.stateRev.Get()
 				ch.inputSig.Get()
-				return ch.preparing == 0 && ch.hasDraft()
+				return !ch.imageBusy() && ch.hasDraft()
 			}
 			cancelDisabled := func() bool {
 				ch.stateRev.Get()
-				return ch.queueEditing == nil || ch.queueEditing.saving || ch.preparing != 0
+				return ch.queueEditing == nil || ch.queueEditing.saving || ch.imageBusy()
 			}
 			ui.Text(status).Style(
 				s.Grow(1), s.MinWidth(0), s.FontSize(captionSize),
@@ -189,7 +189,7 @@ func (a *App) unsentPromptRows(ch *chat) {
 			}
 			disabled := func() bool {
 				ch.stateRev.Get()
-				return ch.queueEditing != nil || ch.preparing != 0
+				return ch.queueEditing != nil || ch.imageBusy()
 			}
 			ui.Show(hasDraft, func() {
 				uiTextButton("追加到输入框", "将草稿追加到当前输入末尾", disabled, func() {

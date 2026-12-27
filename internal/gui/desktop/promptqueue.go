@@ -57,7 +57,7 @@ func (a *App) editQueuedPrompt(ch *chat, id uint64) {
 }
 
 func (ch *chat) canEditQueue() bool {
-	return ch.queueEditing == nil && ch.preparing == 0 && !ch.loading
+	return ch.queueEditing == nil && !ch.imageBusy() && !ch.loading
 }
 
 func (ch *chat) setInputDraft(draft promptDraft) {
@@ -104,7 +104,7 @@ func (ch *chat) queueEditProblem() string {
 
 func (a *App) saveQueueEdit(ch *chat, text string) {
 	edit := ch.queueEditing
-	if edit.saving || ch.preparing != 0 || ch.queueEditProblem() != "" {
+	if edit.saving || ch.imageBusy() || ch.queueEditProblem() != "" {
 		return
 	}
 	text = strings.TrimSpace(text)
@@ -215,7 +215,7 @@ func (ch *chat) keepFailedDraft(draft promptDraft, reason string) {
 }
 
 func (a *App) restoreFailedDraft(ch *chat, failed failedPrompt) {
-	if ch.queueEditing != nil || ch.hasDraft() || ch.preparing != 0 {
+	if ch.queueEditing != nil || ch.hasDraft() || ch.imageBusy() {
 		return
 	}
 	ch.setInputDraft(failed.draft)
@@ -224,7 +224,7 @@ func (a *App) restoreFailedDraft(ch *chat, failed failedPrompt) {
 }
 
 func (a *App) appendFailedDraft(ch *chat, failed failedPrompt) {
-	if ch.queueEditing != nil || ch.preparing != 0 {
+	if ch.queueEditing != nil || ch.imageBusy() {
 		return
 	}
 	if failed.draft.input != "" {

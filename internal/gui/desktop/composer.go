@@ -3,6 +3,7 @@ package desktop
 import (
 	"fmt"
 	"slices"
+	"strconv"
 
 	"github.com/egoist/mygo/plugins/loading"
 	s "github.com/egoist/mygo/style"
@@ -377,7 +378,7 @@ func (a *App) composerKey(ch *chat, k ui.TextKey) bool {
 	if edit := ch.queueEditing; edit != nil {
 		switch {
 		case k.Key == ui.KeyEscape && k.Mods == 0:
-			if !edit.saving && ch.preparing == 0 {
+			if !edit.saving && !ch.imageBusy() {
 				ch.closeQueueEdit()
 			}
 			return true
@@ -533,7 +534,7 @@ func (a *App) imageStrip(ch *chat, lockedFn func() bool) {
 					a.thumbnail(ch, f, st.locked)
 				}
 				for i := range st.preparing {
-					ui.Row().Key(i).Style(
+					ui.Row().Key("prep-"+strconv.Itoa(i)).Style(
 						s.Width(thumbSize), s.Height(thumbSize),
 						s.Justify(s.Center), s.Align(s.Center),
 						s.Radius(radiusMD), s.Background(tokenFillSubtle),

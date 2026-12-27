@@ -85,7 +85,7 @@ func (a *App) canEvictChat(ch *chat) bool {
 	}
 	if ch.run.Running || ch.side.Run.Running || ch.side.Sending ||
 		ch.loading || ch.paging || ch.choosing || ch.loadingRetry ||
-		ch.refreshingOptions != 0 || ch.resuming || ch.preparing != 0 {
+		ch.refreshingOptions != 0 || ch.resuming || ch.imageBusy() {
 		return false
 	}
 	if len(ch.submissions) != 0 || len(ch.failedDrafts) != 0 ||

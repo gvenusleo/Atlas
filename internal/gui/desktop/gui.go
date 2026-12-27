@@ -112,7 +112,8 @@ type App struct {
 	toast           string // 无窗口测试时保留最近一条提示
 	lightbox        *ui.Signal[*imageLightbox]
 
-	dialog sessionDialogs
+	dialog          sessionDialogs
+	openImageDialog func() ([]string, error) // 选图系统对话框接缝，默认调用 mygo.Dialog.Open
 
 	wt    worktreeState
 	wtRev *ui.Signal[int]
