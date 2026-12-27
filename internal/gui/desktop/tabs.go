@@ -5,6 +5,8 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 )
 
 func tabBarHeightAttr() s.Attr {
@@ -99,27 +101,7 @@ func tabStrip[T any](
 			}
 		})
 
-	// 左右超出滚动范围时施加渐隐遮罩。
-	ui.Effect(func() {
-		w := listEl.Size().Get().Width
-		sx, maxX := scroll.X(), scroll.MaxX()
-		start, end := sx > 0.5, sx < maxX-0.5
-		if w <= 0 || (!start && !end) {
-			listEl.Mask()
-			return
-		}
-		f := min(tabFade/w, 0.5)
-		stop := func(at float32, fades bool) ui.GradientStop {
-			if fades {
-				return ui.GradientStop{Color: s.Transparent, At: at}
-			}
-			return ui.GradientStop{Color: maskOpaqueColor(), At: at}
-		}
-		listEl.Mask(ui.Mask{Image: ui.LinearGradient{
-			Angle: 90,
-			Stops: []ui.GradientStop{stop(0, start), stop(f, false), stop(1-f, false), stop(1, end)},
-		}})
-	})
+	kit.BindHorizontalFadeMask(listEl, scroll, tabFade)
 
 	listEl.Children(func() {
 		ui.For(items.Get, spec.id, func(item T) {

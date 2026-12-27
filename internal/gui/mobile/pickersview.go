@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	uimobile "github.com/egoist/mygo/ui/mobile"
@@ -418,7 +417,7 @@ func (a *App) pickModelRow(
 	}
 }
 
-// configPickerSheet 渲染外部会话单项配置选择或溢出「更多配置」面板。
+// configPickerSheet 渲染外部会话单项配置选择面板。
 func (a *App) configPickerSheet() {
 	uimobile.Sheet(a.configPickerOpen, uimobile.SheetOptions{
 		Detents: []float32{0.58, 0.86},
@@ -426,10 +425,7 @@ func (a *App) configPickerSheet() {
 	}, func() {
 		titleFn := func() string {
 			a.configPickerRev.Get()
-			if a.configPickerID == "" {
-				return "更多配置"
-			}
-			if ch := a.currentSig.Get(); ch != nil {
+			if ch := a.currentSig.Get(); ch != nil && a.configPickerID != "" {
 				ch.rev.Get()
 				if opt, ok := ch.option(a.configPickerID); ok {
 					return cmp.Or(opt.Name, opt.ID)
@@ -453,23 +449,12 @@ func (a *App) configPickerBody() {
 		return
 	}
 	ch.rev.Get()
-	if a.configPickerID != "" {
-		opt, ok := ch.option(a.configPickerID)
-		if !ok || (opt.Type != protocol.ConfigTypeBoolean && len(opt.Options) == 0) {
-			a.configPickerEmpty("该配置项当前不可用")
-			return
-		}
-		a.renderExternalConfigOption(ch, opt, true)
+	opt, ok := ch.option(a.configPickerID)
+	if !ok || len(opt.Options) == 0 {
+		a.configPickerEmpty("该配置项当前不可用")
 		return
 	}
-	ordered := kit.OrderedConfigOptions(ch.options)
-	if len(ordered) <= maxInlineExternalConfigs {
-		a.configPickerEmpty("暂无更多配置项")
-		return
-	}
-	for _, opt := range ordered[maxInlineExternalConfigs:] {
-		a.renderExternalConfigOption(ch, opt, false)
-	}
+	a.renderExternalConfigOption(ch, opt)
 }
 
 func (a *App) configPickerEmpty(msg string) {
@@ -480,20 +465,10 @@ func (a *App) configPickerEmpty(msg string) {
 	})
 }
 
-func (a *App) renderExternalConfigOption(
-	ch *chatSession, opt protocol.ConfigOption, closeOnPick bool,
-) {
-	if opt.Type == protocol.ConfigTypeBoolean {
-		a.renderExternalBoolOption(ch, opt)
-		return
-	}
-	title := cmp.Or(opt.Name, opt.ID)
+func (a *App) renderExternalConfigOption(ch *chatSession, opt protocol.ConfigOption) {
 	groups := kit.GroupOptionValues(opt)
 	disabled := ch.choosing || !ch.ready
 	ui.Column().Key("m-ext-sel-"+opt.ID).Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
-		if !closeOnPick {
-			ui.Text(title).Style(mSectionTitleStyle)
-		}
 		for gi, grp := range groups {
 			ui.Column().Key(fmt.Sprintf("%s-g%d", opt.ID, gi)).
 				Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
@@ -505,7 +480,7 @@ func (a *App) renderExternalConfigOption(
 						if i > 0 {
 							ui.Divider()
 						}
-						a.renderExternalConfigValueRow(ch, opt, v, disabled, closeOnPick)
+						a.renderExternalConfigValueRow(ch, opt, v, disabled)
 					}
 				})
 			})
@@ -513,47 +488,8 @@ func (a *App) renderExternalConfigOption(
 	})
 }
 
-func (a *App) renderExternalBoolOption(ch *chatSession, opt protocol.ConfigOption) {
-	title := cmp.Or(opt.Name, opt.ID)
-	sig := ch.boolOptionSignal(opt.ID, opt.BoolValue)
-	disabled := func() bool {
-		ch.rev.Get()
-		return ch.choosing || !ch.ready
-	}
-	ui.Column().Key("m-ext-bool-" + opt.ID).Style(mCardGroupStyle).Children(func() {
-		ui.Row().Style(
-			s.Width(s.Fill), s.MinHeight(mRowHeight), s.Padding(kit.Space1, kit.Space4),
-			s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(kit.Space3),
-		).Children(func() {
-			ui.ButtonBase().Label(title).Disabled(disabled).
-				OnClick(func() {
-					mygo.Haptics.Light()
-					val := !sig.Peek()
-					sig.Set(val)
-					a.setConfigOption(ch, opt.ID, "", new(val))
-				}).
-				Style(
-					s.Grow(1), s.MinWidth(0), s.NoShrink(false), s.Shrink(1),
-					s.MinHeight(mRowHeight-kit.Space2),
-					s.Direction(s.Vertical), s.Justify(s.Center), s.Align(s.Start),
-					s.Gap(kit.Space1),
-				).Children(func() {
-				ui.Text(title).Style(s.FontSize(mUISize), s.SingleLine(true))
-				if opt.Description != "" {
-					ui.Text(opt.Description).Style(
-						s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-					)
-				}
-			})
-			mSwitch(sig, "切换 "+title, disabled, func() {
-				a.setConfigOption(ch, opt.ID, "", new(sig.Peek()))
-			})
-		})
-	})
-}
-
 func (a *App) renderExternalConfigValueRow(
-	ch *chatSession, opt protocol.ConfigOption, v protocol.ConfigValue, disabled, closeOnPick bool,
+	ch *chatSession, opt protocol.ConfigOption, v protocol.ConfigValue, disabled bool,
 ) {
 	val, label := v.Value, cmp.Or(v.Name, v.Value)
 	selected := opt.CurrentValue == val
@@ -563,9 +499,7 @@ func (a *App) renderExternalConfigValueRow(
 	}
 	ui.ButtonBase().Key("m-ext-val-" + opt.ID + "-" + val).Label(label).Disabled(disabled).
 		OnClick(func() {
-			if closeOnPick {
-				a.configPickerOpen.Set(false)
-			}
+			a.configPickerOpen.Set(false)
 			if val != opt.CurrentValue {
 				a.setConfigOption(ch, opt.ID, val, nil)
 			}

@@ -1994,7 +1994,7 @@ func setupRemoteStackWithACP(
 	}
 }
 
-// 外部 Agent 独立选择器、多配置项底栏（2 个内联胶囊 + 溢出「更多配置」），
+// 外部 Agent 独立选择器、横向可滚动多配置底栏，
 // 以及模型搜索大小写不敏感、思考深度失败回滚可重试、分组长按建外部会话不卡加载、
 // 远程删会话关闭长按菜单与后台重连不抢页回归测试（全链路真实装配 core/hub/acpclient/ws）。
 func TestMobileExternalAgentAndConfigPickersE2E(t *testing.T) {
@@ -2005,7 +2005,7 @@ func TestMobileExternalAgentAndConfigPickersE2E(t *testing.T) {
 
 	root := t.TempDir()
 	ws1 := filepath.Join(root, "workspace")
-	ws2 := filepath.Join(root, "other-ws")
+	ws2 := filepath.Join(root, "very-long-mobile-workspace-dir")
 	if err := os.MkdirAll(ws1, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -2075,7 +2075,7 @@ func TestMobileExternalAgentAndConfigPickersE2E(t *testing.T) {
 	// 1. 回归验证：抽屉长按目录分组头用外部 Agent 新建会话不卡「连接中…」且直接加载外部配置。
 	openDrawer(t, tt)
 	waitForUI(t, tt, "抽屉列出预置外部会话分组", func() bool {
-		return tt.HasText("workspace") && tt.HasText("other-ws")
+		return tt.HasText("workspace") && tt.HasText("very-long-mobile-workspace-dir")
 	})
 	longPressLabel(t, tt, "切换分组 workspace")
 	waitForUI(t, tt, "分组长按菜单列出外部 Agent 快捷新建", func() bool {
@@ -2085,9 +2085,11 @@ func TestMobileExternalAgentAndConfigPickersE2E(t *testing.T) {
 		t.Fatalf("点击使用 ExtCoder 新建会话失败：%v", err)
 	}
 	tt.Advance(450 * time.Millisecond)
-	waitForUI(t, tt, "外部 Agent 空白页加载配置且不卡在连接中", func() bool {
+	waitForUI(t, tt, "外部 Agent 空白页将全部配置直接渲染进横向滚动条且不出现更多配置按钮", func() bool {
 		_, hasMore := tt.Find("更多配置")
-		return tt.HasText("编程") && tt.HasText("Sonnet") && hasMore && !tt.HasText("连接中…")
+		_, hasFast := tt.Find("极速模式")
+		return tt.HasText("编程") && tt.HasText("Sonnet") && hasFast &&
+			!hasMore && !tt.HasText("连接中…")
 	})
 
 	// 1b. 回归验证：外部 Agent 空白页切换工作目录后仍正常加载配置，不卡「连接中…」。
@@ -2100,7 +2102,8 @@ func TestMobileExternalAgentAndConfigPickersE2E(t *testing.T) {
 	}
 	tt.Advance(450 * time.Millisecond)
 	waitForUI(t, tt, "外部会话切换工作目录后配置就绪", func() bool {
-		return tt.HasText("other-ws") && tt.HasText("编程") && !tt.HasText("连接中…")
+		return tt.HasText("very-long-mobile-workspace-dir") && tt.HasText("编程") &&
+			!tt.HasText("连接中…")
 	})
 
 	// 2. 点击「模式」胶囊只打开模式单项列表，选中「规划」后自动关闭。
@@ -2119,25 +2122,39 @@ func TestMobileExternalAgentAndConfigPickersE2E(t *testing.T) {
 		return tt.HasText("规划") && !tt.HasText("编程")
 	})
 
-	// 3. 点击「更多配置」打开溢出面板并切换布尔项「极速模式」。
-	if err := tt.Click("更多配置"); err != nil {
-		t.Fatalf("打开更多配置失败：%v", err)
+	// 3. 底栏横向滚动条完整展示全部配置且不截断；长目录使「极速模式」溢出右缘后，
+	// 左滑滚动条将其移入可视区且不误触右侧抽屉，随后直接点按切换。
+	fastRect, ok := tt.Find("极速模式")
+	if !ok {
+		t.Fatalf("底栏横向滚动条未找到极速模式按钮，当前文本：%q", tt.Texts())
 	}
-	tt.Advance(300 * time.Millisecond)
-	waitForUI(t, tt, "更多配置面板展示溢出布尔项", func() bool {
-		return tt.HasText("极速模式")
-	})
+	if fastRect.X+fastRect.W <= 360 {
+		t.Fatalf("长工作目录与多外部配置应横向溢出滚动条而非被压缩截断，实际 极速模式 区域=%+v",
+			fastRect)
+	}
+	y := fastRect.Y + fastRect.H/2
+	tt.FingerDown(ui.Point{X: 300, Y: y})
+	for i := 1; i <= 8; i++ {
+		tt.FingerMove(ui.Point{X: 300 - float32(i)*26, Y: y})
+		tt.Advance(16 * time.Millisecond)
+	}
+	tt.FingerUp(ui.Point{X: 92, Y: y})
+	tt.Advance(250 * time.Millisecond)
+	if _, opened := tt.Find("关闭工作区面板"); opened {
+		t.Fatal("滑动底栏横向配置条不应误触发右侧工作区抽屉")
+	}
+	afterRect, ok := tt.Find("极速模式")
+	if !ok || afterRect.X >= fastRect.X-30 {
+		t.Fatalf("左滑底栏横向配置条未发生预期滚动：滚动前=%+v 滚动后=%+v", fastRect, afterRect)
+	}
 	if err := tt.Click("极速模式"); err != nil {
-		t.Fatalf("切换极速模式开关失败：%v", err)
+		t.Fatalf("点击底栏极速模式开关失败：%v", err)
 	}
 	waitForUI(t, tt, "外部 ACP 对端收到模式与极速模式配置变更", func() bool {
 		ag.mu.Lock()
 		defer ag.mu.Unlock()
 		return len(ag.setReqs) >= 2 && ag.modeVal == "plan" && ag.fastVal
 	})
-	tt.FingerDown(ui.Point{X: 195, Y: 30})
-	tt.FingerUp(ui.Point{X: 195, Y: 30})
-	tt.Advance(450 * time.Millisecond)
 
 	// 4. 回归验证：长按非当前会话弹出操作菜单期间桌面端删除该会话，操作菜单应自动关闭。
 	openDrawer(t, tt)
@@ -2556,11 +2573,52 @@ func TestMobileStatusRowNoOverlapOnNarrowScreenE2E(t *testing.T) {
 	if agentRect.X+agentRect.W > modelRect.X+0.5 {
 		t.Fatalf("Agent 胶囊与模型胶囊重叠：agent=%+v model=%+v", agentRect, modelRect)
 	}
-	if modelRect.X+modelRect.W > 375.5 {
-		t.Fatalf("模型胶囊超出屏幕右边界：model=%+v", modelRect)
+	if modelRect.X+modelRect.W <= 375.5 {
+		t.Fatalf("窄屏超长配置应完整展开并横向溢出供滚动而非被截断：model=%+v", modelRect)
 	}
 	if thinkRect.W <= 0 || thinkRect.X < modelRect.X-0.5 || thinkRect.X+thinkRect.W > modelRect.X+modelRect.W+0.5 {
 		t.Fatalf("思考深度标签应完整位于模型胶囊内：think=%+v model=%+v", thinkRect, modelRect)
+	}
+	usageBtn, hasUsage := findButtonByPrefix(tt, "上下文已用 ")
+	if !hasUsage {
+		t.Fatalf("窄屏底栏应固定展示右侧上下文圆环，当前文本：%q", tt.Texts())
+	}
+	usageRect, okUsage := tt.Find(usageBtn.Name)
+	if !okUsage || usageRect.X+usageRect.W > 375.5 {
+		t.Fatalf("右侧上下文圆环应固定停留在屏幕内：ok=%v usage=%+v", okUsage, usageRect)
+	}
+
+	// 回归验证：在底栏胶囊上竖向拖拽不应被误劫持为横向滚动。
+	y := folderRect.Y + folderRect.H/2
+	tt.FingerDown(ui.Point{X: 120, Y: y})
+	for i := 1; i <= 6; i++ {
+		tt.FingerMove(ui.Point{X: 120, Y: y - float32(i)*18})
+		tt.Advance(16 * time.Millisecond)
+	}
+	tt.FingerUp(ui.Point{X: 120, Y: y - 108})
+	tt.Advance(200 * time.Millisecond)
+	afterVert, ok := tt.Find("模型配置")
+	if !ok || afterVert.X < modelRect.X-1 || afterVert.X > modelRect.X+1 {
+		t.Fatalf("竖向拖拽底栏不应触发横向滚动：拖拽前=%+v 拖拽后=%+v", modelRect, afterVert)
+	}
+
+	// 左滑底栏横向滚动条应将右侧模型胶囊滚入可视区，同时右侧上下文圆环保持原地固定。
+	tt.FingerDown(ui.Point{X: 300, Y: y})
+	for i := 1; i <= 8; i++ {
+		tt.FingerMove(ui.Point{X: 300 - float32(i)*28, Y: y})
+		tt.Advance(16 * time.Millisecond)
+	}
+	tt.FingerUp(ui.Point{X: 76, Y: y})
+	tt.Advance(250 * time.Millisecond)
+	afterModel, ok := tt.Find("模型配置")
+	if !ok || afterModel.X >= modelRect.X-50 || afterModel.X >= usageRect.X {
+		t.Fatalf("左滑窄屏底栏未将模型胶囊滚入可视区：滚动前=%+v 滚动后=%+v usage=%+v",
+			modelRect, afterModel, usageRect)
+	}
+	afterUsage, ok := tt.Find(usageBtn.Name)
+	if !ok || afterUsage.X != usageRect.X {
+		t.Fatalf("横向滚动后右侧上下文圆环应保持固定不动：滚动前=%+v 滚动后=%+v",
+			usageRect, afterUsage)
 	}
 	assertReactiveHealth(t, tt)
 }

@@ -136,7 +136,6 @@ var (
 	schemeIndex        = kit.SchemeIndex
 	onMediaOverlayBg   = kit.OnMediaOverlayBg
 	onMediaOverlayFg   = kit.OnMediaOverlayFg
-	maskOpaqueColor    = kit.MaskOpaqueColor
 	bannerBg           = kit.BannerBg
 	checkerLight       = kit.CheckerLight
 	checkerDark        = kit.CheckerDark

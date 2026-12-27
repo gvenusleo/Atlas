@@ -71,7 +71,6 @@ type chatSession struct {
 
 	caps        protocol.SessionCapabilities
 	options     []protocol.ConfigOption
-	boolOpts    map[string]*ui.Signal[bool]
 	thinkingIdx *ui.Signal[int]
 	usage       protocol.Usage
 	run         protocol.RunStateUpdate
@@ -118,7 +117,6 @@ func (a *App) newChatSession(id string, info protocol.SessionInfo) *chatSession 
 		agentID:     info.AgentID,
 		agentName:   a.agentDisplayName(info.AgentID, info.AgentName),
 		caps:        info.Capabilities,
-		boolOpts:    make(map[string]*ui.Signal[bool]),
 		thinkingIdx: ui.NewSignal(0),
 		runSig:      ui.NewSignal(protocol.RunStateUpdate{}),
 		stream:      st,
@@ -387,7 +385,6 @@ func (a *App) selectWorkspace(cwd string) {
 		ch.inspector.resetForCwd(cwd)
 	}
 	ch.options = nil
-	clear(ch.boolOpts)
 	ch.choosing = false
 	ch.starting = false
 	ch.ready = false
@@ -417,7 +414,6 @@ func (a *App) selectAgent(agentID string) {
 	ch.agentName = a.agentDisplayName(agentID, "")
 	ch.stream.External = agentID != ""
 	ch.options = nil
-	clear(ch.boolOpts)
 	ch.choosing = false
 	ch.starting = false
 	ch.ready = false
@@ -623,21 +619,6 @@ func (ch *chatSession) attach(options []protocol.ConfigOption, state protocol.Se
 }
 
 func (ch *chatSession) syncOptionSignals() {
-	if ch.boolOpts == nil {
-		ch.boolOpts = make(map[string]*ui.Signal[bool])
-	}
-	for _, opt := range ch.options {
-		if opt.Type != protocol.ConfigTypeBoolean {
-			continue
-		}
-		if sig := ch.boolOpts[opt.ID]; sig != nil {
-			if sig.Peek() != opt.BoolValue {
-				sig.Set(opt.BoolValue)
-			}
-		} else {
-			ch.boolOpts[opt.ID] = ui.NewSignal(opt.BoolValue)
-		}
-	}
 	if ch.thinkingIdx == nil {
 		ch.thinkingIdx = ui.NewSignal(0)
 	}
@@ -652,18 +633,6 @@ func (ch *chatSession) syncOptionSignals() {
 			ch.thinkingIdx.Set(idx)
 		}
 	}
-}
-
-func (ch *chatSession) boolOptionSignal(id string, initial bool) *ui.Signal[bool] {
-	if ch.boolOpts == nil {
-		ch.boolOpts = make(map[string]*ui.Signal[bool])
-	}
-	if sig := ch.boolOpts[id]; sig != nil {
-		return sig
-	}
-	sig := ui.NewSignal(initial)
-	ch.boolOpts[id] = sig
-	return sig
 }
 
 func (a *App) handleNotification(n protocol.Notification) {

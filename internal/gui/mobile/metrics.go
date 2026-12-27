@@ -38,6 +38,7 @@ const (
 	mBannerCloseSize   = 32  // 横幅关闭与队列移除小按钮边长
 	mJumpBtnSize       = 40  // 回到最新浮动圆按钮直径
 	mListFadeH         = 16  // 对话列表上下边缘渐隐高度
+	mStatusFadeW       = 24  // 底栏环境横向滚动条左右边缘渐隐宽度（对齐桌面端 tabFade）
 	mRunningSize       = 20  // 抽屉行尾脉动环与状态点槽位边长
 	mSwitchW           = 48  // 移动端布尔开关轨道宽度
 	mSwitchH           = 28  // 移动端布尔开关轨道高度
@@ -164,9 +165,8 @@ var (
 	mComposerImageEnabledStyle = mComposerActions.ImageEnabled
 
 	mStatusPillStyle = s.Of(
-		s.Height(mPillHeight), s.Gap(kit.Space1), s.Align(s.Center),
-		s.Padding(0, kit.Space2), s.Radius(kit.RadiusMD), s.Overflow(s.Clip),
-		s.MinWidth(0), s.NoShrink(false), s.Shrink(1),
+		s.Height(mPillHeight), s.Direction(s.Horizontal), s.Gap(kit.Space1), s.Align(s.Center),
+		s.Padding(0, kit.Space2), s.Radius(kit.RadiusMD), s.NoShrink(true),
 		s.Hover(s.Background(kit.TokenFillHover)),
 		s.Pressed(s.Background(kit.TokenFillPressed)),
 	)

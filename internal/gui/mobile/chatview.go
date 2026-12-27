@@ -964,31 +964,28 @@ func (a *App) composerAttachments(ch *chatSession) {
 	})
 }
 
-// composerStatusRow 渲染输入区下方的触控环境胶囊，对齐桌面端 statusRow：
-// 左置工作目录，右置条件出现的 Agent 选择器、模型/外部配置触发器与上下文圆环。
-// 右侧容器在存在工作目录时限制最大占比为 72%，避免超长配置把左侧目录挤扁。
+// composerStatusRow 渲染输入区下方的横向可滚动环境条与右侧固定上下文圆环：
+// 左侧以无滚动条的横向滚动容器依次承接工作目录、条件出现的 Agent 选择器与全部配置项，
+// 完整展示不截断并在左右超出可视范围时复用文件标签页同款渐隐遮罩。
 func (a *App) composerStatusRow(ch *chatSession) {
-	rightMaxW := func() s.Length {
-		ch.rev.Get()
-		if ch.cwd != "" {
-			return s.Percent(72)
-		}
-		return s.Percent(100)
-	}
+	scroll := ui.NewScrollState()
 	ui.Row().Style(
 		s.Width(s.Fill), s.Align(s.Center), s.Gap(kit.Space1), s.Padding(0, kit.Space1),
 	).Children(func() {
-		ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center)).Children(func() {
+		strip := ui.ScrollView().Key("m-status-strip").
+			TrackScroll(scroll).Scrollbars(false).
+			Style(
+				s.Grow(1), s.MinWidth(0), s.Height(mPillHeight),
+				s.Direction(s.Horizontal), s.Overflow(s.ScrollX),
+				s.Align(s.Center), s.Gap(kit.Space1),
+			)
+		kit.BindHorizontalFadeMask(strip, scroll, mStatusFadeW)
+		strip.Children(func() {
 			a.composerFolderPill(ch)
-		})
-		ui.Row().Style(
-			s.Align(s.Center), s.Gap(kit.Space1),
-			s.MinWidth(0), s.Shrink(1), s.MaxWidth(rightMaxW),
-		).Children(func() {
 			a.composerAgentPill(ch)
 			a.composerConfigPills(ch)
-			a.contextUsageRingButton(ch)
 		})
+		a.contextUsageRingButton(ch)
 	})
 }
 
@@ -1015,7 +1012,7 @@ func (a *App) composerFolderPill(ch *chatSession) {
 				)
 				ui.Text(cwdLabel).Style(
 					s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-					s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+					s.SingleLine(true), s.NoWrap(true),
 				)
 			})
 			return
@@ -1030,7 +1027,7 @@ func (a *App) composerFolderPill(ch *chatSession) {
 			)
 			ui.Text(cwdLabel).Style(
 				s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-				s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+				s.SingleLine(true), s.NoWrap(true),
 			)
 		})
 	})
@@ -1068,13 +1065,11 @@ func (a *App) composerAgentPill(ch *chatSession) {
 			)
 			ui.Text(k.name).Style(
 				s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-				s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+				s.SingleLine(true), s.NoWrap(true),
 			)
 		})
 	})
 }
-
-const maxInlineExternalConfigs = 2
 
 type composerConfigKey struct {
 	mode     uint8 // 0=empty, 1=builtin, 2=connecting, 3=external
@@ -1082,7 +1077,6 @@ type composerConfigKey struct {
 	thinking string
 	summary  string
 	disabled bool
-	hasOver  bool
 }
 
 func (a *App) composerConfigPillKey(ch *chatSession) composerConfigKey {
@@ -1106,15 +1100,15 @@ func (a *App) composerConfigPillKey(ch *chatSession) composerConfigKey {
 		return composerConfigKey{}
 	}
 	var b strings.Builder
-	for i, opt := range ordered[:min(len(ordered), maxInlineExternalConfigs)] {
+	for i, opt := range ordered {
 		if i > 0 {
 			b.WriteByte('\x00')
 		}
-		fmt.Fprintf(&b, "%s:%s:%s:%t", opt.ID, opt.Type, opt.CurrentValue, opt.BoolValue)
+		fmt.Fprintf(&b, "%s:%s:%s:%s:%t",
+			opt.ID, opt.Name, opt.Type, kit.CurrentOptionLabel(opt), opt.BoolValue)
 	}
 	return composerConfigKey{
 		mode: 3, summary: b.String(), disabled: disabled,
-		hasOver: len(ordered) > maxInlineExternalConfigs,
 	}
 }
 
@@ -1130,39 +1124,28 @@ func (a *App) composerConfigPills(ch *chatSession) {
 				Style(mStatusPillStyle).Children(func() {
 				ui.Text(k.model).Style(
 					s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-					s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+					s.SingleLine(true), s.NoWrap(true),
 				)
 				if k.thinking != "" {
 					ui.Text(k.thinking).Style(
 						s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-						s.SingleLine(true), s.NoShrink(true),
+						s.SingleLine(true), s.NoWrap(true),
 					)
 				}
 			})
 		case 2:
 			ui.Row().Style(
-				s.Align(s.Center), s.Gap(kit.Space1), s.Padding(0, kit.Space2),
+				s.Align(s.Center), s.Gap(kit.Space1), s.Padding(0, kit.Space2), s.NoShrink(true),
 			).Children(func() {
 				loading.Ring(loading.Options{Size: kit.IconXS, Color: s.Palette.TextMuted})
 				ui.Text("连接中…").Style(
 					s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-					s.SingleLine(true),
+					s.SingleLine(true), s.NoWrap(true),
 				)
 			})
 		case 3:
-			ordered := kit.OrderedConfigOptions(ch.options)
-			for _, opt := range ordered[:min(len(ordered), maxInlineExternalConfigs)] {
+			for _, opt := range kit.OrderedConfigOptions(ch.options) {
 				a.composerExternalConfigPill(ch, opt, k.disabled)
-			}
-			if k.hasOver {
-				ui.ButtonBase().Key("m-cfg-overflow").Label("更多配置").
-					Disabled(k.disabled).
-					OnClick(func() { a.openConfigPicker("") }).
-					Style(mUsageBtnStyle).Children(func() {
-					ui.Icon(kit.MoreIcon).Style(
-						s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted),
-					)
-				})
 			}
 		}
 	})
@@ -1185,7 +1168,7 @@ func (a *App) composerExternalConfigPill(
 			Style(st).Children(func() {
 			ui.Text(name).Style(
 				s.FontSize(mCaptionSize), s.TextColor(textColor),
-				s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+				s.SingleLine(true), s.NoWrap(true),
 			)
 		})
 		return
@@ -1196,7 +1179,7 @@ func (a *App) composerExternalConfigPill(
 		Style(mStatusPillStyle).Children(func() {
 		ui.Text(kit.CurrentOptionLabel(opt)).Style(
 			s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-			s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+			s.SingleLine(true), s.NoWrap(true),
 		)
 	})
 }
