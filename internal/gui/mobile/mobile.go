@@ -117,7 +117,7 @@ type App struct {
 	saveLocalFile      func(path, name string) (string, error)
 	downloadCacheDir   func() (string, error)
 	dlCache            downloadCacheCoord
-	exportingNative    bool
+	exportingNative    atomic.Bool
 	pairErr            string
 	serverURL          string
 	fingerprint        string
@@ -182,32 +182,33 @@ type App struct {
 	prefsGen                atomic.Uint64
 
 	// 当前会话工作区、用量、右侧工作区抽屉与浮层。
-	chats             map[string]*chatSession
-	chatUse           uint64
-	current           *chatSession
-	currentSig        *ui.Signal[*chatSession]
-	nextChatKey       int
-	inspectorOpen     *ui.Signal[bool]
-	inspectorTab      *ui.Signal[int]
-	changeScopeOpen   *ui.Signal[bool]
-	changeBasePicking *ui.Signal[bool]
-	changeBaseQuery   *ui.Signal[string]
-	changeOptionsOpen *ui.Signal[bool]
-	fileActionsOpen   *ui.Signal[bool]
-	usageOpen         *ui.Signal[bool]
-	sideChatOpen      *ui.Signal[bool]
-	quotas            *kit.QuotaStore
-	lightboxSig       *ui.Signal[ui.ImageSource]
-	lightboxZoom      *ui.Signal[uimobile.Zoom]
-	lightboxGen       uint64
-	lightboxW         int // 大图预览预设完整像素宽，避免宽屏后台高清图替换时尺寸跳动
-	lightboxH         int
-	mermaidOpen       *ui.Signal[bool]
-	mermaidJob        *ui.Signal[*kit.MermaidLayout]
-	mermaidMode       *ui.Signal[int]
-	mermaidZoom       *ui.Signal[uimobile.Zoom]
-	lifecycleOff      []func()
-	sessionsReqGen    int
+	chats                  map[string]*chatSession
+	chatUse                uint64
+	current                *chatSession
+	currentSig             *ui.Signal[*chatSession]
+	nextChatKey            int
+	inspectorOpen          *ui.Signal[bool]
+	inspectorOpeningByCode bool // 区分代码打开与手势拉出，在 ui.Watch 刷出时消费
+	inspectorTab           *ui.Signal[int]
+	changeScopeOpen        *ui.Signal[bool]
+	changeBasePicking      *ui.Signal[bool]
+	changeBaseQuery        *ui.Signal[string]
+	changeOptionsOpen      *ui.Signal[bool]
+	fileActionsOpen        *ui.Signal[bool]
+	usageOpen              *ui.Signal[bool]
+	sideChatOpen           *ui.Signal[bool]
+	quotas                 *kit.QuotaStore
+	lightboxSig            *ui.Signal[ui.ImageSource]
+	lightboxZoom           *ui.Signal[uimobile.Zoom]
+	lightboxGen            uint64
+	lightboxW              int // 大图预览预设完整像素宽，避免宽屏后台高清图替换时尺寸跳动
+	lightboxH              int
+	mermaidOpen            *ui.Signal[bool]
+	mermaidJob             *ui.Signal[*kit.MermaidLayout]
+	mermaidMode            *ui.Signal[int]
+	mermaidZoom            *ui.Signal[uimobile.Zoom]
+	lifecycleOff           []func()
+	sessionsReqGen         int
 }
 
 // Run 启动移动端应用：加载偏好、挂载主窗口并注册前后台与网络重连监听。

@@ -34,6 +34,7 @@ var (
 	SendIcon             = ArrowUpIcon
 	StopIcon             = Icon("lucide/square")
 	SidebarIcon          = Icon("lucide/panel-left")
+	InspectorIcon        = Icon("lucide/panel-right")
 	ChevronIcon          = Icon("lucide/chevron-right")
 	ChevronLeftIcon      = Icon("lucide/chevron-left")
 	ChevronDownIcon      = Icon("lucide/chevron-down")

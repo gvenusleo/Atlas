@@ -47,8 +47,8 @@ func (a *App) disconnectedLanding() {
 		})
 }
 
-// drawerOverlay 复用 uimobile.Drawer 渲染从左边缘滑出的会话抽屉栏，支持手指左滑跟手拖关、
-// Esc 与点遮罩关闭，顶部与底部安全区由 Drawer 自动留白。
+// drawerOverlay 复用 uimobile.Drawer 渲染从左边缘滑出的会话抽屉栏，支持在主页面向右滑动跟手拉出、
+// 手指左滑跟手拖关、Esc 与点遮罩关闭，顶部与底部安全区由 Drawer 自动留白。
 func (a *App) drawerOverlay() {
 	c := ui.Current()
 	wFn := func() float32 {
@@ -57,8 +57,19 @@ func (a *App) drawerOverlay() {
 		}
 		return drawerMaxW
 	}
+	swipeDisabled := func() bool {
+		a.connRev.Get()
+		return a.router.Path() != "/" ||
+			a.booting ||
+			(a.currentSig.Get() == nil && a.connState != connConnected)
+	}
 	ui.DynamicOn(wFn, func(w float32) {
-		uimobile.Drawer(a.drawerOpen, uimobile.DrawerOptions{Width: w}, func() {
+		uimobile.Drawer(a.drawerOpen, uimobile.DrawerOptions{
+			Width:         w,
+			SwipeOpen:     true,
+			EdgeSwipe:     true,
+			SwipeDisabled: swipeDisabled,
+		}, func() {
 			ui.Column().Style(
 				s.Width(s.Fill), s.Grow(1), s.MinHeight(0),
 				s.Padding(kit.Space2, 0, 0, 0),
@@ -539,14 +550,17 @@ func (a *App) renderMenuActionRow(idx int, act menuAction) {
 		iconColor = s.Palette.Danger
 		textColor = s.Palette.Danger
 	}
-	ui.ButtonBase().Key(fmt.Sprintf("menu-%d-%s", idx, act.label)).
-		Label(act.label).
-		OnClick(func() {
-			a.menuOpen.Set(false)
-			if act.onTap != nil {
-				act.onTap()
-			}
-		}).Style(mSheetRowStyle).Children(func() {
+	btn := ui.ButtonBase().Key(fmt.Sprintf("menu-%d-%s", idx, act.label)).
+		Label(act.label)
+	if act.disabled != nil {
+		btn.Disabled(act.disabled)
+	}
+	btn.OnClick(func() {
+		a.menuOpen.Set(false)
+		if act.onTap != nil {
+			act.onTap()
+		}
+	}).Style(mSheetRowStyle, s.Disabled(s.Opacity(kit.DisabledAlpha))).Children(func() {
 		if act.icon != nil {
 			ui.Icon(act.icon).Style(
 				s.FontSize(mIconMD), s.TextColor(iconColor), s.NoShrink(true),

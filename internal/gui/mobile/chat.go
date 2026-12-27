@@ -445,6 +445,7 @@ func (a *App) openSessionInfo(info protocol.SessionInfo) {
 	}
 	alreadyOpen := a.current == ch && ch.ready && !ch.loading && !ch.invalidated
 	a.current = ch
+	a.reconcileInspectorTab(ch)
 	a.touchChat(ch)
 	a.restored.SessionID = ch.id
 	a.currentSig.Set(ch)

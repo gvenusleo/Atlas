@@ -237,10 +237,10 @@ func (a *App) inspectorFileTreeList(
 		ins.treeRev.Get()
 		roots, loaded := ins.kids[""]
 		switch {
-		case !loaded && ins.filesLoading:
-			return tmLoading
 		case ins.filesErr != "" && len(roots) == 0:
 			return tmError
+		case !loaded:
+			return tmLoading
 		case len(roots) == 0:
 			return tmEmpty
 		default:

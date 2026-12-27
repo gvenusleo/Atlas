@@ -111,7 +111,7 @@ func (fv *mobileFileView) cancelDownload() {
 func (a *App) exportInspectorFile(
 	ch *chatSession, ins *mobileInspector, fv *mobileFileView, action fileExportAction,
 ) {
-	if ch == nil || ins == nil || fv == nil || !fv.canExport() || a.exportingNative {
+	if ch == nil || ins == nil || fv == nil || !fv.canExport() || a.exportingNative.Load() {
 		return
 	}
 	cli := a.client
@@ -192,13 +192,12 @@ func (a *App) exportInspectorFile(
 func (a *App) dispatchExportedFile(
 	localPath, baseName string, action fileExportAction, release func(),
 ) {
-	if a.exportingNative {
+	if !a.exportingNative.CompareAndSwap(false, true) {
 		if release != nil {
 			release()
 		}
 		return
 	}
-	a.exportingNative = true
 	openFn := a.openLocalFile
 	if openFn == nil {
 		openFn = mygo.Shell.OpenPath
@@ -213,14 +212,12 @@ func (a *App) dispatchExportedFile(
 			if release != nil {
 				release()
 			}
-			msg := toastMsg
-			a.post(func() {
-				// 先解除防重入标记再弹提示，避免用户看到提示后立刻重试被误拦截。
-				a.exportingNative = false
-				if msg != "" {
-					a.showToast(msg)
-				}
-			})
+			// 原生弹窗返回后立即解除防重入标记，避免异步回主线程前误拦截紧随其后的导出操作。
+			a.exportingNative.Store(false)
+			if toastMsg != "" {
+				msg := toastMsg
+				a.post(func() { a.showToast(msg) })
+			}
 		}()
 		switch action {
 		case fileExportOpen:
