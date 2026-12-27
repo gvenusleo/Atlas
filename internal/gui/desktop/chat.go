@@ -101,6 +101,7 @@ type chat struct {
 	lastWheelUp          time.Time
 	ignoreScrollMomentum bool // 点击「回到最新」后，忽略上一段滚动的惯性
 	promptDraft
+	picking      int // 正在打开系统文件选择框，尚未选中图片，不渲染占位方块
 	inputSig     *ui.Signal[string]
 	composerEl   *ui.TextAreaElement
 	submissions  []promptSubmission
@@ -230,7 +231,7 @@ func (ch *chat) canConnect() bool {
 // canSend 报告输入是否就绪。内置新会话先等配置项就绪，懒启动外部会话可直接发首条消息。
 func (ch *chat) canSend() bool {
 	return (ch.id != "" || ch.isLazyExternal()) && !ch.loading && !ch.starting &&
-		ch.queueEditing == nil && ch.preparing == 0 &&
+		ch.queueEditing == nil && !ch.imageBusy() &&
 		(ch.job == nil || ch.saved || ch.run.Running) &&
 		(!ch.choosing || !ch.fresh()) &&
 		(ch.run.Running || len(ch.submissions) == 0 && !ch.resuming)

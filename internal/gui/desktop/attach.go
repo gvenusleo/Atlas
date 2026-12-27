@@ -79,19 +79,37 @@ func draftPrompt(text string, attachments []*attachment) []protocol.ContentBlock
 	return prompt
 }
 
+// imageBusy 报告当前会话是否正在选图或后台整理图片，期间禁止切换草稿、发送或淘汰会话。
+func (ch *chat) imageBusy() bool {
+	return ch.picking > 0 || ch.preparing > 0
+}
+
 // pickImages 让用户选图片文件，加进会话的待发送图片。
+// 选图对话框打开期间仅记 picking 保护草稿，不渲染加载占位块；用户确认选中文件后才在 addImage 中进入 preparing。
 func (a *App) pickImages(ch *chat) {
-	ch.preparing++
+	if ch.picking > 0 {
+		return
+	}
+	ch.picking++
 	ch.bump()
+	openDialog := a.openImageDialog
+	if openDialog == nil {
+		openDialog = func() ([]string, error) {
+			return mygo.Dialog.Open(mygo.OpenDialogOptions{
+				Parent:   a.win,
+				Title:    "选择图片",
+				Filters:  []mygo.FileFilter{{Name: "图片", Extensions: imageExts}},
+				Multiple: true,
+			})
+		}
+	}
 	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-			Parent:   a.win,
-			Title:    "选择图片",
-			Filters:  []mygo.FileFilter{{Name: "图片", Extensions: imageExts}},
-			Multiple: true,
-		})
+		paths, err := openDialog()
 		a.post(func() {
-			ch.preparing--
+			ch.picking--
+			if !a.chatActive(ch) {
+				return
+			}
 			ch.bump()
 			if err == nil {
 				a.addImageFiles(ch, paths)
@@ -166,6 +184,9 @@ func (a *App) addImage(ch *chat, name string, open func() (io.ReadCloser, error)
 		img, bitmap, err := loadImage(open)
 		a.post(func() {
 			ch.preparing--
+			if !a.chatActive(ch) {
+				return
+			}
 			if err != nil {
 				ch.bump()
 				a.showToast(name + "：" + err.Error())

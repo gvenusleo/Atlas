@@ -2444,3 +2444,158 @@ func TestGUIHeadlessMessageImageLightboxClarityE2E(t *testing.T) {
 	tt.Advance(300 * time.Millisecond)
 	assertUIReactiveHealth(t, tt)
 }
+
+// 回归测试：点击输入框「添加图片」按钮后、用户尚未在系统对话框中选中图片前，附件栏应保持空白态，
+// 不应提前渲染加载占位块，且选图期间仍保护草稿不被发送或重复弹出对话框；选中图片后才显示缩略图。
+func TestGUIHeadlessPickImagesBlankBeforeSelectE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEText(w, "收到")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	settings := fmt.Sprintf(`{
+		"default_model": "p/m",
+		"providers": {
+			"p": {
+				"api": "openai-responses",
+				"base_url": %q,
+				"models": {
+					"m": {
+						"context_window": 64000,
+						"modalities": {"input": ["text", "image"]}
+					}
+				}
+			}
+		}
+	}`, server.URL)
+	if err := os.WriteFile(filepath.Join(atlasDir, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	imgPath := filepath.Join(homeDir, "sample.png")
+	srcImg := image.NewRGBA(image.Rect(0, 0, 32, 32))
+	for y := range 32 {
+		for x := range 32 {
+			srcImg.SetRGBA(x, y, color.RGBA{R: 40, G: 120, B: 200, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, srcImg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(imgPath, pngBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	app, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "主输入框与添加图片按钮就绪", func() bool {
+		_, okInput := tt.Find(composerPlaceholder)
+		_, okAdd := tt.Find("添加图片")
+		return okInput && okAdd
+	})
+
+	// 先等初始入场动画静止，再填入一段草稿文字用于检验选图期间发送保护，并记录空白态布局基线。
+	waitForUI(t, tt, "界面初始动画静止", func() bool {
+		tt.Advance(50 * time.Millisecond)
+		return !tt.Animating() && !tt.FrameRequested()
+	})
+	if err := tt.Focus(composerPlaceholder); err != nil {
+		t.Fatalf("聚焦输入框失败：%v", err)
+	}
+	tt.Type("草稿内容")
+	tt.Frame()
+	baseHeading, okHeading := tt.Find("今天想做点什么？")
+	baseAddBtn, okAdd := tt.Find("添加图片")
+	if !okHeading || !okAdd {
+		t.Fatalf("无法获取空白态布局基线：heading=%v add=%v", okHeading, okAdd)
+	}
+
+	type pickResult struct {
+		paths []string
+		err   error
+	}
+	opened := make(chan struct{}, 2)
+	release := make(chan pickResult, 2)
+	var calls atomic.Int32
+	app.SetOpenImageDialog(func() ([]string, error) {
+		calls.Add(1)
+		opened <- struct{}{}
+		res := <-release
+		return res.paths, res.err
+	})
+
+	// 第一次点击「添加图片」：对话框尚未返回时，附件栏应保持空白，输入框上方不得撑开加载占位块。
+	if err := tt.Click("添加图片"); err != nil {
+		t.Fatalf("点击添加图片失败：%v", err)
+	}
+	select {
+	case <-opened:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待打开图片选择对话框超时")
+	}
+	tt.Frame()
+	pickingHeading, _ := tt.Find("今天想做点什么？")
+	pickingAddBtn, _ := tt.Find("添加图片")
+	if math.Abs(float64(pickingHeading.Y-baseHeading.Y)) > 1 ||
+		math.Abs(float64(pickingAddBtn.Y-baseAddBtn.Y)) > 1 {
+		t.Fatalf("尚未选中图片，输入框却因加载占位块发生布局跳动：heading Y %.1f->%.1f, addBtn Y %.1f->%.1f",
+			baseHeading.Y, pickingHeading.Y, baseAddBtn.Y, pickingAddBtn.Y)
+	}
+	if tt.FrameRequested() {
+		t.Fatal("系统选图对话框尚未选中图片，界面却渲染了持续重绘的加载占位动画")
+	}
+	if sendInfo, ok := tt.AccessByRole(ui.RoleButton, "发送"); !ok || !sendInfo.Disabled {
+		t.Fatalf("选图对话框打开期间发送按钮应保持禁用以保护草稿，实际：ok=%v disabled=%v", ok, sendInfo.Disabled)
+	}
+
+	// 对话框打开期间再次点击「添加图片」，不应重复弹出第二个对话框。
+	if err := tt.Click("添加图片"); err != nil {
+		t.Fatalf("再次点击添加图片失败：%v", err)
+	}
+	tt.Frame()
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("选图期间重复点击触发了 %d 次对话框，期望 1 次", got)
+	}
+
+	// 用户取消选择：仍为空白态，且发送按钮恢复可用。
+	release <- pickResult{}
+	waitForUI(t, tt, "取消选图后发送按钮恢复可用", func() bool {
+		sendInfo, ok := tt.AccessByRole(ui.RoleButton, "发送")
+		return ok && !sendInfo.Disabled
+	})
+	if tt.FrameRequested() {
+		t.Fatal("取消选图后不应残留加载占位动画")
+	}
+	if _, ok := tt.Find("移除图片 sample.png"); ok {
+		t.Fatal("取消选图后不应出现图片缩略图")
+	}
+
+	// 第二次点击「添加图片」并选中真实图片：选中前无占位跳动，选中后完成加载并显示缩略图。
+	if err := tt.Click("添加图片"); err != nil {
+		t.Fatalf("第二次点击添加图片失败：%v", err)
+	}
+	select {
+	case <-opened:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待第二次打开图片选择对话框超时")
+	}
+	tt.Frame()
+	pickingAddBtn2, _ := tt.Find("添加图片")
+	if math.Abs(float64(pickingAddBtn2.Y-baseAddBtn.Y)) > 1 || tt.FrameRequested() {
+		t.Fatalf("第二次选图尚未确认前出现了加载占位块：addBtn Y %.1f->%.1f frameReq=%v",
+			baseAddBtn.Y, pickingAddBtn2.Y, tt.FrameRequested())
+	}
+
+	release <- pickResult{paths: []string{imgPath}}
+	waitForUI(t, tt, "选中图片后展示缩略图", func() bool {
+		_, ok := tt.Find("移除图片 sample.png")
+		return ok && !tt.FrameRequested()
+	})
+	// 确认真正加入图片后，附件栏确实撑开了布局。
+	attachedAddBtn, _ := tt.Find("添加图片")
+	if attachedAddBtn.Y-baseAddBtn.Y < 20 {
+		t.Fatalf("选中图片后附件栏未展开：addBtn Y %.1f->%.1f", baseAddBtn.Y, attachedAddBtn.Y)
+	}
+	assertUIReactiveHealth(t, tt)
+}

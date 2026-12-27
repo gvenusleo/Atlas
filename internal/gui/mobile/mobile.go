@@ -112,6 +112,7 @@ type App struct {
 	readingQR          bool
 	qrReadGen          int
 	pickQRImage        func(context.Context) ([]string, error)
+	pickChatImages     func(context.Context) ([]string, error)
 	pairErr            string
 	serverURL          string
 	fingerprint        string

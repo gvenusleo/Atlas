@@ -82,6 +82,7 @@ type chatSession struct {
 	lastPrompt    []protocol.ContentBlock
 	failedDrafts  []failedDraft
 	nextDraftID   int
+	pickingImgs   bool
 	preparingImgs int
 
 	stream   *kit.Stream
@@ -145,13 +146,11 @@ func (ch *chatSession) resetInFlight() {
 	ch.choosing = false
 	ch.reconnecting = false
 	ch.authenticating = false
-	ch.preparingImgs = 0
 	ch.pending = nil
 	ch.repoProbeGen++
 	if ch.inspector != nil {
 		ch.inspector.resetInFlight()
 	}
-	bump(ch.attachRev)
 	bump(ch.rev)
 }
 
@@ -1319,27 +1318,27 @@ func (a *App) resumePromptQueue(ch *chatSession) {
 	}()
 }
 
+// pickImages 调起系统相册选择图片并在本地压缩解码；整个流程不依赖远端连接，
+// 不绑定 connGen，避免后台静默重连递增连接代次导致 pickingImgs 或 preparingImgs 永久卡死。
 func (a *App) pickImages(ch *chatSession) {
-	cgen := a.connGen
-	ch.preparingImgs++
-	bump(ch.attachRev)
-	donePreparing := func() {
-		if ch.preparingImgs > 0 {
-			ch.preparingImgs--
-			bump(ch.attachRev)
+	if ch.pickingImgs {
+		return
+	}
+	ch.pickingImgs = true
+	pick := a.pickChatImages
+	if pick == nil {
+		pick = func(ctx context.Context) ([]string, error) {
+			return imagepicker.Pick(ctx, imagepicker.Options{
+				Kind:  imagepicker.Images,
+				Limit: 4,
+			})
 		}
 	}
 	go func() {
-		paths, err := imagepicker.Pick(context.Background(), imagepicker.Options{
-			Kind:  imagepicker.Images,
-			Limit: 4,
-		})
-		if err != nil {
-			a.post(func() {
-				if a.connGen != cgen {
-					return
-				}
-				donePreparing()
+		paths, err := pick(context.Background())
+		a.post(func() {
+			ch.pickingImgs = false
+			if err != nil {
 				if a.current != ch {
 					return
 				}
@@ -1348,33 +1347,29 @@ func (a *App) pickImages(ch *chatSession) {
 					return
 				}
 				a.showToast("选择图片失败：" + err.Error())
-			})
-			return
-		}
-		if len(paths) == 0 {
-			a.post(func() {
-				if a.connGen == cgen {
-					donePreparing()
-				}
-			})
-			return
-		}
-		added, firstErr := loadPendingAttachments(paths)
-		a.post(func() {
-			if a.connGen != cgen {
 				return
 			}
-			donePreparing()
-			if a.current != ch || !ch.acceptsImages() {
+			if len(paths) == 0 || a.current != ch || !ch.acceptsImages() {
 				return
 			}
-			if len(added) > 0 {
-				ch.attachments = append(ch.attachments, added...)
-				bump(ch.attachRev)
-			}
-			if firstErr != nil {
-				a.showToast("部分图片处理失败：" + firstErr.Error())
-			}
+			n := len(paths)
+			ch.preparingImgs += n
+			bump(ch.attachRev)
+			go func() {
+				added, firstErr := loadPendingAttachments(paths)
+				a.post(func() {
+					ch.preparingImgs = max(0, ch.preparingImgs-n)
+					if a.current == ch && ch.acceptsImages() {
+						if len(added) > 0 {
+							ch.attachments = append(ch.attachments, added...)
+						}
+						if firstErr != nil {
+							a.showToast("部分图片处理失败：" + firstErr.Error())
+						}
+					}
+					bump(ch.attachRev)
+				})
+			}()
 		})
 	}()
 }

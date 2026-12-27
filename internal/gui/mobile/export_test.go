@@ -58,6 +58,11 @@ func (a *App) SetPickQRImage(fn func(context.Context) ([]string, error)) {
 	a.pickQRImage = fn
 }
 
+// SetPickChatImages 注入聊天附件相册选择接缝，供端到端测试控制选图时机与返回路径。
+func (a *App) SetPickChatImages(fn func(context.Context) ([]string, error)) {
+	a.pickChatImages = fn
+}
+
 // View 返回移动端根视图函数，供挂载到 ui.NewTester。
 func (a *App) View() func() { return a.view }
 

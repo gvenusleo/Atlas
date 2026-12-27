@@ -1035,6 +1035,8 @@ func (a *App) submitPrompt(
 	}
 	if !ch.canSend() {
 		switch {
+		case ch.picking > 0:
+			a.showToast("正在选择图片，请先完成选择")
 		case ch.preparing > 0:
 			a.showToast("正在处理图片，请稍候")
 		case ch.queueEditing != nil:
@@ -1229,7 +1231,7 @@ func (a *App) finishSubmission(ch *chat, finished promptSubmission, gen int, err
 	}
 	ch.submissions = slices.Delete(ch.submissions, 0, 1)
 	if err != nil {
-		if ch.queueEditing == nil && !ch.hasDraft() && ch.preparing == 0 &&
+		if ch.queueEditing == nil && !ch.hasDraft() && !ch.imageBusy() &&
 			len(ch.submissions) == 0 && len(ch.failedDrafts) == 0 {
 			ch.promptDraft = finished.draft
 			ch.setInput(finished.draft.input)
