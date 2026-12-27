@@ -102,6 +102,33 @@ func SegmentedDisabled(
 	})
 }
 
+// BindHorizontalFadeMask 在横向可滚动容器左右超出可视范围时施加渐隐遮罩，
+// 供桌面端文件/终端标签条与移动端底栏环境条共享。
+func BindHorizontalFadeMask(el ui.Element, scroll *ui.ScrollState, fade float32) {
+	ui.Effect(func() {
+		w := el.Size().Get().Width
+		sx, maxX := scroll.X(), scroll.MaxX()
+		start, end := sx > 0.5, sx < maxX-0.5
+		if w <= 0 || (!start && !end) {
+			el.Mask()
+			return
+		}
+		f := min(fade/w, 0.5)
+		stop := func(at float32, fades bool) ui.GradientStop {
+			if fades {
+				return ui.GradientStop{Color: s.Transparent, At: at}
+			}
+			return ui.GradientStop{Color: MaskOpaqueColor(), At: at}
+		}
+		el.Mask(ui.Mask{Image: ui.LinearGradient{
+			Angle: 90,
+			Stops: []ui.GradientStop{
+				stop(0, start), stop(f, false), stop(1-f, false), stop(1, end),
+			},
+		}})
+	})
+}
+
 // ListFadeEdges 在滚动列表上下边缘叠加二次衰减渐隐遮罩，消除消息滚动时的硬切边。
 func ListFadeEdges(height float32) {
 	c := ui.Current()
