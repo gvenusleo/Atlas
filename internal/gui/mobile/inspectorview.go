@@ -6,15 +6,14 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	uimobile "github.com/egoist/mygo/ui/mobile"
 
 	"github.com/gvenusleo/atlas/internal/gui/kit"
 )
 
 var mInspectorTabLabels = [2]string{"更改", "文件"}
 
-// inspectorDrawerOverlay 复用 uimobile.Drawer 渲染从会话右侧滑出的全宽工作区抽屉
-// （承载更改与只读文件面板），支持在主页面向左滑动跟手拉出，上下安全区与嵌套水平滚动仲裁均由 MyGo 原生处理。
+// inspectorDrawerOverlay 渲染从会话右侧滑出的全宽工作区抽屉（承载更改与只读文件面板），
+// 支持在主页面向左滑动跟手拉出与右滑拖关，上下安全区与嵌套水平滚动仲裁均由 MyGo 原生处理。
 func (a *App) inspectorDrawerOverlay() {
 	c := ui.Current()
 	ui.Watch(a.inspectorOpen.Get, func(open, prev bool) {
@@ -35,26 +34,15 @@ func (a *App) inspectorDrawerOverlay() {
 		}
 		return mInspectorDefaultW
 	}
-	swipeDisabled := func() bool {
-		a.connRev.Get()
+	canOpen := func() bool {
 		if a.router.Path() != "/" || a.booting || a.connState != connConnected {
-			return true
+			return false
 		}
-		ch := a.currentSig.Get()
-		if ch == nil {
-			return true
-		}
-		ch.rev.Get()
-		return ch.cwd == ""
+		ch := a.currentSig.Peek()
+		return ch != nil && ch.cwd != ""
 	}
 	ui.DynamicOn(wFn, func(w float32) {
-		uimobile.Drawer(a.inspectorOpen, uimobile.DrawerOptions{
-			Width:         w,
-			End:           true,
-			SwipeOpen:     true,
-			EdgeSwipe:     true,
-			SwipeDisabled: swipeDisabled,
-		}, func() {
+		mountSwipeDrawer(a.inspectorOpen, w, true, a.rightDrawerPull, canOpen, func() {
 			ui.Column().
 				OverlayShortcut(0, ui.KeyEscape, a.handleInspectorEscape).
 				Style(s.Width(s.Fill), s.Grow(1), s.MinHeight(0)).

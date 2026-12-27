@@ -514,11 +514,8 @@ func TestMobileDrawerSwipeOpenFromWorkspace(t *testing.T) {
 		_, hasWork := tt.Find("工作区")
 		return hasNav && hasWork
 	})
-	if len(tt.GestureExclusion()) < 2 {
-		t.Fatalf("主页面应同时上报左右两侧边缘手势排除区域，实际：%v", tt.GestureExclusion())
-	}
 
-	// 主页面中部向右滑动应打开左侧会话抽屉。
+	// 主页面中部向右滑动应打开左侧会话抽屉；窗口尺寸变化重建后已打开的抽屉保持可见，关闭后仍可继续右滑拉出。
 	tt.FingerDown(ui.Point{X: 100, Y: 360})
 	for i := 1; i <= 8; i++ {
 		tt.FingerMove(ui.Point{X: 100 + float32(i)*25, Y: 360})
@@ -529,10 +526,29 @@ func TestMobileDrawerSwipeOpenFromWorkspace(t *testing.T) {
 	if _, ok := tt.Find("新建会话"); !ok {
 		t.Fatal("主页面右滑未打开左侧会话抽屉")
 	}
+	tt.Resize(340, 844)
+	tt.Advance(100 * time.Millisecond)
+	if _, ok := tt.Find("新建会话"); !ok {
+		t.Fatal("窗口尺寸变化重建后，已打开的左侧会话抽屉消失")
+	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Advance(500 * time.Millisecond)
+	tt.FingerDown(ui.Point{X: 80, Y: 360})
+	for i := 1; i <= 8; i++ {
+		tt.FingerMove(ui.Point{X: 80 + float32(i)*25, Y: 360})
+		tt.Advance(16 * time.Millisecond)
+	}
+	tt.FingerUp(ui.Point{X: 280, Y: 360})
+	tt.Advance(500 * time.Millisecond)
+	if _, ok := tt.Find("新建会话"); !ok {
+		t.Fatal("窗口尺寸变化重建后，主页面右滑无法再次打开左侧会话抽屉")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(500 * time.Millisecond)
+	tt.Resize(390, 844)
+	tt.Advance(100 * time.Millisecond)
 
-	// 主页面中部向左滑动应打开右侧工作区抽屉。
+	// 主页面中部向左滑动应打开右侧工作区抽屉；窗口尺寸变化重建后保持可见且后续仍可左滑拉出。
 	tt.FingerDown(ui.Point{X: 300, Y: 360})
 	for i := 1; i <= 8; i++ {
 		tt.FingerMove(ui.Point{X: 300 - float32(i)*25, Y: 360})
@@ -543,10 +559,29 @@ func TestMobileDrawerSwipeOpenFromWorkspace(t *testing.T) {
 	if _, ok := tt.Find("关闭工作区面板"); !ok {
 		t.Fatal("主页面左滑未打开右侧工作区抽屉")
 	}
+	tt.Resize(420, 844)
+	tt.Advance(100 * time.Millisecond)
+	if _, ok := tt.Find("关闭工作区面板"); !ok {
+		t.Fatal("窗口尺寸变化重建后，已打开的右侧工作区抽屉消失")
+	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Advance(500 * time.Millisecond)
+	tt.FingerDown(ui.Point{X: 320, Y: 360})
+	for i := 1; i <= 8; i++ {
+		tt.FingerMove(ui.Point{X: 320 - float32(i)*25, Y: 360})
+		tt.Advance(16 * time.Millisecond)
+	}
+	tt.FingerUp(ui.Point{X: 120, Y: 360})
+	tt.Advance(500 * time.Millisecond)
+	if _, ok := tt.Find("关闭工作区面板"); !ok {
+		t.Fatal("窗口尺寸变化重建后，主页面左滑无法再次打开右侧工作区抽屉")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(500 * time.Millisecond)
+	tt.Resize(390, 844)
+	tt.Advance(100 * time.Millisecond)
 
-	// 打开左侧抽屉进入设置子页后，边缘手势排除应清空且左右滑均不再打开抽屉。
+	// 打开左侧抽屉进入设置子页后，左右滑均不再打开抽屉。
 	if err := tt.Click("会话列表"); err != nil {
 		t.Fatalf("打开左侧抽屉失败：%v", err)
 	}
@@ -555,9 +590,6 @@ func TestMobileDrawerSwipeOpenFromWorkspace(t *testing.T) {
 		t.Fatalf("进入设置页失败：%v", err)
 	}
 	tt.Advance(500 * time.Millisecond)
-	if got := tt.GestureExclusion(); len(got) != 0 {
-		t.Fatalf("设置子页未清空边缘手势排除区域：%v", got)
-	}
 	tt.FingerDown(ui.Point{X: 12, Y: 360})
 	for i := 1; i <= 8; i++ {
 		tt.FingerMove(ui.Point{X: 12 + float32(i)*25, Y: 360})

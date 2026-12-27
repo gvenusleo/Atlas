@@ -358,7 +358,7 @@ func (a *App) openInspector(ch *chatSession, tab int) {
 func (a *App) onInspectorSwipeOpened() {
 	ch := a.current
 	if ch == nil || ch.cwd == "" || a.client == nil {
-		// 经 Post 异步回落关闭，确保 uimobile.Drawer 内部 Watch 先观测到 true 再收到 false，避免残留 shown 状态。
+		// 经 Post 异步回落关闭，确保抽屉内部 Watch 先观测到 true 再收到 false，避免残留 shown 状态。
 		a.post(func() {
 			if a.inspectorOpen.Peek() &&
 				(a.current == nil || a.current.cwd == "" || a.client == nil) {
