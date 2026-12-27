@@ -101,6 +101,38 @@ func TestWorkspaceReadDirAndFileCache(t *testing.T) {
 			t.Fatalf("修复权限后重读不应卡在错误缓存：%+v", recovered)
 		}
 	}
+
+	// 不可内联预览的普通文件（二进制与损坏图片）应回填 Stat 以展示文件大小与支持远程下载。
+	binPath := filepath.Join(dir, "archive.bin")
+	binData := []byte{0x00, 0x01, 0x02, 0xff, 0xfe, 'a', 'b'}
+	if err := os.WriteFile(binPath, binData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binRes := workspace.ReadFile(t.Context(), binPath, 0, workspace.FileStat{})
+	if binRes.Kind != workspace.FileNote || binRes.Stat.Mtime == 0 ||
+		binRes.Stat.Size != int64(len(binData)) {
+		t.Fatalf("二进制普通文件应返回 FileNote 并附带准确 Stat：%+v", binRes)
+	}
+
+	badPNGPath := filepath.Join(dir, "broken.png")
+	badPNGData := []byte("not-a-valid-png-payload")
+	if err := os.WriteFile(badPNGPath, badPNGData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badPNGRes := workspace.ReadFile(t.Context(), badPNGPath, 100, workspace.FileStat{})
+	if badPNGRes.Kind != workspace.FileNote || badPNGRes.Stat.Mtime == 0 ||
+		badPNGRes.Stat.Size != int64(len(badPNGData)) {
+		t.Fatalf("解码失败的普通图片文件应返回 FileNote 并附带准确 Stat：%+v", badPNGRes)
+	}
+
+	// 命名管道（即便扩展名为 .pdf）也不得被识别为 FilePDF 或回填可导出 Stat。
+	fifoPDF := filepath.Join(dir, "pipe.pdf")
+	if err := makeTestFIFO(fifoPDF); err == nil {
+		fifoRes := workspace.ReadFile(t.Context(), fifoPDF, 0, workspace.FileStat{})
+		if fifoRes.Kind != workspace.FileNote || fifoRes.Stat.Mtime != 0 {
+			t.Fatalf("FIFO .pdf 不得标记为可导出 FilePDF：%+v", fifoRes)
+		}
+	}
 }
 
 func TestPathCacheCancelDoesNotPoisonWaiters(t *testing.T) {

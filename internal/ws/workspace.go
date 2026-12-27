@@ -274,19 +274,27 @@ func (c *serverConn) handleWorkspaceTree(in ReadWorkspaceTreeRequest) (any, erro
 	return ReadWorkspaceTreeResponse{Entries: entries}, nil
 }
 
+func resolveWorkspaceFilePath(cwd, rel string) (string, error) {
+	target := strings.TrimSpace(rel)
+	if target == "" {
+		return "", errors.New("文件路径不能为空")
+	}
+	if filepath.IsAbs(target) {
+		return target, nil
+	}
+	base, err := requireWorkspaceCwd(cwd)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, target), nil
+}
+
 func (c *serverConn) handleWorkspaceRead(
 	ctx context.Context, in ReadWorkspaceFileRequest,
 ) (any, error) {
-	target := strings.TrimSpace(in.Rel)
-	if target == "" {
-		return nil, errors.New("文件路径不能为空")
-	}
-	if !filepath.IsAbs(target) {
-		cwd, err := requireWorkspaceCwd(in.Cwd)
-		if err != nil {
-			return nil, err
-		}
-		target = filepath.Join(cwd, target)
+	target, err := resolveWorkspaceFilePath(in.Cwd, in.Rel)
+	if err != nil {
+		return nil, err
 	}
 	if workspace.IsRaster(target) {
 		release, err := c.acquireWorkspaceSlot(ctx)

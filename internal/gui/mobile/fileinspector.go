@@ -44,6 +44,14 @@ type mobileFileView struct {
 	anchorSig      *ui.Signal[string]    // 供 markdown.Options.Anchor 监听的当前标题锚点
 	mdView         *markdown.ViewElement // 当前挂载的 Markdown 预览，供重复跳转同一锚点
 	rev            *ui.Signal[int]
+	dlSeq          int
+	dlActive       bool
+	dlAction       fileExportAction
+	dlWritten      int64
+	dlTotal        int64
+	dlCancel       context.CancelFunc
+	dlCachedStat   ws.FileStat
+	dlRev          *ui.Signal[int]
 }
 
 func newMobileFileView(rel string) *mobileFileView {
@@ -53,6 +61,7 @@ func newMobileFileView(rel string) *mobileFileView {
 		sortSig:   ui.NewSignal(ui.SortOrder{}),
 		anchorSig: ui.NewSignal(""),
 		rev:       ui.NewSignal(0),
+		dlRev:     ui.NewSignal(0),
 	}
 }
 
@@ -331,6 +340,10 @@ func (a *App) openInspectorFileTarget(
 		ins.fileCancel()
 		ins.fileCancel = nil
 	}
+	if ins.activeFile != "" && ins.activeFile != rel {
+		ins.fileViews[ins.activeFile].cancelDownload()
+	}
+	a.fileActionsOpen.Set(false)
 	fv := ins.fileViews[rel]
 	if fv == nil {
 		fv = newMobileFileView(rel)
@@ -442,6 +455,7 @@ func (fv *mobileFileView) applyContent(
 	fv.kind = res.Kind
 	fv.note = res.Note
 	fv.stat = ws.FileStat{}
+	fv.dlCachedStat = ws.FileStat{}
 	fv.img, fv.svg, fv.text = nil, nil, ""
 	fv.csv = kit.CSVTable{}
 	fv.mermaid = kit.MermaidLayouts{}
@@ -452,17 +466,17 @@ func (fv *mobileFileView) applyContent(
 		fv.anchorSig.Set("")
 		fv.stat = res.Stat
 		if fv.note == "" {
-			fv.note = "移动端暂不支持 PDF 预览，请在桌面端查看"
+			fv.note = "移动端暂不支持 PDF 预览"
 		}
 	case ws.FileImage:
 		fv.ed, fv.pendingPos, fv.pendingHeading = nil, nil, ""
 		fv.anchorSig.Set("")
+		fv.stat = res.Stat
 		if img == nil {
 			fv.kind = ws.FileNote
 			fv.note = "无法解码图片"
 			return
 		}
-		fv.stat = res.Stat
 		fv.img = img
 		fv.imgW, fv.imgH = res.Width, res.Height
 	case ws.FileText:
@@ -471,6 +485,9 @@ func (fv *mobileFileView) applyContent(
 	default:
 		fv.ed, fv.pendingPos, fv.pendingHeading = nil, nil, ""
 		fv.anchorSig.Set("")
+		if res.Stat.Mtime != 0 {
+			fv.stat = res.Stat
+		}
 	}
 }
 
@@ -559,7 +576,9 @@ func (fv *mobileFileView) selectedLines() (start, end int, hasSel bool) {
 
 func (ins *mobileInspector) pruneFileViews() {
 	pruneLRU(ins.fileViews, mFileCacheLimit,
-		func(p string, fv *mobileFileView) bool { return p == ins.activeFile || fv.loading },
+		func(p string, fv *mobileFileView) bool {
+			return p == ins.activeFile || fv.loading || fv.dlActive
+		},
 		func(fv *mobileFileView) uint64 { return fv.used },
 	)
 }

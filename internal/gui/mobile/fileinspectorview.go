@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
+	uimobile "github.com/egoist/mygo/ui/mobile"
 
 	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/ws"
@@ -22,6 +23,8 @@ func (a *App) inspectorFileDetailBar(ch *chatSession, ins *mobileInspector, rel 
 		s.Align(s.Center), s.Gap(kit.Space1),
 	).Children(func() {
 		ui.ButtonBase().Label("返回文件列表").OnClick(func() {
+			ins.fileViews[rel].cancelDownload()
+			a.fileActionsOpen.Set(false)
 			ins.activeFile = ""
 			bump(ins.rev)
 		}).Style(mIconButtonStyle).Children(func() {
@@ -91,6 +94,16 @@ func (a *App) inspectorFileDetailActions(
 					return s.Palette.TextMuted
 				}),
 			)
+		})
+	})
+	ui.Show(func() bool {
+		fv.rev.Get()
+		return fv.canExport()
+	}, func() {
+		ui.ButtonBase().Label("文件操作").OnClick(func() {
+			a.fileActionsOpen.Set(true)
+		}).Style(mIconButtonStyle).Children(func() {
+			ui.Icon(kit.MoreIcon).Style(s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted))
 		})
 	})
 }
@@ -384,8 +397,9 @@ func (a *App) inspectorFileDetailBody(
 			s.Width(s.Fill), s.Height(s.Fill), mPageFadeAttr,
 		).Children(func() {
 			ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
-				a.inspectorFileContent(ch, fv)
+				a.inspectorFileContent(ch, ins, fv)
 			})
+			a.inspectorFileDownloadBar(fv)
 			a.inspectorFileFooter(ch, fv)
 		})
 	})
@@ -398,7 +412,9 @@ type mFileBodyKey struct {
 	contentVer uint64 // 内容变化时可靠重建预览，选区变化不重建只读编辑器
 }
 
-func (a *App) inspectorFileContent(ch *chatSession, fv *mobileFileView) {
+func (a *App) inspectorFileContent(
+	ch *chatSession, ins *mobileInspector, fv *mobileFileView,
+) {
 	keyFn := func() mFileBodyKey {
 		fv.rev.Get()
 		render := fv.renderSig.Get()
@@ -426,11 +442,7 @@ func (a *App) inspectorFileContent(ch *chatSession, fv *mobileFileView) {
 		case 0:
 			kit.PanelLoadingSpinner("正在读取文件…", loading.Ring)
 		case 1:
-			msg := fv.note
-			if msg == "" {
-				msg = "无法预览此文件"
-			}
-			kit.PanelEmpty(kit.FolderIcon, msg, "", mIconLG, mBodySize, mCaptionSize, nil)
+			a.inspectorFileNoteView(ch, ins, fv)
 		case 2:
 			a.inspectorRasterPreview(fv)
 		case 3:
@@ -442,6 +454,84 @@ func (a *App) inspectorFileContent(ch *chatSession, fv *mobileFileView) {
 		case 6:
 			a.inspectorSourcePreview(fv)
 		}
+	})
+}
+
+func (a *App) inspectorFileNoteView(
+	ch *chatSession, ins *mobileInspector, fv *mobileFileView,
+) {
+	msg := fv.note
+	if msg == "" {
+		msg = "无法预览此文件"
+	}
+	if !fv.canExport() {
+		kit.PanelEmpty(kit.FolderIcon, msg, "", mIconLG, mBodySize, mCaptionSize, nil)
+		return
+	}
+	ui.Column().Style(
+		s.Width(s.Fill), s.Height(s.Fill),
+		s.Justify(s.Center), s.Align(s.Center),
+		s.Padding(kit.Space6), s.Gap(kit.Space3),
+	).Children(func() {
+		kit.RenderFileIconSized(kit.FileIcon(fv.rel), mIconLG)
+		ui.Text(msg).Style(
+			s.FontSize(mBodySize), s.FontWeight(s.Medium), s.TextAlign(s.Center),
+		)
+		ui.Text(func() string {
+			fv.dlRev.Get()
+			if fv.dlActive {
+				return formatDownloadProgress(fv.dlWritten, fv.dlTotal, fv.stat.Size)
+			}
+			return "文件大小 " + ws.FormatBytes(fv.stat.Size)
+		}).Style(
+			s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center),
+		)
+		ui.Show(func() bool {
+			fv.dlRev.Get()
+			return fv.dlActive
+		}, func() {
+			mSegmentButton(kit.BtnSecondary, kit.CloseIcon, "取消下载", false, func() {
+				fv.cancelDownload()
+			})
+		}, func() {
+			ui.Row().Style(
+				s.Gap(kit.Space2), s.Wrap(true), s.Justify(s.Center),
+			).Children(func() {
+				mSegmentButton(kit.BtnPrimary, kit.OpenFileIcon, "用其他应用打开", false, func() {
+					a.exportInspectorFile(ch, ins, fv, fileExportOpen)
+				})
+				mSegmentButton(kit.BtnSecondary, kit.DownloadIcon, "保存到本机", false, func() {
+					a.exportInspectorFile(ch, ins, fv, fileExportSave)
+				})
+			})
+		})
+	})
+}
+
+func (a *App) inspectorFileDownloadBar(fv *mobileFileView) {
+	ui.Show(func() bool {
+		fv.rev.Get()
+		fv.dlRev.Get()
+		return fv.dlActive && fv.isPreviewable()
+	}, func() {
+		ui.Row().Style(
+			s.Width(s.Fill), s.NoShrink(true),
+			s.Padding(kit.Space2, kit.Space3),
+			s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(kit.Space2),
+			s.Background(kit.TokenFillSubtle),
+			s.BorderWidth(1, 0, 0, 0), s.BorderColor(kit.TokenBorderSubtle),
+		).Children(func() {
+			ui.Text(func() string {
+				fv.dlRev.Get()
+				return formatDownloadProgress(fv.dlWritten, fv.dlTotal, fv.stat.Size)
+			}).Style(
+				s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
+				s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+			)
+			mCompactButton(kit.BtnSecondary, kit.CloseIcon, "取消", false, func() {
+				fv.cancelDownload()
+			})
+		})
 	})
 }
 
@@ -579,7 +669,7 @@ func (a *App) inspectorFileFooter(ch *chatSession, fv *mobileFileView) {
 	).Children(func() {
 		ui.Text(func() string {
 			fv.rev.Get()
-			if fv.stat.Size > 0 {
+			if fv.stat.Mtime != 0 {
 				return "只读 · " + ws.FormatBytes(fv.stat.Size)
 			}
 			return "只读"
@@ -590,5 +680,65 @@ func (a *App) inspectorFileFooter(ch *chatSession, fv *mobileFileView) {
 		}, false, func() {
 			a.quoteInspectorFile(ch, fv)
 		})
+	})
+}
+
+func (a *App) fileActionsSheet() {
+	uimobile.Sheet(a.fileActionsOpen, uimobile.SheetOptions{
+		Detents: []float32{0.34},
+		Label:   "文件操作",
+	}, func() {
+		ui.DynamicOn(a.currentSig.Get, func(ch *chatSession) {
+			if ch == nil || ch.inspector == nil {
+				return
+			}
+			ins := ch.inspector
+			ui.DynamicOn(func() *mobileFileView {
+				ins.rev.Get()
+				if ins.activeFile == "" {
+					return nil
+				}
+				return ins.fileViews[ins.activeFile]
+			}, func(fv *mobileFileView) {
+				if fv == nil {
+					return
+				}
+				name := path.Base(strings.ReplaceAll(fv.rel, "\\", "/"))
+				sheetScaffold(name, nil, func() {
+					sheetDoneButton("完成", func() { a.fileActionsOpen.Set(false) })
+				}, func() {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space3)).Children(func() {
+						ui.Text(func() string {
+							fv.rev.Get()
+							if fv.stat.Mtime != 0 {
+								return "文件大小 " + ws.FormatBytes(fv.stat.Size)
+							}
+							return ""
+						}).Style(
+							s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
+							s.Padding(0, kit.Space1),
+						)
+						ui.Column().Style(mCardGroupStyle).Children(func() {
+							fileActionSheetRow(
+								kit.OpenFileIcon, "用其他应用打开",
+								func() { a.exportInspectorFile(ch, ins, fv, fileExportOpen) },
+							)
+							ui.Divider()
+							fileActionSheetRow(
+								kit.DownloadIcon, "保存到本机",
+								func() { a.exportInspectorFile(ch, ins, fv, fileExportSave) },
+							)
+						})
+					})
+				})
+			})
+		})
+	})
+}
+
+func fileActionSheetRow(icon *ui.SVG, label string, onClick func()) {
+	ui.ButtonBase().Label(label).OnClick(onClick).Style(mSheetRowStyle).Children(func() {
+		ui.Icon(icon).Style(s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+		ui.Text(label).Style(s.FontSize(mUISize), s.Grow(1), s.MinWidth(0))
 	})
 }

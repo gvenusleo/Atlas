@@ -56,6 +56,7 @@ func (a *App) view() {
 			a.configPickerSheet()
 			a.changeScopeSheet()
 			a.changeOptionsSheet()
+			a.fileActionsSheet()
 			a.usageSheet()
 			a.sideChatSheet()
 			a.actionMenuSheet()

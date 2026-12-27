@@ -141,6 +141,9 @@ func (ins *mobileInspector) cancelInFlight() {
 		ins.diffCancel()
 		ins.diffCancel = nil
 	}
+	for _, fv := range ins.fileViews {
+		fv.cancelDownload()
+	}
 }
 
 // resetInFlight 在断连或切服时清理全部被中断的在途加载态，防止重连后抽屉永久卡死在加载中。
@@ -288,13 +291,18 @@ func (a *App) openInspector(ch *chatSession, tab int) {
 	}
 }
 
-func (a *App) closeInspector() {
+func (a *App) onInspectorClosed() {
 	a.changeScopeOpen.Set(false)
 	a.changeOptionsOpen.Set(false)
-	a.inspectorOpen.Set(false)
+	a.fileActionsOpen.Set(false)
 	if ch := a.current; ch != nil && ch.inspector != nil {
 		ch.inspector.cancelInFlight()
 	}
+}
+
+func (a *App) closeInspector() {
+	a.onInspectorClosed()
+	a.inspectorOpen.Set(false)
 }
 
 func (a *App) switchInspectorTab(ch *chatSession, tab int) {
@@ -304,6 +312,10 @@ func (a *App) switchInspectorTab(ch *chatSession, tab int) {
 	ins := a.ensureInspector(ch)
 	a.inspectorTab.Set(tab)
 	if tab == mInspectorChangesTab {
+		a.fileActionsOpen.Set(false)
+		for _, fv := range ins.fileViews {
+			fv.cancelDownload()
+		}
 		if !ins.changesLoaded && !ins.changesLoading {
 			a.refreshInspectorChanges(ch, false)
 			return
