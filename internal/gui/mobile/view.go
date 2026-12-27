@@ -90,9 +90,13 @@ func (a *App) routerView(showLanding, showWorkspace *ui.Memo[bool]) {
 					ui.Box().Style(layerStyle).Children(a.disconnectedLanding)
 				})
 				ui.Show(showWorkspace, func() {
-					ui.Box().Style(layerStyle).Children(func() {
-						ui.DynamicOn(a.currentSig.Get, a.workspaceView)
-					})
+					c := ui.Current()
+					ui.Box().Style(layerStyle).
+						DragAxis(s.Horizontal).
+						OnPointer(a.workspaceSwipeHandler(c)).
+						Children(func() {
+							ui.DynamicOn(a.currentSig.Get, a.workspaceView)
+						})
 				})
 			})
 		}

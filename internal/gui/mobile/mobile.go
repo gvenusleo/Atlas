@@ -138,6 +138,8 @@ type App struct {
 
 	// 左侧会话抽屉、搜索、工作目录与 Agent 状态。
 	drawerOpen         *ui.Signal[bool]
+	leftDrawerPull     *drawerPullHost
+	rightDrawerPull    *drawerPullHost
 	collapsedGroups    *ui.Set[string]
 	expandedGroups     *ui.Set[string]
 	sessions           []protocol.SessionInfo
@@ -308,6 +310,8 @@ func newAppWithPrefs(
 		scannerCam:         ui.NewSignal[*camera.Camera](nil),
 		scannerOpen:        ui.NewSignal(false),
 		drawerOpen:         ui.NewSignal(false),
+		leftDrawerPull:     &drawerPullHost{},
+		rightDrawerPull:    &drawerPullHost{},
 		collapsedGroups:    ui.NewSet(p.CollapsedGroups...),
 		expandedGroups:     ui.NewSet[string](),
 		sessionsRefreshing: ui.NewSignal(false),

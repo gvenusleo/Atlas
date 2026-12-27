@@ -47,8 +47,8 @@ func (a *App) disconnectedLanding() {
 		})
 }
 
-// drawerOverlay 复用 uimobile.Drawer 渲染从左边缘滑出的会话抽屉栏，支持在主页面向右滑动跟手拉出、
-// 手指左滑跟手拖关、Esc 与点遮罩关闭，顶部与底部安全区由 Drawer 自动留白。
+// drawerOverlay 渲染从左边缘滑出的会话抽屉栏，支持在主页面向右滑动跟手拉出、
+// 手指左滑跟手拖关、Esc 与点遮罩关闭，顶部与底部安全区自动留白。
 func (a *App) drawerOverlay() {
 	c := ui.Current()
 	wFn := func() float32 {
@@ -57,19 +57,12 @@ func (a *App) drawerOverlay() {
 		}
 		return drawerMaxW
 	}
-	swipeDisabled := func() bool {
-		a.connRev.Get()
-		return a.router.Path() != "/" ||
-			a.booting ||
-			(a.currentSig.Get() == nil && a.connState != connConnected)
+	canOpen := func() bool {
+		return a.router.Path() == "/" && !a.booting &&
+			(a.currentSig.Peek() != nil || a.connState == connConnected)
 	}
 	ui.DynamicOn(wFn, func(w float32) {
-		uimobile.Drawer(a.drawerOpen, uimobile.DrawerOptions{
-			Width:         w,
-			SwipeOpen:     true,
-			EdgeSwipe:     true,
-			SwipeDisabled: swipeDisabled,
-		}, func() {
+		mountSwipeDrawer(a.drawerOpen, w, false, a.leftDrawerPull, canOpen, func() {
 			ui.Column().Style(
 				s.Width(s.Fill), s.Grow(1), s.MinHeight(0),
 				s.Padding(kit.Space2, 0, 0, 0),
