@@ -2,9 +2,11 @@ package desktop
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 )
 
 // maxIdleChats 是内存里最多保留的后台空闲会话数；超出后按最近使用顺序回收，
@@ -14,6 +16,17 @@ const maxIdleChats = 12
 // maxMountedViews 是主区最多同时保持挂载（非当前项隐藏）的会话视图数；
 // 按最近查看顺序 LRU 淘汰，避免切换或停留后重复销毁重建整棵视图树与重排 Markdown。
 const maxMountedViews = 4
+
+const (
+	// idleChatTTL 是窗口可见时后台空闲会话的超时回收时长。
+	idleChatTTL = 30 * time.Minute
+	// idleMountedTTL 是非当前挂载视图的超时卸载时长（仅卸 UI 树，会话留在 a.chats）。
+	idleMountedTTL = 10 * time.Minute
+	// idleResourceTTL 是因终端或草稿无法整体回收的后台会话降级释放只读 PDF 与图片缓存的时长。
+	idleResourceTTL = 15 * time.Minute
+	// hiddenWindowDelay 是主窗口隐藏到托盘后执行全面瘦身的宽限时长。
+	hiddenWindowDelay = 10 * time.Minute
+)
 
 // sessionBadge 在后台会话被回收后保留侧栏与任务历史的轻量状态点，
 // 以及未写入历史的运行错误，重开时恢复显示。
@@ -76,6 +89,31 @@ func (a *App) evictIdleChats() {
 	}
 }
 
+func chatBusyForIdle(ch *chat) bool {
+	if ch == nil {
+		return false
+	}
+	if ch.run.Running || ch.side.Run.Running || ch.side.Sending || ch.side.Clearing ||
+		ch.loading || ch.paging || ch.choosing || ch.loadingRetry ||
+		ch.refreshingOptions != 0 || ch.resuming || ch.imageBusy() {
+		return true
+	}
+	return ch.job != nil && (ch.job.sending || !ch.job.titled && ch.err == "")
+}
+
+func (a *App) markChatIdle(ch *chat) {
+	if ch == nil || ch == a.current {
+		return
+	}
+	if chatBusyForIdle(ch) {
+		ch.idleSince = time.Time{}
+		return
+	}
+	if ch.idleSince.IsZero() {
+		ch.idleSince = a.now()
+	}
+}
+
 func (a *App) canEvictChat(ch *chat) bool {
 	if ch == nil || ch == a.current || ch.id == "" || !ch.saved {
 		return false
@@ -83,9 +121,7 @@ func (a *App) canEvictChat(ch *chat) bool {
 	if ch.agentID != "" && !ch.caps.CanReload {
 		return false
 	}
-	if ch.run.Running || ch.side.Run.Running || ch.side.Sending ||
-		ch.loading || ch.paging || ch.choosing || ch.loadingRetry ||
-		ch.refreshingOptions != 0 || ch.resuming || ch.imageBusy() {
+	if chatBusyForIdle(ch) {
 		return false
 	}
 	if len(ch.submissions) != 0 || len(ch.failedDrafts) != 0 ||
@@ -93,13 +129,73 @@ func (a *App) canEvictChat(ch *chat) bool {
 		strings.TrimSpace(ch.side.InputSig.Peek()) != "" {
 		return false
 	}
-	if ch.job != nil && (ch.job.sending || !ch.job.titled && ch.err == "") {
-		return false
-	}
 	if len(ch.terms) != 0 || ch.busyFiles() {
 		return false
 	}
 	return !a.chatReferenced(ch)
+}
+
+// sweepIdleChats 由主窗口每分钟时钟驱动：回收超时空闲会话、卸载超时非当前挂载视图，
+// 并在窗口隐藏到托盘超过宽限期时收紧后台资源；对因终端或草稿无法整体回收的后台会话，
+// 同步降级释放可重建的只读 PDF 查看器与 Markdown 图片缓存。
+func (a *App) sweepIdleChats() {
+	now := a.now()
+	for _, ch := range a.chats {
+		if ch == a.current || chatBusyForIdle(ch) {
+			ch.idleSince = time.Time{}
+			continue
+		}
+		if ch.idleSince.IsZero() {
+			ch.idleSince = now
+		}
+	}
+	hiddenSweep := a.windowHidden && !a.hiddenAt.IsZero() &&
+		now.Sub(a.hiddenAt) >= hiddenWindowDelay
+
+	for _, ch := range slices.Collect(maps.Values(a.chats)) {
+		if !a.canEvictChat(ch) {
+			continue
+		}
+		if hiddenSweep || (!ch.idleSince.IsZero() && now.Sub(ch.idleSince) >= idleChatTTL) {
+			a.evictChat(ch)
+		}
+	}
+
+	nextMounted := slices.DeleteFunc(slices.Clone(a.mountedChats), func(ch *chat) bool {
+		if ch == nil || !a.chatActive(ch) {
+			return true
+		}
+		if ch == a.current {
+			return false
+		}
+		return hiddenSweep || (!ch.idleSince.IsZero() && now.Sub(ch.idleSince) >= idleMountedTTL)
+	})
+	if !slices.Equal(nextMounted, a.mountedChats) {
+		a.mountedChats = nextMounted
+		setSig(a.mountedChatsSig, nextMounted)
+	}
+
+	for _, ch := range a.chats {
+		if ch == a.current || chatBusyForIdle(ch) {
+			continue
+		}
+		if hiddenSweep || (!ch.idleSince.IsZero() && now.Sub(ch.idleSince) >= idleResourceTTL) {
+			a.trimBackgroundChat(ch)
+		}
+	}
+}
+
+// trimBackgroundChat 无损释放后台留存会话中可按需重建的附属重资源：清空 Markdown 图片缓存，
+// 并挂起无密码的只读 PDF 查看器（保留路径与页码，切回标签时自动恢复）。
+func (a *App) trimBackgroundChat(ch *chat) {
+	ch.mdImages.Clear()
+	if ch.files == nil {
+		return
+	}
+	for _, tb := range ch.files.tabs {
+		tb.mdImages.Clear()
+		tb.suspendPDF()
+	}
 }
 
 func (a *App) chatReferenced(ch *chat) bool {
@@ -204,6 +300,7 @@ func (a *App) evictChat(ch *chat) {
 	if ch.job != nil && a.tasks.launched[ch.job.task.ID] == ch {
 		delete(a.tasks.launched, ch.job.task.ID)
 	}
+	ch.mdImages.Clear()
 	ch.closePanels()
 	delete(a.chats, ch.id)
 	a.syncMountedChats()

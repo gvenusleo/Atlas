@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"log"
 	"runtime"
+	"time"
 
 	"github.com/egoist/mygo"
 )
@@ -53,11 +54,14 @@ func (a *App) startTray() {
 
 // reveal 显示并聚焦主窗口：窗口可能是隐藏的，也可能被最小化了。
 func (a *App) reveal() {
-	a.win.Show()
-	if a.win.IsMinimized() {
-		a.win.Restore()
+	if a.win != nil {
+		a.win.Show()
+		if a.win.IsMinimized() {
+			a.win.Restore()
+		}
+		a.win.Focus()
 	}
-	a.win.Focus()
+	a.onWindowReveal()
 }
 
 // closeWindow 处理用户关闭窗口：只隐藏窗口，应用、核心与定时任务继续运行，有未保存修改的
@@ -67,7 +71,32 @@ func (a *App) closeWindow(e *mygo.CloseEvent) {
 		return
 	}
 	e.PreventDefault()
-	a.win.Hide()
+	if a.win != nil {
+		a.win.Hide()
+	}
+	a.onWindowHide()
+}
+
+// onWindowHide 记录主窗口隐藏到托盘的时间并停止所有目录与 Git 监视器，避免后台空转。
+func (a *App) onWindowHide() {
+	if !a.windowHidden {
+		a.windowHidden = true
+		a.hiddenAt = a.now()
+	}
+	for _, ch := range a.allOpenChats() {
+		ch.stopWatch()
+		ch.stopWatchHead()
+	}
+}
+
+// onWindowReveal 清除隐藏态并为当前会话恢复目录、Git 监视器与必要同步。
+func (a *App) onWindowReveal() {
+	wasHidden := a.windowHidden
+	a.windowHidden = false
+	a.hiddenAt = time.Time{}
+	if wasHidden && a.current != nil {
+		a.resumeActiveChat(a.current)
+	}
 }
 
 // syncTray 让托盘图标与偏好一致：该显示而没有就建，不该显示而有就拆。

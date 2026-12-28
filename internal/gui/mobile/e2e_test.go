@@ -1538,6 +1538,7 @@ type fakeMobileACPAgent struct {
 	cwdByID      map[acp.SessionId]string
 	history      map[acp.SessionId][]acp.SessionUpdate
 	replyText    string
+	disableLoad  bool
 	setReqs      []acp.SetSessionConfigOptionRequest
 }
 
@@ -1600,7 +1601,7 @@ func (a *fakeMobileACPAgent) Initialize(
 		ProtocolVersion: acp.ProtocolVersionNumber,
 		AgentInfo:       &acp.Implementation{Name: "ExtCoder", Version: "1.0.0"},
 		AgentCapabilities: acp.AgentCapabilities{
-			LoadSession: true,
+			LoadSession: !a.disableLoad,
 			SessionCapabilities: acp.SessionCapabilities{
 				List:   &acp.SessionListCapabilities{},
 				Delete: &acp.SessionDeleteCapabilities{},
@@ -4455,5 +4456,284 @@ func TestMobilePickImagesDuringSilentReconnectE2E(t *testing.T) {
 		_, ok := tt.AccessByRole(ui.RoleButton, "移除图片")
 		return ok && !tt.FrameRequested()
 	})
+	assertReactiveHealth(t, tt)
+}
+
+type mobileCloseSpyService struct {
+	protocol.Service
+	mu         sync.Mutex
+	closed     map[string]int
+	ops        map[string][]string
+	blockID    string
+	closeStart chan struct{}
+	closeAllow chan struct{}
+}
+
+func (s *mobileCloseSpyService) OpenSession(
+	ctx context.Context, req protocol.OpenSessionRequest,
+) (protocol.OpenSessionResponse, error) {
+	resp, err := s.Service.OpenSession(ctx, req)
+	s.mu.Lock()
+	if s.ops == nil {
+		s.ops = make(map[string][]string)
+	}
+	s.ops[req.SessionID] = append(s.ops[req.SessionID], "open")
+	s.mu.Unlock()
+	return resp, err
+}
+
+func (s *mobileCloseSpyService) CloseSession(
+	ctx context.Context, req protocol.CloseSessionRequest,
+) error {
+	s.mu.Lock()
+	block := s.blockID != "" && s.blockID == req.SessionID
+	started, allow := s.closeStart, s.closeAllow
+	if block {
+		s.blockID = ""
+	}
+	s.mu.Unlock()
+	if block {
+		close(started)
+		select {
+		case <-allow:
+		case <-ctx.Done():
+		}
+	}
+	err := s.Service.CloseSession(ctx, req)
+	s.mu.Lock()
+	if s.closed == nil {
+		s.closed = make(map[string]int)
+	}
+	if s.ops == nil {
+		s.ops = make(map[string][]string)
+	}
+	s.closed[req.SessionID]++
+	s.ops[req.SessionID] = append(s.ops[req.SessionID], "close")
+	s.mu.Unlock()
+	return err
+}
+
+func (s *mobileCloseSpyService) closedCount(id string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed[id]
+}
+
+func (s *mobileCloseSpyService) opsOf(id string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.ops[id])
+}
+
+func TestMobileIdleEvictionProtectionAndBackgroundSlimE2E(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "ok")
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	root := t.TempDir()
+	wsDir := filepath.Join(root, "mobile-evict-ws")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ag := newFakeMobileACPAgent(nil, "ext-ephemeral-reply")
+	ag.disableLoad = true
+
+	var spyMu sync.Mutex
+	var spies []*mobileCloseSpyService
+	closedTotal := func(id string) int {
+		spyMu.Lock()
+		defer spyMu.Unlock()
+		n := 0
+		for _, sp := range spies {
+			n += sp.closedCount(id)
+		}
+		return n
+	}
+
+	wrap := func(svc protocol.Service) protocol.Service {
+		sp := &mobileCloseSpyService{Service: svc}
+		spyMu.Lock()
+		spies = append(spies, sp)
+		spyMu.Unlock()
+		return sp
+	}
+	stack := setupRemoteStackWithACP(t, llmSrv.URL, ag, wsDir, wrap)
+
+	// 预置 8 个已落库的内置会话（前台上限 5 + 当前 1 + 额外 2，排除受保护的会话 1 后后台有 6 个可回收会话）。
+	var builtinIDs []string
+	var builtinTitles []string
+	for i := 1; i <= 8; i++ {
+		prefix := fmt.Sprintf("移动回收会话-%d", i)
+		id := seedSessionTurns(t, stack.hub, wsDir, prefix, 1)
+		builtinIDs = append(builtinIDs, id)
+		builtinTitles = append(builtinTitles, prefix+"-1")
+	}
+
+	app, tt := mountMobileApp(t)
+	pairFromLanding(t, tt, stack.newPairingURI(t))
+	waitForUI(t, tt, "空白主页就绪且支持选择 Agent", func() bool {
+		_, hasAgent := tt.Find("选择 Agent")
+		return tt.HasText("今天想做点什么？") && hasAgent
+	})
+
+	openBuiltin := func(title string) {
+		openDrawer(t, tt)
+		waitForUI(t, tt, "抽屉列出目标会话 "+title, func() bool {
+			if tt.HasText(title) {
+				return true
+			}
+			if _, ok := tt.Find("显示更多（1）"); ok {
+				_ = tt.Click("显示更多（1）")
+			}
+			return tt.HasText(title)
+		})
+		if err := tt.Click(title); err != nil {
+			t.Fatalf("点击会话 %q 失败：%v", title, err)
+		}
+		tt.Advance(450 * time.Millisecond)
+		waitForUI(t, tt, "会话 "+title+" 加载完成", func() bool {
+			return tt.HasText(title) && !tt.HasText("正在加载会话…")
+		})
+	}
+
+	// 1. 打开会话 1 并输入未发草稿（不发送）。
+	openBuiltin(builtinTitles[0])
+	if err := tt.Focus(mobilePromptPlaceholder); err != nil {
+		t.Fatalf("聚焦会话 1 输入框失败：%v", err)
+	}
+	tt.Type("保留移动端草稿内容")
+	tt.Frame()
+
+	// 2. 新建一个不支持 CanReload 的外部 Agent 会话并完成一轮对话。
+	openDrawer(t, tt)
+	if err := tt.Click("新建会话"); err != nil {
+		t.Fatalf("点击新建会话失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	if err := tt.Click("选择 Agent"); err != nil {
+		t.Fatalf("打开 Agent 选择器失败：%v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	waitForUI(t, tt, "列出 ExtCoder", func() bool { return tt.HasText("ExtCoder") })
+	if err := tt.Click("ExtCoder"); err != nil {
+		t.Fatalf("选择 ExtCoder 失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	sendMobilePrompt(t, tt, "外部不可重载对话")
+	waitForUI(t, tt, "外部会话回复完成", func() bool {
+		return tt.HasText("ext-ephemeral-reply")
+	})
+
+	// 查找该外部会话的完整 ID。
+	var extID string
+	waitForUI(t, tt, "外部会话进入列表索引", func() bool {
+		svc := stack.hub.Connect(nil)
+		resp, err := svc.ListSessions(t.Context(), protocol.ListSessionsRequest{All: true})
+		if err != nil {
+			return false
+		}
+		for _, s := range resp.Sessions {
+			if strings.HasPrefix(s.SessionID, "acp:ext:") {
+				extID = s.SessionID
+				return true
+			}
+		}
+		return false
+	})
+
+	// 3. 连续打开会话 2..7（6 个无草稿内置会话，加上已打开的会话 1 和外部会话，超出前台上限 5）。
+	for _, title := range builtinTitles[1:] {
+		openBuiltin(title)
+	}
+
+	// 会话 2 是最早的普通无草稿后台会话，应被正常回收退订；会话 1（有草稿）与外部不可重载会话不得被退订。
+	waitForUI(t, tt, "最早的无草稿会话 2 已向服务端发 CloseSession", func() bool {
+		return closedTotal(builtinIDs[1]) >= 1
+	})
+	if closedTotal(builtinIDs[0]) != 0 {
+		t.Fatal("留有未发草稿的会话 1 不应被移动端 LRU 回收")
+	}
+	if closedTotal(extID) != 0 {
+		t.Fatal("不支持 CanReload 的外部 Agent 会话不应被移动端 LRU 回收")
+	}
+
+	// 切回会话 1，确认未发草稿完好；切回外部会话，确认历史仍完好保留。
+	openBuiltin(builtinTitles[0])
+	waitForUI(t, tt, "会话 1 未发草稿完好保留", func() bool {
+		return tt.HasText("保留移动端草稿内容")
+	})
+	openBuiltin("外部不可重载对话")
+	waitForUI(t, tt, "不可重载外部会话切回后仍保留原回复", func() bool {
+		return tt.HasText("ext-ephemeral-reply")
+	})
+
+	// 4. 退到后台：切回会话 1 与外部会话后会话 3 已被前台上限淘汰，当前停留在会话 8，后台无草稿会话为 4..7；
+	// 故意阻塞最早待回收会话（会话 4）的 CloseSession，并在其未完成时立刻回前台重开会话 4，
+	// 验证 queueSessionOp 保证服务端先完成 CloseSession 再受理 OpenSession，绝不静默丢订阅。
+	openBuiltin(builtinTitles[7])
+	raceID := builtinIDs[3]
+	closeStarted := make(chan struct{})
+	closeAllow := make(chan struct{})
+	spyMu.Lock()
+	for _, sp := range spies {
+		sp.mu.Lock()
+		sp.blockID = raceID
+		sp.closeStart = closeStarted
+		sp.closeAllow = closeAllow
+		sp.mu.Unlock()
+	}
+	spyMu.Unlock()
+
+	app.SimulateBackground()
+	select {
+	case <-closeStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待退后台触发会话 4 的 CloseSession 超时")
+	}
+
+	// 在 CloseSession 仍在途时立刻回前台点击重开会话 4。
+	app.SimulateForeground()
+	openDrawer(t, tt)
+	waitForUI(t, tt, "抽屉列出待重开会话 4", func() bool {
+		return tt.HasText(builtinTitles[3])
+	})
+	if err := tt.Click(builtinTitles[3]); err != nil {
+		t.Fatalf("重开会话 4 失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+
+	// 放行延迟的 CloseSession，确认随后 OpenSession 完成且服务端最后一次操作为 open 而非 close。
+	close(closeAllow)
+	waitForUI(t, tt, "会话 4 重开历史加载完成且其他退后台空闲会话已收紧", func() bool {
+		if !tt.HasText(builtinTitles[3]) || !tt.HasText("ok") || tt.HasText("正在加载会话…") {
+			return false
+		}
+		closedCount := 0
+		for _, id := range builtinIDs[3:7] {
+			if closedTotal(id) > 0 {
+				closedCount++
+			}
+		}
+		return closedCount >= 3
+	})
+	var raceOps []string
+	spyMu.Lock()
+	for _, sp := range spies {
+		if ops := sp.opsOf(raceID); len(ops) > 0 {
+			raceOps = ops
+		}
+	}
+	spyMu.Unlock()
+	if len(raceOps) < 2 || raceOps[len(raceOps)-2] != "close" || raceOps[len(raceOps)-1] != "open" {
+		t.Fatalf("移动端重开会话 4 时 CloseSession/OpenSession 发生乱序：%v", raceOps)
+	}
+	if closedTotal(builtinIDs[0]) != 0 {
+		t.Fatal("退到后台瘦身时仍应保护带未发草稿的会话 1")
+	}
+	if closedTotal(extID) != 0 {
+		t.Fatal("退到后台瘦身时仍应保护不可重载的外部 Agent 会话")
+	}
 	assertReactiveHealth(t, tt)
 }

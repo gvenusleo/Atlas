@@ -370,7 +370,8 @@ func (a *App) fileBody(ch *chat, tb *fileTab) {
 		tb.rev.Get()
 		render := tb.renderSig.Get()
 		switch {
-		case tb.loading:
+		case tb.loading || tb.pdfSuspended ||
+			(tb.reloading && tb.pdf == nil && tb.ed == nil && tb.img == nil && tb.note == ""):
 			return bodyLoading
 		case tb.img != nil:
 			return bodyImage

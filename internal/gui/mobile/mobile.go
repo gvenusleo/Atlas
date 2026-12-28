@@ -185,6 +185,7 @@ type App struct {
 
 	// 当前会话工作区、用量、右侧工作区抽屉与浮层。
 	chats                  map[string]*chatSession
+	sessionOps             map[string]chan struct{} // 同一会话的打开与退订按主线程发起顺序串行
 	chatUse                uint64
 	current                *chatSession
 	currentSig             *ui.Signal[*chatSession]
