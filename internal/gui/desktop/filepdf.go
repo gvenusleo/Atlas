@@ -83,6 +83,7 @@ type pdfTab struct {
 	data              []byte
 	password          string
 	passwordAttempted bool
+	resumePage        int // 后台挂起后恢复打开时自动跳回的原页码
 
 	stateSig          *ui.Signal[pdf.State]
 	pageEntrySig      *ui.Signal[string]
@@ -207,6 +208,13 @@ func (pt *pdfTab) onStateChange(st pdf.State) {
 			pt.passwordAttempted = false
 			pt.passwordWrongSig.Set(false)
 			pt.passwordInputSig.Set("")
+			if pt.resumePage > 1 {
+				target := min(pt.resumePage, st.PageCount)
+				pt.resumePage = 0
+				pt.viewer.GoToPage(target)
+			} else {
+				pt.resumePage = 0
+			}
 		}
 	}
 	if st.Loading && !prev.Loading {

@@ -67,6 +67,9 @@ type App struct {
 	optionsRefresh  int
 	chats           map[string]*chat // 已打开的会话，按会话 ID
 	chatUse         uint64
+	nowFn           func() time.Time           // 时钟接缝，空时使用 time.Now
+	windowHidden    bool                       // 主窗口是否已隐藏到托盘
+	hiddenAt        time.Time                  // 主窗口进入隐藏态的时间起点
 	badges          map[string]sessionBadge    // 已回收会话的轻量状态点
 	viewCache       map[string]sessionViewMemo // 已回收会话的轻量界面视图状态
 	sessionOps      map[string]chan struct{}   // 同一会话的打开与关闭按发起顺序串行
@@ -195,8 +198,13 @@ func Run(
 	mygo.App.WhenReady(func() {
 		mygo.Power.KeepRunning("运行会话与定时任务")
 		a.syncTray()
+		openedHidden := mygo.App.WasOpenedAtLogin()
+		if openedHidden {
+			a.windowHidden = true
+			a.hiddenAt = a.now()
+		}
 		a.win = mygo.NewWindow(mygo.WindowOptions{
-			Hidden:         mygo.App.WasOpenedAtLogin(), // 登录时启动不弹窗口
+			Hidden:         openedHidden, // 登录时启动不弹窗口
 			Title:          "Atlas",
 			Width:          1160,
 			Height:         780,
@@ -286,18 +294,44 @@ func (a *App) syncThemeConfig() {
 	})
 }
 
+func (a *App) now() time.Time {
+	if a.nowFn != nil {
+		return a.nowFn()
+	}
+	return time.Now()
+}
+
 func (a *App) setCurrent(ch *chat) {
+	prev := a.current
 	a.current = ch
+	if prev != nil && prev != ch {
+		prev.stopWatch()
+		prev.stopWatchHead()
+		a.markChatIdle(prev)
+	}
+	if ch != nil {
+		ch.idleSince = time.Time{}
+	}
 	a.touchChat(ch)
 	a.syncMountedChats()
 	setSig(a.currentSig, ch)
 	a.syncSelectedSession()
+	if ch != nil && ch != prev {
+		a.resumeActiveChat(ch)
+	}
 }
 
 func (a *App) setShowTasks(v bool) {
+	was := a.showTasks
 	a.showTasks = v
 	setSig(a.showTasksSig, v)
 	a.syncSelectedSession()
+	if v && !was && a.current != nil {
+		a.current.stopWatch()
+		a.current.stopWatchHead()
+	} else if !v && was && a.current != nil {
+		a.resumeActiveChat(a.current)
+	}
 }
 
 func (a *App) syncSelectedSession() {
@@ -537,6 +571,9 @@ func (a *App) applyNotification(ch *chat, n protocol.Notification) {
 		if !u.Running {
 			// 普通会话出错时侧栏已经有红点。任务会话出错也标为未读。
 			ch.unread = ch != a.current && (ch.err == "" || ch.job != nil)
+			if ch != a.current {
+				a.markChatIdle(ch)
+			}
 			if ch.job != nil {
 				a.refreshHistory()
 			} else {
@@ -550,6 +587,12 @@ func (a *App) applyNotification(ch *chat, n protocol.Notification) {
 				a.refreshChanges(ch)
 			}
 			a.refreshBranch(ch, true)
+		}
+	case protocol.SideChatUpdate:
+		ch.apply(u)
+		if ch != a.current && !ch.side.Run.Running {
+			a.markChatIdle(ch)
+			a.evictIdleChats()
 		}
 	default:
 		ch.apply(u)

@@ -133,6 +133,8 @@ func (a *App) openSaved(ch *chat) {
 	}
 	ch.ready, ch.loading, ch.choosing = false, true, false
 	ch.refreshingOptions = 0
+	// 递增 starts 会使在途分支读取结果作废，须同步复位 loading 避免后续 refreshBranch 永久阻塞。
+	ch.branch.loading, ch.branch.again = false, false
 	ch.starts++
 	ch.bump()
 	id, gen, cwd := ch.id, ch.starts, ch.cwd
@@ -216,6 +218,7 @@ func (a *App) finishOpen(
 		a.applyNotification(ch, n)
 	}
 	if a.current != ch {
+		a.markChatIdle(ch)
 		a.evictIdleChats()
 	}
 }

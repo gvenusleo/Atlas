@@ -77,19 +77,21 @@ func (fp *filePanel) setActive(i int) {
 
 // fileTab 是文件面板里打开的一个文件。
 type fileTab struct {
-	id        int
-	path      string         // 绝对路径
-	preview   bool           // 单击文件树打开的临时预览页签，编辑或双击后固定
-	loading   bool           // 还在读
-	reloading bool           // 正在重读，期间继续显示已有内容
-	resync    bool           // 重读期间收到文件变化，完成后再次读取
-	ed        *editor.State  // 文本的编辑器；不能预览、或是图片/PDF 时为空
-	img       ui.ImageSource // 图片；文本、PDF 与不能预览时为空
-	pdf       *pdfTab        // PDF 查看器；文本、图片与不能预览时为空
-	closed    bool           // 标签已关闭或被替换，后台加载结果须丢弃
-	note      string         // 不能预览的原因
-	position  *editor.Pos    // 异步读完后需要定位到的源码位置
-	heading   string         // 异步读完后需要定位到的预览标题
+	id            int
+	path          string         // 绝对路径
+	preview       bool           // 单击文件树打开的临时预览页签，编辑或双击后固定
+	loading       bool           // 还在读
+	reloading     bool           // 正在重读，期间继续显示已有内容
+	resync        bool           // 重读期间收到文件变化，完成后再次读取
+	ed            *editor.State  // 文本的编辑器；不能预览、或是图片/PDF 时为空
+	img           ui.ImageSource // 图片；文本、PDF 与不能预览时为空
+	pdf           *pdfTab        // PDF 查看器；文本、图片与不能预览时为空
+	pdfSuspended  bool           // PDF 查看器因后台空闲被临时挂起，切回标签时自动恢复
+	pdfResumePage int            // 挂起前停留的页码，重新打开后自动跳回
+	closed        bool           // 标签已关闭或被替换，后台加载结果须丢弃
+	note          string         // 不能预览的原因
+	position      *editor.Pos    // 异步读完后需要定位到的源码位置
+	heading       string         // 异步读完后需要定位到的预览标题
 
 	onSave       func()   // 保存这个标签的文件，在编辑器里按 Cmd+S 时调用
 	onQuote      func()   // 引用当前或选中行到对话，在编辑器里按 Cmd+L 时调用
@@ -147,9 +149,26 @@ func (tb *fileTab) closePDF() {
 	}
 }
 
+// suspendPDF 挂起无密码、磁盘仍存在且已打开的只读 PDF 查看器并记录当前页码，释放底层渲染内存；
+// 带密码或源文件已删除的文档不挂起，避免切回时要求重输密码或丢失内存副本。
+func (tb *fileTab) suspendPDF() bool {
+	if tb.pdf == nil || tb.loading || tb.reloading || tb.gone || tb.pdf.closed ||
+		tb.pdf.password != "" || !tb.pdf.hasDocument() {
+		return false
+	}
+	tb.pdfResumePage = tb.pdf.stateSig.Peek().Page
+	tb.closePDF()
+	tb.pdfSuspended = true
+	tb.bump()
+	return true
+}
+
 // close 标记标签已退场并释放 PDF 查看器等原生资源。
 func (tb *fileTab) close() {
 	tb.closed = true
+	tb.pdfSuspended = false
+	tb.pdfResumePage = 0
+	tb.mdImages.Clear()
 	tb.closePDF()
 }
 
@@ -250,7 +269,21 @@ func (a *App) openFilesPanel(ch *chat) {
 		fp.reset(ch.cwd)
 	}
 	ch.bump()
-	// 面板隐藏时文件树不更新，重新显示时需重读根目录和已展开的目录。
+	a.refreshFileTree(ch)
+	for i, tb := range fp.tabs {
+		if tb.pdfSuspended && i != fp.active {
+			continue
+		}
+		a.syncTab(tb)
+	}
+}
+
+// refreshFileTree 重读根目录与当前展开的子目录，供首次打开或切回会话后衔接目录树状态。
+func (a *App) refreshFileTree(ch *chat) {
+	fp := ch.files
+	if fp == nil {
+		return
+	}
 	a.readDir(ch, "")
 	clear(fp.opened)
 	for _, dir := range fp.openDirs.PeekKeys() {
@@ -258,9 +291,6 @@ func (a *App) openFilesPanel(ch *chat) {
 			fp.opened[dir] = true
 			a.readDir(ch, dir)
 		}
-	}
-	for _, tb := range fp.tabs {
-		a.syncTab(tb)
 	}
 }
 
@@ -415,6 +445,7 @@ func isMarkdown(p string) bool {
 // CSV/TSV 先显示渲染后的样子，Markdown 与纯文本自动换行。
 func (tb *fileTab) load(a *App, content tabContent) {
 	tb.closePDF()
+	tb.pdfSuspended = false
 	tb.loading, tb.note, tb.stat, tb.img = false, content.note, content.stat, content.img
 	tb.saveDiverged = false
 	tb.edited.forget() // 新的缓冲区，旧的缓存不能用
@@ -430,12 +461,16 @@ func (tb *fileTab) load(a *App, content tabContent) {
 		pt, note := a.newPDFTab(tb, content.pdfData)
 		if note != "" {
 			tb.note = note
+			tb.pdfResumePage = 0
 		} else {
+			pt.resumePage = tb.pdfResumePage
+			tb.pdfResumePage = 0
 			tb.pdf = pt
 		}
 		tb.bump()
 		return
 	}
+	tb.pdfResumePage = 0
 	if content.note != "" || content.img != nil {
 		tb.ed, tb.position, tb.heading = nil, nil, ""
 		setSig(tb.anchorSig, "")

@@ -2599,3 +2599,362 @@ func TestGUIHeadlessPickImagesBlankBeforeSelectE2E(t *testing.T) {
 	}
 	assertUIReactiveHealth(t, tt)
 }
+
+type closeSpyService struct {
+	protocol.Service
+	mu     sync.Mutex
+	closed map[string]int
+}
+
+func (s *closeSpyService) CloseSession(
+	ctx context.Context, req protocol.CloseSessionRequest,
+) error {
+	s.mu.Lock()
+	if s.closed == nil {
+		s.closed = make(map[string]int)
+	}
+	s.closed[req.SessionID]++
+	s.mu.Unlock()
+	return s.Service.CloseSession(ctx, req)
+}
+
+func (s *closeSpyService) closedCount(id string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed[id]
+}
+
+func TestIdleSessionDecayWatchAndTraySlimE2E(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEText(w, "收到回复")
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, llmSrv.URL)
+	initGUIGitRepo(t, homeDir)
+	notePath := filepath.Join(homeDir, "note.md")
+	if err := os.WriteFile(notePath, []byte("initial-file-body"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := store.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := core.New(db, core.Options{})
+	h := hub.New(c.Connect, hub.Options{ConfigDir: atlasDir})
+	spy := &closeSpyService{}
+	app := desktop.New(func(sub protocol.Subscriber) protocol.Service {
+		spy.Service = h.Connect(sub)
+		return spy
+	})
+	var mu sync.Mutex
+	now := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	app.SetClock(func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	})
+	advanceClock := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	tt := ui.NewTester(app.View(), 1280, 820)
+	t.Cleanup(func() {
+		app.Close()
+		tt.Close()
+		_ = h.Close(context.Background())
+		_ = c.Close(context.Background())
+	})
+	app.Start()
+	tt.Frame()
+
+	// 创建三个已落库会话：S1、S2（带打开文件面板与文件标签）、S3（带未发草稿）。
+	createSession := func(prompt string) string {
+		if err := tt.Click("新建会话"); err != nil {
+			t.Fatalf("点击新建会话失败：%v", err)
+		}
+		waitForUI(t, tt, "新会话就绪", func() bool {
+			_, ok := tt.Find(composerPlaceholder)
+			return ok && tt.HasText("m")
+		})
+		sendComposerPrompt(t, tt, prompt)
+		var createdID string
+		waitForUI(t, tt, "等待会话落库、回复完成且侧栏刷新", func() bool {
+			if _, stopping := tt.Find("停止"); stopping {
+				return false
+			}
+			if !tt.HasText(prompt) || !tt.HasText("收到回复") {
+				return false
+			}
+			resp, err := spy.ListSessions(t.Context(), protocol.ListSessionsRequest{All: true})
+			if err != nil {
+				return false
+			}
+			for _, s := range resp.Sessions {
+				if strings.Contains(s.Title, prompt) {
+					createdID = s.SessionID
+					break
+				}
+			}
+			if createdID == "" {
+				return false
+			}
+			// 确认侧栏已刷新出该会话行（标题栏 + 正文消息 + 侧栏行共至少出现 3 次）。
+			hits := 0
+			for _, txt := range tt.Texts() {
+				if txt == prompt {
+					hits++
+				}
+			}
+			return hits >= 3
+		})
+		return createdID
+	}
+
+	s1 := createSession("会话一主线")
+	s2 := createSession("会话二文件")
+	// 在 S2 打开文件面板并打开 note.md，确认监视器已启动。
+	if err := tt.Click("文件"); err != nil {
+		t.Fatalf("打开文件面板失败：%v", err)
+	}
+	waitForUI(t, tt, "文件树列出 note.md", func() bool { return tt.HasText("note.md") })
+	if err := tt.Click("note.md"); err != nil {
+		t.Fatalf("打开 note.md 失败：%v", err)
+	}
+	waitForUI(t, tt, "note.md 内容已加载", func() bool {
+		return tt.HasText("initial-file-body")
+	})
+	if !app.HasActiveFileWatch(s2) {
+		t.Fatal("当前活跃会话打开文件标签后应挂载目录监视器")
+	}
+
+	s3 := createSession("会话三草稿")
+	if err := tt.Focus(composerPlaceholder); err != nil {
+		t.Fatalf("聚焦 S3 输入框失败：%v", err)
+	}
+	tt.Type("保留这段未发草稿")
+	tt.Frame()
+
+	// 切回 S1：S2 的目录监视器应立即停止；期间磁盘变更应在切回 S2 时自动同步。
+	if err := tt.Click("会话一主线"); err != nil {
+		t.Fatalf("切回 S1 失败：%v", err)
+	}
+	waitForUI(t, tt, "切换到 S1", func() bool { return tt.HasText("会话一主线") })
+	if app.HasActiveFileWatch(s2) {
+		t.Fatal("切离会话后，后台会话的目录监视器应立即停止")
+	}
+	if err := os.WriteFile(notePath, []byte("disk-updated-while-away"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("会话二文件"); err != nil {
+		t.Fatalf("切回 S2 失败：%v", err)
+	}
+	waitForUI(t, tt, "切回 S2 后磁盘改动已自动同步且恢复监视", func() bool {
+		return tt.HasText("disk-updated-while-away") && app.HasActiveFileWatch(s2)
+	})
+
+	// 再次切回 S1：11 分钟后非当前挂载视图应被卸载，但 S2 尚未满 30 分钟不应退订。
+	if err := tt.Click("会话一主线"); err != nil {
+		t.Fatalf("再次切回 S1 失败：%v", err)
+	}
+	tt.Frame()
+	if app.MountedChatCount() < 2 {
+		t.Fatalf("预期切换后保留多棵挂载视图，实际 %d", app.MountedChatCount())
+	}
+	advanceClock(11 * time.Minute)
+	tt.Advance(time.Minute)
+	tt.Frame()
+	if got := app.MountedChatCount(); got != 1 {
+		t.Fatalf("后台视图空闲超过 10 分钟后应仅保留当前挂载视图，实际 %d", got)
+	}
+	if spy.closedCount(s2) != 0 {
+		t.Fatalf("空闲 11 分钟尚未达 30 分钟阈值，不应提前回收 S2")
+	}
+
+	// 再推进 20 分钟（累计 31 分钟）：S2 应被自动回收并发出 CloseSession，而带草稿的 S3 仍受保护。
+	advanceClock(20 * time.Minute)
+	tt.Advance(time.Minute)
+	waitForUI(t, tt, "S2 空闲超 30 分钟后发出 CloseSession", func() bool {
+		return spy.closedCount(s2) >= 1
+	})
+	if spy.closedCount(s3) != 0 {
+		t.Fatal("留有未发草稿的 S3 不应被空闲超时回收")
+	}
+	if err := tt.Click("会话三草稿"); err != nil {
+		t.Fatalf("切回 S3 失败：%v", err)
+	}
+	waitForUI(t, tt, "S3 草稿在 31 分钟后依然完好保留", func() bool {
+		return tt.HasText("保留这段未发草稿")
+	})
+
+	// 重新打开被回收的 Git 会话 S2：分支信息应正常加载（不卡死 branch.loading），文件标签与监视恢复。
+	if err := tt.Click("会话二文件"); err != nil {
+		t.Fatalf("重新打开 S2 失败：%v", err)
+	}
+	waitForUI(t, tt, "S2 冷重开后恢复分支、文件标签与监视", func() bool {
+		return tt.HasText("main") && tt.HasText("disk-updated-while-away") &&
+			app.HasActiveFileWatch(s2)
+	})
+
+	// 切入定时任务视图应停止当前会话目录监视器；切回会话后恢复。
+	if err := tt.Click("定时任务"); err != nil {
+		t.Fatalf("打开定时任务视图失败：%v", err)
+	}
+	tt.Frame()
+	if app.HasActiveFileWatch(s2) {
+		t.Fatal("切换到定时任务视图后应停止背后会话的目录监视器")
+	}
+	if err := tt.Click("会话二文件"); err != nil {
+		t.Fatalf("从定时任务切回 S2 失败：%v", err)
+	}
+	waitForUI(t, tt, "从定时任务切回 S2 后恢复监视器", func() bool {
+		return app.HasActiveFileWatch(s2)
+	})
+
+	prevCloses := spy.closedCount(s2)
+	if err := tt.Click("会话一主线"); err != nil {
+		t.Fatalf("切回 S1 失败：%v", err)
+	}
+	tt.Frame()
+	app.SimulateHideWindow()
+	tt.Frame()
+	if app.HasActiveFileWatch(s1) || app.HasActiveFileWatch(s2) {
+		t.Fatal("窗口隐藏到托盘时应停止全部目录监视器")
+	}
+	advanceClock(10 * time.Minute)
+	tt.Advance(time.Minute)
+	waitForUI(t, tt, "托盘隐藏满 10 分钟后立即回收后台空闲会话 S2", func() bool {
+		return spy.closedCount(s2) > prevCloses
+	})
+	app.SimulateRevealWindow()
+	tt.Frame()
+	assertUIReactiveHealth(t, tt)
+}
+
+func TestMarkdownImageCacheLimitAndBackgroundTrimE2E(t *testing.T) {
+	var pngBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: 30, G: 120, B: 220, A: 255})
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	pngBytes := pngBuf.Bytes()
+
+	var img0Hits atomic.Int32
+	var totalHits atomic.Int32
+	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		totalHits.Add(1)
+		// 令 /0.png 首次请求失败，验证被后续 69 张图挤出 LRU 缓存后点击重试仍能恢复。
+		if r.URL.Path == "/0.png" && img0Hits.Add(1) == 1 {
+			http.Error(w, "temporary failure", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngBytes)
+	}))
+	t.Cleanup(imgSrv.Close)
+
+	var mdReply strings.Builder
+	for i := range 70 {
+		if i > 0 {
+			mdReply.WriteByte(' ')
+		}
+		fmt.Fprintf(&mdReply, "![img-%d](%s/%d.png)", i, imgSrv.URL, i)
+	}
+	replyText := mdReply.String()
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEText(w, replyText)
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	_, atlasDir, dbPath := setupGUIEnv(t, llmSrv.URL)
+	db, err := store.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := core.New(db, core.Options{})
+	h := hub.New(c.Connect, hub.Options{ConfigDir: atlasDir})
+	spy := &closeSpyService{}
+	app := desktop.New(func(sub protocol.Subscriber) protocol.Service {
+		spy.Service = h.Connect(sub)
+		return spy
+	})
+	var mu sync.Mutex
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	app.SetClock(func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	})
+	tt := ui.NewTester(app.View(), 1280, 820)
+	t.Cleanup(func() {
+		app.Close()
+		tt.Close()
+		_ = h.Close(context.Background())
+		_ = c.Close(context.Background())
+	})
+	app.Start()
+	tt.Frame()
+
+	waitForUI(t, tt, "空白会话输入框就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("m")
+	})
+	sendComposerPrompt(t, tt, "渲染大量图片")
+	var s1 string
+	waitForUI(t, tt, "回复完成且 70 张图片首次请求结束", func() bool {
+		if _, stopping := tt.Find("停止"); stopping {
+			return false
+		}
+		resp, err := spy.ListSessions(t.Context(), protocol.ListSessionsRequest{All: true})
+		if err != nil || len(resp.Sessions) == 0 {
+			return false
+		}
+		s1 = resp.Sessions[0].SessionID
+		_, hasRetry0 := tt.Find("重试加载图片：img-0")
+		return !tt.HasText("没有会话") && hasRetry0 && totalHits.Load() >= 70 &&
+			!tt.HasText("正在加载：img-69")
+	})
+
+	// img-0 已被后续 69 张图挤出 64 条 LRU 缓存，点击重试按钮仍应触发重新请求并恢复图片。
+	if err := tt.Click("重试加载图片：img-0"); err != nil {
+		t.Fatalf("点击已淘汰失败图片的重试按钮失败：%v", err)
+	}
+	waitForUI(t, tt, "已淘汰失败图片点击重试后重新请求并加载成功", func() bool {
+		_, stillFailed := tt.Find("重试加载图片：img-0")
+		return !stillFailed && img0Hits.Load() >= 2
+	})
+
+	// 留下一段未发草稿使 S1 无法整体回收，切去新会话并推进 16 分钟验证后台重资源降级。
+	if err := tt.Focus(composerPlaceholder); err != nil {
+		t.Fatalf("聚焦 S1 输入框失败：%v", err)
+	}
+	tt.Type("保留草稿但清理缓存")
+	tt.Frame()
+
+	hitsBeforeAway := totalHits.Load()
+	if err := tt.Click("新建会话"); err != nil {
+		t.Fatalf("切换新建会话失败：%v", err)
+	}
+	tt.Frame()
+	mu.Lock()
+	now = now.Add(16 * time.Minute)
+	mu.Unlock()
+	tt.Advance(time.Minute)
+	tt.Frame()
+
+	if spy.closedCount(s1) != 0 {
+		t.Fatal("留有草稿的 S1 不应被整体回收")
+	}
+	if err := tt.Click("渲染大量图片"); err != nil {
+		t.Fatalf("切回 S1 失败：%v", err)
+	}
+	waitForUI(t, tt, "切回 S1 后草稿仍在且后台清空的缓存按需重新请求图片", func() bool {
+		return tt.HasText("保留草稿但清理缓存") && totalHits.Load() > hitsBeforeAway
+	})
+	assertUIReactiveHealth(t, tt)
+}

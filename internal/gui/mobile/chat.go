@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/imagepicker"
@@ -16,9 +17,13 @@ import (
 	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/imaging"
 	"github.com/gvenusleo/atlas/internal/protocol"
+	"github.com/gvenusleo/atlas/internal/ws"
 )
 
-const maxIdleChats = 5
+const (
+	maxIdleChats           = 5
+	maxIdleChatsBackground = 1
+)
 
 type pendingAttachment struct {
 	data     string
@@ -214,38 +219,98 @@ func (a *App) touchChat(ch *chatSession) {
 	ch.used = a.chatUse
 }
 
-// evictIdleChats 按最近查看时间淘汰超出上限的后台空闲会话并通知服务端退订，
+func (a *App) canEvictChat(ch *chatSession) bool {
+	if ch == nil || ch == a.current || ch.id == "" || !ch.saved {
+		return false
+	}
+	if ch.agentID != "" && !ch.caps.CanReload {
+		return false
+	}
+	if (ch.ready && ch.run.Running) || ch.side.Run.Running || ch.side.Sending ||
+		ch.side.Clearing || ch.sending || ch.loading || ch.paging ||
+		ch.choosing || ch.resuming || ch.reconnecting || ch.authenticating ||
+		ch.pickingImgs || ch.preparingImgs > 0 {
+		return false
+	}
+	if len(ch.queue.Items) > 0 || len(ch.failedDrafts) > 0 ||
+		len(ch.attachments) > 0 || strings.TrimSpace(ch.inputSig.Peek()) != "" ||
+		strings.TrimSpace(ch.side.InputSig.Peek()) != "" {
+		return false
+	}
+	return true
+}
+
+// queueSessionOp 保证同一会话的打开与退订按主线程发起顺序串行执行，
+// 避免回收发起的 CloseSession 晚于重开的 OpenSession 到达桌面端而静默取消新订阅。
+func (a *App) queueSessionOp(id string) (wait, finish func()) {
+	if id == "" {
+		return func() {}, func() {}
+	}
+	if a.sessionOps == nil {
+		a.sessionOps = map[string]chan struct{}{}
+	}
+	prev := a.sessionOps[id]
+	done := make(chan struct{})
+	a.sessionOps[id] = done
+	finish = sync.OnceFunc(func() {
+		close(done)
+		a.post(func() {
+			if a.sessionOps[id] == done {
+				delete(a.sessionOps, id)
+			}
+		})
+	})
+	wait = func() {
+		if prev != nil {
+			<-prev
+		}
+	}
+	return wait, finish
+}
+
+func (a *App) closeSession(cli *ws.Client, id string) {
+	if cli == nil || id == "" {
+		return
+	}
+	waitOp, finishOp := a.queueSessionOp(id)
+	go func() {
+		defer finishOp()
+		waitOp()
+		ctx, cancel := withTimeout()
+		_ = cli.CloseSession(ctx, protocol.CloseSessionRequest{SessionID: id})
+		cancel()
+	}()
+}
+
+// evictIdleChats 按最近查看时间淘汰超出前台上限的后台空闲会话并通知服务端退订，
 // 避免长期浏览历史在移动端累积内存并在桌面端钉死过多会话订阅。
 func (a *App) evictIdleChats() {
+	a.evictIdleChatsLimit(maxIdleChats)
+}
+
+func (a *App) evictIdleChatsLimit(limit int) {
 	var idle []*chatSession
 	for _, ch := range a.chats {
-		sideBusy := ch.side.Run.Running || ch.side.Sending
-		if ch == a.current || ch.id == "" || (ch.ready && ch.run.Running) ||
-			sideBusy || ch.sending || ch.loading || len(ch.queue.Items) > 0 {
+		if !a.canEvictChat(ch) {
 			continue
 		}
 		idle = append(idle, ch)
 	}
-	if len(idle) <= maxIdleChats {
+	if len(idle) <= limit {
 		return
 	}
 	slices.SortFunc(idle, func(x, y *chatSession) int {
-		return cmp.Compare(x.used, y.used)
+		return cmp.Or(cmp.Compare(x.used, y.used), cmp.Compare(x.id, y.id))
 	})
 	cli := a.client
-	for _, ch := range idle[:len(idle)-maxIdleChats] {
+	for _, ch := range idle[:len(idle)-limit] {
 		id := ch.id
 		if ch.inspector != nil {
 			ch.inspector.cancelInFlight()
 		}
+		ch.mdImages.Clear()
 		delete(a.chats, id)
-		if cli != nil {
-			go func(sessionID string) {
-				ctx, cancel := withTimeout()
-				_ = cli.CloseSession(ctx, protocol.CloseSessionRequest{SessionID: sessionID})
-				cancel()
-			}(id)
-		}
+		a.closeSession(cli, id)
 	}
 }
 
@@ -280,7 +345,10 @@ func (a *App) closeUnusedDraft(ch *chatSession) {
 	delete(a.chats, id)
 	ch.id = ""
 	if cli := a.client; cli != nil {
+		waitOp, finishOp := a.queueSessionOp(id)
 		go func() {
+			defer finishOp()
+			waitOp()
 			ctx, cancel := withTimeout()
 			if cancelSide {
 				_ = cli.CancelSideTurn(ctx, protocol.CancelSideTurnRequest{SessionID: id})
@@ -479,10 +547,14 @@ func (a *App) openSavedChat(ch *chatSession) {
 	ch.err = ""
 	bump(ch.rev)
 
+	waitOp, finishOp := a.queueSessionOp(id)
 	go func() {
+		defer finishOp()
+		waitOp()
 		ctx, cancel := withTimeout()
 		defer cancel()
 		openResp, openErr := cli.OpenSession(ctx, protocol.OpenSessionRequest{SessionID: id})
+		finishOp()
 		histReq := protocol.ListHistoryRequest{SessionID: id, Limit: historyPage}
 		if openErr == nil && openResp.LastSeq > 0 {
 			histReq.Before = openResp.LastSeq + 1
@@ -491,6 +563,9 @@ func (a *App) openSavedChat(ch *chatSession) {
 
 		a.post(func() {
 			if a.connGen != cgen || ch.starts != gen || a.chats[id] != ch {
+				if openErr == nil && a.connGen == cgen && a.chats[id] == nil {
+					a.closeSession(cli, id)
+				}
 				return
 			}
 			ch.loading = false
@@ -1120,8 +1195,10 @@ func (a *App) reconnectAgent(ch *chatSession) {
 			}
 			a.markAgentQuotaDirty(agentID)
 			if ch.id != "" {
-				a.openSavedChat(ch)
-			} else if ch.cwd != "" {
+				if a.chats[ch.id] == ch {
+					a.openSavedChat(ch)
+				}
+			} else if ch.cwd != "" && a.current == ch {
 				a.startDraftSession(ch)
 			}
 			bump(ch.rev)
@@ -1157,7 +1234,7 @@ func (a *App) authenticateAgent(ch *chatSession, methodID string) {
 				return
 			}
 			a.markAgentQuotaDirty(agentID)
-			if ch.id != "" {
+			if ch.id != "" && a.chats[ch.id] == ch {
 				a.openSavedChat(ch)
 			}
 			bump(ch.rev)

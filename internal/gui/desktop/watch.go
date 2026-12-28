@@ -39,10 +39,15 @@ func (a *App) watchFiles(ch *chat) {
 	}()
 }
 
-// watchHead 监视 Git 目录的直接子项，覆盖 HEAD 与索引变化；分支和已打开的更改面板
-// 均需刷新。监视随会话存在，面板关闭时仍保留，过时或已取消的事件不再受理。
+// shouldWatch 报告 ch 是否需要保持目录与 Git 文件系统监视：仅当前可见的活跃会话挂载监视器，
+// 切离会话、进入定时任务视图或窗口隐藏到托盘时立即释放，避免后台多开会话空转消费系统句柄。
+func (a *App) shouldWatch(ch *chat) bool {
+	return ch != nil && ch == a.current && !a.windowHidden && !a.showTasks && a.chatActive(ch)
+}
+
+// watchHead 监视 Git 目录的直接子项，覆盖 HEAD 与索引变化；仅对当前可见会话启用。
 func (a *App) watchHead(ch *chat) {
-	if ch.unwatchHead != nil {
+	if ch.unwatchHead != nil || !a.shouldWatch(ch) || ch.branch.dir == "" {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -79,9 +84,13 @@ func (ch *chat) stopWatchHead() {
 	}
 }
 
-// syncWatch 让监视与面板一致：更改或文件面板开着（或已有打开的文件标签）就监视工作目录，
-// 否则停止。
+// syncWatch 让监视与面板一致：仅当会话为当前可见会话且更改或文件面板开着（或已有打开的
+// 文件标签）时监视工作目录，否则停止。
 func (a *App) syncWatch(ch *chat) {
+	if !a.shouldWatch(ch) {
+		ch.stopWatch()
+		return
+	}
 	hasOpenTabs := ch.files != nil && len(ch.files.tabs) > 0
 	if !ch.panelOpen(changesPanel) && !ch.panelOpen(filesPanel) && !hasOpenTabs {
 		ch.stopWatch()
@@ -89,6 +98,36 @@ func (a *App) syncWatch(ch *chat) {
 	}
 	if ch.unwatch == nil {
 		a.watchFiles(ch)
+	}
+}
+
+// resumeActiveChat 在切回会话或从托盘恢复窗口时重新挂载监视器，并补做一次轻量同步以衔接
+// 后台停监视期间可能发生的文件或 Git 变更。
+func (a *App) resumeActiveChat(ch *chat) {
+	if !a.shouldWatch(ch) || !a.canPost() {
+		return
+	}
+	a.syncWatch(ch)
+	if ch.branch.dir != "" {
+		a.watchHead(ch)
+	}
+	if !ch.loading && (ch.ready || ch.branch.dir != "") {
+		a.refreshBranch(ch, false)
+	}
+	if ch.changes != nil && ch.panelOpen(changesPanel) {
+		a.refreshChanges(ch)
+	}
+	if fp := ch.files; fp != nil {
+		filesVisible := ch.panelOpen(filesPanel)
+		if filesVisible && fp.cwd == ch.cwd {
+			a.refreshFileTree(ch)
+		}
+		for i, tb := range fp.tabs {
+			if tb.pdfSuspended && (!filesVisible || i != fp.active) {
+				continue
+			}
+			a.syncTab(tb)
+		}
 	}
 }
 
@@ -137,7 +176,11 @@ func (a *App) filesChanged(ch *chat, cwd string, events []mygo.FileEvent) {
 			}
 		}
 	}
-	for _, tb := range fp.tabs {
+	filesVisible := ch.panelOpen(filesPanel)
+	for i, tb := range fp.tabs {
+		if tb.pdfSuspended && (!filesVisible || i != fp.active) {
+			continue
+		}
 		a.syncTab(tb)
 	}
 }

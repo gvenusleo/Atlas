@@ -544,10 +544,11 @@ func (a *App) onEnterForeground() {
 	a.ensureConnected()
 }
 
-// onEnterBackground 在应用退到后台时停止退避重连定时器，避免后台无意义耗电。
+// onEnterBackground 在应用退到后台时停止退避重连定时器，并收紧空闲会话缓存以降低内存占用。
 func (a *App) onEnterBackground() {
 	a.inForeground = false
 	a.stopReconnectTimer()
+	a.evictIdleChatsLimit(maxIdleChatsBackground)
 }
 
 func (a *App) canAutoReconnect() bool {

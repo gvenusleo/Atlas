@@ -48,6 +48,7 @@ func (a *App) view() {
 	var tick func()
 	tick = func() {
 		bump(a.clockTick)
+		a.sweepIdleChats()
 		cancelTick = c.After(time.Minute, tick)
 	}
 	cancelTick = c.After(time.Minute, tick)

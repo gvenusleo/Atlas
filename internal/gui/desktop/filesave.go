@@ -172,9 +172,18 @@ func (a *App) syncTab(tb *fileTab) {
 	info, err := os.Stat(tb.path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
+		if tb.pdfSuspended {
+			tb.pdfSuspended = false
+			tb.pdfResumePage = 0
+			tb.note = "文件已被删除"
+		}
 		tb.gone = true
 		tb.bump()
 	case err != nil: // 暂时看不了（权限、网络盘等）：等下一次核对
+	case tb.pdfSuspended:
+		tb.pdfSuspended = false
+		tb.gone = false
+		a.reloadTab(tb, false)
 	case tb.stat.same(info):
 		if tb.gone {
 			tb.gone = false

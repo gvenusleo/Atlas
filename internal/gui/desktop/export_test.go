@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"strconv"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -79,3 +80,23 @@ func (a *App) SetPalette(id string) { a.choosePalette(id) }
 
 // SetOpenImageDialog 注入系统图片选择对话框接缝，供无头端到端测试控制选图时机与返回路径。
 func (a *App) SetOpenImageDialog(fn func() ([]string, error)) { a.openImageDialog = fn }
+
+// SetClock 注入可控时钟，供无头端到端测试确定性推进空闲与隐藏窗口超时。
+func (a *App) SetClock(fn func() time.Time) { a.nowFn = fn }
+
+// SimulateHideWindow 模拟用户关闭主窗口并隐藏到托盘。
+func (a *App) SimulateHideWindow() { a.onWindowHide() }
+
+// SimulateRevealWindow 模拟从托盘或 Dock 恢复显示主窗口。
+func (a *App) SimulateRevealWindow() { a.onWindowReveal() }
+
+// MountedChatCount 返回当前在主区保持挂载的会话视图数，供端到端测试断言视图淘汰。
+func (a *App) MountedChatCount() int { return len(a.mountedChats) }
+
+// HasActiveFileWatch 报告指定会话当前是否挂载着工作目录文件监视器。
+func (a *App) HasActiveFileWatch(sessionID string) bool {
+	if ch := a.chats[sessionID]; ch != nil {
+		return ch.unwatch != nil
+	}
+	return false
+}

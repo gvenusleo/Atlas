@@ -22,10 +22,11 @@ import (
 )
 
 const (
-	markdownImageMaxBytes = 20 << 20
-	markdownImageTimeout  = 10 * time.Second
-	markdownImageRetryGap = 10 * time.Second
-	defaultImageMaxEdge   = 2048
+	markdownImageMaxBytes   = 20 << 20
+	markdownImageTimeout    = 10 * time.Second
+	markdownImageRetryGap   = 10 * time.Second
+	markdownImageCacheLimit = 64
+	defaultImageMaxEdge     = 2048
 )
 
 var (
@@ -46,6 +47,7 @@ type MarkdownImageOptions struct {
 // MarkdownImages 管理单个会话或文档视图的 Markdown 图片缓存，所有字段仅在主线程读写。
 type MarkdownImages struct {
 	base    string
+	order   uint64
 	entries map[string]*markdownImageEntry
 }
 
@@ -54,6 +56,7 @@ type markdownImageEntry struct {
 	loading bool
 	err     string
 	retryAt time.Time
+	used    uint64
 	rev     *ui.Signal[int]
 }
 
@@ -96,17 +99,44 @@ func (m *MarkdownImages) ForgetLocalImages() {
 	})
 }
 
+// Clear 释放当前视图缓存的全部已解码图片，重新渲染时按需再次加载。
+func (m *MarkdownImages) Clear() {
+	clear(m.entries)
+}
+
+func (m *MarkdownImages) evictOverflow(keep string) {
+	for len(m.entries) > markdownImageCacheLimit {
+		var oldestKey string
+		var oldestUsed uint64
+		for k, e := range m.entries {
+			if k == keep || e.loading {
+				continue
+			}
+			if oldestKey == "" || e.used < oldestUsed {
+				oldestKey, oldestUsed = k, e.used
+			}
+		}
+		if oldestKey == "" {
+			return
+		}
+		delete(m.entries, oldestKey)
+	}
+}
+
 func (m *MarkdownImages) entry(
 	c *ui.Context, dest string, opts MarkdownImageOptions,
 ) *markdownImageEntry {
 	if m.entries == nil {
 		m.entries = make(map[string]*markdownImageEntry)
 	}
+	m.order++
 	entry := m.entries[dest]
 	if entry == nil {
 		entry = &markdownImageEntry{rev: ui.NewSignal(0)}
 		m.entries[dest] = entry
+		m.evictOverflow(dest)
 	}
+	entry.used = m.order
 	if entry.src != nil || entry.loading || time.Now().Before(entry.retryAt) {
 		return entry
 	}
@@ -135,22 +165,36 @@ func (m *MarkdownImages) entry(
 				entry.err = cmp.Or(entry.err, "无法加载图片")
 				entry.retryAt = time.Now().Add(markdownImageRetryGap)
 			}
+			m.evictOverflow(dest)
 			entry.rev.Set(entry.rev.Peek() + 1)
 		})
 	}()
 	return entry
 }
 
-func (m *MarkdownImages) retry(dest string) {
-	if m.entries == nil {
+func (m *MarkdownImages) retry(dest string, entry *markdownImageEntry) {
+	if entry == nil || entry.loading {
 		return
 	}
-	if entry := m.entries[dest]; entry != nil && !entry.loading {
-		entry.src = nil
-		entry.err = ""
-		entry.retryAt = time.Time{}
-		entry.rev.Set(entry.rev.Peek() + 1)
+	if m.entries == nil {
+		m.entries = make(map[string]*markdownImageEntry)
 	}
+	// 失败条目可能已被 LRU 淘汰出缓存表；点击重试时重新挂回并触发加载，避免重试按钮失效。
+	if cur := m.entries[dest]; cur != nil && cur != entry {
+		entry = cur
+		if entry.loading {
+			return
+		}
+	} else if cur == nil {
+		m.order++
+		entry.used = m.order
+		m.entries[dest] = entry
+		m.evictOverflow(dest)
+	}
+	entry.src = nil
+	entry.err = ""
+	entry.retryAt = time.Time{}
+	entry.rev.Set(entry.rev.Peek() + 1)
 }
 
 // showParagraph 渲染纯图片段落：支持流式占位、后台加载、失败点击重试与等比缩放预览。
@@ -178,7 +222,7 @@ func (m *MarkdownImages) showParagraph(
 					entry = m.entry(c, dest, opts)
 				}
 				renderMarkdownImageSlot(i, alt, title, capSize, entry, func() {
-					m.retry(dest)
+					m.retry(dest, entry)
 				}, opts.OnPreview)
 			})
 		}
