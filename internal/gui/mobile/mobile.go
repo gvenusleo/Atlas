@@ -116,6 +116,7 @@ type App struct {
 	openLocalFile      func(path string) error
 	saveLocalFile      func(path, name string) (string, error)
 	downloadCacheDir   func() (string, error)
+	writeClipboard     func(string)
 	dlCache            downloadCacheCoord
 	exportingNative    atomic.Bool
 	pairErr            string

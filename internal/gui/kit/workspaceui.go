@@ -29,8 +29,9 @@ func PathMention(p string) string {
 
 // NormalizeRelativePath 将目标路径规范为相对 cwd 的正斜杠路径，兼容 Unix 与 Windows 分隔符及盘符。
 func NormalizeRelativePath(cwd, targetPath string) string {
-	normTarget := cleanSlashPath(targetPath)
-	normCwd := strings.TrimSuffix(cleanSlashPath(cwd), "/")
+	win := isWindowsRoot(cwd) || isWindowsRoot(targetPath)
+	normTarget := cleanPathWithStyle(targetPath, win)
+	normCwd := strings.TrimSuffix(cleanPathWithStyle(cwd, win), "/")
 	if normCwd != "" {
 		if samePlatformPrefix(normTarget, normCwd) {
 			if len(normTarget) == len(normCwd) {
@@ -42,17 +43,77 @@ func NormalizeRelativePath(cwd, targetPath string) string {
 		}
 	}
 	if filepath.IsAbs(targetPath) {
-		return strings.ReplaceAll(RelOrAbs(cwd, targetPath), "\\", "/")
+		rel := RelOrAbs(cwd, targetPath)
+		if win {
+			return strings.ReplaceAll(rel, "\\", "/")
+		}
+		return rel
 	}
 	return normTarget
 }
 
-func cleanSlashPath(p string) string {
-	s := strings.ReplaceAll(p, "\\", "/")
-	if s == "" {
+// JoinWorkspacePath 按 cwd 所在平台的路径分隔符拼接相对路径，兼容 Unix 与 Windows。
+func JoinWorkspacePath(cwd, rel string) string {
+	if rel == "" || rel == "." {
+		return cwd
+	}
+	if IsAbsPath(rel) || cwd == "" {
+		return rel
+	}
+	if isWindowsRoot(cwd) {
+		prefix, rest := splitWindowsRoot(cwd)
+		slashRest := strings.ReplaceAll(rest, "\\", "/")
+		if !strings.HasPrefix(slashRest, "/") {
+			slashRest = "/" + slashRest
+		}
+		slashRel := strings.ReplaceAll(rel, "\\", "/")
+		joined := path.Join(slashRest, slashRel)
+		return prefix + strings.ReplaceAll(joined, "/", "\\")
+	}
+	return path.Join(cwd, rel)
+}
+
+// CleanWorkspaceRel 按 cwd 所在平台规范工作区路径，保留 Unix 文件名中的字面反斜杠。
+func CleanWorkspaceRel(cwd, rel string) string {
+	if isWindowsRoot(cwd) || isWindowsRoot(rel) {
+		rel = strings.ReplaceAll(rel, "\\", "/")
+	}
+	return strings.TrimSuffix(rel, "/")
+}
+
+func isWindowsRoot(p string) bool {
+	if strings.HasPrefix(p, "/") {
+		return false
+	}
+	return hasWindowsDrive(p) || strings.HasPrefix(p, "\\\\")
+}
+
+func splitWindowsRoot(p string) (prefix, rest string) {
+	if hasWindowsDrive(p) {
+		return p[:2], p[2:]
+	}
+	if after, ok := strings.CutPrefix(p, "\\\\"); ok {
+		host, tail, hasShare := strings.Cut(after, "\\")
+		if !hasShare {
+			return p, ""
+		}
+		share, tail, _ := strings.Cut(tail, "\\")
+		if tail == "" {
+			return "\\\\" + host + "\\" + share, ""
+		}
+		return "\\\\" + host + "\\" + share, "\\" + tail
+	}
+	return "", p
+}
+
+func cleanPathWithStyle(p string, win bool) string {
+	if p == "" {
 		return ""
 	}
-	return path.Clean(s)
+	if win {
+		p = strings.ReplaceAll(p, "\\", "/")
+	}
+	return path.Clean(p)
 }
 
 func samePlatformPrefix(target, cwd string) bool {

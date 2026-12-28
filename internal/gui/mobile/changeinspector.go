@@ -438,6 +438,10 @@ func (a *App) applyInspectorDiffOptions(ch *chatSession) {
 }
 
 func (a *App) openChangeInFileTab(ch *chatSession, rel string) {
+	if a.client == nil {
+		a.showToast("未连接到桌面端")
+		return
+	}
 	ins := a.ensureInspector(ch)
 	chg, ok := ins.filesByPath[rel]
 	if !ok || !chg.CanOpenFile() {

@@ -29,7 +29,7 @@ func (a *App) inspectorChangeDetailBar(ch *chatSession, ins *mobileInspector, re
 		}).Style(mIconButtonStyle).Children(func() {
 			ui.Icon(kit.ChevronLeftIcon).Style(s.FontSize(mIconMD), s.TextColor(s.Palette.Text))
 		})
-		inspectorDetailPathTitle(rel)
+		inspectorDetailPathTitle(ins.cwd, rel)
 		ui.Show(func() bool {
 			ins.rev.Get()
 			chg := ins.filesByPath[rel]
@@ -399,13 +399,17 @@ func (a *App) renderCompactChangeNodes(
 		}
 		isOpen := func() bool { return ins.changeOpenDirs.Has(node) }
 		indent := float32(depth) * kit.Space4
-		ui.ButtonBase().Key("chg-dir-"+node).Label(ins.tree.NodeLabel(node)).OnClick(func() {
-			if ins.changeOpenDirs.PeekHas(node) {
-				ins.changeOpenDirs.Delete(node)
-			} else {
-				ins.changeOpenDirs.Add(node)
-			}
-		}).Style(
+		ui.ButtonBase().Key("chg-dir-"+node).Label(ins.tree.NodeLabel(node)).
+			OnClick(func() {
+				if ins.changeOpenDirs.PeekHas(node) {
+					ins.changeOpenDirs.Delete(node)
+				} else {
+					ins.changeOpenDirs.Add(node)
+				}
+			}).
+			OnLongPress(func() {
+				a.openInspectorChangeMenu(ch, node)
+			}).Style(
 			s.Width(s.Fill), s.MinHeight(mTreeRowH),
 			s.Padding(kit.Space1, kit.Space2, kit.Space1, kit.Space2+indent),
 			s.Radius(kit.RadiusSM), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),
@@ -446,9 +450,13 @@ func (a *App) inspectorChangeRow(
 	indent := float32(depth) * kit.Space4
 	dir, name := path.Split(rel)
 	dir = strings.TrimSuffix(dir, "/")
-	ui.ButtonBase().Key("chg-file-"+rel).Label(rel).OnClick(func() {
-		a.openInspectorChange(ch, rel)
-	}).Style(
+	ui.ButtonBase().Key("chg-file-"+rel).Label(rel).
+		OnClick(func() {
+			a.openInspectorChange(ch, rel)
+		}).
+		OnLongPress(func() {
+			a.openInspectorChangeMenu(ch, rel)
+		}).Style(
 		s.Width(s.Fill), s.MinHeight(mTreeRowH),
 		s.Padding(kit.Space1, kit.Space2, kit.Space1, kit.Space2+indent),
 		s.Radius(kit.RadiusSM), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),

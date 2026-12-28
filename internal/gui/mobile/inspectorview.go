@@ -85,6 +85,10 @@ func (a *App) handleInspectorEscape() {
 		a.fileActionsOpen.Set(false)
 		return
 	}
+	if a.menuOpen.Peek() {
+		a.menuOpen.Set(false)
+		return
+	}
 	if ch := a.current; ch != nil && ch.inspector != nil {
 		ins := ch.inspector
 		if a.inspectorTab.Peek() == mInspectorChangesTab && ins.selectedChange != "" {
@@ -93,7 +97,7 @@ func (a *App) handleInspectorEscape() {
 			return
 		}
 		if a.inspectorTab.Peek() == mInspectorFilesTab && ins.activeFile != "" {
-			ins.fileViews[ins.activeFile].cancelDownload()
+			ins.cancelDownload()
 			a.fileActionsOpen.Set(false)
 			ins.activeFile = ""
 			bump(ins.rev)
@@ -179,8 +183,8 @@ func (a *App) inspectorListTopBar(ch *chatSession) {
 	})
 }
 
-func inspectorDetailPathTitle(rel string) {
-	clean := strings.ReplaceAll(rel, "\\", "/")
+func inspectorDetailPathTitle(cwd, rel string) {
+	clean := kit.CleanWorkspaceRel(cwd, rel)
 	ui.Row().Style(
 		s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(kit.Space2),
 	).Children(func() {

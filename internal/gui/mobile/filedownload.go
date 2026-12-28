@@ -18,7 +18,9 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/ws"
 )
 
@@ -35,11 +37,24 @@ const (
 	fileExportSave
 )
 
+// inspectorDownload 保存单个工作区检查器当前唯一在途的文件下载状态（供文件详情与文件列表共用）。
+type inspectorDownload struct {
+	seq      int
+	active   bool
+	fromList bool
+	rel      string
+	written  int64
+	total    int64
+	cancel   context.CancelFunc
+	rev      *ui.Signal[int]
+}
+
 // downloadCacheCoord 串行化本地下载缓存的落盘、清理与活跃目录钉扎，
 // 避免并发下载或原生打开/保存对话框读取期间误删缓存文件。
 type downloadCacheCoord struct {
-	mu     sync.Mutex
-	pinned map[string]int
+	mu         sync.Mutex
+	pinned     map[string]int
+	activeTmps map[string]struct{}
 }
 
 func (c *downloadCacheCoord) pinLocked(dir string) func() {
@@ -89,29 +104,61 @@ func (fv *mobileFileView) exportStat() ws.FileStat {
 	return fv.stat
 }
 
-func (fv *mobileFileView) cancelDownload() {
-	if fv == nil {
+func (ins *mobileInspector) isDownloadingFile(rel string) bool {
+	return ins != nil && ins.dl.active && !ins.dl.fromList && ins.dl.rel == rel
+}
+
+func (ins *mobileInspector) isDownloadingList() bool {
+	return ins != nil && ins.dl.active && ins.dl.fromList
+}
+
+func (ins *mobileInspector) cancelDownload() {
+	if ins == nil {
 		return
 	}
-	wasActive := fv.dlActive || fv.dlCancel != nil
-	if fv.dlCancel != nil {
-		fv.dlCancel()
-		fv.dlCancel = nil
+	wasActive := ins.dl.active || ins.dl.cancel != nil
+	if ins.dl.cancel != nil {
+		ins.dl.cancel()
+		ins.dl.cancel = nil
 	}
-	fv.dlSeq++
-	fv.dlActive = false
-	fv.dlAction = 0
-	fv.dlWritten = 0
-	fv.dlTotal = 0
-	if wasActive && fv.dlRev != nil {
-		bump(fv.dlRev)
+	ins.dl.seq++
+	ins.dl.active = false
+	ins.dl.fromList = false
+	ins.dl.rel = ""
+	ins.dl.written = 0
+	ins.dl.total = 0
+	if wasActive && ins.dl.rev != nil {
+		bump(ins.dl.rev)
 	}
+}
+
+func (a *App) exportInspectorListFile(
+	ch *chatSession, ins *mobileInspector, rel string, action fileExportAction,
+) {
+	a.startInspectorDownload(ch, ins, rel, nil, action)
 }
 
 func (a *App) exportInspectorFile(
 	ch *chatSession, ins *mobileInspector, fv *mobileFileView, action fileExportAction,
 ) {
-	if ch == nil || ins == nil || fv == nil || !fv.canExport() || a.exportingNative.Load() {
+	if fv == nil || !fv.canExport() {
+		return
+	}
+	a.fileActionsOpen.Set(false)
+	a.startInspectorDownload(ch, ins, fv.rel, fv, action)
+}
+
+func (a *App) startInspectorDownload(
+	ch *chatSession, ins *mobileInspector, rel string, fv *mobileFileView, action fileExportAction,
+) {
+	fromList := fv == nil
+	if ch == nil || ins == nil || rel == "" || a.exportingNative.Load() {
+		return
+	}
+	if a.current != ch || !a.inspectorOpen.Peek() || a.inspectorTab.Peek() != mInspectorFilesTab {
+		return
+	}
+	if (fromList && ins.activeFile != "") || (!fromList && ins.activeFile != rel) {
 		return
 	}
 	cli := a.client
@@ -119,21 +166,27 @@ func (a *App) exportInspectorFile(
 		a.showToast("未连接到桌面端")
 		return
 	}
-	a.fileActionsOpen.Set(false)
-	fv.cancelDownload()
+	ins.cancelDownload()
 
-	fv.dlSeq++
-	seq, fgen, cgen := fv.dlSeq, ins.fileGen, a.connGen
-	cwd, rel, stat := ins.cwd, fv.rel, fv.exportStat()
-	baseName := sanitizeDownloadName(path.Base(strings.ReplaceAll(rel, "\\", "/")))
+	ins.dl.seq++
+	seq, fgen, cgen := ins.dl.seq, ins.fileGen, a.connGen
+	cwd := ins.cwd
+	var stat ws.FileStat
+	initialTotal := int64(-1)
+	if !fromList {
+		stat = fv.exportStat()
+		initialTotal = stat.Size
+	}
+	baseName := sanitizeDownloadName(path.Base(kit.CleanWorkspaceRel(cwd, rel)))
 	dlCtx, cancel := context.WithCancel(context.Background())
 
-	fv.dlActive = true
-	fv.dlAction = action
-	fv.dlWritten = 0
-	fv.dlTotal = stat.Size
-	fv.dlCancel = cancel
-	bump(fv.dlRev)
+	ins.dl.active = true
+	ins.dl.fromList = fromList
+	ins.dl.rel = rel
+	ins.dl.written = 0
+	ins.dl.total = initialTotal
+	ins.dl.cancel = cancel
+	bump(ins.dl.rev)
 
 	cacheDirFn := a.downloadCacheDir
 	go func() {
@@ -143,50 +196,75 @@ func (a *App) exportInspectorFile(
 			func(written, total int64) {
 				a.post(func() {
 					if a.connGen != cgen || ch.inspector != ins ||
-						ins.fileGen != fgen || fv.dlSeq != seq || !fv.dlActive {
+						ins.fileGen != fgen || ins.dl.seq != seq || !ins.dl.active {
 						return
 					}
-					fv.dlWritten = written
+					ins.dl.written = written
 					if total >= 0 {
-						fv.dlTotal = total
+						ins.dl.total = total
 					}
-					bump(fv.dlRev)
+					bump(ins.dl.rev)
 				})
 			},
 		)
 		a.post(func() {
-			stale := a.connGen != cgen || ch.inspector != ins ||
-				ins.fileGen != fgen || fv.dlSeq != seq ||
-				!a.inspectorOpen.Peek() || ins.activeFile != fv.rel
-			if stale {
-				if release != nil {
-					release()
-				}
-				return
-			}
-			fv.dlActive = false
-			fv.dlCancel = nil
-			fv.dlAction = 0
-			bump(fv.dlRev)
-			if err != nil {
-				if release != nil {
-					release()
-				}
-				if !errors.Is(err, context.Canceled) {
-					a.showToast("下载文件失败：" + err.Error())
-				}
-				return
-			}
-			if actualStat.Mtime != 0 {
-				fv.dlCachedStat = actualStat
-				if !fv.isPreviewable() && fv.stat != actualStat {
-					fv.stat = actualStat
-					bump(fv.rev)
-				}
-			}
-			a.dispatchExportedFile(localPath, baseName, action, release)
+			a.finishInspectorDownload(
+				ch, ins, rel, fv, baseName, action, seq, fgen, cgen,
+				localPath, actualStat, release, err,
+			)
 		})
 	}()
+}
+
+func (a *App) finishInspectorDownload(
+	ch *chatSession, ins *mobileInspector, rel string, fv *mobileFileView,
+	baseName string, action fileExportAction, seq, fgen, cgen int,
+	localPath string, actualStat ws.FileStat, release func(), err error,
+) {
+	fromList := fv == nil
+	owns := a.connGen == cgen && ch.inspector == ins &&
+		ins.fileGen == fgen && ins.dl.seq == seq
+	if owns {
+		ins.dl.active = false
+		ins.dl.fromList = false
+		ins.dl.cancel = nil
+		ins.dl.rel = ""
+		bump(ins.dl.rev)
+	}
+	stillVisible := owns && a.current == ch && a.inspectorOpen.Peek() &&
+		a.inspectorTab.Peek() == mInspectorFilesTab &&
+		((fromList && ins.activeFile == "") || (!fromList && ins.activeFile == rel))
+	if !stillVisible {
+		if release != nil {
+			release()
+		}
+		return
+	}
+	if err != nil {
+		if release != nil {
+			release()
+		}
+		if !errors.Is(err, context.Canceled) {
+			a.showToast(formatDownloadError(err))
+		}
+		return
+	}
+	if actualStat.Mtime != 0 {
+		targetFV := fv
+		if targetFV == nil {
+			targetFV = ins.fileViews[rel]
+		}
+		if targetFV != nil {
+			targetFV.dlCachedStat = actualStat
+			// 仅在详情页已加载且确定为不可预览文件时同步展示大小，避免列表导出污染未加载或错误态的 Known 缓存。
+			if !fromList && targetFV.loaded && !targetFV.isPreviewable() &&
+				targetFV.stat.Mtime != 0 && targetFV.stat != actualStat {
+				targetFV.stat = actualStat
+				bump(targetFV.rev)
+			}
+		}
+	}
+	a.dispatchExportedFile(localPath, baseName, action, release)
 }
 
 func (a *App) dispatchExportedFile(
@@ -251,27 +329,33 @@ func (a *App) prepareDownloadedFile(
 	if err != nil {
 		return "", ws.FileStat{}, nil, err
 	}
-	target := cachedDownloadPath(root, cwd, rel, baseName, stat)
-
 	a.dlCache.mu.Lock()
-	if hitCachedDownload(target, stat.Size) {
-		release := a.dlCache.pinLocked(filepath.Dir(target))
-		a.dlCache.mu.Unlock()
-		return target, stat, release, nil
+	if stat.Mtime != 0 {
+		target := cachedDownloadPath(root, cwd, rel, baseName, stat)
+		if hitCachedDownload(target, stat.Size) {
+			release := a.dlCache.pinLocked(filepath.Dir(target))
+			a.dlCache.mu.Unlock()
+			return target, stat, release, nil
+		}
 	}
-	dir := filepath.Dir(target)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		a.dlCache.mu.Unlock()
-		return "", ws.FileStat{}, nil, err
+	tmp, err := os.CreateTemp(root, ".downloading-*")
+	var tmpPath string
+	if err == nil {
+		tmpPath = tmp.Name()
+		if a.dlCache.activeTmps == nil {
+			a.dlCache.activeTmps = make(map[string]struct{})
+		}
+		a.dlCache.activeTmps[tmpPath] = struct{}{}
 	}
-	tmp, err := os.CreateTemp(dir, ".downloading-*")
 	a.dlCache.mu.Unlock()
 	if err != nil {
 		return "", ws.FileStat{}, nil, err
 	}
-	tmpPath := tmp.Name()
 	cleanupTmp := true
 	defer func() {
+		a.dlCache.mu.Lock()
+		delete(a.dlCache.activeTmps, tmpPath)
+		a.dlCache.mu.Unlock()
 		if cleanupTmp {
 			_ = os.Remove(tmpPath)
 		}
@@ -400,6 +484,12 @@ func (a *App) pruneDownloadCacheLocked(root string, maxBytes int64) {
 	var total int64
 	for _, e := range entries {
 		if !e.IsDir() {
+			if strings.HasPrefix(e.Name(), ".downloading-") {
+				p := filepath.Join(root, e.Name())
+				if _, active := a.dlCache.activeTmps[p]; !active {
+					_ = os.Remove(p)
+				}
+			}
 			continue
 		}
 		dir := filepath.Join(root, e.Name())
@@ -409,10 +499,6 @@ func (a *App) pruneDownloadCacheLocked(root string, maxBytes int64) {
 		}
 		_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil || d.IsDir() {
-				return nil
-			}
-			if strings.HasPrefix(d.Name(), ".downloading-") {
-				b.busy = true
 				return nil
 			}
 			if info, infoErr := d.Info(); infoErr == nil {
@@ -457,4 +543,17 @@ func formatDownloadProgress(written, total, fallbackSize int64) string {
 		return fmt.Sprintf("正在下载 %s", ws.FormatBytes(written))
 	}
 	return "正在下载…"
+}
+
+func formatDownloadError(err error) string {
+	msg := strings.TrimSpace(err.Error())
+	if strings.HasPrefix(msg, "下载文件失败：") {
+		return msg
+	}
+	return "下载文件失败：" + msg
+}
+
+func formatListDownloadProgress(cwd, rel string, written, total int64) string {
+	name := path.Base(kit.CleanWorkspaceRel(cwd, rel))
+	return name + " · " + formatDownloadProgress(written, total, 0)
 }
