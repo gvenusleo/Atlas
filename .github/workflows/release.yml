@@ -98,3 +98,38 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.ATLAS_MYGO_UPDATER_PRIVATE_KEY }}
         run: go tool mygo build -platform "${{ matrix.platform }}" -upload
+
+  build-android:
+    needs: draft-release
+    name: Android
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: 构建 Android 安装包
+        shell: bash
+        env:
+          ATLAS_ANDROID_KEYSTORE_B64: ${{ secrets.ATLAS_ANDROID_KEYSTORE_B64 }}
+          MYGO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ATLAS_ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          : "${ATLAS_ANDROID_KEYSTORE_B64:?未配置 Android 签名密钥}"
+          : "${MYGO_ANDROID_KEYSTORE_PASSWORD:?未配置 Android 签名密钥密码}"
+          keystore=$(jq -er .android.keystore mygo.json)
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$ATLAS_ANDROID_KEYSTORE_B64" | base64 --decode > "$keystore"
+          go tool mygo build -platform android/arm64
+      - name: 上传安装包
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(jq -er .version mygo.json)
+          apk="build/android/atlas-${version}.apk"
+          test -f "$apk"
+          gh release upload "$GITHUB_REF_NAME" "$apk" --repo "$GITHUB_REPOSITORY" --clobber
