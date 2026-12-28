@@ -226,7 +226,7 @@ func (p *mermaidPreview) showCanvas(curView func() ui.Rect) {
 				}
 				return s.CursorGrab
 			}),
-		).OnPointer(func(ev ui.PointerEvent) {
+		).DragAxis(s.Horizontal, s.Vertical).OnPointer(func(ev ui.PointerEvent) {
 			switch ev.Kind {
 			case ui.PointerPress:
 				if ev.Button != 0 {
