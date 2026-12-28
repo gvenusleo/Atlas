@@ -286,7 +286,7 @@ func (a *App) imagePreviewOverlay() {
 				ui.Row().Style(s.Dynamic(func() s.Attr {
 					return s.Of(
 						s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(0),
-						s.Padding(safe.Get().Top+kit.Space3, kit.Space4, kit.Space3, kit.Space4),
+						s.Padding(safe.Get().Top+kit.Space2, kit.Space4, kit.Space2, kit.Space4),
 						s.Justify(s.End),
 					)
 				})).Children(func() {
@@ -359,13 +359,14 @@ func (a *App) mermaidSheetBody(job *kit.MermaidLayout) {
 	ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
 		sheetHeaderBar(title, nil, func() {
 			ui.Row().Style(s.Align(s.Center), s.Gap(kit.Space1), s.NoShrink(true)).Children(func() {
-				kit.CopyActionButton(func() string { return job.Source }, mCompactBtnH)
+				kit.CopyActionButton(func() string { return job.Source }, mCompactBtnH).
+					Style(s.Radius(kit.RadiusMD))
 				sheetDoneButton("完成", func() { a.mermaidOpen.Set(false) })
 			})
 		})
 		ui.Column().Style(
 			s.Grow(1), s.Width(s.Fill), s.MinHeight(0),
-			s.Padding(0, kit.Space4, kit.Space4, kit.Space4), s.Gap(kit.Space3),
+			s.Padding(0, kit.Space4, kit.Space6, kit.Space4), s.Gap(kit.Space3),
 		).Children(func() {
 			kit.Segmented(
 				"m-mermaid-mode", "图表显示方式", a.mermaidMode, len(labels),

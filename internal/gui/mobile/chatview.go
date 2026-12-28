@@ -539,13 +539,12 @@ func (a *App) mobileErrorBanner(ch *chatSession) {
 			ch.err = ""
 			bump(ch.rev)
 		}).Style(
-			s.Width(mBannerCloseSize), s.Height(mBannerCloseSize), s.Radius(kit.RadiusSM),
-			s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+			mCompactIconBtnStyle,
 			s.Hover(s.Background(kit.TokenFillDangerSubtle)),
 			s.Pressed(s.Background(kit.TokenFillDangerHover)),
 		).Children(func() {
 			ui.Icon(kit.CloseIcon).Style(
-				s.FontSize(kit.IconSM), s.TextColor(s.Palette.Danger),
+				s.FontSize(mIconSM), s.TextColor(s.Palette.Danger),
 			)
 		})
 	})
@@ -727,12 +726,7 @@ func (a *App) queuedPromptRow(ch *chatSession, q protocol.QueuedPrompt) {
 		}
 		ui.ButtonBase().OnClick(func() { a.deleteQueuedPrompt(ch, q) }).
 			Label("移除待发消息").
-			Style(
-				s.Width(mBannerCloseSize), s.Height(mBannerCloseSize), s.Radius(kit.RadiusSM),
-				s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-				s.Hover(s.Background(kit.TokenFillHover)),
-				s.Pressed(s.Background(kit.TokenFillPressed)),
-			).Children(func() {
+			Style(mCompactIconBtnStyle).Children(func() {
 			ui.Icon(kit.TrashIcon).Style(
 				s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted),
 			)
@@ -777,14 +771,10 @@ func (a *App) failedDraftRow(ch *chatSession, f failedDraft) {
 			s.Grow(1), s.MinWidth(0), s.FontSize(mCaptionSize), s.SingleLine(true),
 		)
 		if f.text != "" {
-			ui.ButtonBase().Label("复制文字").OnClick(func() { a.copyText(f.text) }).Style(
-				s.Width(mBannerCloseSize), s.Height(mBannerCloseSize), s.Radius(kit.RadiusSM),
-				s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-				s.Hover(s.Background(kit.TokenFillHover)),
-				s.Pressed(s.Background(kit.TokenFillPressed)),
-			).Children(func() {
+			ui.ButtonBase().Label("复制文字").OnClick(func() { a.copyText(f.text) }).
+				Style(mCompactIconBtnStyle).Children(func() {
 				ui.Icon(kit.CopyIcon).Style(
-					s.FontSize(kit.IconSM), s.TextColor(s.Palette.TextMuted),
+					s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted),
 				)
 			})
 		}
@@ -797,13 +787,9 @@ func (a *App) failedDraftRow(ch *chatSession, f failedDraft) {
 				a.restoreFailedDraft(ch, f, false)
 			}).Style(s.NoShrink(true))
 		})
-		ui.ButtonBase().Label("移除草稿").OnClick(func() { a.removeFailedDraft(ch, f) }).Style(
-			s.Width(mBannerCloseSize), s.Height(mBannerCloseSize), s.Radius(kit.RadiusSM),
-			s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-			s.Hover(s.Background(kit.TokenFillHover)),
-			s.Pressed(s.Background(kit.TokenFillPressed)),
-		).Children(func() {
-			ui.Icon(kit.TrashIcon).Style(s.FontSize(kit.IconSM), s.TextColor(s.Palette.TextMuted))
+		ui.ButtonBase().Label("移除草稿").OnClick(func() { a.removeFailedDraft(ch, f) }).
+			Style(mCompactIconBtnStyle).Children(func() {
+			ui.Icon(kit.TrashIcon).Style(s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted))
 		})
 	})
 }
@@ -1061,7 +1047,7 @@ func (a *App) composerAgentPill(ch *chatSession) {
 		ui.ButtonBase().Label("选择 Agent").OnClick(a.openAgentPicker).
 			Style(mStatusPillStyle).Children(func() {
 			ui.Icon(kit.AgentIcon(k.id, k.name)).Style(
-				s.FontSize(kit.IconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+				s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
 			)
 			ui.Text(k.name).Style(
 				s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),

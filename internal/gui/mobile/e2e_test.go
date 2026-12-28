@@ -2365,6 +2365,12 @@ func TestMobileConsistencyAndResilienceE2E(t *testing.T) {
 	waitForUI(t, tt, "展示未发送的草稿与追加按钮", func() bool {
 		return tt.HasText("未发送的草稿") && tt.HasText("追加到输入框")
 	})
+	appendRect, okAppend := tt.Find("追加到输入框")
+	removeRect, okRemove := tt.Find("移除草稿")
+	if !okAppend || !okRemove || appendRect.H != 36 || removeRect.H != appendRect.H {
+		t.Fatalf("退回草稿行操作按钮应统一为 36 DIP，实际：追加=%.1f 移除=%.1f",
+			appendRect.H, removeRect.H)
+	}
 	if err := tt.Click("移除草稿"); err != nil {
 		t.Fatalf("移除草稿失败：%v", err)
 	}
@@ -2425,6 +2431,11 @@ func TestMobileConsistencyAndResilienceE2E(t *testing.T) {
 	waitForUI(t, tt, "展开连接详情后展示连接地址与证书指纹", func() bool {
 		return tt.HasText("连接地址") && tt.HasText("TLS 证书指纹")
 	})
+	copyURLRect, okCopyURL := tt.Find("复制连接地址")
+	if !okCopyURL || copyURLRect.H != 36 {
+		t.Fatalf("连接详情行内复制按钮应为 36 DIP 紧凑尺寸，实际：ok=%v rect=%+v",
+			okCopyURL, copyURLRect)
+	}
 	if err := tt.Click("连接详情"); err != nil {
 		t.Fatalf("收起连接详情失败：%v", err)
 	}
@@ -2439,6 +2450,11 @@ func TestMobileConsistencyAndResilienceE2E(t *testing.T) {
 	waitForUI(t, tt, "展开重新配对后展示扫码与智能粘贴按钮", func() bool {
 		return tt.HasText("收起配对") && tt.HasText("扫码配对") && tt.HasExactText("粘贴")
 	})
+	scanRect, okScan := tt.Find("扫码配对")
+	if !okScan || disRect.H != 44 || repRect.H != 44 || scanRect.H != 44 {
+		t.Fatalf("远程连接卡片主按钮高度应统一为 44 DIP，实际：断开=%.1f 重新配对=%.1f 扫码=%.1f",
+			disRect.H, repRect.H, scanRect.H)
+	}
 	if err := tt.Focus(mobilePairPlaceholder); err != nil {
 		t.Fatalf("聚焦配对码输入框失败：%v", err)
 	}
@@ -3502,6 +3518,12 @@ func TestMobileSideChatJourney(t *testing.T) {
 		return tt.HasText("只读并行 · 不写入主历史") && tt.HasText("手机空白旁白答复")
 	})
 	tt.Advance(400 * time.Millisecond)
+	clearRect, okClear := tt.Find("清空旁白")
+	closeRect, okClose := tt.Find("收起")
+	if !okClear || !okClose || clearRect.H != closeRect.H || clearRect.H != 36 {
+		t.Fatalf("旁白 Sheet 顶栏清空与收起按钮高度应统一为 36 DIP，实际：清空=%.1f 收起=%.1f",
+			clearRect.H, closeRect.H)
+	}
 
 	// 2. 收起 Sheet 后显示折叠条且顶栏菜单出现（草稿菜单不含重命名），再清空并发送主消息。
 	if err := tt.Click("收起"); err != nil {

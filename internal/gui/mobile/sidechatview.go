@@ -79,9 +79,9 @@ func (a *App) sideChatSheetHeader(ch *chatSession) {
 				ui.Show(hasContent, func() {
 					ui.ButtonBase().Key("m-side-clear").Label("清空旁白").
 						OnClick(func() { a.clearSideChat(ch) }).
-						Style(mIconButtonStyle).Children(func() {
+						Style(mCompactIconBtnStyle).Children(func() {
 						ui.Icon(kit.TrashIcon).Style(
-							s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted),
+							s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted),
 						)
 					})
 				})
