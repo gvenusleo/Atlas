@@ -41,15 +41,16 @@ type drawerSample struct {
 
 // drawerDrag 跟踪单轴水平拖拽位置与速度，供抽屉拖开与拖关共用。
 type drawerDrag struct {
-	c        *ui.Context
-	at       *ui.Signal[float32]
-	dragging *ui.Signal[bool]
-	bounds   func() (lo, hi float32)
-	release  func(pos, velocity float32, canceled bool)
-	start    float32
-	lo, hi   float32
-	samples  [4]drawerSample
-	n        int
+	c         *ui.Context
+	at        *ui.Signal[float32]
+	dragging  *ui.Signal[bool]
+	bounds    func() (lo, hi float32)
+	release   func(pos, velocity float32, canceled bool)
+	start     float32
+	lo, hi    float32
+	samples   [4]drawerSample
+	n         int
+	hostTimed bool
 }
 
 func newDrawerDrag(c *ui.Context) *drawerDrag {
@@ -60,9 +61,16 @@ func newDrawerDrag(c *ui.Context) *drawerDrag {
 	}
 }
 
+func (d *drawerDrag) sampleTime(ev ui.PointerEvent) (time.Time, bool) {
+	if ev.Time > 0 {
+		return time.Unix(0, int64(ev.Time*float64(time.Millisecond))), true
+	}
+	return d.c.Now(), false
+}
+
 func (d *drawerDrag) pointer(ev ui.PointerEvent) {
 	v := ev.Window.X
-	now := d.c.Now()
+	now, hostTimed := d.sampleTime(ev)
 	switch ev.Kind {
 	case ui.PointerPress:
 		if ev.Button != 0 {
@@ -74,23 +82,23 @@ func (d *drawerDrag) pointer(ev ui.PointerEvent) {
 			d.lo, d.hi = d.bounds()
 		}
 		d.n = 0
-		d.sample(now, v)
+		d.sample(now, hostTimed, v)
 		d.dragging.Set(true)
 	case ui.PointerMove:
 		if !d.dragging.Peek() {
 			return
 		}
-		d.sample(now, v)
+		d.sample(now, hostTimed, v)
 		d.at.Set(drawerBand(v-d.start, d.lo, d.hi))
 	case ui.PointerRelease, ui.PointerCancel:
 		if !d.dragging.Peek() {
 			return
 		}
-		d.sample(now, v)
 		pos := d.at.Peek()
 		vel := float32(0)
 		canceled := ev.Kind == ui.PointerCancel
 		if !canceled {
+			d.sample(now, hostTimed, v)
 			vel = d.velocity(now)
 		}
 		d.dragging.Set(false)
@@ -106,7 +114,12 @@ func (d *drawerDrag) stop() {
 	d.at.Set(0)
 }
 
-func (d *drawerDrag) sample(t time.Time, v float32) {
+// sample 按宿主时间戳（PointerEvent.Time）记录采样，避免批送历史触控点被算作高速甩动；
+// 无宿主时间戳时回退到窗口时钟，且两套时钟的采样不混用。
+func (d *drawerDrag) sample(t time.Time, hostTimed bool, v float32) {
+	if hostTimed != d.hostTimed {
+		d.n, d.hostTimed = 0, hostTimed
+	}
 	copy(d.samples[1:], d.samples[:len(d.samples)-1])
 	d.samples[0] = drawerSample{t, v}
 	d.n = min(d.n+1, len(d.samples))

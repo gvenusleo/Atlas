@@ -9,7 +9,7 @@ require (
 	github.com/caelyreth/untie v0.5.3
 	github.com/coder/acp-go-sdk v0.20.1-0.20261124145003-35272678141a
 	github.com/coder/websocket v1.8.17
-	github.com/egoist/mygo v1.0.0-beta.16.0.20261225080721-0d591cca4b11
+	github.com/egoist/mygo v1.0.0-beta.17.0.20261228020115-a8d01c59bfef
 	github.com/firede/limu v0.6.0
 	github.com/gvenusleo/mygo-pdf v0.7.0
 	github.com/openai/openai-go/v3 v3.111.0
@@ -34,7 +34,7 @@ require (
 	github.com/go-typeset/bidi v0.3.1 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/invopop/jsonschema v0.14.0 // indirect
-	github.com/klauspost/compress v1.18.6 // indirect
+	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/ncruces/go-strftime v1.1.0 // indirect
 	github.com/pb33f/ordered-map/v2 v2.3.1 // indirect
