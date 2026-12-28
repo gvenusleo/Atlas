@@ -52,7 +52,7 @@ func (a *App) settingsTopBar(scroll *ui.ScrollState) {
 		ui.ButtonBase().Label("返回").OnClick(a.closeSettings).
 			Style(mIconButtonStyle).Children(func() {
 			ui.Icon(kit.ChevronLeftIcon).Style(
-				s.FontSize(mIconLG), s.TextColor(s.Palette.Text),
+				s.FontSize(mIconMD), s.TextColor(s.Palette.Text),
 			)
 		})
 		ui.Text("设置").Style(
@@ -193,20 +193,20 @@ func (a *App) pairedRemoteActions() {
 
 	ui.DynamicOn(mode, func(m actionMode) {
 		if m.authRevoked {
-			mSegmentButton(kit.BtnPrimary, nil, repairLabel, false, toggleRepair).
+			mButton(kit.BtnPrimary, nil, repairLabel, false, toggleRepair).
 				Style(s.Width(s.Fill))
 			return
 		}
 		ui.Row().Style(s.Width(s.Fill), s.Gap(kit.Space2)).Children(func() {
 			if m.connected {
-				mSegmentButton(kit.BtnSecondary, nil, "断开", false, a.disconnect).
+				mButton(kit.BtnSecondary, nil, "断开", false, a.disconnect).
 					Style(equalHalf)
 			} else {
-				mSegmentButton(
+				mButton(
 					kit.BtnPrimary, kit.RotateCCWIcon, reconnectLabel, connecting, a.connectCurrent,
 				).Style(equalHalf)
 			}
-			mSegmentButton(kit.BtnSecondary, nil, repairLabel, false, toggleRepair).
+			mButton(kit.BtnSecondary, nil, repairLabel, false, toggleRepair).
 				Style(equalHalf)
 		})
 	})
@@ -363,7 +363,7 @@ func (a *App) copyableMetaRow(label, display, raw string) {
 			)
 		})
 		ui.ButtonBase().Label("复制" + label).OnClick(func() { a.copyText(raw) }).
-			Style(mIconButtonStyle).Children(func() {
+			Style(mCompactIconBtnStyle).Children(func() {
 			ui.Icon(kit.CopyIcon).Style(
 				s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted),
 			)
@@ -377,7 +377,7 @@ func (a *App) clearPairingConfirmSheet() {
 		Label:   "确认清除配对",
 	}, func() {
 		ui.Column().Style(
-			s.Width(s.Fill), s.Padding(kit.Space4, kit.Space4, kit.Space6, kit.Space4),
+			s.Width(s.Fill), s.Padding(kit.Space2, kit.Space4, kit.Space6, kit.Space4),
 			s.Gap(kit.Space3),
 		).Children(func() {
 			ui.Text("清除配对信息？").Style(s.FontSize(mHeadingSize), s.FontWeight(s.Semibold))
@@ -429,7 +429,7 @@ func (a *App) scannerOverlay() {
 				ui.Row().Style(s.Dynamic(func() s.Attr {
 					return s.Of(
 						s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(0),
-						s.Padding(safe.Get().Top+kit.Space3, kit.Space4, kit.Space3, kit.Space4),
+						s.Padding(safe.Get().Top+kit.Space2, kit.Space4, kit.Space2, kit.Space4),
 						s.Align(s.Center), s.Justify(s.SpaceBetween),
 						s.Background(kit.OnMediaOverlayBg()),
 					)

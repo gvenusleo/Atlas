@@ -33,9 +33,8 @@ const (
 	mComposerBtn       = 36  // 输入卡 `+` 与发送/停止圆按钮直径
 	mSegmentHeight     = 40  // 分段选择与次级操作按钮高度
 	mButtonHeight      = 44  // 表单主操作按钮与主输入框高度
-	mInputHeight       = 40  // 搜索框与紧凑表单按钮高度
+	mInputHeight       = 40  // 顶栏中心控件、搜索框与紧凑表单按钮高度
 	mCompactBtnH       = 36  // 横幅、浮层顶栏与待发队列紧凑按钮高度
-	mBannerCloseSize   = 32  // 横幅关闭与队列移除小按钮边长
 	mJumpBtnSize       = 40  // 回到最新浮动圆按钮直径
 	mListFadeH         = 16  // 对话列表上下边缘渐隐高度
 	mStatusFadeW       = 24  // 底栏环境横向滚动条左右边缘渐隐宽度（对齐桌面端 tabFade）
@@ -51,12 +50,11 @@ const (
 
 	mInspectorDefaultW = 390 // 抽屉首帧未测得视口宽时的默认宽度
 	mInspectorSegW     = 84  // 工作区顶栏「更改 / 文件」分段单项宽
-	mInspectorSegH     = 32  // 工作区顶栏分段控件高度（对齐 mPillHeight）
-	mInspectorBarH     = 28  // 更改工具栏控件与统计徽标统一高度（对齐 kit.ControlHeightMD）
+	mInspectorSegH     = 34  // 工作区顶栏分段单项高（含轨道 2px 内边距与 1px 边框后外框对齐 mInputHeight）
+	mInspectorBarH     = 32  // 更改工具栏控件与统计徽标统一高度（对齐 mPillHeight）
 	mTreeRowH          = 36  // 更改与文件目录树紧凑行高
 	mBadgeHeight       = 24  // 更改详情顶栏增删徽标高度
 	mRowBadgeH         = 20  // 更改列表紧凑行尾增删徽标高度
-	mDiffFooterIconBtn = 36  // 更改详情底栏紧凑纯图标导航按钮边长
 	mDiffImageMaxH     = 280 // 更改对比图片卡片预览最大高度
 	mFileImageMaxH     = 420 // 文件图片预览最大高度
 	mImageMinW         = 160 // 预览图片最小宽度下限
@@ -130,7 +128,7 @@ var (
 	)
 
 	mTitleMenuButtonStyle = s.Of(
-		s.Height(mTouchTarget), s.Padding(0, kit.Space2), s.Radius(kit.RadiusMD),
+		s.Height(mInputHeight), s.Padding(0, kit.Space2), s.Radius(kit.RadiusMD),
 		s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center), s.Gap(kit.Space1),
 		s.MinWidth(0), s.MaxWidth(s.Percent(100)), s.NoShrink(false), s.Shrink(1),
 		s.Hover(s.Background(kit.TokenFillHover)),
@@ -138,7 +136,7 @@ var (
 	)
 
 	mCompactIconBtnStyle = s.Of(
-		s.Width(mDiffFooterIconBtn), s.Height(mDiffFooterIconBtn), s.Radius(kit.RadiusMD),
+		s.Width(mCompactBtnH), s.Height(mCompactBtnH), s.Radius(kit.RadiusMD),
 		s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
 		s.Hover(s.Background(kit.TokenFillHover)),
 		s.Pressed(s.Background(kit.TokenFillPressed)),

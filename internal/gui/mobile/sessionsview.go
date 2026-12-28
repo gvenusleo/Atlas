@@ -579,7 +579,7 @@ func (a *App) renameSheet() {
 			return a.renameBusy.Get() || a.client == nil
 		}
 		ui.Column().Style(
-			s.Width(s.Fill), s.Padding(kit.Space4, kit.Space4, kit.Space6, kit.Space4),
+			s.Width(s.Fill), s.Padding(kit.Space2, kit.Space4, kit.Space6, kit.Space4),
 			s.Gap(kit.Space3),
 		).Children(func() {
 			ui.Text("重命名会话").Style(s.FontSize(mHeadingSize), s.FontWeight(s.Semibold))
@@ -625,7 +625,7 @@ func (a *App) deleteConfirmSheet() {
 				action = "从列表移除"
 			}
 			ui.Column().Style(
-				s.Width(s.Fill), s.Padding(kit.Space4, kit.Space4, kit.Space6, kit.Space4),
+				s.Width(s.Fill), s.Padding(kit.Space2, kit.Space4, kit.Space6, kit.Space4),
 				s.Gap(kit.Space3),
 			).Children(func() {
 				ui.Text(title).Style(s.FontSize(mHeadingSize), s.FontWeight(s.Semibold))

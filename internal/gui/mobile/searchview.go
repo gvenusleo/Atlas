@@ -91,7 +91,7 @@ func (a *App) searchEmptyState(hasQuery bool) {
 		msg = "没有匹配的会话"
 		hint = ""
 		actions = func() {
-			mCompactButton(kit.BtnSecondary, nil, "清空搜索", false, func() {
+			mSegmentButton(kit.BtnSecondary, nil, "清空搜索", false, func() {
 				a.searchQuery.Set("")
 			})
 		}

@@ -146,9 +146,7 @@ func (a *App) inspectorFilesListBody(
 			s.Width(s.Fill), s.NoShrink(true),
 			s.Padding(kit.Space3, kit.Space4, kit.Space2, kit.Space4),
 		).Children(func() {
-			mSearchField(ins.fileFilter, "搜索工作区文件…", "搜索工作区文件").Style(
-				s.Height(mCompactBtnH), s.Radius(kit.RadiusSM),
-			)
+			mSearchField(ins.fileFilter, "搜索工作区文件…", "搜索工作区文件")
 		})
 		ui.Show(func() bool {
 			return strings.TrimSpace(ins.fileFilter.Get()) != ""

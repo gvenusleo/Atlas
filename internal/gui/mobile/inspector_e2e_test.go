@@ -94,7 +94,7 @@ func TestMobileInspectorDrawerChangesAndFiles(t *testing.T) {
 	})
 
 	// 1. 打开全宽更改抽屉、切换范围、导航上下文件并引用到输入框。
-	verifyMobileChangesFlow(t, tt)
+	inspectorSegH := verifyMobileChangesFlow(t, tt)
 
 	// 2. 长按「工作区」直达文件抽屉：目录树、搜索防抖关抽屉不卡死、Markdown 预览/源码与磁盘刷新。
 	verifyMobileFilesFlow(t, tt, repo)
@@ -103,15 +103,21 @@ func TestMobileInspectorDrawerChangesAndFiles(t *testing.T) {
 	if err := tt.Click("发送"); err != nil {
 		t.Fatalf("发送引用消息失败：%v", err)
 	}
+	var titleRect ui.Rect
 	waitForUI(t, tt, "引用消息成功发送并显示居中会话操作标题", func() bool {
 		leftRect, hasNav := tt.Find("会话列表")
-		titleRect, hasTitleMenu := tt.Find("会话操作")
+		var hasTitleMenu bool
+		titleRect, hasTitleMenu = tt.Find("会话操作")
 		rightRect, hasWork := tt.Find("工作区")
 		return hasNav && hasTitleMenu && hasWork &&
 			titleRect.X >= leftRect.X+leftRect.W &&
 			titleRect.X+titleRect.W <= rightRect.X &&
 			tt.HasText("@src/main.go") && tt.HasText("@README.md") && tt.HasText("已收到")
 	})
+	if titleRect.H != 40 || inspectorSegH != titleRect.H {
+		t.Fatalf("会话顶栏标题按钮与右侧面板分段控件外框高度应统一为 40 DIP，实际：标题=%.1f 分段=%.1f",
+			titleRect.H, inspectorSegH)
+	}
 
 	// 4. 在抽屉保持打开态时断连并重启服务端，验证自动重连后抽屉自动刷新出新增改动。
 	verifyMobileInspectorOpenReconnect(t, tt, stack, repo)
@@ -119,18 +125,30 @@ func TestMobileInspectorDrawerChangesAndFiles(t *testing.T) {
 	assertReactiveHealth(t, tt)
 }
 
-func verifyMobileChangesFlow(t *testing.T, tt *ui.Tester) {
+func verifyMobileChangesFlow(t *testing.T, tt *ui.Tester) float32 {
 	t.Helper()
 	if err := tt.Click("工作区"); err != nil {
 		t.Fatalf("点击工作区入口失败：%v", err)
 	}
 	tt.Advance(250 * time.Millisecond)
+	var segRect ui.Rect
 	waitForUI(t, tt, "右侧全宽更改抽屉加载工作区变更列表", func() bool {
 		closeBtn, hasClose := tt.Find("关闭工作区面板")
 		refreshBtn, hasRefresh := tt.Find("刷新")
-		return hasClose && hasRefresh && closeBtn.X < 20 && refreshBtn.X+refreshBtn.W > 370 &&
+		var hasSeg bool
+		segRect, hasSeg = tt.Find("工作区面板")
+		return hasClose && hasRefresh && hasSeg &&
+			closeBtn.X < 20 && refreshBtn.X+refreshBtn.W > 370 &&
 			tt.HasText("README.md") && tt.HasText("main.go")
 	})
+	scopeRect, okScope := tt.Find("审阅范围：未提交")
+	flatRect, okFlat := tt.Find("切换为平铺列表")
+	changeFilterRect, okFilter := tt.Find("筛选更改路径")
+	if !okScope || !okFlat || !okFilter ||
+		scopeRect.H != 32 || flatRect.H != 32 || changeFilterRect.H != 40 {
+		t.Fatalf("更改工具栏高度不符预期，实际：范围=%.1f 平铺=%.1f 筛选=%.1f",
+			scopeRect.H, flatRect.H, changeFilterRect.H)
+	}
 
 	// 点开 README.md（位于列表末尾）并用底栏「上一个文件」切到 src/main.go，再点返回确认热区不挡住返回按钮。
 	if err := tt.Click("README.md"); err != nil {
@@ -181,6 +199,7 @@ func verifyMobileChangesFlow(t *testing.T, tt *ui.Tester) {
 		_, hasBack := tt.Find("返回更改列表")
 		return !hasBack && strings.Contains(composerValue(tt), "@src/main.go")
 	})
+	return segRect.H
 }
 
 func verifyMobileFilesFlow(t *testing.T, tt *ui.Tester, repo string) {
@@ -201,6 +220,11 @@ func verifyMobileFilesFlow(t *testing.T, tt *ui.Tester, repo string) {
 		_, hasReadme := tt.Find("README.md")
 		return hasSrc && hasReadme
 	})
+	fileSearchRect, okFileSearch := tt.Find("搜索工作区文件")
+	if !okFileSearch || fileSearchRect.H != 40 {
+		t.Fatalf("文件面板搜索框高度应统一为 40 DIP，实际：ok=%v rect=%+v",
+			okFileSearch, fileSearchRect)
+	}
 	if err := tt.Click("src"); err != nil {
 		t.Fatalf("展开 src 目录失败：%v", err)
 	}

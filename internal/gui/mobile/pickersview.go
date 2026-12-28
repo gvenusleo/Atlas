@@ -459,7 +459,7 @@ func (a *App) configPickerBody() {
 
 func (a *App) configPickerEmpty(msg string) {
 	kit.PanelEmpty(kit.SettingsIcon, msg, "", mIconLG, mUISize, mCaptionSize, func() {
-		mCompactButton(kit.BtnSecondary, nil, "关闭", false, func() {
+		mSegmentButton(kit.BtnSecondary, nil, "关闭", false, func() {
 			a.configPickerOpen.Set(false)
 		})
 	})

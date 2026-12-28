@@ -169,9 +169,7 @@ func (a *App) inspectorChangeToolbar(ch *chatSession, ins *mobileInspector) {
 				ins.changeListRev.Get()
 				return len(ins.set.Files) > 0
 			}, func() {
-				mSearchField(ins.changeFilter, "筛选更改路径…", "筛选更改路径").Style(
-					s.Height(mCompactBtnH), s.Radius(kit.RadiusSM),
-				)
+				mSearchField(ins.changeFilter, "筛选更改路径…", "筛选更改路径")
 			})
 		})
 	})
