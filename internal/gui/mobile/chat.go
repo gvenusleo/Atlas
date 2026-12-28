@@ -1457,7 +1457,11 @@ func (a *App) copyText(text string) {
 	if strings.TrimSpace(text) == "" {
 		return
 	}
-	mygo.Clipboard.WriteText(text)
+	if a.writeClipboard != nil {
+		a.writeClipboard(text)
+	} else {
+		mygo.Clipboard.WriteText(text)
+	}
 	mygo.Haptics.Light()
 	a.showToast("已复制到剪贴板")
 }

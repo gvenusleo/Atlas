@@ -549,6 +549,9 @@ func (a *App) renderMenuActionRow(idx int, act menuAction) {
 		btn.Disabled(act.disabled)
 	}
 	btn.OnClick(func() {
+		if !a.menuOpen.Peek() {
+			return
+		}
 		a.menuOpen.Set(false)
 		if act.onTap != nil {
 			act.onTap()

@@ -13,6 +13,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1265,6 +1267,503 @@ func TestMobileInspectorFileExportAndDownload(t *testing.T) {
 	if mdSave.name != "README.md" || string(mdSave.data) != mdPayload {
 		t.Fatalf("Markdown 导出结果异常：name=%q data=%q", mdSave.name, string(mdSave.data))
 	}
+
+	assertReactiveHealth(t, tt)
+}
+
+func TestMobileInspectorListLongPressMenusAndExport(t *testing.T) {
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "ok")
+	}))
+	t.Cleanup(llm.Close)
+
+	stack := setupRemoteStack(t, llm.URL)
+	repo := stack.homeDir
+	setupMobileGitRepo(t, repo)
+	writeRepoFile(t, repo, "removed.txt", "to be deleted\n")
+	runMobileGit(t, repo, "add", "removed.txt")
+	runMobileGit(t, repo, "commit", "-m", "添加待删文件", "--", "removed.txt")
+	if err := os.Remove(filepath.Join(repo, "removed.txt")); err != nil {
+		t.Fatal(err)
+	}
+	pdfPayload := []byte("%PDF-1.4\nlist-direct-export\n%%EOF\n")
+	writeRepoFile(t, repo, "manual.pdf", string(pdfPayload))
+
+	app, tt := mountMobileApp(t)
+	cacheDir := t.TempDir()
+	app.SetDownloadCacheDir(func() (string, error) { return cacheDir, nil })
+
+	type exportCall struct {
+		path string
+		name string
+		data []byte
+	}
+	var mu sync.Mutex
+	var openCalls, saveCalls []exportCall
+	var copied []string
+	app.SetWriteClipboard(func(text string) {
+		mu.Lock()
+		copied = append(copied, text)
+		mu.Unlock()
+	})
+	app.SetOpenLocalFile(func(p string) error {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		openCalls = append(openCalls, exportCall{path: p, data: data})
+		mu.Unlock()
+		return nil
+	})
+	app.SetSaveLocalFile(func(p, name string) (string, error) {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return "", err
+		}
+		mu.Lock()
+		saveCalls = append(saveCalls, exportCall{path: p, name: name, data: data})
+		mu.Unlock()
+		return filepath.Join(cacheDir, "saved-"+name), nil
+	})
+
+	pairFromLanding(t, tt, stack.newPairingURI(t))
+	waitForUI(t, tt, "顶栏工作区入口出现", func() bool {
+		_, ok := tt.Find("工作区")
+		return ok
+	})
+
+	// 1. 文件树目录行长按：展示引用与复制路径，不展示导出项；引用目录回填 @src。
+	longPressLabel(t, tt, "工作区")
+	waitForUI(t, tt, "长按工作区弹出直达菜单", func() bool {
+		_, ok := tt.Find("文件")
+		return ok
+	})
+	if err := tt.Click("文件"); err != nil {
+		t.Fatalf("进入文件页签失败：%v", err)
+	}
+	tt.Advance(350 * time.Millisecond)
+	waitForUI(t, tt, "文件树加载 src 与 manual.pdf", func() bool {
+		_, hasSrc := tt.Find("src")
+		_, hasPDF := tt.Find("manual.pdf")
+		return hasSrc && hasPDF
+	})
+	longPressLabel(t, tt, "src")
+	waitForUI(t, tt, "长按目录行弹出只读操作菜单", func() bool {
+		_, hasQuote := tt.Find("引用到输入框")
+		_, hasDirName := tt.Find("复制目录名")
+		_, hasRel := tt.Find("复制相对路径")
+		_, hasAbs := tt.Find("复制绝对路径")
+		_, hasOpen := tt.Find("用其他应用打开")
+		return hasQuote && hasDirName && hasRel && hasAbs && !hasOpen
+	})
+	if err := tt.Click("引用到输入框"); err != nil {
+		t.Fatalf("目录长按引用失败：%v", err)
+	}
+	tt.Advance(400 * time.Millisecond)
+	waitForUI(t, tt, "目录引用关闭抽屉并回填 @src", func() bool {
+		_, hasSearch := tt.Find("搜索工作区文件")
+		return !hasSearch && strings.Contains(composerValue(tt), "@src")
+	})
+
+	// 2. 文件树文件行长按：不进入详情页直接复制路径与流式下载外部打开。
+	if err := tt.Click("工作区"); err != nil {
+		t.Fatalf("重开工作区失败：%v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	waitForUI(t, tt, "文件树显示 manual.pdf", func() bool {
+		_, ok := tt.Find("manual.pdf")
+		return ok
+	})
+	longPressLabel(t, tt, "manual.pdf")
+	waitForUI(t, tt, "长按文件行弹出含导出与复制的操作菜单", func() bool {
+		_, hasOpen := tt.Find("用其他应用打开")
+		_, hasSave := tt.Find("保存到本机")
+		_, hasRel := tt.Find("复制相对路径")
+		_, hasName := tt.Find("复制文件名")
+		return hasOpen && hasSave && hasRel && hasName
+	})
+	if err := tt.Click("复制相对路径"); err != nil {
+		t.Fatalf("点击复制相对路径失败：%v", err)
+	}
+	waitForUI(t, tt, "复制相对路径提示已复制到剪贴板", func() bool {
+		return tt.HasText("已复制到剪贴板")
+	})
+	tt.Advance(450 * time.Millisecond)
+
+	longPressLabel(t, tt, "manual.pdf")
+	waitForUI(t, tt, "长按 manual.pdf 弹出复制绝对路径", func() bool {
+		_, hasAbs := tt.Find("复制绝对路径")
+		return hasAbs
+	})
+	if err := tt.Click("复制绝对路径"); err != nil {
+		t.Fatalf("点击复制绝对路径失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	mu.Lock()
+	gotCopied := slices.Clone(copied)
+	mu.Unlock()
+	wantAbs := filepath.Join(repo, "manual.pdf")
+	if len(gotCopied) != 2 || gotCopied[0] != "manual.pdf" || gotCopied[1] != wantAbs {
+		t.Fatalf("复制路径结果异常：got=%q want=[manual.pdf %s]", gotCopied, wantAbs)
+	}
+
+	longPressLabel(t, tt, "manual.pdf")
+	waitForUI(t, tt, "再次长按 manual.pdf 弹出操作菜单", func() bool {
+		_, hasOpen := tt.Find("用其他应用打开")
+		return hasOpen
+	})
+	if err := tt.Click("用其他应用打开"); err != nil {
+		t.Fatalf("列表长按点击用其他应用打开失败：%v", err)
+	}
+	waitForUI(t, tt, "不进详情页直接完成 manual.pdf 下载并外部打开", func() bool {
+		mu.Lock()
+		n := len(openCalls)
+		mu.Unlock()
+		_, inDetail := tt.Find("返回文件列表")
+		return n == 1 && !inDetail
+	})
+	mu.Lock()
+	gotPDF := openCalls[0]
+	mu.Unlock()
+	if filepath.Base(gotPDF.path) != "manual.pdf" || !bytes.Equal(gotPDF.data, pdfPayload) {
+		t.Fatalf("列表直接打开内容异常：path=%q len=%d", gotPDF.path, len(gotPDF.data))
+	}
+
+	// 3. 文件搜索结果行长按：不进详情页直接保存到本机。
+	if err := tt.Focus("搜索工作区文件"); err != nil {
+		t.Fatalf("聚焦文件搜索框失败：%v", err)
+	}
+	tt.Type("main.go")
+	tt.Advance(300 * time.Millisecond)
+	waitForUI(t, tt, "搜索结果出现 src/main.go", func() bool {
+		_, ok := tt.Find("src/main.go")
+		return ok
+	})
+	longPressLabel(t, tt, "src/main.go")
+	waitForUI(t, tt, "长按搜索结果弹出操作菜单", func() bool {
+		_, hasSave := tt.Find("保存到本机")
+		return hasSave
+	})
+	if err := tt.Click("保存到本机"); err != nil {
+		t.Fatalf("搜索结果长按点击保存到本机失败：%v", err)
+	}
+	waitForUI(t, tt, "搜索结果直接保存 src/main.go 成功", func() bool {
+		mu.Lock()
+		n := len(saveCalls)
+		mu.Unlock()
+		_, inDetail := tt.Find("返回文件列表")
+		return n == 1 && !inDetail && tt.HasText("已保存到本机")
+	})
+	mu.Lock()
+	gotMain := saveCalls[0]
+	mu.Unlock()
+	if gotMain.name != "main.go" || !strings.Contains(string(gotMain.data), `println("v2")`) {
+		t.Fatalf("搜索结果直接保存内容异常：name=%q data=%q", gotMain.name, string(gotMain.data))
+	}
+	tt.Advance(450 * time.Millisecond)
+
+	// 4. 更改列表（树状与平铺）长按：目录行可复制目录名、已删除文件禁用「在文件面板打开」、存在文件可直达文件面板。
+	if err := tt.Click("更改"); err != nil {
+		t.Fatalf("切换到更改页签失败：%v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	waitForUI(t, tt, "更改列表加载 src 目录、removed.txt 与 src/main.go", func() bool {
+		_, hasSrc := tt.Find("src")
+		_, hasRemoved := tt.Find("removed.txt")
+		_, hasMain := tt.Find("src/main.go")
+		return hasSrc && hasRemoved && hasMain
+	})
+	longPressLabel(t, tt, "src")
+	waitForUI(t, tt, "更改树目录行长按弹出操作菜单", func() bool {
+		_, hasQuote := tt.Find("引用到输入框")
+		_, hasDirName := tt.Find("复制目录名")
+		_, hasOpen := tt.Find("在文件面板打开")
+		return hasQuote && hasDirName && !hasOpen
+	})
+	if err := tt.Click("复制目录名"); err != nil {
+		t.Fatalf("更改树目录行点击复制目录名失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	mu.Lock()
+	lastCopied := copied[len(copied)-1]
+	mu.Unlock()
+	if lastCopied != "src" {
+		t.Fatalf("更改树目录名复制异常：got=%q want=%q", lastCopied, "src")
+	}
+
+	longPressLabel(t, tt, "removed.txt")
+	waitForUI(t, tt, "已删除更改项长按菜单中在文件面板打开置灰禁用", func() bool {
+		openInfo, hasOpen := tt.AccessNamed("在文件面板打开")
+		_, hasQuote := tt.Find("引用到输入框")
+		return hasOpen && openInfo.Disabled && hasQuote
+	})
+	if err := tt.Click("引用到输入框"); err != nil {
+		t.Fatalf("已删除更改项点击引用失败：%v", err)
+	}
+	tt.Advance(400 * time.Millisecond)
+	waitForUI(t, tt, "更改项引用回填 @removed.txt", func() bool {
+		return strings.Contains(composerValue(tt), "@removed.txt")
+	})
+
+	if err := tt.Click("工作区"); err != nil {
+		t.Fatalf("重开工作区抽屉失败：%v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	waitForUI(t, tt, "回到更改列表", func() bool {
+		_, ok := tt.Find("切换为平铺列表")
+		return ok
+	})
+	if err := tt.Click("切换为平铺列表"); err != nil {
+		t.Fatalf("切换为平铺列表失败：%v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	longPressLabel(t, tt, "src/main.go")
+	waitForUI(t, tt, "平铺更改项长按弹出菜单且在文件面板打开可用", func() bool {
+		openInfo, hasOpen := tt.AccessNamed("在文件面板打开")
+		return hasOpen && !openInfo.Disabled
+	})
+	if err := tt.Click("在文件面板打开"); err != nil {
+		t.Fatalf("点击在文件面板打开失败：%v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	waitForUI(t, tt, "从更改列表长按直达文件面板展示 src/main.go 详情", func() bool {
+		_, hasBack := tt.Find("返回文件列表")
+		return hasBack && tt.HasText("main.go") && tt.HasText("只读")
+	})
+
+	assertReactiveHealth(t, tt)
+}
+
+func TestMobileInspectorListExportEdgeCases(t *testing.T) {
+	llm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "ok")
+	}))
+	t.Cleanup(llm.Close)
+
+	stack := setupRemoteStack(t, llm.URL)
+	repo := stack.homeDir
+	setupMobileGitRepo(t, repo)
+	writeRepoFile(t, repo, "recover.txt", string([]byte{0x00, 0x01, 0x02, 0xff}))
+	writeRepoFile(t, repo, "vanish.bin", "temp-bytes")
+	backslashName := `foo\bar.txt`
+	if runtime.GOOS != "windows" {
+		writeRepoFile(t, repo, backslashName, "backslash ok\n")
+	}
+
+	app, tt := mountMobileApp(t)
+	cacheDir := t.TempDir()
+	app.SetDownloadCacheDir(func() (string, error) { return cacheDir, nil })
+
+	type savedItem struct {
+		name string
+		data []byte
+	}
+	var mu sync.Mutex
+	var openCount int
+	var saved []savedItem
+	var copied []string
+	app.SetWriteClipboard(func(text string) {
+		mu.Lock()
+		copied = append(copied, text)
+		mu.Unlock()
+	})
+	app.SetOpenLocalFile(func(p string) error {
+		mu.Lock()
+		openCount++
+		mu.Unlock()
+		return nil
+	})
+	app.SetSaveLocalFile(func(p, name string) (string, error) {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return "", err
+		}
+		mu.Lock()
+		saved = append(saved, savedItem{name: name, data: data})
+		mu.Unlock()
+		return filepath.Join(cacheDir, "saved-"+name), nil
+	})
+
+	pairFromLanding(t, tt, stack.newPairingURI(t))
+	waitForUI(t, tt, "顶栏工作区入口出现", func() bool {
+		_, ok := tt.Find("工作区")
+		return ok
+	})
+	longPressLabel(t, tt, "工作区")
+	waitForUI(t, tt, "工作区菜单出现文件", func() bool {
+		_, ok := tt.Find("文件")
+		return ok
+	})
+	if err := tt.Click("文件"); err != nil {
+		t.Fatalf("打开文件页签失败：%v", err)
+	}
+	tt.Advance(350 * time.Millisecond)
+	waitForUI(t, tt, "文件树加载 recover.txt、vanish.bin 与反斜杠文件名", func() bool {
+		_, ok1 := tt.Find("recover.txt")
+		_, ok2 := tt.Find("vanish.bin")
+		if runtime.GOOS == "windows" {
+			return ok1 && ok2
+		}
+		_, ok3 := tt.Find(backslashName)
+		return ok1 && ok2 && ok3
+	})
+
+	// 1. 回归测试：非文本 FileNote 替换成合法文本后，经列表导出不得污染 fv.stat 导致重开详情永久卡在旧提示。
+	if err := tt.Click("recover.txt"); err != nil {
+		t.Fatalf("打开 recover.txt 失败：%v", err)
+	}
+	waitForUI(t, tt, "recover.txt 初始展示非 UTF-8 文本提示", func() bool {
+		return tt.HasText("不是 UTF-8 文本")
+	})
+	if err := tt.Click("返回文件列表"); err != nil {
+		t.Fatalf("返回文件列表失败：%v", err)
+	}
+	waitForUI(t, tt, "回到文件列表", func() bool {
+		_, ok := tt.Find("recover.txt")
+		return ok
+	})
+	writeRepoFile(t, repo, "recover.txt", "恢复后的合法文本\n")
+	longPressLabel(t, tt, "recover.txt")
+	waitForUI(t, tt, "长按 recover.txt 弹出保存到本机", func() bool {
+		_, ok := tt.Find("保存到本机")
+		return ok
+	})
+	if err := tt.Click("保存到本机"); err != nil {
+		t.Fatalf("列表保存 recover.txt 失败：%v", err)
+	}
+	waitForUI(t, tt, "列表保存 recover.txt 完成", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(saved) == 1
+	})
+	tt.Advance(450 * time.Millisecond)
+	if err := tt.Click("recover.txt"); err != nil {
+		t.Fatalf("重开 recover.txt 详情失败：%v", err)
+	}
+	waitForUI(t, tt, "重开 recover.txt 应加载最新源码而非停留在旧 FileNote", func() bool {
+		_, hasBack := tt.Find("返回文件列表")
+		return hasBack && !tt.HasText("不是 UTF-8 文本") && tt.HasText("只读")
+	})
+	if err := tt.Click("返回文件列表"); err != nil {
+		t.Fatalf("返回文件列表失败：%v", err)
+	}
+	waitForUI(t, tt, "回到文件列表准备测试边界导出", func() bool {
+		_, ok := tt.Find("vanish.bin")
+		return ok
+	})
+
+	// 2. 回归测试：Unix 字面反斜杠文件名保留完整名称、路径与安全下载名。
+	if runtime.GOOS != "windows" {
+		longPressLabel(t, tt, backslashName)
+		waitForUI(t, tt, "长按反斜杠文件名弹出菜单且标题保留完整文件名", func() bool {
+			_, hasName := tt.Find("复制文件名")
+			_, hasAbs := tt.Find("复制绝对路径")
+			return hasName && hasAbs && tt.HasText(backslashName)
+		})
+		if err := tt.Click("复制文件名"); err != nil {
+			t.Fatalf("点击复制文件名失败：%v", err)
+		}
+		tt.Advance(450 * time.Millisecond)
+		longPressLabel(t, tt, backslashName)
+		waitForUI(t, tt, "再次长按反斜杠文件名", func() bool {
+			_, ok := tt.Find("复制绝对路径")
+			return ok
+		})
+		if err := tt.Click("复制绝对路径"); err != nil {
+			t.Fatalf("点击复制绝对路径失败：%v", err)
+		}
+		tt.Advance(450 * time.Millisecond)
+		longPressLabel(t, tt, backslashName)
+		waitForUI(t, tt, "第三次长按反斜杠文件名准备保存", func() bool {
+			_, ok := tt.Find("保存到本机")
+			return ok
+		})
+		if err := tt.Click("保存到本机"); err != nil {
+			t.Fatalf("保存反斜杠文件失败：%v", err)
+		}
+		waitForUI(t, tt, "反斜杠文件保存完成", func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(saved) == 2
+		})
+		tt.Advance(450 * time.Millisecond)
+		mu.Lock()
+		gotCopied := slices.Clone(copied)
+		gotBackslashSave := saved[1]
+		mu.Unlock()
+		wantBackslashAbs := filepath.Join(repo, backslashName)
+		if len(gotCopied) != 2 || gotCopied[0] != backslashName || gotCopied[1] != wantBackslashAbs {
+			t.Fatalf("反斜杠文件复制结果异常：got=%q want=[%q %q]",
+				gotCopied, backslashName, wantBackslashAbs)
+		}
+		if gotBackslashSave.name != "foo_bar.txt" || string(gotBackslashSave.data) != "backslash ok\n" {
+			t.Fatalf("反斜杠文件保存结果异常：name=%q data=%q",
+				gotBackslashSave.name, string(gotBackslashSave.data))
+		}
+	}
+
+	// 3. 回归测试：下载不存在文件时错误 Toast 不重复拼接「下载文件失败：」。
+	if err := os.Remove(filepath.Join(repo, "vanish.bin")); err != nil {
+		t.Fatal(err)
+	}
+	longPressLabel(t, tt, "vanish.bin")
+	waitForUI(t, tt, "长按 vanish.bin 弹出用其他应用打开", func() bool {
+		_, ok := tt.Find("用其他应用打开")
+		return ok
+	})
+	if err := tt.Click("用其他应用打开"); err != nil {
+		t.Fatalf("点击 vanish.bin 用其他应用打开失败：%v", err)
+	}
+	waitForUI(t, tt, "vanish.bin 展示单前缀下载失败 Toast", func() bool {
+		return tt.HasText("下载文件失败：") && !tt.HasText("下载文件失败：下载文件失败：")
+	})
+	tt.Advance(450 * time.Millisecond)
+
+	// 4. 回归测试：菜单退场动画期间误点导出项不得触发下载或残留进度条。
+	longPressLabel(t, tt, "recover.txt")
+	waitForUI(t, tt, "长按 recover.txt 弹出操作菜单", func() bool {
+		_, hasQuote := tt.Find("引用到输入框")
+		_, hasOpen := tt.Find("用其他应用打开")
+		return hasQuote && hasOpen
+	})
+	openRect, _ := tt.Find("用其他应用打开")
+	if err := tt.Click("引用到输入框"); err != nil {
+		t.Fatalf("点击引用到输入框失败：%v", err)
+	}
+	tt.Advance(50 * time.Millisecond)
+	tt.ClickAt(ui.Point{X: openRect.X + openRect.W/2, Y: openRect.Y + openRect.H/2})
+	tt.Advance(500 * time.Millisecond)
+	if err := tt.Click("工作区"); err != nil {
+		t.Fatalf("重开工作区失败：%v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	mu.Lock()
+	gotOpens := openCount
+	mu.Unlock()
+	if gotOpens != 0 || tt.HasText("正在下载") {
+		t.Fatalf("退场动画期间误点不应触发下载或残留进度条：openCount=%d texts=%q",
+			gotOpens, tt.Texts())
+	}
+
+	// 5. 回归测试：断连后更改列表长按菜单中「在文件面板打开」须响应式置灰禁用。
+	if err := tt.Click("更改"); err != nil {
+		t.Fatalf("切换到更改页签失败：%v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	waitForUI(t, tt, "更改列表加载 src/main.go", func() bool {
+		_, ok := tt.Find("src/main.go")
+		return ok
+	})
+	stopCtx, cancelStop := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = stack.wsServer.Stop(stopCtx)
+	cancelStop()
+	tt.Advance(300 * time.Millisecond)
+	longPressLabel(t, tt, "src/main.go")
+	waitForUI(t, tt, "断连后长按更改项的在文件面板打开按钮置灰禁用", func() bool {
+		info, ok := tt.AccessNamed("在文件面板打开")
+		return ok && info.Disabled
+	})
 
 	assertReactiveHealth(t, tt)
 }

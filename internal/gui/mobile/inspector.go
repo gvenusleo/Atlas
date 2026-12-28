@@ -3,6 +3,7 @@ package mobile
 import (
 	"cmp"
 	"context"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -53,11 +54,12 @@ type mobileInspector struct {
 	treeRev         *ui.Signal[int] // 目录树条目变更专用，避免触发顶栏或搜索区重建
 	searchRev       *ui.Signal[int] // 搜索结果专用，避免与详情/顶栏互相干扰
 
-	// 只读文件详情状态与 LRU 缓存。
+	// 只读文件详情状态、LRU 缓存与统一文件下载状态。
 	activeFile string
 	fileViews  map[string]*mobileFileView
 	fileClock  uint64
 	fileWrap   bool
+	dl         inspectorDownload
 
 	// 更改列表与差异详情状态。
 	changeGen         int
@@ -103,6 +105,7 @@ func newMobileInspector(cwd string) *mobileInspector {
 		searchRev:         ui.NewSignal(0),
 		fileViews:         map[string]*mobileFileView{},
 		fileWrap:          true,
+		dl:                inspectorDownload{rev: ui.NewSignal(0)},
 		changesRefreshing: ui.NewSignal(false),
 		changeFilter:      ui.NewSignal(""),
 		diffWrapSig:       ui.NewSignal(true),
@@ -141,9 +144,7 @@ func (ins *mobileInspector) cancelInFlight() {
 		ins.diffCancel()
 		ins.diffCancel = nil
 	}
-	for _, fv := range ins.fileViews {
-		fv.cancelDownload()
-	}
+	ins.cancelDownload()
 }
 
 // resetInFlight 在断连或切服时清理全部被中断的在途加载态，防止重连后抽屉永久卡死在加载中。
@@ -383,6 +384,8 @@ func (a *App) onInspectorClosed() {
 	a.changeScopeOpen.Set(false)
 	a.changeOptionsOpen.Set(false)
 	a.fileActionsOpen.Set(false)
+	a.menuOpen.Set(false)
+	a.menuSessionID = ""
 	if ch := a.current; ch != nil && ch.inspector != nil {
 		ch.inspector.cancelInFlight()
 	}
@@ -402,9 +405,7 @@ func (a *App) switchInspectorTab(ch *chatSession, tab int) {
 	a.inspectorTab.Set(tab)
 	if tab == mInspectorChangesTab {
 		a.fileActionsOpen.Set(false)
-		for _, fv := range ins.fileViews {
-			fv.cancelDownload()
-		}
+		ins.cancelDownload()
 		if !ins.changesLoaded && !ins.changesLoading {
 			a.refreshInspectorChanges(ch, false)
 			return
@@ -522,6 +523,137 @@ func pruneLRU[T any](
 	over := len(items) - limit
 	for i := range min(over, len(victims)) {
 		delete(items, victims[i].key)
+	}
+}
+
+func (a *App) openInspectorFilePathMenu(ch *chatSession, rel string, isDir bool) {
+	if ch == nil || rel == "" {
+		return
+	}
+	ins := a.ensureInspector(ch)
+	title, subtitle := inspectorPathMenuHeader(ch.cwd, rel)
+	actions := make([]menuAction, 0, 6)
+	actions = append(actions, menuAction{
+		icon:  kit.PlusIcon,
+		label: "引用到输入框",
+		onTap: func() {
+			a.appendRefToComposer(ch, kit.QuotePathRef(ch.cwd, rel))
+		},
+	})
+	if !isDir {
+		disconnected := func() bool {
+			a.connRev.Get()
+			return a.client == nil
+		}
+		actions = append(actions,
+			menuAction{
+				icon:     kit.OpenFileIcon,
+				label:    "用其他应用打开",
+				disabled: disconnected,
+				onTap: func() {
+					a.exportInspectorListFile(ch, ins, rel, fileExportOpen)
+				},
+			},
+			menuAction{
+				icon:     kit.DownloadIcon,
+				label:    "保存到本机",
+				disabled: disconnected,
+				onTap: func() {
+					a.exportInspectorListFile(ch, ins, rel, fileExportSave)
+				},
+			},
+		)
+	}
+	actions = append(actions, a.inspectorPathCopyActions(ch.cwd, rel, isDir)...)
+	a.openActionMenu("", title, subtitle, actions)
+}
+
+func (a *App) openInspectorChangeMenu(ch *chatSession, node string) {
+	if ch == nil || node == "" {
+		return
+	}
+	ins := a.ensureInspector(ch)
+	isDir := kit.IsDirNode(node)
+	rel := strings.TrimSuffix(node, "/")
+	if rel == "" {
+		return
+	}
+	title, subtitle := inspectorPathMenuHeader(ch.cwd, rel)
+	actions := make([]menuAction, 0, 5)
+	if !isDir {
+		chg, ok := ins.filesByPath[rel]
+		if !ok {
+			return
+		}
+		actions = append(actions,
+			menuAction{
+				icon:  kit.OpenFileIcon,
+				label: "在文件面板打开",
+				disabled: func() bool {
+					a.connRev.Get()
+					ins.changeListRev.Get()
+					return a.client == nil || !ins.filesByPath[rel].CanOpenFile()
+				},
+				onTap: func() { a.openChangeInFileTab(ch, rel) },
+			},
+			menuAction{
+				icon:  kit.PlusIcon,
+				label: "引用到输入框",
+				onTap: func() {
+					target := rel
+					if chg.Kind == ws.ChangeDeleted {
+						target = cmp.Or(chg.OrigRel, rel)
+					}
+					a.appendRefToComposer(ch, kit.QuotePathRef(ch.cwd, target))
+				},
+			},
+		)
+	} else {
+		actions = append(actions, menuAction{
+			icon:  kit.PlusIcon,
+			label: "引用到输入框",
+			onTap: func() {
+				a.appendRefToComposer(ch, kit.QuotePathRef(ch.cwd, rel))
+			},
+		})
+	}
+	actions = append(actions, a.inspectorPathCopyActions(ch.cwd, rel, isDir)...)
+	a.openActionMenu("", title, subtitle, actions)
+}
+
+func inspectorPathMenuHeader(cwd, rel string) (string, string) {
+	clean := kit.CleanWorkspaceRel(cwd, rel)
+	name := path.Base(clean)
+	if dir := path.Dir(clean); dir != "" && dir != "." {
+		return name, clean
+	}
+	return name, ""
+}
+
+func (a *App) inspectorPathCopyActions(cwd, rel string, isDir bool) []menuAction {
+	clean := kit.CleanWorkspaceRel(cwd, rel)
+	name := path.Base(clean)
+	nameLabel := "复制文件名"
+	if isDir {
+		nameLabel = "复制目录名"
+	}
+	abs := kit.JoinWorkspacePath(cwd, clean)
+	return []menuAction{
+		{
+			icon:  kit.CopyIcon,
+			label: "复制相对路径",
+			onTap: func() { a.copyText(clean) },
+		},
+		{
+			icon:  kit.CopyIcon,
+			label: nameLabel,
+			onTap: func() { a.copyText(name) },
+		},
+		{
+			icon:  kit.CopyIcon,
+			label: "复制绝对路径",
+			onTap: func() { a.copyText(abs) },
+		},
 	}
 }
 

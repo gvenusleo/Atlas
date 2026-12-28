@@ -78,6 +78,11 @@ func (a *App) SetDownloadCacheDir(fn func() (string, error)) {
 	a.downloadCacheDir = fn
 }
 
+// SetWriteClipboard 注入系统剪贴板写入接缝，避免无头测试阻塞主线程并便于断言复制文本。
+func (a *App) SetWriteClipboard(fn func(string)) {
+	a.writeClipboard = fn
+}
+
 // View 返回移动端根视图函数，供挂载到 ui.NewTester。
 func (a *App) View() func() { return a.view }
 

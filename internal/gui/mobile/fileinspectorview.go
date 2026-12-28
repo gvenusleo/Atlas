@@ -23,14 +23,14 @@ func (a *App) inspectorFileDetailBar(ch *chatSession, ins *mobileInspector, rel 
 		s.Align(s.Center), s.Gap(kit.Space1),
 	).Children(func() {
 		ui.ButtonBase().Label("返回文件列表").OnClick(func() {
-			ins.fileViews[rel].cancelDownload()
+			ins.cancelDownload()
 			a.fileActionsOpen.Set(false)
 			ins.activeFile = ""
 			bump(ins.rev)
 		}).Style(mIconButtonStyle).Children(func() {
 			ui.Icon(kit.ChevronLeftIcon).Style(s.FontSize(mIconMD), s.TextColor(s.Palette.Text))
 		})
-		inspectorDetailPathTitle(rel)
+		inspectorDetailPathTitle(ins.cwd, rel)
 		ui.Row().Style(s.Align(s.Center), s.Gap(0), s.NoShrink(true)).Children(func() {
 			ui.DynamicOn(func() *mobileFileView {
 				ins.rev.Get()
@@ -148,13 +148,16 @@ func (a *App) inspectorFilesListBody(
 		).Children(func() {
 			mSearchField(ins.fileFilter, "搜索工作区文件…", "搜索工作区文件")
 		})
-		ui.Show(func() bool {
-			return strings.TrimSpace(ins.fileFilter.Get()) != ""
-		}, func() {
-			a.inspectorFileSearchList(ch, ins)
-		}, func() {
-			a.inspectorFileTreeList(ch, ins, showSpinner)
+		ui.Column().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+			ui.Show(func() bool {
+				return strings.TrimSpace(ins.fileFilter.Get()) != ""
+			}, func() {
+				a.inspectorFileSearchList(ch, ins)
+			}, func() {
+				a.inspectorFileTreeList(ch, ins, showSpinner)
+			})
 		})
+		a.inspectorListDownloadBar(ins)
 	})
 }
 
@@ -199,9 +202,13 @@ func (a *App) inspectorFileSearchList(ch *chatSession, ins *mobileInspector) {
 func (a *App) inspectorFileSearchRow(ch *chatSession, rel string) {
 	dir, name := path.Split(rel)
 	dir = strings.TrimSuffix(dir, "/")
-	ui.ButtonBase().Key("file-hit-"+rel).Label(rel).OnClick(func() {
-		a.openInspectorFile(ch, rel, 0)
-	}).Style(
+	ui.ButtonBase().Key("file-hit-"+rel).Label(rel).
+		OnClick(func() {
+			a.openInspectorFile(ch, rel, 0)
+		}).
+		OnLongPress(func() {
+			a.openInspectorFilePathMenu(ch, rel, false)
+		}).Style(
 		s.Width(s.Fill), s.MinHeight(mTreeRowH),
 		s.Padding(kit.Space1, kit.Space2, kit.Space1, kit.Space2),
 		s.Radius(kit.RadiusSM), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),
@@ -320,9 +327,13 @@ func (a *App) renderInspectorDirRow(
 	isOpen := func() bool { return ins.openDirs.Has(p) }
 	indent := float32(depth) * kit.Space4
 	ui.Column().Style(s.Width(s.Fill)).Children(func() {
-		ui.ButtonBase().Key("ft-dir-"+p).Label(path.Base(p)).OnClick(func() {
-			a.toggleInspectorDir(ch, p)
-		}).Style(
+		ui.ButtonBase().Key("ft-dir-"+p).Label(path.Base(p)).
+			OnClick(func() {
+				a.toggleInspectorDir(ch, p)
+			}).
+			OnLongPress(func() {
+				a.openInspectorFilePathMenu(ch, p, true)
+			}).Style(
 			s.Width(s.Fill), s.MinHeight(mTreeRowH),
 			s.Padding(kit.Space1, kit.Space2, kit.Space1, kit.Space2+indent),
 			s.Radius(kit.RadiusSM), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),
@@ -354,9 +365,13 @@ func (a *App) renderInspectorDirRow(
 
 func (a *App) renderInspectorFileRow(ch *chatSession, p string, depth int) {
 	indent := float32(depth) * kit.Space4
-	ui.ButtonBase().Key("ft-file-"+p).Label(path.Base(p)).OnClick(func() {
-		a.openInspectorFile(ch, p, 0)
-	}).Style(
+	ui.ButtonBase().Key("ft-file-"+p).Label(path.Base(p)).
+		OnClick(func() {
+			a.openInspectorFile(ch, p, 0)
+		}).
+		OnLongPress(func() {
+			a.openInspectorFilePathMenu(ch, p, false)
+		}).Style(
 		s.Width(s.Fill), s.MinHeight(mTreeRowH),
 		s.Padding(kit.Space1, kit.Space2, kit.Space1, kit.Space2+indent+kit.IconSM+kit.Space2),
 		s.Radius(kit.RadiusSM), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),
@@ -397,7 +412,7 @@ func (a *App) inspectorFileDetailBody(
 			ui.Box().Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
 				a.inspectorFileContent(ch, ins, fv)
 			})
-			a.inspectorFileDownloadBar(fv)
+			a.inspectorFileDownloadBar(ins, fv)
 			a.inspectorFileFooter(ch, fv)
 		})
 	})
@@ -476,21 +491,19 @@ func (a *App) inspectorFileNoteView(
 			s.FontSize(mBodySize), s.FontWeight(s.Medium), s.TextAlign(s.Center),
 		)
 		ui.Text(func() string {
-			fv.dlRev.Get()
-			if fv.dlActive {
-				return formatDownloadProgress(fv.dlWritten, fv.dlTotal, fv.stat.Size)
+			ins.dl.rev.Get()
+			if ins.isDownloadingFile(fv.rel) {
+				return formatDownloadProgress(ins.dl.written, ins.dl.total, fv.stat.Size)
 			}
 			return "文件大小 " + ws.FormatBytes(fv.stat.Size)
 		}).Style(
 			s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center),
 		)
 		ui.Show(func() bool {
-			fv.dlRev.Get()
-			return fv.dlActive
+			ins.dl.rev.Get()
+			return ins.isDownloadingFile(fv.rel)
 		}, func() {
-			mSegmentButton(kit.BtnSecondary, kit.CloseIcon, "取消下载", false, func() {
-				fv.cancelDownload()
-			})
+			mSegmentButton(kit.BtnSecondary, kit.CloseIcon, "取消下载", false, ins.cancelDownload)
 		}, func() {
 			ui.Row().Style(
 				s.Gap(kit.Space2), s.Wrap(true), s.Justify(s.Center),
@@ -506,30 +519,44 @@ func (a *App) inspectorFileNoteView(
 	})
 }
 
-func (a *App) inspectorFileDownloadBar(fv *mobileFileView) {
+func (a *App) inspectorListDownloadBar(ins *mobileInspector) {
+	ui.Show(func() bool {
+		ins.dl.rev.Get()
+		return ins.isDownloadingList()
+	}, func() {
+		downloadProgressBar(func() string {
+			ins.dl.rev.Get()
+			return formatListDownloadProgress(ins.cwd, ins.dl.rel, ins.dl.written, ins.dl.total)
+		}, ins.cancelDownload)
+	})
+}
+
+func (a *App) inspectorFileDownloadBar(ins *mobileInspector, fv *mobileFileView) {
 	ui.Show(func() bool {
 		fv.rev.Get()
-		fv.dlRev.Get()
-		return fv.dlActive && fv.isPreviewable()
+		ins.dl.rev.Get()
+		return ins.isDownloadingFile(fv.rel) && fv.isPreviewable()
 	}, func() {
-		ui.Row().Style(
-			s.Width(s.Fill), s.NoShrink(true),
-			s.Padding(kit.Space2, kit.Space3),
-			s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(kit.Space2),
-			s.Background(kit.TokenFillSubtle),
-			s.BorderWidth(1, 0, 0, 0), s.BorderColor(kit.TokenBorderSubtle),
-		).Children(func() {
-			ui.Text(func() string {
-				fv.dlRev.Get()
-				return formatDownloadProgress(fv.dlWritten, fv.dlTotal, fv.stat.Size)
-			}).Style(
-				s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-				s.SingleLine(true), s.Grow(1), s.MinWidth(0),
-			)
-			mCompactButton(kit.BtnSecondary, kit.CloseIcon, "取消", false, func() {
-				fv.cancelDownload()
-			})
-		})
+		downloadProgressBar(func() string {
+			ins.dl.rev.Get()
+			return formatDownloadProgress(ins.dl.written, ins.dl.total, fv.stat.Size)
+		}, ins.cancelDownload)
+	})
+}
+
+func downloadProgressBar(textFn func() string, onCancel func()) {
+	ui.Row().Style(
+		s.Width(s.Fill), s.NoShrink(true),
+		s.Padding(kit.Space2, kit.Space3),
+		s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(kit.Space2),
+		s.Background(kit.TokenFillSubtle),
+		s.BorderWidth(1, 0, 0, 0), s.BorderColor(kit.TokenBorderSubtle),
+	).Children(func() {
+		ui.Text(textFn).Style(
+			s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
+			s.SingleLine(true), s.Grow(1), s.MinWidth(0),
+		)
+		mCompactButton(kit.BtnSecondary, kit.CloseIcon, "取消", false, onCancel)
 	})
 }
 
@@ -701,7 +728,7 @@ func (a *App) fileActionsSheet() {
 				if fv == nil {
 					return
 				}
-				name := path.Base(strings.ReplaceAll(fv.rel, "\\", "/"))
+				name := path.Base(kit.CleanWorkspaceRel(ins.cwd, fv.rel))
 				sheetScaffold(name, nil, func() {
 					sheetDoneButton("完成", func() { a.fileActionsOpen.Set(false) })
 				}, func() {

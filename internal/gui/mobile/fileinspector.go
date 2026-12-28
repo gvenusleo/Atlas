@@ -44,14 +44,7 @@ type mobileFileView struct {
 	anchorSig      *ui.Signal[string]    // 供 markdown.Options.Anchor 监听的当前标题锚点
 	mdView         *markdown.ViewElement // 当前挂载的 Markdown 预览，供重复跳转同一锚点
 	rev            *ui.Signal[int]
-	dlSeq          int
-	dlActive       bool
-	dlAction       fileExportAction
-	dlWritten      int64
-	dlTotal        int64
-	dlCancel       context.CancelFunc
 	dlCachedStat   ws.FileStat
-	dlRev          *ui.Signal[int]
 }
 
 func newMobileFileView(rel string) *mobileFileView {
@@ -61,7 +54,6 @@ func newMobileFileView(rel string) *mobileFileView {
 		sortSig:   ui.NewSignal(ui.SortOrder{}),
 		anchorSig: ui.NewSignal(""),
 		rev:       ui.NewSignal(0),
-		dlRev:     ui.NewSignal(0),
 	}
 }
 
@@ -340,9 +332,7 @@ func (a *App) openInspectorFileTarget(
 		ins.fileCancel()
 		ins.fileCancel = nil
 	}
-	if ins.activeFile != "" && ins.activeFile != rel {
-		ins.fileViews[ins.activeFile].cancelDownload()
-	}
+	ins.cancelDownload()
 	a.fileActionsOpen.Set(false)
 	fv := ins.fileViews[rel]
 	if fv == nil {
@@ -577,7 +567,7 @@ func (fv *mobileFileView) selectedLines() (start, end int, hasSel bool) {
 func (ins *mobileInspector) pruneFileViews() {
 	pruneLRU(ins.fileViews, mFileCacheLimit,
 		func(p string, fv *mobileFileView) bool {
-			return p == ins.activeFile || fv.loading || fv.dlActive
+			return p == ins.activeFile || fv.loading || ins.isDownloadingFile(p)
 		},
 		func(fv *mobileFileView) uint64 { return fv.used },
 	)
