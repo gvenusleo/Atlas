@@ -26,7 +26,7 @@ func (c *Client) SendPrompt(
 	if err := c.validatePromptRequest(req); err != nil {
 		return protocol.SendPromptResponse{}, err
 	}
-	if _, err := c.EnsureConnected(ctx); err != nil {
+	if err := c.EnsureConnected(ctx); err != nil {
 		return protocol.SendPromptResponse{}, err
 	}
 	s, err := c.lookupSession(req.SessionID)
@@ -250,7 +250,7 @@ func (c *Client) DeleteQueuedPrompt(req protocol.DeleteQueuedPromptRequest) erro
 func (c *Client) ResumePromptQueue(
 	ctx context.Context, req protocol.ResumePromptQueueRequest,
 ) error {
-	if _, err := c.EnsureConnected(ctx); err != nil {
+	if err := c.EnsureConnected(ctx); err != nil {
 		return err
 	}
 	s, err := c.lookupSession(req.SessionID)
@@ -402,7 +402,7 @@ func (c *Client) runTurn(
 			s.finishTurn(runID, protocol.StopCancelled, "")
 			return
 		}
-		_ = c.handleRPCError(err)
+		_ = c.handleRPCError(conn, err)
 		s.finishTurn(runID, "", err.Error())
 		return
 	}

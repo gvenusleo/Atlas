@@ -2,7 +2,6 @@ package acpclient
 
 import (
 	"cmp"
-	"context"
 	"encoding/json/jsontext"
 	"maps"
 	"slices"
@@ -16,115 +15,6 @@ import (
 )
 
 const virtualModeConfigID = "__acp_mode__"
-
-// acpHandler 实现 acp.Client 与可选的 auth/status_update 回调。
-// 未声明的能力（fs、terminal、elicitation）按 SDK 约定返回 -32601。
-type acpHandler struct {
-	client *Client
-}
-
-var (
-	_ acp.Client                         = (*acpHandler)(nil)
-	_ acp.ClientUnstableAuthStatusUpdate = (*acpHandler)(nil)
-)
-
-func (h *acpHandler) RequestPermission(
-	_ context.Context, params acp.RequestPermissionRequest,
-) (acp.RequestPermissionResponse, error) {
-	return acp.RequestPermissionResponse{
-		Outcome: selectPermissionOption(params.Options),
-	}, nil
-}
-
-func (h *acpHandler) SessionUpdate(_ context.Context, params acp.SessionNotification) error {
-	h.client.handleSessionUpdate(string(params.SessionId), params.Update)
-	return nil
-}
-
-func (h *acpHandler) UnstableAuthStatusUpdate(
-	_ context.Context, params acp.UnstableAuthStatusUpdateNotification,
-) error {
-	c := h.client
-	c.mu.Lock()
-	authenticated := false
-	if params.State == acp.UnstableAuthStateUnauthenticated {
-		c.clearSubscriptionLocked()
-		c.status = protocol.AgentAuthRequired
-		c.auth = &protocol.AuthChallenge{
-			Message: "需要登录后才能使用该 Agent",
-			Methods: translateAuthMethods(c.authMethods, c.cfg),
-		}
-	} else if params.State == acp.UnstableAuthStateAuthenticated {
-		authenticated = true
-		c.clearSubscriptionLocked()
-		c.auth = nil
-		if c.status == protocol.AgentAuthRequired {
-			c.status = protocol.AgentReady
-		}
-	}
-	c.mu.Unlock()
-	if authenticated {
-		c.invalidateQuota()
-	}
-	c.broadcastAgentState()
-	return nil
-}
-
-func (h *acpHandler) ReadTextFile(
-	_ context.Context, _ acp.ReadTextFileRequest,
-) (acp.ReadTextFileResponse, error) {
-	return acp.ReadTextFileResponse{}, acp.NewMethodNotFound(acp.ClientMethodFsReadTextFile)
-}
-
-func (h *acpHandler) WriteTextFile(
-	_ context.Context, _ acp.WriteTextFileRequest,
-) (acp.WriteTextFileResponse, error) {
-	return acp.WriteTextFileResponse{}, acp.NewMethodNotFound(acp.ClientMethodFsWriteTextFile)
-}
-
-func (h *acpHandler) CreateTerminal(
-	_ context.Context, _ acp.CreateTerminalRequest,
-) (acp.CreateTerminalResponse, error) {
-	return acp.CreateTerminalResponse{}, acp.NewMethodNotFound(acp.ClientMethodTerminalCreate)
-}
-
-func (h *acpHandler) KillTerminal(
-	_ context.Context, _ acp.KillTerminalRequest,
-) (acp.KillTerminalResponse, error) {
-	return acp.KillTerminalResponse{}, acp.NewMethodNotFound(acp.ClientMethodTerminalKill)
-}
-
-func (h *acpHandler) TerminalOutput(
-	_ context.Context, _ acp.TerminalOutputRequest,
-) (acp.TerminalOutputResponse, error) {
-	return acp.TerminalOutputResponse{}, acp.NewMethodNotFound(acp.ClientMethodTerminalOutput)
-}
-
-func (h *acpHandler) ReleaseTerminal(
-	_ context.Context, _ acp.ReleaseTerminalRequest,
-) (acp.ReleaseTerminalResponse, error) {
-	return acp.ReleaseTerminalResponse{}, acp.NewMethodNotFound(acp.ClientMethodTerminalRelease)
-}
-
-func (h *acpHandler) WaitForTerminalExit(
-	_ context.Context, _ acp.WaitForTerminalExitRequest,
-) (acp.WaitForTerminalExitResponse, error) {
-	return acp.WaitForTerminalExitResponse{},
-		acp.NewMethodNotFound(acp.ClientMethodTerminalWaitForExit)
-}
-
-func (h *acpHandler) CreateElicitation(
-	_ context.Context, _ acp.CreateElicitationRequest,
-) (acp.CreateElicitationResponse, error) {
-	return acp.CreateElicitationResponse{},
-		acp.NewMethodNotFound(acp.ClientMethodElicitationCreate)
-}
-
-func (h *acpHandler) CompleteElicitation(
-	_ context.Context, _ acp.CompleteElicitationNotification,
-) error {
-	return acp.NewMethodNotFound(acp.ClientMethodElicitationComplete)
-}
 
 // selectPermissionOption 延续 Atlas 无权限审批策略，按 allow_always > allow_once > 首个允许项自动批准。
 func selectPermissionOption(options []acp.PermissionOption) acp.RequestPermissionOutcome {

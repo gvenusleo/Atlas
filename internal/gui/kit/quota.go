@@ -26,7 +26,7 @@ type QuotaFetcher func(
 
 // QuotaState 保存单个外部 Agent 的账号级订阅额度快照与在途请求代次。
 type QuotaState struct {
-	Groups      []protocol.QuotaGroup
+	Pools       []protocol.QuotaPool
 	FetchedAt   time.Time
 	Loading     bool
 	Err         string
@@ -95,7 +95,7 @@ func (q *QuotaStore) Ensure(
 	agentID string, fetch QuotaFetcher, post func(func()), visible func() bool,
 ) {
 	st := q.State(agentID)
-	if st != nil && len(st.Groups) > 0 && st.cachedGen == st.gen &&
+	if st != nil && len(st.Pools) > 0 && st.cachedGen == st.gen &&
 		time.Since(st.FetchedAt) < QuotaFreshTTL {
 		return
 	}
@@ -116,16 +116,24 @@ func (q *QuotaStore) OnAgentReady(
 	}
 }
 
-// MarkDirty 在轮次结束、重连或鉴权完成后递增失效代次；若用量视图正可见则顺带刷新。
-func (q *QuotaStore) MarkDirty(
-	agentID string, fetch QuotaFetcher, post func(func()), visible func() bool,
-) {
+// Invalidate 仅递增失效代次（不立即发请求），用于断连或鉴权失效时防止复用旧账号快照。
+func (q *QuotaStore) Invalidate(agentID string) {
 	if agentID == "" {
 		return
 	}
 	if st := q.State(agentID); st != nil {
 		st.gen++
 	}
+}
+
+// MarkDirty 在轮次结束、切号、重连或鉴权完成后递增失效代次；若用量视图正可见则顺带刷新。
+func (q *QuotaStore) MarkDirty(
+	agentID string, fetch QuotaFetcher, post func(func()), visible func() bool,
+) {
+	if agentID == "" {
+		return
+	}
+	q.Invalidate(agentID)
 	if visible != nil && visible() {
 		q.Load(agentID, false, fetch, post, visible)
 	}
@@ -175,7 +183,7 @@ func (q *QuotaStore) Load(
 				q.bump()
 				return
 			}
-			cur.Groups = resp.Groups
+			cur.Pools = resp.Pools
 			cur.FetchedAt = resp.FetchedAt
 			cur.cachedGen = startGen
 			cur.Err = ""
@@ -218,14 +226,22 @@ const (
 func QuotaSection(opts QuotaSectionOptions) {
 	c := ui.Current()
 	tick := ui.NewSignal(0)
-	ui.Effect(func() {
+	poolsMemo := ui.NewMemoFunc(func() []protocol.QuotaPool {
 		opts.Store.Rev.Get()
-		tick.Get()
 		st := opts.Store.State(opts.AgentID)
-		if st == nil || len(st.Groups) == 0 {
+		if st == nil {
+			return nil
+		}
+		return visibleQuotaPools(st.Pools)
+	}, func(_, _ []protocol.QuotaPool) bool { return false })
+
+	ui.Effect(func() {
+		tick.Get()
+		pools := poolsMemo.Get()
+		if len(pools) == 0 {
 			return
 		}
-		delay := NextQuotaResetTick(st.Groups, time.Now())
+		delay := NextQuotaResetTick(pools, time.Now())
 		if delay <= 0 {
 			return
 		}
@@ -236,12 +252,13 @@ func QuotaSection(opts QuotaSectionOptions) {
 	modeFn := func() quotaViewMode {
 		opts.Store.Rev.Get()
 		st := opts.Store.State(opts.AgentID)
+		pools := poolsMemo.Get()
 		switch {
-		case st == nil || (st.Loading && len(st.Groups) == 0):
+		case st == nil || (st.Loading && len(pools) == 0):
 			return quotaModeLoading
-		case !st.Loading && st.Err != "" && len(st.Groups) == 0:
+		case !st.Loading && st.Err != "" && len(pools) == 0:
 			return quotaModeError
-		case len(st.Groups) == 0:
+		case len(pools) == 0:
 			return quotaModeEmpty
 		default:
 			return quotaModeReady
@@ -251,7 +268,7 @@ func QuotaSection(opts QuotaSectionOptions) {
 	sectionGap := cmp.Or(opts.SectionGap, float32(Space2))
 	ui.Column().Key("usage-quota").Style(s.Width(s.Fill), s.Gap(sectionGap)).Children(func() {
 		quotaHeaderRow(opts, modeFn)
-		quotaBody(opts, modeFn, tick)
+		quotaBody(opts, modeFn, poolsMemo, tick)
 	})
 }
 
@@ -300,7 +317,8 @@ func quotaHeaderRow(opts QuotaSectionOptions, modeFn func() quotaViewMode) {
 }
 
 func quotaBody(
-	opts QuotaSectionOptions, modeFn func() quotaViewMode, tick *ui.Signal[int],
+	opts QuotaSectionOptions, modeFn func() quotaViewMode,
+	poolsMemo *ui.Memo[[]protocol.QuotaPool], tick *ui.Signal[int],
 ) {
 	loadIcon := cmp.Or(opts.LoadingIconSize, float32(IconSM))
 	ui.DynamicOn(modeFn, func(m quotaViewMode) {
@@ -320,7 +338,7 @@ func quotaBody(
 				s.FontSize(opts.CaptionFont), s.TextColor(s.Palette.TextMuted),
 			)
 		default:
-			quotaReadyBlock(opts, tick)
+			quotaReadyBlock(opts, poolsMemo, tick)
 		}
 	})
 }
@@ -342,7 +360,9 @@ func quotaErrorBlock(opts QuotaSectionOptions) {
 	})
 }
 
-func quotaReadyBlock(opts QuotaSectionOptions, tick *ui.Signal[int]) {
+func quotaReadyBlock(
+	opts QuotaSectionOptions, poolsMemo *ui.Memo[[]protocol.QuotaPool], tick *ui.Signal[int],
+) {
 	ui.Show(func() bool {
 		opts.Store.Rev.Get()
 		st := opts.Store.State(opts.AgentID)
@@ -357,14 +377,10 @@ func quotaReadyBlock(opts QuotaSectionOptions, tick *ui.Signal[int]) {
 		}).Style(s.FontSize(opts.CaptionFont), s.TextColor(s.Palette.Danger))
 	})
 
-	groupIndices := ui.NewMemoFunc(func() []int {
-		opts.Store.Rev.Get()
-		st := opts.Store.State(opts.AgentID)
-		if st == nil {
-			return nil
-		}
-		out := make([]int, len(st.Groups))
-		for i := range st.Groups {
+	poolIndices := ui.NewMemoFunc(func() []int {
+		pools := poolsMemo.Get()
+		out := make([]int, len(pools))
+		for i := range pools {
 			out[i] = i
 		}
 		return out
@@ -373,8 +389,8 @@ func quotaReadyBlock(opts QuotaSectionOptions, tick *ui.Signal[int]) {
 	list := func() {
 		ui.Column().Style(s.Width(s.Fill), s.Gap(cmp.Or(opts.GroupGap, float32(Space3)))).
 			Children(func() {
-				ui.For(groupIndices, func(i int) int { return i }, func(i int) {
-					drawQuotaGroup(opts, i, tick)
+				ui.For(poolIndices, func(i int) int { return i }, func(i int) {
+					drawQuotaPool(opts, poolsMemo, i, tick)
 				})
 			})
 	}
@@ -386,70 +402,98 @@ func quotaReadyBlock(opts QuotaSectionOptions, tick *ui.Signal[int]) {
 	list()
 }
 
-func drawQuotaGroup(opts QuotaSectionOptions, idx int, tick *ui.Signal[int]) {
-	groupFn := func() protocol.QuotaGroup {
-		opts.Store.Rev.Get()
-		if st := opts.Store.State(opts.AgentID); st != nil && idx < len(st.Groups) {
-			return st.Groups[idx]
+func drawQuotaPool(
+	opts QuotaSectionOptions, poolsMemo *ui.Memo[[]protocol.QuotaPool],
+	idx int, tick *ui.Signal[int],
+) {
+	poolFn := func() protocol.QuotaPool {
+		if pools := poolsMemo.Get(); idx < len(pools) {
+			return pools[idx]
 		}
-		return protocol.QuotaGroup{}
+		return protocol.QuotaPool{}
 	}
-	bucketIndices := ui.NewMemoFunc(func() []int {
-		g := groupFn()
-		out := make([]int, len(g.Buckets))
-		for j := range g.Buckets {
+	meterIndices := ui.NewMemoFunc(func() []int {
+		p := poolFn()
+		out := make([]int, len(p.Meters))
+		for j := range p.Meters {
 			out[j] = j
 		}
 		return out
 	}, func(a, b []int) bool { return len(a) == len(b) })
 
-	ui.Column().Key("quota-group-"+strconv.Itoa(idx)).
+	ui.Column().Key("quota-pool-"+strconv.Itoa(idx)).
 		Style(s.Width(s.Fill), s.Gap(Space2)).Children(func() {
-		ui.Show(func() bool { return groupFn().Name != "" }, func() {
-			ui.Text(func() string { return groupFn().Name }).Style(
+		ui.Show(func() bool { return quotaPoolTitle(poolsMemo.Get(), idx) != "" }, func() {
+			ui.Text(func() string { return quotaPoolTitle(poolsMemo.Get(), idx) }).Style(
 				s.FontSize(opts.CaptionFont), s.TextColor(s.Palette.TextMuted),
 				s.SingleLine(true),
 			)
 		})
-		ui.For(bucketIndices, func(j int) int { return j }, func(j int) {
-			drawQuotaBucket(opts, idx, j, tick)
+		ui.For(meterIndices, func(j int) int { return j }, func(j int) {
+			drawQuotaMeter(opts, poolsMemo, idx, j, tick)
+		})
+		ui.Show(func() bool {
+			p := poolFn()
+			return len(p.Meters) == 0 && poolStateText(p.State) != ""
+		}, func() {
+			ui.Text(func() string { return poolStateText(poolFn().State) }).Style(
+				s.FontSize(opts.CaptionFont),
+				s.TextColor(func() s.Color {
+					if poolFn().State == protocol.QuotaPoolExhausted {
+						return s.Palette.Danger
+					}
+					return s.Palette.TextMuted
+				}),
+				s.SingleLine(true),
+			)
 		})
 	})
 }
 
-func drawQuotaBucket(opts QuotaSectionOptions, groupIdx, bucketIdx int, tick *ui.Signal[int]) {
-	bucketFn := func() protocol.QuotaBucket {
-		opts.Store.Rev.Get()
-		if st := opts.Store.State(opts.AgentID); st != nil && groupIdx < len(st.Groups) &&
-			bucketIdx < len(st.Groups[groupIdx].Buckets) {
-			return st.Groups[groupIdx].Buckets[bucketIdx]
+func drawQuotaMeter(
+	opts QuotaSectionOptions, poolsMemo *ui.Memo[[]protocol.QuotaPool],
+	poolIdx, meterIdx int, tick *ui.Signal[int],
+) {
+	peekMeter := func() protocol.QuotaMeter {
+		pools := poolsMemo.Peek()
+		if poolIdx < len(pools) && meterIdx < len(pools[poolIdx].Meters) {
+			return pools[poolIdx].Meters[meterIdx]
 		}
-		return protocol.QuotaBucket{}
+		return protocol.QuotaMeter{}
 	}
-	remainingFn := func() float32 {
-		return float32(min(max(bucketFn().RemainingFraction, 0), 1))
+	meterFn := func() protocol.QuotaMeter {
+		pools := poolsMemo.Get()
+		if poolIdx < len(pools) && meterIdx < len(pools[poolIdx].Meters) {
+			return pools[poolIdx].Meters[meterIdx]
+		}
+		return protocol.QuotaMeter{}
 	}
-	key := fmt.Sprintf("quota-bucket-%d-%d", groupIdx, bucketIdx)
+	hasRatioFn := func() bool {
+		_, ok := quotaMeterRemaining(meterFn())
+		return ok
+	}
+	key := fmt.Sprintf("quota-meter-%d-%d", poolIdx, meterIdx)
 
 	ui.Column().Key(key).Style(s.Width(s.Fill), s.Gap(Space1)).Children(func() {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(Space2)).Children(func() {
 			ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(Space1)).
 				Children(func() {
-					ui.Text(func() string { return bucketFn().Label }).Style(
+					ui.Text(func() string { return quotaMeterLabel(meterFn()) }).Style(
 						s.FontSize(opts.CaptionFont), s.TextColor(s.Palette.TextMuted),
 						s.SingleLine(true),
 					)
-					ui.Text(func() string {
-						return fmt.Sprintf("%.0f%%", math.Round(float64(remainingFn())*100))
-					}).ContentTransition(ui.ContentTransition{Numeric: true}).Style(
-						s.FontSize(opts.CaptionFont), s.SingleLine(true),
-					)
+					drawQuotaMeterValue(opts.CaptionFont, meterFn, hasRatioFn)
 				})
 			resetText := func() string {
 				tick.Get()
-				b := bucketFn()
-				rem := float32(min(max(b.RemainingFraction, 0), 1))
-				return FormatQuotaReset(b.ResetAt, rem, time.Now())
+				m := meterFn()
+				if rem, ok := quotaMeterRemaining(m); ok {
+					return FormatQuotaReset(m.ResetsAt, float32(rem), time.Now())
+				}
+				if m.ResetsAt.IsZero() {
+					return ""
+				}
+				return FormatQuotaReset(m.ResetsAt, 0, time.Now())
 			}
 			ui.Show(func() bool { return resetText() != "" }, func() {
 				ui.Text(resetText).Style(
@@ -458,12 +502,46 @@ func drawQuotaBucket(opts QuotaSectionOptions, groupIdx, bucketIdx int, tick *ui
 				)
 			})
 		})
-		QuotaProgressBar(func() { opts.Store.Rev.Get() }, func() float32 {
-			if st := opts.Store.State(opts.AgentID); st != nil && groupIdx < len(st.Groups) &&
-				bucketIdx < len(st.Groups[groupIdx].Buckets) {
-				return float32(st.Groups[groupIdx].Buckets[bucketIdx].RemainingFraction)
-			}
-			return 0
-		}, opts.ThemeCfg)
+		ui.Show(hasRatioFn, func() {
+			QuotaProgressBar(func() { opts.Store.Rev.Get() }, func() float32 {
+				rem, _ := quotaMeterRemaining(peekMeter())
+				return float32(rem)
+			}, opts.ThemeCfg)
+		})
+	})
+}
+
+func drawQuotaMeterValue(
+	captionFont float32, meterFn func() protocol.QuotaMeter, hasRatioFn func() bool,
+) {
+	ui.Show(hasRatioFn, func() {
+		ui.Text(func() string {
+			rem, _ := quotaMeterRemaining(meterFn())
+			return fmt.Sprintf("%.0f%%", math.Round(rem*100))
+		}).ContentTransition(ui.ContentTransition{Numeric: true}).Style(
+			s.FontSize(captionFont), s.SingleLine(true),
+		)
+		ui.Show(func() bool { return formatQuotaLimitDetail(meterFn()) != "" }, func() {
+			ui.Text(func() string { return formatQuotaLimitDetail(meterFn()) }).Style(
+				s.FontSize(captionFont), s.TextColor(s.Palette.TextMuted),
+				s.SingleLine(true),
+			)
+		})
+	}, func() {
+		ui.Text(func() string { return formatQuotaBalance(meterFn()) }).
+			ContentTransition(ui.ContentTransition{Numeric: true}).Style(
+			s.FontSize(captionFont),
+			s.TextColor(func() s.Color {
+				switch meterFn().Status {
+				case protocol.QuotaMeterExceeded:
+					return s.Palette.Danger
+				case protocol.QuotaMeterWarning:
+					return s.Palette.Warning
+				default:
+					return s.Palette.Text
+				}
+			}),
+			s.SingleLine(true),
+		)
 	})
 }

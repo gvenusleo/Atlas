@@ -79,7 +79,7 @@ func (c *Client) NewSession(
 	if err := checkCwd(req.Cwd); err != nil {
 		return protocol.NewSessionResponse{}, err
 	}
-	conn, err := c.EnsureConnected(ctx)
+	conn, err := c.ensureConn(ctx)
 	if err != nil {
 		return protocol.NewSessionResponse{}, err
 	}
@@ -89,7 +89,7 @@ func (c *Client) NewSession(
 		McpServers: []acp.McpServer{},
 	})
 	if err != nil {
-		return protocol.NewSessionResponse{}, c.handleRPCError(err)
+		return protocol.NewSessionResponse{}, c.handleRPCError(conn, err)
 	}
 	c.applySessionMeta(conn, subGen, resp.Meta)
 	remoteID := string(resp.SessionId)
@@ -126,7 +126,7 @@ func (c *Client) OpenSession(
 	unlock := c.lockSession(remoteID)
 	defer unlock()
 
-	conn, err := c.EnsureConnected(ctx)
+	conn, err := c.ensureConn(ctx)
 	if err != nil {
 		return protocol.OpenSessionResponse{}, err
 	}
@@ -175,7 +175,7 @@ func (c *Client) openResponse(s *session) protocol.OpenSessionResponse {
 }
 
 func (c *Client) loadRemoteSession(
-	ctx context.Context, conn *acp.ClientSideConnection, remoteID, cwd, title string,
+	ctx context.Context, conn *acpConn, remoteID, cwd, title string,
 ) (protocol.OpenSessionResponse, error) {
 	c.mu.Lock()
 	canLoad := c.agentCaps.LoadSession
@@ -208,7 +208,7 @@ func (c *Client) loadRemoteSession(
 	options, meta, err := c.invokeLoadOrResume(ctx, conn, remoteID, cwd, canLoad)
 	if err != nil {
 		c.forgetSession(remoteID, s)
-		return protocol.OpenSessionResponse{}, c.handleRPCError(err)
+		return protocol.OpenSessionResponse{}, c.handleRPCError(conn, err)
 	}
 	c.applySessionMeta(conn, subGen, meta)
 
@@ -224,7 +224,7 @@ func (c *Client) loadRemoteSession(
 }
 
 func (c *Client) invokeLoadOrResume(
-	ctx context.Context, conn *acp.ClientSideConnection, remoteID, cwd string, canLoad bool,
+	ctx context.Context, conn *acpConn, remoteID, cwd string, canLoad bool,
 ) ([]protocol.ConfigOption, acp.Meta, error) {
 	if canLoad {
 		resp, err := conn.LoadSession(ctx, acp.LoadSessionRequest{
@@ -279,7 +279,7 @@ func (c *Client) ListSessions(
 	for range 20 {
 		resp, err := conn.ListSessions(ctx, req)
 		if err != nil {
-			return nil, true, false, c.handleRPCError(err)
+			return nil, true, false, c.handleRPCError(conn, err)
 		}
 		c.clearAuthRequired()
 		for _, item := range resp.Sessions {
@@ -397,7 +397,7 @@ func (c *Client) CloseIfIdle(ctx context.Context, remoteID string, unload bool) 
 		c.mu.Unlock()
 		return protocol.ErrBusy
 	}
-	var conn *acp.ClientSideConnection
+	var conn *acpConn
 	var canClose bool
 	if unload {
 		s.closed = true
@@ -425,7 +425,7 @@ func (c *Client) DeleteSession(ctx context.Context, remoteID string) error {
 	if c.sessionBusy(remoteID) {
 		return protocol.ErrBusy
 	}
-	conn, err := c.EnsureConnected(ctx)
+	conn, err := c.ensureConn(ctx)
 	if err != nil {
 		return err
 	}
@@ -443,7 +443,7 @@ func (c *Client) DeleteSession(ctx context.Context, remoteID string) error {
 	if _, err := conn.DeleteSession(ctx, acp.DeleteSessionRequest{
 		SessionId: acp.SessionId(remoteID),
 	}); err != nil {
-		return c.handleRPCError(err)
+		return c.handleRPCError(conn, err)
 	}
 	c.clearAuthRequired()
 	if s != nil {
@@ -475,7 +475,7 @@ func (s *session) busyLocked() bool {
 
 // RenameSession 在 Agent 支持 session/set_title 时修改远端标题，否则返回 ErrUnsupported。
 func (c *Client) RenameSession(ctx context.Context, remoteID, title string) error {
-	conn, err := c.EnsureConnected(ctx)
+	conn, err := c.ensureConn(ctx)
 	if err != nil {
 		return err
 	}
@@ -491,7 +491,7 @@ func (c *Client) RenameSession(ctx context.Context, remoteID, title string) erro
 		SessionId: acp.SessionId(remoteID),
 		Title:     title,
 	}); err != nil {
-		return c.handleRPCError(err)
+		return c.handleRPCError(conn, err)
 	}
 	c.clearAuthRequired()
 	if s != nil {
@@ -523,7 +523,7 @@ func (c *Client) RenameSession(ctx context.Context, remoteID, title string) erro
 func (c *Client) SetConfigOption(
 	ctx context.Context, req protocol.SetConfigOptionRequest,
 ) (protocol.SetConfigOptionResponse, error) {
-	conn, err := c.EnsureConnected(ctx)
+	conn, err := c.ensureConn(ctx)
 	if err != nil {
 		return protocol.SetConfigOptionResponse{}, err
 	}
@@ -537,7 +537,7 @@ func (c *Client) SetConfigOption(
 	acpReq := buildSetConfigRequest(req)
 	resp, err := conn.SetSessionConfigOption(ctx, acpReq)
 	if err != nil {
-		return protocol.SetConfigOptionResponse{}, c.handleRPCError(err)
+		return protocol.SetConfigOptionResponse{}, c.handleRPCError(conn, err)
 	}
 	c.clearAuthRequired()
 	s.mu.Lock()
@@ -549,13 +549,13 @@ func (c *Client) SetConfigOption(
 }
 
 func (c *Client) setVirtualMode(
-	ctx context.Context, conn *acp.ClientSideConnection, s *session, modeID string,
+	ctx context.Context, conn *acpConn, s *session, modeID string,
 ) (protocol.SetConfigOptionResponse, error) {
 	if _, err := conn.SetSessionMode(ctx, acp.SetSessionModeRequest{
 		SessionId: acp.SessionId(s.remoteID),
 		ModeId:    acp.SessionModeId(modeID),
 	}); err != nil {
-		return protocol.SetConfigOptionResponse{}, c.handleRPCError(err)
+		return protocol.SetConfigOptionResponse{}, c.handleRPCError(conn, err)
 	}
 	c.clearAuthRequired()
 	options := s.applyModeChange(modeID)

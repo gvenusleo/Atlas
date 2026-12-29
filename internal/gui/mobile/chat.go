@@ -788,13 +788,25 @@ func (a *App) handleNotification(n protocol.Notification) {
 }
 
 func (a *App) applyAgentStateUpdate(u protocol.AgentStateUpdate) {
+	prevSub := ""
 	for i := range a.agents {
 		if a.agents[i].ID == u.AgentID {
+			prevSub = a.agents[i].Subscription
 			a.agents[i].Status = u.Status
 			a.agents[i].Error = u.Error
 			a.agents[i].Stderr = u.Stderr
 			a.agents[i].Subscription = u.Subscription
+			if u.Capabilities != nil {
+				a.agents[i].Capabilities = *u.Capabilities
+			}
 			a.agents[i].Auth = u.Auth
+		}
+	}
+	if u.Capabilities != nil {
+		for i := range a.sessions {
+			if a.sessions[i].AgentID == u.AgentID {
+				a.sessions[i].Capabilities = *u.Capabilities
+			}
 		}
 	}
 	syncChat := func(ch *chatSession) {
@@ -802,6 +814,9 @@ func (a *App) applyAgentStateUpdate(u protocol.AgentStateUpdate) {
 			ch.agentStatus = u.Status
 			ch.agentError = u.Error
 			ch.agentStderr = u.Stderr
+			if u.Capabilities != nil {
+				ch.caps = *u.Capabilities
+			}
 			ch.auth = u.Auth
 			bump(ch.rev)
 		}
@@ -813,8 +828,14 @@ func (a *App) applyAgentStateUpdate(u protocol.AgentStateUpdate) {
 		syncChat(a.current)
 	}
 	bump(a.sessionsRev)
-	if u.Status == protocol.AgentReady {
+	switch u.Status {
+	case protocol.AgentReady:
+		if u.Subscription != prevSub {
+			a.quotas.Invalidate(u.AgentID)
+		}
 		a.onAgentReadyForQuota(u.AgentID)
+	case protocol.AgentAuthRequired, protocol.AgentDisconnected, protocol.AgentError:
+		a.quotas.Invalidate(u.AgentID)
 	}
 }
 

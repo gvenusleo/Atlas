@@ -527,6 +527,7 @@ func TestAllUpdateTypesAndAuthHook(t *testing.T) {
 		}}},
 		protocol.AgentStateUpdate{
 			AgentID: "claude", Status: protocol.AgentReady, Subscription: "Pro",
+			Capabilities: &protocol.SessionCapabilities{Quota: true, Images: true},
 		},
 		protocol.SessionListUpdate{
 			SessionID: "s1", Deleted: true,

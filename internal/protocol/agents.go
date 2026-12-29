@@ -123,19 +123,45 @@ type TestAgentResponse struct {
 	Auth         *AuthChallenge      `json:"auth,omitempty"`
 }
 
-// QuotaBucket 表示单个周期窗口的订阅剩余额度。
-type QuotaBucket struct {
-	ID                string    `json:"id"`
-	Label             string    `json:"label"`
-	Window            string    `json:"window,omitempty"`
-	RemainingFraction float64   `json:"remainingFraction"` // 0..1 剩余比例
-	ResetAt           time.Time `json:"resetAt,omitzero"`  // 零值表示未开始计窗或未知
+// QuotaPoolState 表示单个额度池的当前可用状态，对齐 ACP quota/status 语义。
+type QuotaPoolState string
+
+const (
+	QuotaPoolAvailable   QuotaPoolState = "available"
+	QuotaPoolExhausted   QuotaPoolState = "exhausted"
+	QuotaPoolUnavailable QuotaPoolState = "unavailable"
+)
+
+// QuotaMeterStatus 表示单个额度指标的健康状态，对齐 ACP quota/status 语义。
+type QuotaMeterStatus string
+
+const (
+	QuotaMeterOK       QuotaMeterStatus = "ok"
+	QuotaMeterWarning  QuotaMeterStatus = "warning"
+	QuotaMeterExceeded QuotaMeterStatus = "exceeded"
+)
+
+// QuotaMeter 表示额度池内的单个计量指标，对齐 ACP quota/status 的 QuotaMeter 语义：
+// 可为百分比窗口（UsedPercent）、限额计量（Used/Remaining + Limit + Unit）或纯余额（Remaining + Unit）。
+type QuotaMeter struct {
+	ID          string           `json:"id"`
+	Label       string           `json:"label,omitempty"`
+	UsedPercent *float64         `json:"usedPercent,omitempty"` // 0..100 已用百分比
+	Used        *float64         `json:"used,omitempty"`
+	Limit       *float64         `json:"limit,omitempty"`
+	Remaining   *float64         `json:"remaining,omitempty"`
+	Unit        string           `json:"unit,omitempty"`
+	Window      string           `json:"window,omitempty"` // ISO-8601 时长（如 PT5H、P7D、P1M）
+	ResetsAt    time.Time        `json:"resetsAt,omitzero"`
+	Status      QuotaMeterStatus `json:"status,omitempty"`
 }
 
-// QuotaGroup 表示按模型家族归类的订阅额度分组。
-type QuotaGroup struct {
-	Name    string        `json:"name"`
-	Buckets []QuotaBucket `json:"buckets,omitempty"`
+// QuotaPool 表示外部 Agent 的单个额度池分组，对齐 ACP quota/status 的 QuotaPool 语义。
+type QuotaPool struct {
+	ID     string         `json:"id"`
+	Label  string         `json:"label,omitempty"`
+	State  QuotaPoolState `json:"state,omitempty"`
+	Meters []QuotaMeter   `json:"meters,omitempty"`
 }
 
 type GetAgentQuotaRequest struct {
@@ -144,6 +170,6 @@ type GetAgentQuotaRequest struct {
 }
 
 type GetAgentQuotaResponse struct {
-	Groups    []QuotaGroup `json:"groups,omitempty"`
-	FetchedAt time.Time    `json:"fetchedAt,omitzero"`
+	Pools     []QuotaPool `json:"pools,omitempty"`
+	FetchedAt time.Time   `json:"fetchedAt,omitzero"`
 }

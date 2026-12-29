@@ -1,6 +1,7 @@
 package kit
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"strconv"
@@ -314,15 +315,15 @@ func segmentTokens(segments []protocol.ContextSegment, kind protocol.ContextSegm
 	return 0
 }
 
-// NextQuotaResetTick 返回全部额度桶下一次倒计时文本变化的最短等待时间。
-func NextQuotaResetTick(groups []protocol.QuotaGroup, now time.Time) time.Duration {
+// NextQuotaResetTick 返回全部额度指标下一次倒计时文本变化的最短等待时间。
+func NextQuotaResetTick(pools []protocol.QuotaPool, now time.Time) time.Duration {
 	var minWait time.Duration
-	for _, g := range groups {
-		for _, b := range g.Buckets {
-			if b.ResetAt.IsZero() {
+	for _, p := range pools {
+		for _, m := range p.Meters {
+			if m.ResetsAt.IsZero() {
 				continue
 			}
-			diff := b.ResetAt.Sub(now)
+			diff := m.ResetsAt.Sub(now)
 			if diff <= 0 {
 				continue
 			}
@@ -337,6 +338,232 @@ func NextQuotaResetTick(groups []protocol.QuotaGroup, now time.Time) time.Durati
 		}
 	}
 	return minWait
+}
+
+// visibleQuotaPools 先过滤掉无展示信息的空池；当存在其他可渲染的可用池时，隐藏仅含零余额项的池
+// （如未购买 Credits 时服务端固定返回的 balance=0 池），避免干扰主窗口阅读。
+func visibleQuotaPools(pools []protocol.QuotaPool) []protocol.QuotaPool {
+	renderable := make([]protocol.QuotaPool, 0, len(pools))
+	hasOtherAvailable := false
+	for _, p := range pools {
+		if len(p.Meters) == 0 && poolStateText(p.State) == "" {
+			continue
+		}
+		renderable = append(renderable, p)
+		if !isZeroBalanceOnlyPool(p) && isPoolAvailable(p) {
+			hasOtherAvailable = true
+		}
+	}
+	if !hasOtherAvailable {
+		return renderable
+	}
+	out := make([]protocol.QuotaPool, 0, len(renderable))
+	for _, p := range renderable {
+		if isZeroBalanceOnlyPool(p) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func isZeroBalanceOnlyPool(p protocol.QuotaPool) bool {
+	if len(p.Meters) == 0 {
+		return false
+	}
+	for _, m := range p.Meters {
+		if _, ok := quotaMeterRemaining(m); ok {
+			return false
+		}
+		// 仅隐藏余额恰为 0 的纯余额项；负余额（欠费）与正余额均需向用户呈现。
+		if m.Remaining == nil || *m.Remaining != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func isPoolAvailable(p protocol.QuotaPool) bool {
+	if p.State == protocol.QuotaPoolExhausted || p.State == protocol.QuotaPoolUnavailable {
+		return false
+	}
+	for _, m := range p.Meters {
+		if rem, ok := quotaMeterRemaining(m); ok {
+			if rem > 0 {
+				return true
+			}
+			continue
+		}
+		if m.Remaining != nil && *m.Remaining > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func quotaPoolTitle(pools []protocol.QuotaPool, idx int) string {
+	if idx < 0 || idx >= len(pools) {
+		return ""
+	}
+	p := pools[idx]
+	if p.Label != "" {
+		return p.Label
+	}
+	if len(pools) == 1 {
+		return ""
+	}
+	return titleCaseASCII(p.ID)
+}
+
+func titleCaseASCII(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) == 0 || s[0] < 'a' || s[0] > 'z' {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
+func poolStateText(state protocol.QuotaPoolState) string {
+	switch state {
+	case protocol.QuotaPoolExhausted:
+		return "已耗尽"
+	case protocol.QuotaPoolUnavailable:
+		return "暂不可用"
+	default:
+		return ""
+	}
+}
+
+// quotaMeterRemaining 将协议中的 QuotaMeter 换算为 0..1 剩余比例；
+// 纯余额型指标（既无 UsedPercent 也无正向 Limit）返回 false。
+func quotaMeterRemaining(m protocol.QuotaMeter) (float64, bool) {
+	var rem float64
+	switch {
+	case m.UsedPercent != nil:
+		rem = 1 - *m.UsedPercent/100
+	case m.Limit != nil && *m.Limit > 0:
+		switch {
+		case m.Remaining != nil:
+			rem = *m.Remaining / *m.Limit
+		case m.Used != nil:
+			rem = 1 - *m.Used / *m.Limit
+		default:
+			return 0, false
+		}
+	default:
+		return 0, false
+	}
+	if math.IsNaN(rem) || math.IsInf(rem, 0) {
+		return 0, false
+	}
+	return min(max(rem, 0), 1), true
+}
+
+func quotaMeterLabel(m protocol.QuotaMeter) string {
+	winText := quotaWindowDisplayName(m.Window)
+	if m.Label != "" && (winText == "" || !isGenericWindowLabel(m.Label)) {
+		return m.Label
+	}
+	if winText != "" {
+		return winText
+	}
+	if strings.EqualFold(m.ID, "balance") {
+		return "余额"
+	}
+	return cmp.Or(m.Window, m.ID)
+}
+
+func quotaWindowDisplayName(window string) string {
+	switch strings.ToLower(strings.TrimSpace(window)) {
+	case "5h", "pt5h":
+		return "5 小时"
+	case "daily", "p1d", "pt24h":
+		return "每日"
+	case "weekly", "p7d", "p1w":
+		return "每周"
+	case "monthly", "p1m":
+		return "每月"
+	default:
+		return ""
+	}
+}
+
+func isGenericWindowLabel(label string) bool {
+	switch strings.ToLower(strings.TrimSpace(label)) {
+	case "5h", "5h limit", "5 hour", "5-hour", "5 hours",
+		"daily", "daily limit", "24h", "24h limit",
+		"weekly", "weekly limit", "7d", "7d limit",
+		"monthly", "monthly limit", "monthly spend limit":
+		return true
+	default:
+		return false
+	}
+}
+
+func formatQuotaLimitDetail(m protocol.QuotaMeter) string {
+	if m.Limit == nil || *m.Limit <= 0 {
+		return ""
+	}
+	var rem float64
+	switch {
+	case m.Remaining != nil:
+		rem = *m.Remaining
+	case m.Used != nil:
+		rem = *m.Limit - *m.Used
+	default:
+		return ""
+	}
+	rem = min(max(rem, 0), *m.Limit)
+	if strings.EqualFold(m.Unit, "usd") {
+		return fmt.Sprintf("%s / %s", formatQuotaAmount(rem, "usd"), formatQuotaAmount(*m.Limit, "usd"))
+	}
+	if m.Unit != "" {
+		return fmt.Sprintf("%s / %s %s", formatQuotaNumber(rem), formatQuotaNumber(*m.Limit), m.Unit)
+	}
+	return fmt.Sprintf("%s / %s", formatQuotaNumber(rem), formatQuotaNumber(*m.Limit))
+}
+
+func formatQuotaBalance(m protocol.QuotaMeter) string {
+	if m.Remaining != nil {
+		return formatQuotaAmount(*m.Remaining, m.Unit)
+	}
+	if m.Used != nil {
+		return "已用 " + formatQuotaAmount(max(*m.Used, 0), m.Unit)
+	}
+	return ""
+}
+
+func formatQuotaAmount(val float64, unit string) string {
+	if math.IsNaN(val) || math.IsInf(val, 0) {
+		val = 0
+	}
+	neg := val < 0
+	num := formatQuotaNumber(math.Abs(val))
+	prefix := ""
+	if neg && num != "0" {
+		prefix = "-"
+	}
+	if strings.EqualFold(unit, "usd") {
+		return prefix + "$" + num
+	}
+	if unit != "" {
+		return prefix + num + " " + unit
+	}
+	return prefix + num
+}
+
+func formatQuotaNumber(val float64) string {
+	if math.IsNaN(val) || math.IsInf(val, 0) {
+		return "0"
+	}
+	if math.Abs(val) >= 1e15 {
+		return strconv.FormatFloat(val, 'g', 4, 64)
+	}
+	rounded := math.Round(val*100) / 100
+	if rounded == 0 {
+		return "0"
+	}
+	return strconv.FormatFloat(rounded, 'f', -1, 64)
 }
 
 // FormatTokens 将 token 数量格式化为紧凑字符串（如 12.3k、1.5M）。

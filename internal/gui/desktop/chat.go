@@ -362,13 +362,6 @@ func (ch *chat) apply(u protocol.Update) {
 		ch.applyPlan(u)
 	case protocol.AvailableCommandsUpdate:
 		ch.commands = slices.Clone(u.Commands)
-	case protocol.AgentStateUpdate:
-		if u.AgentID == ch.agentID {
-			ch.agentStatus = u.Status
-			ch.agentError = u.Error
-			ch.agentStderr = u.Stderr
-			ch.auth = u.Auth
-		}
 	case protocol.UsageUpdate:
 		ch.usage = u.Usage
 	case protocol.SessionInfoUpdate:
