@@ -78,7 +78,9 @@ type Client struct {
 
 	mu              sync.Mutex
 	cfg             config.AgentConfig
-	conn            *acp.ClientSideConnection
+	conn            *acpConn
+	connectingConn  *acpConn
+	connectingAuth  *connectingAuthState
 	transport       *Transport
 	connGen         uint64
 	epochSeq        uint64
@@ -88,7 +90,9 @@ type Client struct {
 	agentName       string
 	version         string
 	subscription    string
+	subFromMeta     bool
 	subscriptionGen uint64
+	acpQuota        bool
 	agentCaps       acp.AgentCapabilities
 	protoCaps       protocol.SessionCapabilities
 	authMethods     []acp.AuthMethod
@@ -117,7 +121,7 @@ func New(cfg config.AgentConfig, opts Options) *Client {
 		sessionLocks: make(map[string]*sessionGate),
 		cfg:          cloneConfig(cfg),
 		status:       protocol.AgentIdle,
-		protoCaps:    protocol.SessionCapabilities{Quota: supportsQuota(cfg)},
+		protoCaps:    protocol.SessionCapabilities{Quota: supportsAntigravityQuota(cfg)},
 		sessions:     make(map[string]*session),
 	}
 }
@@ -144,7 +148,8 @@ func (c *Client) UpdateConfig(cfg config.AgentConfig) {
 	c.cfg = cloneConfig(cfg)
 	if launchChanged {
 		c.clearSubscriptionLocked()
-		c.protoCaps.Quota = supportsQuota(cfg)
+		c.acpQuota = false
+		c.protoCaps.Quota = supportsAntigravityQuota(cfg)
 	}
 	c.mu.Unlock()
 	if launchChanged {
@@ -179,7 +184,12 @@ func (c *Client) Connected() bool {
 }
 
 // EnsureConnected 在未连接时启动子进程并完成 initialize 握手。
-func (c *Client) EnsureConnected(ctx context.Context) (*acp.ClientSideConnection, error) {
+func (c *Client) EnsureConnected(ctx context.Context) error {
+	_, err := c.ensureConn(ctx)
+	return err
+}
+
+func (c *Client) ensureConn(ctx context.Context) (*acpConn, error) {
 	if conn, err := c.activeConn(); conn != nil || err != nil {
 		return conn, err
 	}
@@ -191,7 +201,7 @@ func (c *Client) EnsureConnected(ctx context.Context) (*acp.ClientSideConnection
 	return c.connectLocked(ctx)
 }
 
-func (c *Client) activeConn() (*acp.ClientSideConnection, error) {
+func (c *Client) activeConn() (*acpConn, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
@@ -204,7 +214,7 @@ func (c *Client) activeConn() (*acp.ClientSideConnection, error) {
 	return nil, nil
 }
 
-func (c *Client) connectLocked(ctx context.Context) (*acp.ClientSideConnection, error) {
+func (c *Client) connectLocked(ctx context.Context) (*acpConn, error) {
 	c.mu.Lock()
 	cfg := cloneConfig(c.cfg)
 	c.status = protocol.AgentStarting
@@ -221,7 +231,7 @@ func (c *Client) connectLocked(ctx context.Context) (*acp.ClientSideConnection, 
 		c.setConnectError(err, "")
 		return nil, err
 	}
-	conn := acp.NewClientSideConnection(&acpHandler{client: c}, tr.Stdin, tr.Stdout)
+	conn := newACPConn(c, tr.Stdin, tr.Stdout)
 	resp, err := conn.Initialize(initCtx, c.initializeRequest())
 	if err != nil {
 		_ = tr.Close()
@@ -236,45 +246,109 @@ func (c *Client) connectLocked(ctx context.Context) (*acp.ClientSideConnection, 
 	return c.finishConnect(initCtx, cfg, conn, tr, resp)
 }
 
+type connectingAuthState struct {
+	state        acp.UnstableAuthState
+	subscription string
+}
+
 func (c *Client) finishConnect(
-	ctx context.Context, cfg config.AgentConfig, conn *acp.ClientSideConnection,
-	tr *Transport, resp acp.InitializeResponse,
-) (*acp.ClientSideConnection, error) {
+	ctx context.Context, cfg config.AgentConfig, conn *acpConn,
+	tr *Transport, resp acpInitResponse,
+) (*acpConn, error) {
 	protoCaps := translateCapabilities(resp.AgentCapabilities)
-	protoCaps.Quota = supportsQuota(cfg)
+	protoCaps.Quota = resp.QuotaCap || supportsAntigravityQuota(cfg)
 	agentName, version := "", ""
 	if resp.AgentInfo != nil {
 		agentName, version = resp.AgentInfo.Name, resp.AgentInfo.Version
 	}
-	auth := c.probeAuthStatus(ctx, conn, resp.AgentCapabilities, resp.AuthMethods, cfg)
-	status := protocol.AgentReady
-	if auth != nil {
-		status = protocol.AgentAuthRequired
-	}
 
+	c.resetQuota()
+
+	// 握手期间仅通过 connectingConn 接收异步 auth/quota 通知，不提前写入 c.conn，
+	// 防止并发调用绕过 connectMu 拿走尚未启动 watchDisconnect 的连接。
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || c.lifeCtx.Err() != nil {
 		c.mu.Unlock()
-		_ = tr.Close()
-		<-conn.Done()
-		if tr.Wait != nil {
-			_ = tr.Wait()
-		}
+		closeTransportAndWait(conn, tr)
 		return nil, protocol.ErrClosed
 	}
+	c.connectingConn = conn
+	c.connectingAuth = nil
+	c.acpQuota = resp.QuotaCap
+	c.mu.Unlock()
+
+	auth, accountSub := c.probeAuthStatus(
+		ctx, conn, resp.AgentCapabilities, resp.AuthMethods, cfg,
+	)
+
+	c.mu.Lock()
+	pending := c.connectingAuth
+	c.connectingConn = nil
+	c.connectingAuth = nil
+	if c.closed || c.lifeCtx.Err() != nil {
+		c.mu.Unlock()
+		closeTransportAndWait(conn, tr)
+		return nil, protocol.ErrClosed
+	}
+	status, finalAuth, finalSub := mergeConnectAuth(
+		pending, auth, accountSub, resp.AuthMethods, cfg,
+	)
 	c.connGen++
 	gen := c.connGen
 	c.conn, c.transport = conn, tr
 	c.status, c.errText, c.stderr = status, "", ""
 	c.agentName, c.version = agentName, version
 	c.clearSubscriptionLocked()
+	if finalSub != "" {
+		c.subscription = finalSub
+	}
+	c.acpQuota = resp.QuotaCap
 	c.agentCaps, c.protoCaps = resp.AgentCapabilities, protoCaps
-	c.authMethods, c.auth = resp.AuthMethods, auth
+	c.authMethods, c.auth = resp.AuthMethods, finalAuth
 	c.mu.Unlock()
 
 	c.broadcastAgentState()
 	go c.watchDisconnect(gen, conn, tr)
 	return conn, nil
+}
+
+func mergeConnectAuth(
+	pending *connectingAuthState,
+	probedAuth *protocol.AuthChallenge,
+	probedSub string,
+	methods []acp.AuthMethod,
+	cfg config.AgentConfig,
+) (protocol.AgentStatus, *protocol.AuthChallenge, string) {
+	if pending != nil {
+		switch pending.state {
+		case acp.UnstableAuthStateUnauthenticated:
+			return protocol.AgentAuthRequired, &protocol.AuthChallenge{
+				Message: "需要登录后才能使用该 Agent",
+				Methods: translateAuthMethods(methods, cfg),
+			}, ""
+		case acp.UnstableAuthStateAuthenticated:
+			return protocol.AgentReady, nil, cmp.Or(pending.subscription, probedSub)
+		}
+		if pending.subscription != "" {
+			probedSub = pending.subscription
+		}
+	}
+	if probedAuth != nil {
+		return protocol.AgentAuthRequired, probedAuth, ""
+	}
+	return protocol.AgentReady, nil, probedSub
+}
+
+func closeTransportAndWait(conn *acpConn, tr *Transport) {
+	if tr != nil && tr.Close != nil {
+		_ = tr.Close()
+	}
+	if conn != nil {
+		<-conn.Done()
+	}
+	if tr != nil && tr.Wait != nil {
+		_ = tr.Wait()
+	}
 }
 
 func (c *Client) initializeRequest() acp.InitializeRequest {
@@ -299,23 +373,26 @@ func (c *Client) initializeRequest() acp.InitializeRequest {
 }
 
 func (c *Client) probeAuthStatus(
-	ctx context.Context, conn *acp.ClientSideConnection,
+	ctx context.Context, conn *acpConn,
 	caps acp.AgentCapabilities, methods []acp.AuthMethod, cfg config.AgentConfig,
-) *protocol.AuthChallenge {
+) (*protocol.AuthChallenge, string) {
 	if caps.Auth.Status == nil {
-		return nil
+		return nil, ""
 	}
 	st, err := conn.UnstableAuthStatus(ctx, acp.UnstableAuthStatusRequest{})
-	if err != nil || st.State != acp.UnstableAuthStateUnauthenticated {
-		return nil
+	if err != nil {
+		return nil, ""
 	}
-	return &protocol.AuthChallenge{
-		Message: "需要登录后才能使用该 Agent",
-		Methods: translateAuthMethods(methods, cfg),
+	if st.State == acp.UnstableAuthStateUnauthenticated {
+		return &protocol.AuthChallenge{
+			Message: "需要登录后才能使用该 Agent",
+			Methods: translateAuthMethods(methods, cfg),
+		}, ""
 	}
+	return nil, extractActiveAccountLabel(st.Accounts)
 }
 
-func (c *Client) watchDisconnect(gen uint64, conn *acp.ClientSideConnection, tr *Transport) {
+func (c *Client) watchDisconnect(gen uint64, conn *acpConn, tr *Transport) {
 	<-conn.Done()
 	stderr := readStderr(tr)
 
@@ -337,6 +414,7 @@ func (c *Client) watchDisconnect(gen uint64, conn *acp.ClientSideConnection, tr 
 	for _, s := range sessions {
 		s.abortDisconnected(errMsg)
 	}
+	c.invalidateQuota()
 	c.broadcastAgentState()
 
 	c.reapTransport(gen, tr)
@@ -389,13 +467,12 @@ func (c *Client) reapTransport(gen uint64, tr *Transport) {
 func (c *Client) Reconnect(ctx context.Context) error {
 	c.invalidateQuota()
 	c.disconnectCurrent("正在重新连接 Agent")
-	_, err := c.EnsureConnected(ctx)
-	return err
+	return c.EnsureConnected(ctx)
 }
 
 // Authenticate 执行外部 Agent 声明的 authenticate 鉴权方法，成功后清除鉴权告警。
 func (c *Client) Authenticate(ctx context.Context, methodID string) error {
-	conn, err := c.EnsureConnected(ctx)
+	conn, err := c.ensureConn(ctx)
 	if err != nil {
 		return err
 	}
@@ -533,16 +610,21 @@ func wrapInitError(name string, err error, stderr string) error {
 	return fmt.Errorf("连接 %s 失败：%w", name, err)
 }
 
-func (c *Client) handleRPCError(err error) error {
+func (c *Client) handleRPCError(conn *acpConn, err error) error {
 	if reqErr, ok := errors.AsType[*acp.RequestError](err); ok && reqErr.Code == -32000 {
 		c.mu.Lock()
+		if c.closed || (conn != nil && c.conn != conn) {
+			c.mu.Unlock()
+			return err
+		}
 		c.clearSubscriptionLocked()
 		c.status = protocol.AgentAuthRequired
 		c.auth = &protocol.AuthChallenge{
-			Message: cmp.Or(reqErr.Message, "需要登录后才能继续"),
+			Message: cmp.Or(clipQuotaError(reqErr.Message), "需要登录后才能继续"),
 			Methods: translateAuthMethods(c.authMethods, c.cfg),
 		}
 		c.mu.Unlock()
+		c.resetQuota()
 		c.broadcastAgentState()
 	}
 	return err
@@ -550,6 +632,7 @@ func (c *Client) handleRPCError(err error) error {
 
 func (c *Client) clearSubscriptionLocked() bool {
 	c.subscriptionGen++
+	c.subFromMeta = false
 	if c.subscription == "" {
 		return false
 	}
@@ -597,6 +680,7 @@ func (c *Client) broadcastAgentState() {
 		Error:        c.errText,
 		Stderr:       c.stderr,
 		Subscription: c.subscription,
+		Capabilities: new(c.protoCaps),
 		Auth:         cloneAuth(c.auth),
 	}
 	c.mu.Unlock()
@@ -624,7 +708,7 @@ func Test(
 		defer cancel()
 		_ = cli.Close(closeCtx)
 	}()
-	if _, err := cli.EnsureConnected(ctx); err != nil {
+	if err := cli.EnsureConnected(ctx); err != nil {
 		return protocol.TestAgentResponse{}, err
 	}
 	cli.mu.Lock()

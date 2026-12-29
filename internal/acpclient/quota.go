@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,11 +26,16 @@ import (
 )
 
 const (
-	quotaCacheTTL        = 60 * time.Second
-	quotaCommandTimeout  = 10 * time.Second
-	quotaStdoutLimit     = 256 * 1024
-	quotaErrorMaxRunes   = 200
-	subscriptionMaxRunes = 80
+	quotaCacheTTL         = 60 * time.Second
+	quotaCommandTimeout   = 10 * time.Second
+	quotaStdoutLimit      = 256 * 1024
+	quotaErrorMaxRunes    = 200
+	subscriptionMaxRunes  = 80
+	quotaLabelMaxRunes    = 80
+	quotaUnitMaxRunes     = 24
+	maxQuotaPools         = 32
+	maxQuotaMetersPerPool = 32
+	maxQuotaNumber        = 1e15
 )
 
 // QuotaFunc 按给定外部 Agent 配置拉取订阅剩余额度，测试可替换。
@@ -54,10 +60,10 @@ type quotaCall struct {
 	err      error
 }
 
-// supportsQuota 报告当前外部 Agent 配置是否支持订阅额度查询。
+// supportsAntigravityQuota 报告当前外部 Agent 配置是否支持经 Antigravity CLI 查询订阅额度。
 // agy usage 子命令当前不接受 --app-data-dir 等目录隔离参数，显式配置了独立数据目录时不启用，
 // 避免错报默认账号的额度。
-func supportsQuota(cfg config.AgentConfig) bool {
+func supportsAntigravityQuota(cfg config.AgentConfig) bool {
 	base := strings.ToLower(filepath.Base(strings.TrimSpace(cfg.Command)))
 	base = strings.TrimSuffix(base, ".exe")
 	if base != "agy" && base != "antigravity" {
@@ -111,14 +117,26 @@ func (c *Client) closeQuota() {
 	c.quota.mu.Unlock()
 }
 
-// GetQuota 查询当前外部 Agent 的订阅剩余额度；带短期缓存与同代并发合并。
+// GetQuota 查询当前外部 Agent 的订阅剩余额度；优先走 ACP 标准的 quota/status 协议，
+// 未声明该能力时对 Antigravity 回退 CLI 查询，并统一做短期缓存与同代并发合并。
 func (c *Client) GetQuota(
 	ctx context.Context, refresh bool,
 ) (protocol.GetAgentQuotaResponse, error) {
-	cfg := c.Config()
-	if !supportsQuota(cfg) {
+	c.mu.Lock()
+	cfg := cloneConfig(c.cfg)
+	conn := c.conn
+	hasACPQuota := c.acpQuota
+	c.mu.Unlock()
+
+	agyFallback := supportsAntigravityQuota(cfg)
+	if !hasACPQuota && !agyFallback {
 		return protocol.GetAgentQuotaResponse{}, protocol.ErrUnsupported
 	}
+	useACP := hasACPQuota && conn != nil
+	if !useACP && !agyFallback {
+		return protocol.GetAgentQuotaResponse{}, errors.New("外部 Agent 未连接")
+	}
+
 	c.quota.mu.Lock()
 	if c.quota.closed {
 		c.quota.mu.Unlock()
@@ -139,8 +157,7 @@ func (c *Client) GetQuota(
 		}
 		call = &quotaCall{startGen: c.quota.gen, done: make(chan struct{})}
 		c.quota.inFlight = call
-		c.quotaWG.Add(1)
-		go c.runQuotaFetch(cfg, call)
+		c.quotaWG.Go(func() { c.runQuotaFetch(cfg, conn, useACP, call) })
 	}
 	c.quota.mu.Unlock()
 
@@ -152,11 +169,20 @@ func (c *Client) GetQuota(
 	}
 }
 
-func (c *Client) runQuotaFetch(cfg config.AgentConfig, call *quotaCall) {
-	defer c.quotaWG.Done()
+func (c *Client) runQuotaFetch(
+	cfg config.AgentConfig, conn *acpConn, useACP bool, call *quotaCall,
+) {
 	fetchCtx, cancel := context.WithTimeout(c.lifeCtx, quotaCommandTimeout)
 	defer cancel()
-	resp, err := c.fetchQuota(fetchCtx, cfg)
+	var (
+		resp protocol.GetAgentQuotaResponse
+		err  error
+	)
+	if useACP {
+		resp, err = c.fetchACPQuota(fetchCtx, conn)
+	} else {
+		resp, err = c.fetchQuota(fetchCtx, cfg)
+	}
 
 	c.quota.mu.Lock()
 	if c.quota.closed && err != nil {
@@ -173,6 +199,176 @@ func (c *Client) runQuotaFetch(cfg config.AgentConfig, call *quotaCall) {
 	call.resp, call.err = resp, err
 	close(call.done)
 	c.quota.mu.Unlock()
+}
+
+func (c *Client) fetchACPQuota(
+	ctx context.Context, conn *acpConn,
+) (protocol.GetAgentQuotaResponse, error) {
+	status, err := conn.QuotaStatus(ctx)
+	if err != nil {
+		switch {
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			return protocol.GetAgentQuotaResponse{}, errors.New("获取订阅用量超时")
+		case errors.Is(ctx.Err(), context.Canceled):
+			return protocol.GetAgentQuotaResponse{}, context.Canceled
+		}
+		err = c.handleRPCError(conn, err)
+		if reqErr, ok := errors.AsType[*acp.RequestError](err); ok {
+			if msg := clipQuotaError(reqErr.Message); msg != "" {
+				return protocol.GetAgentQuotaResponse{}, errors.New(msg)
+			}
+		}
+		return protocol.GetAgentQuotaResponse{}, fmt.Errorf("获取订阅用量失败：%w", err)
+	}
+	return translateACPQuota(status, time.Now()), nil
+}
+
+// handleQuotaStatusUpdate 接收远端推送的 quota/status_update，直接写入最新缓存并推进代次，
+// 防止早先发出的在途 quota/status 请求晚到后回写旧快照。
+func (c *Client) handleQuotaStatusUpdate(conn *acpConn, status acpQuotaStatus) {
+	c.mu.Lock()
+	active := !c.closed && (c.conn == conn || c.connectingConn == conn) && c.acpQuota
+	c.mu.Unlock()
+	if !active {
+		return
+	}
+	resp := translateACPQuota(status, time.Now())
+	c.quota.mu.Lock()
+	if !c.quota.closed {
+		c.quota.gen++
+		c.quota.cached = resp
+		c.quota.hasData = true
+		c.quota.cachedGen = c.quota.gen
+	}
+	c.quota.mu.Unlock()
+}
+
+func translateACPQuota(status acpQuotaStatus, now time.Time) protocol.GetAgentQuotaResponse {
+	poolCount := min(len(status.Pools), maxQuotaPools)
+	pools := make([]protocol.QuotaPool, 0, poolCount)
+	for _, p := range status.Pools[:poolCount] {
+		meterCount := min(len(p.Meters), maxQuotaMetersPerPool)
+		meters := make([]protocol.QuotaMeter, 0, meterCount)
+		for _, m := range p.Meters[:meterCount] {
+			pm, ok := translateACPMeter(m)
+			if !ok {
+				continue
+			}
+			meters = append(meters, pm)
+		}
+		state := normalizeQuotaPoolState(p.State)
+		if len(meters) == 0 && state == "" {
+			continue
+		}
+		slices.SortStableFunc(meters, func(a, b protocol.QuotaMeter) int {
+			return cmp.Compare(quotaWindowOrder(a.Window), quotaWindowOrder(b.Window))
+		})
+		pools = append(pools, protocol.QuotaPool{
+			ID:     sanitizeQuotaText(p.PoolID, quotaLabelMaxRunes),
+			Label:  sanitizeQuotaText(p.Label, quotaLabelMaxRunes),
+			State:  state,
+			Meters: meters,
+		})
+	}
+	return protocol.GetAgentQuotaResponse{
+		Pools:     pools,
+		FetchedAt: now,
+	}
+}
+
+func translateACPMeter(m acpQuotaMeter) (protocol.QuotaMeter, bool) {
+	usedPct := sanitizeQuotaPercent(m.UsedPercent)
+	used := sanitizeQuotaNonNegative(m.Used)
+	limit := sanitizeQuotaPositive(m.Limit)
+	remaining := sanitizeQuotaNumber(m.Remaining)
+	// 仅有 limit 而没有任何观测值时无法展示比例或数值，过滤掉以免渲染空洞行。
+	if usedPct == nil && remaining == nil && used == nil {
+		return protocol.QuotaMeter{}, false
+	}
+	return protocol.QuotaMeter{
+		ID:          sanitizeQuotaText(m.MeterID, quotaLabelMaxRunes),
+		Label:       sanitizeQuotaText(m.Label, quotaLabelMaxRunes),
+		UsedPercent: usedPct,
+		Used:        used,
+		Limit:       limit,
+		Remaining:   remaining,
+		Unit:        sanitizeQuotaText(m.Unit, quotaUnitMaxRunes),
+		Window:      normalizeQuotaWindow(sanitizeQuotaText(m.Window, quotaUnitMaxRunes)),
+		ResetsAt:    parseQuotaResetTime(m.ResetsAt),
+		Status:      normalizeQuotaMeterStatus(m.Status),
+	}, true
+}
+
+func sanitizeQuotaPercent(v *float64) *float64 {
+	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) {
+		return nil
+	}
+	return new(min(max(*v, 0), 100))
+}
+
+func sanitizeQuotaNumber(v *float64) *float64 {
+	if v == nil || math.IsNaN(*v) || math.IsInf(*v, 0) || math.Abs(*v) > maxQuotaNumber {
+		return nil
+	}
+	return new(*v)
+}
+
+func sanitizeQuotaNonNegative(v *float64) *float64 {
+	n := sanitizeQuotaNumber(v)
+	if n == nil || *n < 0 {
+		return nil
+	}
+	return n
+}
+
+func sanitizeQuotaPositive(v *float64) *float64 {
+	n := sanitizeQuotaNumber(v)
+	if n == nil || *n <= 0 {
+		return nil
+	}
+	return n
+}
+
+func normalizeQuotaPoolState(raw string) protocol.QuotaPoolState {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(protocol.QuotaPoolAvailable):
+		return protocol.QuotaPoolAvailable
+	case string(protocol.QuotaPoolExhausted):
+		return protocol.QuotaPoolExhausted
+	case string(protocol.QuotaPoolUnavailable):
+		return protocol.QuotaPoolUnavailable
+	default:
+		return ""
+	}
+}
+
+func normalizeQuotaMeterStatus(raw string) protocol.QuotaMeterStatus {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(protocol.QuotaMeterOK):
+		return protocol.QuotaMeterOK
+	case string(protocol.QuotaMeterWarning):
+		return protocol.QuotaMeterWarning
+	case string(protocol.QuotaMeterExceeded):
+		return protocol.QuotaMeterExceeded
+	default:
+		return ""
+	}
+}
+
+func normalizeQuotaWindow(window string) string {
+	w := strings.TrimSpace(window)
+	switch strings.ToLower(w) {
+	case "5h", "pt5h":
+		return "PT5H"
+	case "daily", "p1d", "pt24h":
+		return "P1D"
+	case "weekly", "p7d", "p1w":
+		return "P7D"
+	case "monthly", "p1m":
+		return "P1M"
+	default:
+		return w
+	}
 }
 
 func fetchAntigravityQuota(
@@ -279,53 +475,53 @@ func parseAntigravityQuota(data []byte, now time.Time) (protocol.GetAgentQuotaRe
 		msg := cmp.Or(clipQuotaError(out.Response), clipQuotaError(out.Status))
 		return protocol.GetAgentQuotaResponse{}, errors.New(msg)
 	}
-	groups := make([]protocol.QuotaGroup, 0, len(out.Command.Data.Groups))
-	for _, g := range out.Command.Data.Groups {
+	poolCount := min(len(out.Command.Data.Groups), maxQuotaPools)
+	pools := make([]protocol.QuotaPool, 0, poolCount)
+	for _, g := range out.Command.Data.Groups[:poolCount] {
 		if len(g.Buckets) == 0 {
 			continue
 		}
-		buckets := make([]protocol.QuotaBucket, 0, len(g.Buckets))
-		for _, b := range g.Buckets {
-			buckets = append(buckets, protocol.QuotaBucket{
-				ID:                b.ID,
-				Label:             quotaWindowLabel(b.Window, b.Name, b.ID),
-				Window:            b.Window,
-				RemainingFraction: min(max(b.RemainingFraction, 0), 1),
-				ResetAt:           parseQuotaResetTime(b.ResetTime),
+		meterCount := min(len(g.Buckets), maxQuotaMetersPerPool)
+		meters := make([]protocol.QuotaMeter, 0, meterCount)
+		for _, b := range g.Buckets[:meterCount] {
+			rem := min(max(b.RemainingFraction, 0), 1)
+			usedPct := (1 - rem) * 100
+			meters = append(meters, protocol.QuotaMeter{
+				ID:          sanitizeQuotaText(b.ID, quotaLabelMaxRunes),
+				Label:       sanitizeQuotaText(b.Name, quotaLabelMaxRunes),
+				UsedPercent: new(usedPct),
+				Window:      normalizeQuotaWindow(sanitizeQuotaText(b.Window, quotaUnitMaxRunes)),
+				ResetsAt:    parseQuotaResetTime(b.ResetTime),
 			})
 		}
-		slices.SortStableFunc(buckets, func(a, b protocol.QuotaBucket) int {
+		slices.SortStableFunc(meters, func(a, b protocol.QuotaMeter) int {
 			return cmp.Compare(quotaWindowOrder(a.Window), quotaWindowOrder(b.Window))
 		})
-		groups = append(groups, protocol.QuotaGroup{
-			Name:    strings.TrimSpace(g.Name),
-			Buckets: buckets,
+		name := sanitizeQuotaText(g.Name, quotaLabelMaxRunes)
+		pools = append(pools, protocol.QuotaPool{
+			ID:     name,
+			Label:  name,
+			Meters: meters,
 		})
 	}
 	return protocol.GetAgentQuotaResponse{
-		Groups:    groups,
+		Pools:     pools,
 		FetchedAt: now,
 	}, nil
 }
 
-func quotaWindowLabel(window, name, id string) string {
-	switch strings.ToLower(strings.TrimSpace(window)) {
-	case "5h":
-		return "5 小时"
-	case "weekly":
-		return "每周"
-	}
-	return cmp.Or(strings.TrimSpace(name), strings.TrimSpace(window), strings.TrimSpace(id))
-}
-
 func quotaWindowOrder(window string) int {
 	switch strings.ToLower(strings.TrimSpace(window)) {
-	case "5h":
+	case "5h", "pt5h":
 		return 0
-	case "weekly":
+	case "daily", "p1d", "pt24h":
 		return 1
-	default:
+	case "weekly", "p7d", "p1w":
 		return 2
+	case "monthly", "p1m":
+		return 3
+	default:
+		return 4
 	}
 }
 
@@ -334,7 +530,7 @@ func parseQuotaResetTime(raw string) time.Time {
 	if s == "" {
 		return time.Time{}
 	}
-	t, err := time.Parse(time.RFC3339, s)
+	t, err := time.Parse(time.RFC3339Nano, s)
 	if err != nil || t.Year() <= 1970 {
 		return time.Time{}
 	}
@@ -354,19 +550,12 @@ func extractQuotaError(stdout []byte, stderr string) string {
 }
 
 func clipQuotaError(raw string) string {
-	line := firstLine(raw)
-	if utf8.RuneCountInString(line) <= quotaErrorMaxRunes {
-		return line
-	}
-	runes := []rune(line)
-	return string(runes[:quotaErrorMaxRunes]) + "…"
+	return sanitizeQuotaText(raw, quotaErrorMaxRunes)
 }
 
 // applySessionMeta 在会话建立或加载成功后解除鉴权阻塞并记录响应中的订阅名称；
 // 若期间连接已关闭、切换或发生鉴权代次变更，则忽略过期响应，避免回写旧订阅名称。
-func (c *Client) applySessionMeta(
-	conn *acp.ClientSideConnection, gen uint64, meta acp.Meta,
-) {
+func (c *Client) applySessionMeta(conn *acpConn, gen uint64, meta acp.Meta) {
 	sub := extractAntigravitySubscription(meta)
 	c.mu.Lock()
 	if c.closed {
@@ -379,8 +568,9 @@ func (c *Client) applySessionMeta(
 	if authChanged && c.clearSubscriptionLocked() {
 		subChanged = true
 	}
-	if sub != "" && fresh && c.subscription != sub {
+	if sub != "" && fresh && (c.subscription != sub || !c.subFromMeta) {
 		c.subscription = sub
+		c.subFromMeta = true
 		subChanged = true
 	}
 	c.mu.Unlock()
@@ -390,6 +580,134 @@ func (c *Client) applySessionMeta(
 	if authChanged || subChanged {
 		c.broadcastAgentState()
 	}
+}
+
+func (c *Client) handleAuthStatusUpdate(
+	conn *acpConn, params acp.UnstableAuthStatusUpdateNotification,
+) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	if c.connectingConn == conn && c.conn != conn {
+		resetQuota := c.recordConnectingAuthLocked(params)
+		c.mu.Unlock()
+		if resetQuota {
+			c.resetQuota()
+		}
+		return
+	}
+	if c.conn != conn {
+		c.mu.Unlock()
+		return
+	}
+	var (
+		resetQuota      bool
+		invalidateQuota bool
+		changed         bool
+	)
+	switch params.State {
+	case acp.UnstableAuthStateUnauthenticated:
+		c.clearSubscriptionLocked()
+		c.status = protocol.AgentAuthRequired
+		c.auth = &protocol.AuthChallenge{
+			Message: "需要登录后才能使用该 Agent",
+			Methods: translateAuthMethods(c.authMethods, c.cfg),
+		}
+		resetQuota = true
+		changed = true
+	case acp.UnstableAuthStateAuthenticated:
+		wasAuthReq := c.status == protocol.AgentAuthRequired || c.auth != nil
+		c.auth = nil
+		if c.status == protocol.AgentAuthRequired {
+			c.status = protocol.AgentReady
+			changed = true
+		}
+		label := extractActiveAccountLabel(params.Accounts)
+		switch {
+		case label != "":
+			if c.subscription != label || c.subFromMeta {
+				c.clearSubscriptionLocked()
+				c.subscription = label
+				changed = true
+				invalidateQuota = true
+			}
+		case wasAuthReq:
+			if c.clearSubscriptionLocked() {
+				changed = true
+			}
+			invalidateQuota = true
+		}
+		if wasAuthReq {
+			changed = true
+			invalidateQuota = true
+		}
+	default:
+		if !c.subFromMeta {
+			if label := extractActiveAccountLabel(params.Accounts); label != "" &&
+				label != c.subscription {
+				c.clearSubscriptionLocked()
+				c.subscription = label
+				changed = true
+			}
+		}
+	}
+	c.mu.Unlock()
+	if resetQuota {
+		c.resetQuota()
+	} else if invalidateQuota {
+		c.invalidateQuota()
+	}
+	if changed {
+		c.broadcastAgentState()
+	}
+}
+
+func (c *Client) recordConnectingAuthLocked(
+	params acp.UnstableAuthStatusUpdateNotification,
+) (resetQuota bool) {
+	if c.connectingAuth == nil {
+		c.connectingAuth = &connectingAuthState{}
+	}
+	switch params.State {
+	case acp.UnstableAuthStateUnauthenticated:
+		c.connectingAuth.state = acp.UnstableAuthStateUnauthenticated
+		c.connectingAuth.subscription = ""
+		return true
+	case acp.UnstableAuthStateAuthenticated:
+		c.connectingAuth.state = acp.UnstableAuthStateAuthenticated
+		if label := extractActiveAccountLabel(params.Accounts); label != "" {
+			c.connectingAuth.subscription = label
+		}
+	default:
+		if label := extractActiveAccountLabel(params.Accounts); label != "" {
+			c.connectingAuth.subscription = label
+		}
+	}
+	return false
+}
+
+// extractActiveAccountLabel 从 ACP auth/status 的账号列表中选取当前活跃账号的展示名称。
+// 优先取显式标记 active=true 的条目，其次在未声明 active 时取首个非空条目，不选 active=false。
+func extractActiveAccountLabel(accounts []acp.UnstableAuthAccount) string {
+	fallback := ""
+	for _, acc := range accounts {
+		label := sanitizeSubscription(acc.Label)
+		if label == "" {
+			continue
+		}
+		if acc.Active != nil {
+			if *acc.Active {
+				return label
+			}
+			continue
+		}
+		if fallback == "" {
+			fallback = label
+		}
+	}
+	return fallback
 }
 
 func extractAntigravitySubscription(meta acp.Meta) string {
@@ -409,6 +727,10 @@ func extractAntigravitySubscription(meta acp.Meta) string {
 }
 
 func sanitizeSubscription(raw string) string {
+	return sanitizeQuotaText(raw, subscriptionMaxRunes)
+}
+
+func sanitizeQuotaText(raw string, maxRunes int) string {
 	line := strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return -1
@@ -416,21 +738,38 @@ func sanitizeSubscription(raw string) string {
 		return r
 	}, firstLine(raw))
 	line = strings.TrimSpace(line)
-	if utf8.RuneCountInString(line) <= subscriptionMaxRunes {
+	if maxRunes <= 0 || utf8.RuneCountInString(line) <= maxRunes {
 		return line
 	}
-	return string([]rune(line)[:subscriptionMaxRunes]) + "…"
+	return string([]rune(line)[:maxRunes]) + "…"
 }
 
 func cloneQuotaResponse(resp protocol.GetAgentQuotaResponse) protocol.GetAgentQuotaResponse {
-	if len(resp.Groups) == 0 {
+	if len(resp.Pools) == 0 {
 		return resp
 	}
-	groups := make([]protocol.QuotaGroup, len(resp.Groups))
-	for i, g := range resp.Groups {
-		g.Buckets = slices.Clone(g.Buckets)
-		groups[i] = g
+	pools := make([]protocol.QuotaPool, len(resp.Pools))
+	for i, p := range resp.Pools {
+		if len(p.Meters) > 0 {
+			meters := make([]protocol.QuotaMeter, len(p.Meters))
+			for j, m := range p.Meters {
+				m.UsedPercent = cloneFloat64Ptr(m.UsedPercent)
+				m.Used = cloneFloat64Ptr(m.Used)
+				m.Limit = cloneFloat64Ptr(m.Limit)
+				m.Remaining = cloneFloat64Ptr(m.Remaining)
+				meters[j] = m
+			}
+			p.Meters = meters
+		}
+		pools[i] = p
 	}
-	resp.Groups = groups
+	resp.Pools = pools
 	return resp
+}
+
+func cloneFloat64Ptr(v *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	return new(*v)
 }

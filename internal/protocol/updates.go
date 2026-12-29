@@ -256,12 +256,13 @@ type AvailableCommandsUpdate struct {
 
 // AgentStateUpdate 报告外部 Agent 的连接状态、错误、鉴权要求或订阅名称变化。
 type AgentStateUpdate struct {
-	AgentID      string         `json:"agentId"`
-	Status       AgentStatus    `json:"status"`
-	Error        string         `json:"error,omitempty"`
-	Stderr       string         `json:"stderr,omitempty"`
-	Subscription string         `json:"subscription,omitempty"`
-	Auth         *AuthChallenge `json:"auth,omitempty"`
+	AgentID      string               `json:"agentId"`
+	Status       AgentStatus          `json:"status"`
+	Error        string               `json:"error,omitempty"`
+	Stderr       string               `json:"stderr,omitempty"`
+	Subscription string               `json:"subscription,omitempty"`
+	Capabilities *SessionCapabilities `json:"capabilities,omitempty"`
+	Auth         *AuthChallenge       `json:"auth,omitempty"`
 }
 
 // SessionListUpdate 通知各连接同步会话列表。整组改名或解散时 SessionID 为空。

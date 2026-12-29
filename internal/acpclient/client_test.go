@@ -847,7 +847,7 @@ func TestACPClientPathLookupResumeCapsAndImmediateDisconnect(t *testing.T) {
 		ID: "resume-only", Name: "ResumeOnly", Command: "fake", Enabled: true,
 	}, acpclient.Options{Dial: resumeDial})
 	defer func() { _ = resumeCli.Close(context.Background()) }()
-	if _, err := resumeCli.EnsureConnected(t.Context()); err != nil {
+	if err := resumeCli.EnsureConnected(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if resumeCli.Info(false).Capabilities.CanReload {
@@ -909,7 +909,7 @@ func TestACPClientPathLookupResumeCapsAndImmediateDisconnect(t *testing.T) {
 		},
 	})
 	defer func() { _ = cli.Close(context.Background()) }()
-	if _, err := cli.EnsureConnected(t.Context()); err != nil {
+	if err := cli.EnsureConnected(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	closePipes()
