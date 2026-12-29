@@ -202,6 +202,15 @@ func (a *App) drawModelAdvancedSection(p *modelsPage) {
 					},
 					formatCacheTTL, false, a.chooseCacheTTL)
 			})
+			ui.Divider().Style(s.Margin(0, space4))
+			settingItem("子代理单轮上限", "子代理单轮最多请求模型的次数", func() {
+				fieldSelect("settings-subagent-max", "子代理单轮上限", p.pickSubagentMax,
+					func() []int {
+						_ = a.settingsRev.Get()
+						return p.subagentMaxOptions()
+					},
+					formatSubagentMax, false, a.chooseSubagentMax)
+			})
 		})
 	})
 }

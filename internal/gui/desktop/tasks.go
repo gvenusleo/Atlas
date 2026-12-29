@@ -379,9 +379,10 @@ func (a *App) startTaskRun(task schedule.Task, at time.Time, show bool) {
 	a.start(ch)
 }
 
-// inFlight 报告会话还没结束：正在运行，或者还在建。
+// inFlight 报告会话还没结束：正在运行、仍有活跃或待交付子代理，或者还在建。
 func (ch *chat) inFlight() bool {
-	return ch.run.Running || ch.job != nil && ch.job.sending || ch.id == "" && ch.err == ""
+	return ch.run.Running || ch.hasRunningSubagent() || ch.hasPendingAutoWake() ||
+		ch.job != nil && ch.job.sending || ch.id == "" && ch.err == ""
 }
 
 // sendTask 在任务会话建好之后换上任务指定的模型与思考深度，再发出用户消息；任何一步失败，

@@ -37,13 +37,20 @@ type Core struct {
 	ctx    context.Context // Close 时取消，所有一轮都随之取消
 	cancel context.CancelFunc
 
-	mu       sync.Mutex
-	sessions map[string]*session // 本进程加载的会话
-	conns    []*conn             // 本进程已建立的客户端连接，用于推送列表与运行态变化
-	closing  bool
-	working  sync.WaitGroup // 进行中的请求与一轮，Close 等它们结束再关库
-	versions atomic.Uint64  // 运行和队列的标识与版本，重新加载会话时也单调递增
-	opening  map[string]*sessionGate
+	mu             sync.Mutex
+	sessions       map[string]*session              // 本进程加载的会话
+	activeChildren map[string]map[string]*activeSub // ownerID -> childID -> 运行中子代理，删父时兜底等待
+	conns          []*conn                          // 本进程已建立的客户端连接，用于推送列表与运行态变化
+	closing        bool
+	working        sync.WaitGroup // 进行中的请求与一轮，Close 等它们结束再关库
+	versions       atomic.Uint64  // 运行和队列的标识与版本，重新加载会话时也单调递增
+	opening        map[string]*sessionGate
+}
+
+type activeSub struct {
+	child  *session
+	turnID uint64
+	done   chan struct{}
 }
 
 // sessionGate 协调同一会话的生命周期，等待者也占用一个引用。
@@ -56,12 +63,13 @@ type sessionGate struct {
 func New(db *store.DB, opts Options) *Core {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Core{
-		db:       db,
-		llm:      llm.Options{HTTPClient: opts.HTTPClient, UserAgent: opts.UserAgent},
-		ctx:      ctx,
-		cancel:   cancel,
-		sessions: make(map[string]*session),
-		opening:  make(map[string]*sessionGate),
+		db:             db,
+		llm:            llm.Options{HTTPClient: opts.HTTPClient, UserAgent: opts.UserAgent},
+		ctx:            ctx,
+		cancel:         cancel,
+		sessions:       make(map[string]*session),
+		activeChildren: make(map[string]map[string]*activeSub),
+		opening:        make(map[string]*sessionGate),
 	}
 }
 
@@ -87,7 +95,7 @@ func (c *Core) runningSessions() map[string]bool {
 	var running map[string]bool
 	for _, s := range loaded {
 		s.mu.Lock()
-		active := s.runState.Running
+		active := s.runState.Running || s.hasRunningSubagentLocked()
 		s.mu.Unlock()
 		if active {
 			if running == nil {
@@ -104,7 +112,14 @@ func (c *Core) runningSessions() map[string]bool {
 func (c *Core) Close(ctx context.Context) error {
 	c.mu.Lock()
 	c.closing = true
+	loaded := slices.Collect(maps.Values(c.sessions))
 	c.mu.Unlock()
+	for _, s := range loaded {
+		s.mu.Lock()
+		s.cancelSubagentWakeLocked()
+		s.cancelSubagentProgressLocked()
+		s.mu.Unlock()
+	}
 	c.cancel()
 	done := make(chan struct{})
 	go func() {
@@ -261,7 +276,8 @@ func (c *Core) unloadIfIdle(s *session) {
 // register 登记一个加载了的会话。
 func (c *Core) register(s *session) {
 	version := c.versions.Add(1)
-	s.epoch, s.runState.Version, s.queue.Version = version, version, version
+	s.epoch, s.runState.Version, s.queue.Version, s.subagents.version =
+		version, version, version, version
 	c.mu.Lock()
 	c.sessions[s.id] = s
 	c.mu.Unlock()
@@ -274,4 +290,119 @@ func (c *Core) forget(s *session) {
 		delete(c.sessions, s.id)
 	}
 	c.mu.Unlock()
+}
+
+// openSubagentForResume 在会话锁内加载或获取子代理并原子预留下一轮，防止锁外被卸载。
+func (c *Core) openSubagentForResume(ctx context.Context, id string) (*session, *turn, error) {
+	done, err := c.lockSession(ctx, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer done()
+	s, err := c.lookup(id)
+	if err != nil {
+		s, err = c.load(ctx, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		c.register(s)
+	}
+	s.mu.Lock()
+	if s.runState.Invalidated {
+		s.mu.Unlock()
+		return nil, nil, protocol.ErrNotFound
+	}
+	if s.busy != nil {
+		s.mu.Unlock()
+		return nil, nil, protocol.ErrBusy
+	}
+	t := s.reserveTurn(protocol.RunConversation)
+	s.mu.Unlock()
+	return s, t, nil
+}
+
+// trackActiveChild 登记仍在运行中的子代理，即使父会话失效后被摘除，DeleteSession 仍可完整等待收尾。
+func (c *Core) trackActiveChild(ownerID string, sub *activeSub) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m := c.activeChildren[ownerID]
+	if m == nil {
+		m = make(map[string]*activeSub)
+		c.activeChildren[ownerID] = m
+	}
+	m[sub.child.id] = sub
+}
+
+func (c *Core) untrackActiveChild(ownerID, childID string, done chan struct{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m := c.activeChildren[ownerID]
+	if m == nil {
+		return
+	}
+	if cur := m[childID]; cur != nil && cur.done == done {
+		delete(m, childID)
+		if len(m) == 0 {
+			delete(c.activeChildren, ownerID)
+		}
+	}
+}
+
+// stopOwnedSubagentsAndWait 取消并等待归属 ownerID 的全部在途子代理结束，覆盖父会话已失效的孤儿子代理。
+func (c *Core) stopOwnedSubagentsAndWait(ctx context.Context, ownerID string) error {
+	c.mu.Lock()
+	list := slices.Collect(maps.Values(c.activeChildren[ownerID]))
+	c.mu.Unlock()
+	for _, sub := range list {
+		sub.child.cancelTurn(sub.turnID)
+	}
+	for _, sub := range list {
+		if sub.done == nil {
+			continue
+		}
+		select {
+		case <-sub.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+// subagentIDs 返回本进程内存中归属 ownerID 的子代理会话标识。
+func (c *Core) subagentIDs(ownerID string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var ids []string
+	for id, s := range c.sessions {
+		if s.sessionType == protocol.SessionSubagent && s.ownerID == ownerID {
+			ids = append(ids, id)
+		}
+	}
+	return slices.AppendSeq(ids, maps.Keys(c.activeChildren[ownerID]))
+}
+
+// forgetSubagents 将属于 ownerID 的内存中子会话标为失效、摘除并通知其订阅者。
+// 调用方应先等待在途子代理退出，避免与子代理自身收尾发生状态竞争。
+func (c *Core) forgetSubagents(ownerID string) {
+	c.mu.Lock()
+	var children []*session
+	for id, s := range c.sessions {
+		if s.sessionType == protocol.SessionSubagent && s.ownerID == ownerID {
+			children = append(children, s)
+			delete(c.sessions, id)
+		}
+	}
+	c.mu.Unlock()
+	for _, ch := range children {
+		ch.runMu.Lock()
+		ch.mu.Lock()
+		ch.runState.Running = false
+		ch.runState.Invalidated = true
+		ch.runState.Version = c.versions.Add(1)
+		state := ch.runState
+		ch.mu.Unlock()
+		ch.broadcast(state)
+		ch.runMu.Unlock()
+	}
 }

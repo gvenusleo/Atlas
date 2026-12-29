@@ -108,7 +108,8 @@ func chatWorktreeUseReason(ch *chat, root string) string {
 		switch {
 		case ch.loading || ch.paging:
 			return "请等待会话或历史记录加载完成"
-		case ch.run.Running || ch.side.Run.Running || ch.side.Sending ||
+		case ch.run.Running || ch.hasRunningSubagent() || ch.hasPendingAutoWake() ||
+			ch.side.Run.Running || ch.side.Sending ||
 			len(ch.submissions) > 0 || len(ch.queue.Items) > 0 || ch.resuming:
 			return "这棵工作树有运行中的会话或待发消息"
 		case len(ch.terms) > 0:
@@ -404,6 +405,7 @@ func (a *App) markWorktreeMissing(record worktreeRecovery, cwds []string) {
 		if !pathWithin(record.Root, ch.cwd) && !slices.Contains(cwds, ch.cwd) {
 			continue
 		}
+		a.closeSubagentSubscription(ch)
 		ch.closePanels()
 		ch.loading = false
 		ch.branch = branchState{}

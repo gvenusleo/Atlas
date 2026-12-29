@@ -59,6 +59,7 @@ func (a *App) view() {
 			a.fileActionsSheet()
 			a.usageSheet()
 			a.sideChatSheet()
+			a.subagentPickerSheet()
 			a.actionMenuSheet()
 			a.renameSheet()
 			a.deleteConfirmSheet()
@@ -83,6 +84,10 @@ func (a *App) routerView(showLanding, showWorkspace *ui.Memo[bool]) {
 			r.Title("搜索会话")
 			r.KeepAlive(false)
 			a.searchPage()
+		case r.Match("/subagent"):
+			r.Title("子代理")
+			r.KeepAlive(false)
+			a.subagentPage()
 		default:
 			r.Title("Atlas")
 			ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {

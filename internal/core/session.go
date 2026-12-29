@@ -28,37 +28,42 @@ type session struct {
 	core  *Core
 	epoch uint64 // 同一会话卸载再加载时区分在途通知
 
-	mu           sync.Mutex
-	writeMu      sync.Mutex // 串行保存消息、修改配置与删除，首次写库时才能取到正确的配置
-	cwd          string
-	sessionType  protocol.SessionType
-	ownerID      string // 会话的属主，见 protocol.NewSessionRequest
-	saved        bool   // 已写进库；之前只在内存里
-	seq          int64  // 本进程写入或读到的最后序号
-	busy         *busy  // 占用会话的操作，nil 表示没有独占操作
-	configuring  bool   // 配置保存期间，即使最后一位订阅者离开也要保留会话
-	runState     protocol.RunStateUpdate
-	queue        protocol.PromptQueue
-	runMu        sync.Mutex // 使运行状态按发布顺序送达，避免前一轮的收尾晚于新一轮开始
-	usageMu      sync.Mutex // 使上下文占用按发布顺序送达，避免并发配置刷新覆盖新消息用量
-	model        agent.Model
-	thinking     agent.ThinkingLevel
-	cacheTTL     time.Duration
-	systemPrompt string
-	skillsPrompt string
-	tools        []agent.Tool
-	staticUsage  agent.UsageEstimate
-	usageRaw     agent.UsageEstimate
-	usageModel   string
-	usageValid   bool
-	skills       []skills.Skill
-	diagnostics  []string
-	messages     []agent.Message // 上下文 = Fold(历史)
+	mu             sync.Mutex
+	writeMu        sync.Mutex // 串行保存消息、修改配置与删除，首次写库时才能取到正确的配置
+	cwd            string
+	sessionType    protocol.SessionType
+	ownerID        string // 会话的属主，见 protocol.NewSessionRequest
+	presetTitle    string // 建库时优先采用的固定标题（仅子代理会话使用）
+	initialMeta    string // 建库时写入 sessions.meta 的初始 JSON（仅子代理会话使用）
+	saved          bool   // 已写进库；之前只在内存里
+	seq            int64  // 本进程写入或读到的最后序号
+	busy           *busy  // 占用会话的操作，nil 表示没有独占操作
+	configuring    bool   // 配置保存期间，即使最后一位订阅者离开也要保留会话
+	runState       protocol.RunStateUpdate
+	queue          protocol.PromptQueue
+	runMu          sync.Mutex // 使运行状态按发布顺序送达，避免前一轮的收尾晚于新一轮开始
+	usageMu        sync.Mutex // 使上下文占用按发布顺序送达，避免并发配置刷新覆盖新消息用量
+	subMu          sync.Mutex // 使子代理状态按版本顺序送达，避免并发回调乱序覆盖
+	model          agent.Model
+	thinking       agent.ThinkingLevel
+	cacheTTL       time.Duration
+	systemPrompt   string
+	subagentPrompt string // 派发或恢复子代理时使用的系统提示词（仅非子代理会话持有）
+	skillsPrompt   string
+	tools          []agent.Tool
+	staticUsage    agent.UsageEstimate
+	usageRaw       agent.UsageEstimate
+	usageModel     string
+	usageValid     bool
+	skills         []skills.Skill
+	diagnostics    []string
+	messages       []agent.Message // 上下文 = Fold(历史)
 	// seqs 是上下文里每条消息在历史中的序号，与 messages 一一对应；压缩时用它定出新的上下文起点。
 	seqs        []int64
 	subscribers []*conn // 订阅该会话的连接
 	ids         int     // 已分配的消息 ID 数
 	side        sideChat
+	subagents   subagentHost
 }
 
 // busy 是占用会话的操作。删除不关联可取消的运行。
@@ -86,17 +91,64 @@ func (c *Core) create(req protocol.NewSessionRequest) (*session, error) {
 	}
 	id := uuid.NewV7().String()
 	thinking, model := c.chooseModel(settings, req.Model, agent.ThinkingLevel(req.Thinking))
-	toolList := toolset(cwd, id, c.db.Path())
-	staticUsage := agent.EstimateStatic(resources.SystemPrompt, resources.SkillsPrompt, toolList)
-	return &session{id: id, core: c, cwd: cwd, sessionType: sessionType,
-		ownerID: req.OwnerID, model: model, thinking: thinking,
-		cacheTTL:     settings.EffectiveCacheTTL(),
-		systemPrompt: resources.SystemPrompt, skillsPrompt: resources.SkillsPrompt,
-		tools: toolList, staticUsage: staticUsage,
-		usageRaw:   staticUsage,
-		usageModel: model.Ref, usageValid: true,
-		skills: resources.Skills, diagnostics: resources.Diagnostics,
-		side: sideChat{gen: 1}}, nil
+	return c.newSession(newSessionParams{
+		id:             id,
+		cwd:            cwd,
+		sessionType:    sessionType,
+		ownerID:        req.OwnerID,
+		model:          model,
+		thinking:       thinking,
+		cacheTTL:       settings.EffectiveCacheTTL(),
+		systemPrompt:   resources.SystemPrompt,
+		subagentPrompt: resources.SubagentSystemPrompt,
+		skillsPrompt:   resources.SkillsPrompt,
+		skills:         resources.Skills,
+		diagnostics:    resources.Diagnostics,
+	}), nil
+}
+
+type newSessionParams struct {
+	id             string
+	cwd            string
+	sessionType    protocol.SessionType
+	ownerID        string
+	presetTitle    string
+	initialMeta    string
+	model          agent.Model
+	thinking       agent.ThinkingLevel
+	cacheTTL       time.Duration
+	systemPrompt   string
+	subagentPrompt string
+	skillsPrompt   string
+	skills         []skills.Skill
+	diagnostics    []string
+}
+
+func (c *Core) newSession(p newSessionParams) *session {
+	s := &session{
+		id:             p.id,
+		core:           c,
+		cwd:            p.cwd,
+		sessionType:    p.sessionType,
+		ownerID:        p.ownerID,
+		presetTitle:    p.presetTitle,
+		initialMeta:    p.initialMeta,
+		model:          p.model,
+		thinking:       p.thinking,
+		cacheTTL:       p.cacheTTL,
+		systemPrompt:   p.systemPrompt,
+		subagentPrompt: p.subagentPrompt,
+		skillsPrompt:   p.skillsPrompt,
+		usageModel:     p.model.Ref,
+		usageValid:     true,
+		skills:         p.skills,
+		diagnostics:    p.diagnostics,
+		side:           sideChat{gen: 1},
+	}
+	s.attachTools()
+	s.staticUsage = agent.EstimateStatic(p.systemPrompt, p.skillsPrompt, s.tools)
+	s.usageRaw = s.staticUsage
+	return s
 }
 
 // checkSessionType 检查建会话请求里的类型与属主：类型缺省是普通会话；定时任务的会话必须有
@@ -141,7 +193,8 @@ func (c *Core) load(ctx context.Context, id string) (*session, error) {
 		return nil, err
 	}
 	thinking, model := c.chooseModel(settings, info.Model, agent.ThinkingLevel(info.Thinking))
-	if model.Ref != info.Model || string(thinking) != info.Thinking {
+	readOnly := s.sessionType == protocol.SessionSubagent
+	if !readOnly && (model.Ref != info.Model || string(thinking) != info.Thinking) {
 		if err := c.db.SetModel(ctx, id, model.Ref, string(thinking)); err != nil {
 			return nil, mapStoreError(err)
 		}
@@ -150,26 +203,40 @@ func (c *Core) load(ctx context.Context, id string) (*session, error) {
 	if err != nil {
 		return nil, err
 	}
-	last, err := c.lastSystemPrompt(ctx, id)
-	if err != nil {
-		return nil, err
+	prompt := resources.SystemPrompt
+	if readOnly {
+		prompt = resources.SubagentSystemPrompt
 	}
-	if resources.SystemPrompt != last {
-		entry, err := encode(systemPromptSnapshot(resources.SystemPrompt))
+	if !readOnly {
+		last, err := c.lastSystemPrompt(ctx, id)
 		if err != nil {
 			return nil, err
 		}
-		if s.seq, err = c.db.Append(ctx, id, s.seq, entry); err != nil {
-			return nil, mapStoreError(err)
+		if prompt != last {
+			entry, err := encode(systemPromptSnapshot(prompt))
+			if err != nil {
+				return nil, err
+			}
+			if s.seq, err = c.db.Append(ctx, id, s.seq, entry); err != nil {
+				return nil, mapStoreError(err)
+			}
 		}
 	}
 	s.model, s.thinking, s.cacheTTL = model, thinking, settings.EffectiveCacheTTL()
-	s.systemPrompt, s.skillsPrompt = resources.SystemPrompt, resources.SkillsPrompt
+	s.systemPrompt, s.skillsPrompt = prompt, resources.SkillsPrompt
 	s.skills = resources.Skills
-	s.tools = toolset(info.Cwd, id, c.db.Path())
+	if readOnly {
+		s.presetTitle = info.Title
+	} else {
+		s.subagentPrompt = resources.SubagentSystemPrompt
+	}
+	s.attachTools()
 	s.staticUsage = agent.EstimateStatic(s.systemPrompt, s.skillsPrompt, s.tools)
 	s.usageValid = false
 	s.diagnostics = resources.Diagnostics
+	if err := s.loadHistoricalSubagents(ctx); err != nil {
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -269,8 +336,8 @@ func systemPromptSnapshot(content string) agent.SystemMessage {
 	}
 }
 
-// toolset 是会话的工具，都以工作目录 cwd 为根，并向 shell 注入当前会话标识与数据库路径。
-func toolset(cwd, sessionID, dbPath string) []agent.Tool {
+// baseToolset 是基础工作区工具，以工作目录 cwd 为根并向 shell 注入会话标识与数据库路径。
+func baseToolset(cwd, sessionID, dbPath string) []agent.Tool {
 	env := []string{"ATLAS_SESSION_ID=" + sessionID}
 	if dbPath != "" {
 		env = append(env, "ATLAS_DB="+dbPath)
@@ -285,6 +352,14 @@ func toolset(cwd, sessionID, dbPath string) []agent.Tool {
 		tools.Edit(cwd),
 		tools.ShellWithOptions(cwd, tools.ShellOptions{Env: env, PathDir: pathDir}),
 	}
+}
+
+func (s *session) attachTools() {
+	list := baseToolset(s.cwd, s.id, s.core.db.Path())
+	if s.sessionType != protocol.SessionSubagent {
+		list = append(list, s.subagentTool())
+	}
+	s.tools = list
 }
 
 // subscribe 让 cn 收到这个会话的更新，并在同一边界取得历史位置。
@@ -318,12 +393,19 @@ func (s *session) subscribed(cn *conn) bool {
 	return slices.Contains(s.subscribers, cn)
 }
 
-// idle 报告会话能否卸载。没有订阅者时也保留队列，直到用户回来处理。
+// isSaved 报告会话是否已在数据库中创建记录。
+func (s *session) isSaved() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saved
+}
+
+// idle 报告会话能否卸载。没有订阅者时也保留队列与活跃子代理工作，直到处理完毕。
 func (s *session) idle() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.subscribers) == 0 && s.busy == nil && s.side.turn == nil && s.side.active == 0 &&
-		!s.configuring && len(s.queue.Items) == 0
+		!s.configuring && len(s.queue.Items) == 0 && !s.hasActiveSubagentWorkLocked()
 }
 
 // broadcast 把更新推送给每个订阅该会话的连接。
@@ -378,14 +460,22 @@ func (s *session) newID() string {
 	return "m" + strconv.Itoa(s.ids)
 }
 
+func subagentCapabilities() protocol.SessionCapabilities {
+	return protocol.SessionCapabilities{HistoryPaging: true, CanReload: true}
+}
+
 // state 是会话随打开响应给出的状态。调用方持有 mu。
 func (s *session) state(title string) protocol.SessionState {
+	caps := protocol.BuiltinCapabilities()
+	if s.sessionType == protocol.SessionSubagent {
+		caps = subagentCapabilities()
+	}
 	return protocol.SessionState{
 		Epoch: s.epoch, AgentName: "Atlas", AgentStatus: protocol.AgentReady,
-		Capabilities: protocol.BuiltinCapabilities(), Cwd: s.cwd, Title: title,
+		Capabilities: caps, Cwd: s.cwd, Title: cmp.Or(title, s.presetTitle),
 		Commands: commands(s.skills), Diagnostics: s.diagnostics,
 		Usage: s.usage(), Run: s.runState, Queue: s.queueSnapshot(),
-		SideChat: s.sideStateLocked(),
+		SideChat: s.sideStateLocked(), Subagents: s.subagentStateLocked(),
 	}
 }
 
@@ -452,7 +542,7 @@ func commands(list []skills.Skill) []protocol.Command {
 	return commands
 }
 
-// begin 占用会话以便删除。运行有自己的受理与交接流程。
+// begin 占用会话以便删除；调用方必须已持有该会话的 core.lockSession。
 func (s *session) begin() (end func(), err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -466,7 +556,18 @@ func (s *session) begin() (end func(), err error) {
 	return func() {
 		s.mu.Lock()
 		s.busy = nil
+		paused := s.scheduleSubagentWakeLocked()
+		if paused {
+			s.markSubagentMetaDirtyLocked()
+		}
 		s.mu.Unlock()
+		if paused {
+			s.publishSubagentDirty()
+		}
+		// 调用方仍持有该会话的 lockSession，直接检查 idle 后 forget，不可重入 unloadIfIdle。
+		if s.idle() {
+			s.core.forget(s)
+		}
 	}, nil
 }
 

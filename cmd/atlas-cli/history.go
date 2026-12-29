@@ -36,17 +36,18 @@ type commonOpts struct {
 }
 
 type historyItem struct {
-	Seq        int64     `json:"seq"`
-	Kind       string    `json:"kind"`
-	Timestamp  time.Time `json:"timestamp,omitzero"`
-	Calls      []string  `json:"calls,omitempty"`
-	ToolName   string    `json:"tool_name,omitempty"`
-	ToolCallID string    `json:"tool_call_id,omitempty"`
-	IsError    bool      `json:"is_error,omitzero"`
-	Bytes      int       `json:"bytes,omitzero"`
-	Lines      int       `json:"lines,omitzero"`
-	Images     int       `json:"images,omitzero"`
-	Preview    string    `json:"preview,omitempty"`
+	Seq        int64                 `json:"seq"`
+	Kind       string                `json:"kind"`
+	Timestamp  time.Time             `json:"timestamp,omitzero"`
+	Calls      []string              `json:"calls,omitempty"`
+	ToolName   string                `json:"tool_name,omitempty"`
+	ToolCallID string                `json:"tool_call_id,omitempty"`
+	IsError    bool                  `json:"is_error,omitzero"`
+	Bytes      int                   `json:"bytes,omitzero"`
+	Lines      int                   `json:"lines,omitzero"`
+	Images     int                   `json:"images,omitzero"`
+	Subagent   *agent.SubagentResult `json:"subagent,omitempty"`
+	Preview    string                `json:"preview,omitempty"`
 }
 
 type searchMatch struct {

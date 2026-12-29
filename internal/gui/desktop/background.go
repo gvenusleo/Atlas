@@ -77,11 +77,14 @@ func (a *App) closeWindow(e *mygo.CloseEvent) {
 	a.onWindowHide()
 }
 
-// onWindowHide 记录主窗口隐藏到托盘的时间并停止所有目录与 Git 监视器，避免后台空转。
+// onWindowHide 记录主窗口隐藏到托盘的时间，停止目录与 Git 监视器并释放子代理订阅。
 func (a *App) onWindowHide() {
 	if !a.windowHidden {
 		a.windowHidden = true
 		a.hiddenAt = a.now()
+	}
+	if a.current != nil {
+		a.closeSubagentSubscription(a.current)
 	}
 	for _, ch := range a.allOpenChats() {
 		ch.stopWatch()
@@ -89,13 +92,20 @@ func (a *App) onWindowHide() {
 	}
 }
 
-// onWindowReveal 清除隐藏态并为当前会话恢复目录、Git 监视器与必要同步。
+// onWindowReveal 清除隐藏态并为当前会话恢复目录、Git 监视器与子代理观察订阅。
 func (a *App) onWindowReveal() {
 	wasHidden := a.windowHidden
 	a.windowHidden = false
 	a.hiddenAt = time.Time{}
 	if wasHidden && a.current != nil {
 		a.resumeActiveChat(a.current)
+		if !a.showTasks && a.current.panelOpen(subagentPanel) && a.current.hasSubagents() {
+			id := ""
+			if a.current.subagentView != nil {
+				id = a.current.subagentView.ActiveID
+			}
+			a.selectSubagent(a.current, id)
+		}
 	}
 }
 

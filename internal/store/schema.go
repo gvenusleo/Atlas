@@ -7,10 +7,10 @@ import (
 )
 
 // schemaVersion 是当前的结构版本，记录在 SQLite 的 user_version 里。1 是正式发布的第一版，
-// 2 给会话加了类型与属主。
+// 2 给会话加了类型与属主，3 给会话加了不透明 JSON 元数据列 meta。
 // 改表结构必须同时做三件事：升这个版本、在 migrations 末尾追加把上一版升上来的迁移、
 // 更新 schemaSQL（全新建库用的当前结构）。
-const schemaVersion = 2
+const schemaVersion = 3
 
 // defaultSessionType 是没有指定类型的会话的类型，也是版本 1 的旧会话迁移之后的类型。
 // store 不解释类型，只在这里给出默认值，取值的含义见 protocol.SessionType；它必须与
@@ -31,7 +31,8 @@ CREATE TABLE sessions (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     session_type TEXT NOT NULL DEFAULT 'interactive',
-    owner_id TEXT NOT NULL DEFAULT ''
+    owner_id TEXT NOT NULL DEFAULT '',
+    meta TEXT NOT NULL DEFAULT '' CHECK (meta = '' OR (json_valid(meta) AND json_type(meta) = 'object'))
 ) STRICT;
 CREATE INDEX sessions_type_updated ON sessions(session_type, updated_at DESC, id DESC);
 CREATE INDEX sessions_owner_updated ON sessions(owner_id, updated_at DESC, id DESC);
@@ -55,7 +56,10 @@ CREATE TABLE blobs (
 
 // migrations 把旧版本的库逐版本升级：migrations[n-1] 把版本 n 升到 n+1，在调用方的事务里
 // 执行，失败时整个升级回滚，库保持原样。长度必须是 schemaVersion-1。
-var migrations = []func(ctx context.Context, tx *sql.Tx) error{addSessionType}
+var migrations = []func(ctx context.Context, tx *sql.Tx) error{
+	addSessionType,
+	addSessionMeta,
+}
 
 // addSessionType 把版本 1 升到 2：会话加类型与属主，旧会话都是 interactive、没有属主；
 // 列表按类型筛选，原来只按更新时间的索引用不上了，换成带类型的与带属主的。
@@ -66,6 +70,14 @@ ALTER TABLE sessions ADD COLUMN owner_id TEXT NOT NULL DEFAULT '';
 DROP INDEX sessions_updated;
 CREATE INDEX sessions_type_updated ON sessions(session_type, updated_at DESC, id DESC);
 CREATE INDEX sessions_owner_updated ON sessions(owner_id, updated_at DESC, id DESC);`)
+	return err
+}
+
+// addSessionMeta 把版本 2 升到 3：为会话表补充不透明 JSON 元数据列 meta（空串或合法 JSON 对象）。
+func addSessionMeta(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+ALTER TABLE sessions ADD COLUMN meta TEXT NOT NULL DEFAULT ''
+    CHECK (meta = '' OR (json_valid(meta) AND json_type(meta) = 'object'));`)
 	return err
 }
 

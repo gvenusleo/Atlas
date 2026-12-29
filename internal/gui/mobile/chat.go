@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/imagepicker"
@@ -74,14 +75,16 @@ type chatSession struct {
 	retryNote   string
 	lastRunText string
 
-	caps        protocol.SessionCapabilities
-	options     []protocol.ConfigOption
-	thinkingIdx *ui.Signal[int]
-	usage       protocol.Usage
-	run         protocol.RunStateUpdate
-	runSig      *ui.Signal[protocol.RunStateUpdate]
-	queue       protocol.PromptQueue
-	plans       []protocol.PlanState
+	caps         protocol.SessionCapabilities
+	options      []protocol.ConfigOption
+	thinkingIdx  *ui.Signal[int]
+	usage        protocol.Usage
+	run          protocol.RunStateUpdate
+	runSig       *ui.Signal[protocol.RunStateUpdate]
+	taskRunSince time.Time
+	taskRunSig   *ui.Signal[protocol.RunStateUpdate]
+	queue        protocol.PromptQueue
+	plans        []protocol.PlanState
 
 	lastPrompt    []protocol.ContentBlock
 	failedDrafts  []failedDraft
@@ -89,10 +92,12 @@ type chatSession struct {
 	pickingImgs   bool
 	preparingImgs int
 
-	stream   *kit.Stream
-	side     *kit.SideChat
-	mdImages kit.MarkdownImages
-	pending  []protocol.Notification // 历史加载期间到达的实时通知
+	stream       *kit.Stream
+	side         *kit.SideChat
+	subagents    protocol.SubagentState
+	subagentsSig *ui.Signal[protocol.SubagentState]
+	mdImages     kit.MarkdownImages
+	pending      []protocol.Notification // 历史加载期间到达的实时通知
 
 	rev          *ui.Signal[int]
 	inputSig     *ui.Signal[string]
@@ -115,23 +120,25 @@ func (a *App) newChatSession(id string, info protocol.SessionInfo) *chatSession 
 	st := kit.NewStream()
 	st.External = info.AgentID != ""
 	return &chatSession{
-		key:         a.nextLocalChatKey(),
-		id:          id,
-		cwd:         info.Cwd,
-		title:       info.Title,
-		agentID:     info.AgentID,
-		agentName:   a.agentDisplayName(info.AgentID, info.AgentName),
-		caps:        info.Capabilities,
-		thinkingIdx: ui.NewSignal(0),
-		runSig:      ui.NewSignal(protocol.RunStateUpdate{}),
-		stream:      st,
-		side:        kit.NewSideChat(),
-		rev:         ui.NewSignal(0),
-		inputSig:    ui.NewSignal(""),
-		attachRev:   ui.NewSignal(0),
-		planOpen:    ui.NewSignal(false),
-		listScroll:  ui.NewScrollState(),
-		sideScroll:  ui.NewScrollState(),
+		key:          a.nextLocalChatKey(),
+		id:           id,
+		cwd:          info.Cwd,
+		title:        info.Title,
+		agentID:      info.AgentID,
+		agentName:    a.agentDisplayName(info.AgentID, info.AgentName),
+		caps:         info.Capabilities,
+		thinkingIdx:  ui.NewSignal(0),
+		runSig:       ui.NewSignal(protocol.RunStateUpdate{}),
+		taskRunSig:   ui.NewSignal(protocol.RunStateUpdate{}),
+		stream:       st,
+		side:         kit.NewSideChat(),
+		subagentsSig: ui.NewSignalFunc(protocol.SubagentState{}, kit.SubagentStateEqual),
+		rev:          ui.NewSignal(0),
+		inputSig:     ui.NewSignal(""),
+		attachRev:    ui.NewSignal(0),
+		planOpen:     ui.NewSignal(false),
+		listScroll:   ui.NewScrollState(),
+		sideScroll:   ui.NewScrollState(),
 	}
 }
 
@@ -184,6 +191,15 @@ func (ch *chatSession) fresh() bool {
 func (ch *chatSession) setRun(u protocol.RunStateUpdate) {
 	ch.run = u
 	ch.runSig.Set(u)
+	ch.syncTaskRun()
+}
+
+func (ch *chatSession) syncTaskRun() {
+	next, since := kit.ComputeTaskRun(ch.taskRunSince, ch.run, ch.subagents)
+	ch.taskRunSince = since
+	if ch.taskRunSig != nil {
+		ch.taskRunSig.Set(next)
+	}
 }
 
 func (ch *chatSession) option(id string) (protocol.ConfigOption, bool) {
@@ -228,6 +244,7 @@ func (a *App) canEvictChat(ch *chatSession) bool {
 	}
 	if (ch.ready && ch.run.Running) || ch.side.Run.Running || ch.side.Sending ||
 		ch.side.Clearing || ch.sending || ch.loading || ch.paging ||
+		ch.hasRunningSubagent() || ch.hasPendingAutoWake() ||
 		ch.choosing || ch.resuming || ch.reconnecting || ch.authenticating ||
 		ch.pickingImgs || ch.preparingImgs > 0 {
 		return false
@@ -309,6 +326,11 @@ func (a *App) evictIdleChatsLimit(limit int) {
 			ch.inspector.cancelInFlight()
 		}
 		ch.mdImages.Clear()
+		if a.subagentView != nil && a.subagentView.parent == ch {
+			a.closeSubagentSubscription()
+			a.subagentView.parent = nil
+			a.subagentView.obs.Clear()
+		}
 		delete(a.chats, id)
 		a.closeSession(cli, id)
 	}
@@ -585,7 +607,8 @@ func (a *App) openSavedChat(ch *chatSession) {
 			} else {
 				ch.attach(openResp.ConfigOptions, openResp.State)
 				a.probeSessionRepos(ch)
-				a.setSessionInfoRunning(ch.id, openResp.State.Run.Running)
+				running := openResp.State.Run.Running || ch.hasRunningSubagent()
+				a.setSessionInfoRunning(ch.id, running)
 				if ag, ok := a.agentInfo(ch.agentID); ok && ag.Stderr != "" {
 					ch.agentStderr = ag.Stderr
 				}
@@ -664,6 +687,7 @@ func (a *App) loadOlderHistory(ch *chatSession) {
 }
 
 func (ch *chatSession) attachMeta(options []protocol.ConfigOption, state protocol.SessionState) {
+	newEpoch := state.Epoch != 0 && ch.epoch != 0 && state.Epoch != ch.epoch
 	ch.options = slices.Clone(options)
 	ch.syncOptionSignals()
 	ch.epoch = state.Epoch
@@ -683,9 +707,18 @@ func (ch *chatSession) attachMeta(options []protocol.ConfigOption, state protoco
 		ch.title = state.Title
 	}
 	ch.usage = state.Usage
-	ch.setRun(state.Run)
 	ch.queue = state.Queue
 	ch.plans = slices.Clone(state.Plans)
+	if newEpoch {
+		// 跨 Epoch 重载时先归零旧运行态与子代理状态，避免新轮次沿用旧 Epoch 的 taskRunSince。
+		ch.setRun(protocol.RunStateUpdate{})
+		ch.setSubagents(protocol.SubagentState{})
+		ch.setRun(state.Run)
+		ch.setSubagents(state.Subagents)
+	} else {
+		ch.setRun(state.Run)
+		ch.applySubagentsSnapshot(state.Subagents)
+	}
 }
 
 func (ch *chatSession) attach(options []protocol.ConfigOption, state protocol.SessionState) {
@@ -721,6 +754,10 @@ func (a *App) handleNotification(n protocol.Notification) {
 	}
 	ch := a.chats[n.SessionID]
 	if ch == nil {
+		if a.subagentView != nil && a.subagentView.obs.SubscribedID == n.SessionID {
+			a.applySubagentNotification(n)
+			return
+		}
 		if u, ok := n.Update.(protocol.RunStateUpdate); ok {
 			a.setSessionInfoRunning(n.SessionID, u.Running)
 		}
@@ -795,6 +832,10 @@ func (a *App) applySessionListUpdate(u protocol.SessionListUpdate) {
 			a.deleteConfirmOpen.Set(false)
 			a.deleteConfirmID = ""
 		}
+		if a.subagentView != nil && a.subagentView.parent != nil &&
+			a.subagentView.parent.id == u.SessionID {
+			a.leaveSubagentView()
+		}
 		if a.current != nil && a.current.id == u.SessionID {
 			a.closeAllPickers()
 			a.startBlankSession(a.preferredWorkspace(), "")
@@ -844,6 +885,13 @@ func (a *App) applyUpdate(ch *chatSession, u protocol.Update) {
 	case protocol.SideChatUpdate:
 		ch.side.Apply(u)
 		return
+	case protocol.SubagentUpdate:
+		ch.applySubagentUpdate(u)
+		a.setSessionInfoRunning(ch.id, ch.run.Running || ch.hasRunningSubagent())
+		if !ch.run.Running && !ch.hasRunningSubagent() {
+			a.evictIdleChats()
+		}
+		return
 	case protocol.SessionInfoUpdate:
 		ch.title = u.Title
 		ch.saved = true
@@ -873,7 +921,13 @@ func (a *App) applyRunStateUpdate(ch *chatSession, u protocol.RunStateUpdate) {
 	}
 	wasRunning := ch.run.Running
 	ch.setRun(u)
-	a.setSessionInfoRunning(ch.id, u.Running)
+	if u.Invalidated {
+		ch.setSubagents(kit.SettleInvalidatedSubagents(ch.subagents))
+		ch.side.SettleInvalidated()
+		ch.invalidated = true
+		ch.ready = false
+	}
+	a.setSessionInfoRunning(ch.id, u.Running || ch.hasRunningSubagent())
 	if !u.Running || u.PreviousRunID != 0 {
 		ch.retryNote = ""
 		ch.stream.Settle("已中断")
@@ -890,12 +944,7 @@ func (a *App) applyRunStateUpdate(ch *chatSession, u protocol.RunStateUpdate) {
 			a.refreshInspectorOnTurnEnd(ch)
 		}
 	}
-	if u.Invalidated {
-		ch.side.SettleInvalidated()
-		ch.invalidated = true
-		ch.ready = false
-	}
-	if wasRunning != u.Running || u.Error != "" {
+	if wasRunning != u.Running || u.Error != "" || u.Invalidated {
 		bump(a.sessionsRev)
 	}
 }

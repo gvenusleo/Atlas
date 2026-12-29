@@ -201,6 +201,7 @@ type App struct {
 	fileActionsOpen        *ui.Signal[bool]
 	usageOpen              *ui.Signal[bool]
 	sideChatOpen           *ui.Signal[bool]
+	subagentView           *mobileSubagentView
 	quotas                 *kit.QuotaStore
 	lightboxSig            *ui.Signal[ui.ImageSource]
 	lightboxZoom           *ui.Signal[uimobile.Zoom]
@@ -447,6 +448,9 @@ func (a *App) closeOverlaysExceptInspector() {
 	a.sideChatOpen.Set(false)
 	if ch := a.current; ch != nil {
 		ch.side.OpenSig.Set(false)
+	}
+	if a.subagentView != nil {
+		a.subagentView.obs.PickerOpen.Set(false)
 	}
 	a.menuOpen.Set(false)
 	a.menuSessionID = ""

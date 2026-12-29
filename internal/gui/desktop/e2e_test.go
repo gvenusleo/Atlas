@@ -2603,7 +2603,29 @@ func TestGUIHeadlessPickImagesBlankBeforeSelectE2E(t *testing.T) {
 type closeSpyService struct {
 	protocol.Service
 	mu     sync.Mutex
+	opened []string
 	closed map[string]int
+}
+
+func (s *closeSpyService) OpenSession(
+	ctx context.Context, req protocol.OpenSessionRequest,
+) (protocol.OpenSessionResponse, error) {
+	resp, err := s.Service.OpenSession(ctx, req)
+	if err == nil {
+		s.mu.Lock()
+		s.opened = append(s.opened, req.SessionID)
+		s.mu.Unlock()
+	}
+	return resp, err
+}
+
+func (s *closeSpyService) lastOpened() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.opened) == 0 {
+		return ""
+	}
+	return s.opened[len(s.opened)-1]
 }
 
 func (s *closeSpyService) CloseSession(
@@ -2955,6 +2977,144 @@ func TestMarkdownImageCacheLimitAndBackgroundTrimE2E(t *testing.T) {
 	}
 	waitForUI(t, tt, "切回 S1 后草稿仍在且后台清空的缓存按需重新请求图片", func() bool {
 		return tt.HasText("保留草稿但清理缓存") && totalHits.Load() > hitsBeforeAway
+	})
+	assertUIReactiveHealth(t, tt)
+}
+
+func TestDesktopE2ESubagentInspector(t *testing.T) {
+	releaseChild := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseChild) })
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw map[string]any
+		if err := json.UnmarshalRead(r.Body, &raw); err != nil {
+			http.Error(w, "bad", http.StatusBadRequest)
+			return
+		}
+		encoded, _ := json.Marshal(raw)
+		body := string(encoded)
+		isChild := !strings.Contains(body, `"name":"subagent"`)
+		if isChild {
+			select {
+			case <-releaseChild:
+				writeGUISSEText(w, "子代理详细排查结果")
+			case <-r.Context().Done():
+			}
+			return
+		}
+		switch {
+		case strings.Contains(body, "子代理详细排查结果"):
+			writeGUISSEText(w, "主代理汇总完毕")
+		case strings.Contains(body, "请派发子代理"):
+			if strings.Contains(body, "已异步启动子代理") {
+				writeGUISSEText(w, "已启动后台子代理")
+				return
+			}
+			args, _ := json.Marshal(map[string]any{
+				"action": "start", "description": "排查子任务", "prompt": "子任务排查指令",
+			})
+			w.Header().Set("Content-Type", "text/event-stream")
+			added, _ := json.Marshal(map[string]any{
+				"type": "response.output_item.added",
+				"item": map[string]any{
+					"type": "function_call", "id": "fc_1",
+					"call_id": "call_gui_sub", "name": "subagent", "arguments": string(args),
+				},
+			})
+			completed, _ := json.Marshal(map[string]any{
+				"type": "response.completed",
+				"response": map[string]any{
+					"status": "completed",
+					"usage": map[string]any{
+						"input_tokens": 10, "output_tokens": 5, "total_tokens": 15,
+					},
+					"output": []map[string]any{{
+						"type": "function_call", "id": "fc_1",
+						"call_id": "call_gui_sub", "name": "subagent", "arguments": string(args),
+					}},
+				},
+			})
+			fmt.Fprintf(w, "data: %s\n\ndata: %s\n\n", added, completed)
+		default:
+			writeGUISSEText(w, "ok")
+		}
+	}))
+	t.Cleanup(func() {
+		release()
+		llmSrv.Close()
+	})
+
+	_, atlasDir, dbPath := setupGUIEnv(t, llmSrv.URL)
+	db, err := store.Open(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := core.New(db, core.Options{})
+	h := hub.New(c.Connect, hub.Options{ConfigDir: atlasDir})
+	spy := &closeSpyService{}
+	app := desktop.New(func(sub protocol.Subscriber) protocol.Service {
+		spy.Service = h.Connect(sub)
+		return spy
+	})
+	tt := ui.NewTester(app.View(), 1280, 820)
+	t.Cleanup(func() {
+		app.Close()
+		tt.Close()
+		_ = h.Close(context.Background())
+		_ = c.Close(context.Background())
+	})
+	app.Start()
+	tt.Frame()
+
+	waitForUI(t, tt, "空白会话就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok && tt.HasText("m")
+	})
+	sendComposerPrompt(t, tt, "请派发子代理")
+
+	waitForUI(t, tt, "主会话完成首轮后继续展示底部运行态、停止子代理按钮与顶栏入口（无输入上方条）", func() bool {
+		_, hasBtn := tt.Find("子代理")
+		_, hasCard := tt.Find("子代理：排查子任务")
+		_, hasRunning := tt.Find("运行中")
+		_, hasStopSub := tt.Find("停止子代理")
+		return tt.HasText("已启动后台子代理") && hasBtn && hasCard &&
+			hasRunning && hasStopSub && !tt.HasText("个子代理运行中")
+	})
+
+	// 点击子代理卡片，展开右侧检查器并按需订阅子会话。
+	if err := tt.Click("子代理：排查子任务"); err != nil {
+		t.Fatalf("点击子代理卡片失败：%v", err)
+	}
+	waitForUI(t, tt, "右侧检查器展示子代理任务内容", func() bool {
+		return tt.HasText("子任务排查指令")
+	})
+	subID := spy.lastOpened()
+	if subID == "" {
+		t.Fatal("点击子代理卡片后未调用 OpenSession 订阅子会话")
+	}
+
+	// 放行子代理，验证右侧栏收到子代理回复、主对话流连贯汇聚最终总结（无回执条且无「个文件」）。
+	release()
+	waitForUI(t, tt, "子代理完成并唤醒主代理汇总结束", func() bool {
+		_, stillStopSub := tt.Find("停止子代理")
+		return tt.HasText("子代理详细排查结果") &&
+			tt.HasText("主代理汇总完毕") && !stillStopSub
+	})
+	if tt.HasText("子代理已完成") {
+		t.Fatal("主对话流不应单独渲染「子代理已完成」回执提示条")
+	}
+	if tt.HasText(" 步") {
+		t.Fatal("子代理卡片与检查器顶栏不应展示步数文本")
+	}
+	if tt.HasText("个文件") {
+		t.Fatal("子代理工具摘要不应错误渲染为「个文件」")
+	}
+
+	// 收起右侧检查器，验证按需退订子会话。
+	if err := tt.Click("收起检查器"); err != nil {
+		t.Fatalf("收起检查器失败：%v", err)
+	}
+	waitForUI(t, tt, "收起检查器后触发子会话 CloseSession", func() bool {
+		return spy.closedCount(subID) >= 1
 	})
 	assertUIReactiveHealth(t, tt)
 }

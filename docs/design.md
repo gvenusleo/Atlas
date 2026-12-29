@@ -33,9 +33,10 @@ Atlas 的会话核心只有一组对外接口 `protocol.Service`。桌面 GUI �
 | 内置 Agent / 外部 Agent | 内置 Agent 是 Atlas 自有 `core`；外部 Agent 是经 ACP 协议（stdio）接入的第三方 Agent，在界面中统称「外部 Agent」 |
 | 计划（plan） | Agent 在会话中推送的结构化步骤清单或 Markdown 计划，支持按标识更新与移除 |
 | 定时任务 | 保存在 `schedule.json` 中的预设，由 `schedule` 读写、桌面端驱动，到点在指定目录新建内置任务会话并发送内容 |
-| 会话类型 | 创建后不变：`interactive` 为用户发起的交互会话，`scheduled` 为定时任务触发的任务会话（带属主 `ownerId`） |
-| 检查器 / 启动器 | 检查器是主区右侧承载更改、文件与终端的本地面板；启动器是全局搜索会话、操作与文件的面板 |
+| 会话类型 | 创建后不变：`interactive` 为用户发起的交互会话，`scheduled` 为定时任务触发的任务会话（带属主 `ownerId`），`subagent` 为由内置主会话异步派发的子代理会话（属主 `ownerId` 为父会话标识） |
+| 检查器 / 启动器 | 检查器是主区右侧承载子代理、更改、文件与终端的本地面板；启动器是全局搜索会话、操作与文件的面板 |
 | 旁白（side chat） | 绑定在当前会话内存态的只读多轮并行对话，基于主会话上下文快照运行，不写入主历史与数据库 |
+| 子代理（subagent） | 归属内置主会话的异步后台子会话（`session_type = "subagent"`），拥有独立上下文与持久化历史，完成后按事件驱动自动向父会话投递回报与唤醒 |
 
 ## 分层
 
@@ -78,10 +79,10 @@ cmd/icon ────── 生成应用图标与托盘图标的独立开发工�
 | `core` | 实现 `protocol.Service`，内置会话运行时数据的唯一权威，负责会话生命周期、并发协调、持久化编排、事件到更新的转换与模型解析；不感知外部 Agent |
 | `agent` | 消息与工具抽象、单轮执行循环、批处理工具结果折叠、增量压缩、`Fold` 规则与消息编解码；无状态，不做 IO，不感知具体工具 |
 | `llm` | `agent.StreamFn` 实现（OpenAI Responses、OpenAI Chat Completions、Anthropic Messages）与按设置构造流函数的入口；`core` 只通过 `Supports` 与 `NewStream` 使用，不知道具体提供方 |
-| `tools` | 本地工具实现（`read`、`write`、`edit`、`shell`）与随包 `atlas` CLI 定位；为 `shell` 注入会话环境并前置 CLI 目录到 `PATH` |
+| `tools` | 无核心状态的本地工作区工具实现（`read`、`write`、`edit`、`shell`）与随包 `atlas` CLI 定位；为 `shell` 注入会话环境并前置 CLI 目录到 `PATH`；操作会话生命周期的核心编排工具（如 `subagent`）由 `core` 直接挂载 |
 | `store` | SQLite 持久化（会话、消息、二进制）与只读查询入口；只存取不透明的记录正文与二进制，不解析消息 JSON |
-| `config` | 读写 `settings.json`、`auth.json` 与 `agents.json`（含全局默认 `cache_ttl_seconds`）；核心只读模型配置，`hub` 读外部 Agent 配置，设置页负责保存 |
-| `systemprompt`、`skills` | 按工作目录组装系统提示词、发现并加载技能 |
+| `config` | 读写 `settings.json`、`auth.json` 与 `agents.json`（含全局默认 `cache_ttl_seconds` 与 `subagent_max_requests`）；核心只读模型与运行配置，`hub` 读外部 Agent 配置，设置页负责保存 |
+| `systemprompt`、`skills` | 按工作目录发现并加载技能与 `AGENTS.md`，分别组装主会话系统提示词（含子代理调度指引）与子代理系统提示词（含子代理角色说明、不含主会话调度指引） |
 | `imaging`、`shellenv` | 图片校验缩放与 EXIF 转正；从登录 shell 读取子进程环境；供 `tools`、`acpclient`、`workspace` 与 `gui` 复用 |
 | `workspace` | 纯 Go 工作区只读文件与 Git 更改引擎：目录列举、带 TTL 缓存的路径索引与模糊搜索、文本与按需缩放图片读取、Git 仓库探测、分支列表、多范围更改列表与单文件新旧内容/冲突/元信息读取（支持 `mtime/size` 与实时复算 `fingerprint` 跳过重传）；仅依赖 `imaging`、`shellenv` 与标准库（零 `mygo`/UI/`tools`/`agent` 依赖），由 `gui/desktop` 与 `ws` 服务端共同复用 |
 | `schedule` | 定时任务类型、`schedule.json` 存取与触发判定；仅依赖标准库，由 `gui` 驱动，当前仅面向内置 Agent |
@@ -125,7 +126,7 @@ SendPrompt ───────────► 受理：独占会话，预检�
 
 历史是会话发生过的全部只追加记录，唯一权威是数据库 `messages` 表；上下文是发给模型的历史投影，唯一构造规则是 `agent.Fold`，在三处共用：循环推进工作副本、核心保存记录后推进内存上下文、加载会话时从 `context_from` 重放历史。
 
-- **常规与跳过**：用户消息、正常结束的助手消息与工具结果按序追加；系统提示词快照、通知以及失败或取消的助手消息不进上下文。
+- **常规与跳过**：用户消息、正常结束的助手消息、工具结果与子代理完成通知（`subagent_notification`）按序追加；系统提示词快照、通知以及失败或取消的助手消息不进上下文。
 - **工具结果折叠（`mask`）**：追加 `kind = "mask"` 记录而不改原始 `tool_result`。`Fold` 将上下文中对应 `ToolCallID` 的工具结果替换为短占位文本，并将此前助手消息用量标为过时以便重新估算；`mask` 记录本身不发给模型，也不向界面推送。
 - **增量摘要块（`compaction`）**：优先只把现有摘要块之后到切分点的新增消息压成新块并追加在前缀后，压缩记录同时携带先前活跃块快照（`Prior`）、保留消息条数（`Kept`）及本段序号区间（`FromSeq`/`ToSeq`）。核心将 `context_from` 更新为保留段第一条的序号；重开会话只需从 `context_from` 起依次 `Fold`，即可还原与运行中完全一致的摘要前缀、折叠状态与保留消息。
 
@@ -135,9 +136,10 @@ SendPrompt ───────────► 受理：独占会话，预检�
 
 `Service` 是单连接的请求入口，全部方法为请求加响应（无单向客户端通知），具体签名、字段与错误定义见 [internal/protocol](../internal/protocol)。操作会话自身的方法以 `Session` 为宾语，其余以操作对象为宾语并携带 `sessionId`；没有返回体的方法只返回 `error`。
 
-- **订阅边界**：`SendPrompt`、`CancelTurn`、队列操作、`SendSidePrompt`、`CancelSideTurn`、`ClearSideChat`、`SetConfigOption`、`CloseSession` 仅对当前连接已订阅的会话有效；`DeleteSession`、`RenameSession`、`ListHistory`、`ListUserMessages` 可直接按会话标识调用。
+- **订阅边界**：`SendPrompt`、`CancelTurn`、队列操作、`SendSidePrompt`、`CancelSideTurn`、`ClearSideChat`、`StopSubagent`、`FlushSubagentResults`、`SetConfigOption`、`CloseSession` 仅对当前连接已订阅的会话有效；`DeleteSession`、`RenameSession`、`ListHistory`、`ListUserMessages` 可直接按会话标识调用。
 - **实时与回放同源**：后端用同一套更新结构承载流式增量与历史回放；打开会话在同一临界区订阅并记录历史边界，客户端先读历史再衔接实时更新。
-- **多 Agent 与能力声明**：`Service` 提供 `ListAgents`、`ReconnectAgent`、`AuthenticateAgent`、`ReloadAgents`、`TestAgent` 与按需查询订阅额度的 `GetAgentQuota`；`NewSessionRequest` 携带 `AgentID`（空表示内置 Atlas），`SessionInfo` 与 `SessionState` 携带 `AgentID`、`AgentName` 与 `Capabilities`（分页、重命名、删除、插队与下一轮排队、可重载、图片、压缩、订阅额度、旁白），`SessionInfo` 另携带当前进程内的运行态 `Running`，客户端按能力降级而不硬编码判断后端种类。`Usage` 除已用与窗口总量外，可选携带自动压缩预留量与分类明细（系统提示词、技能、工具、消息），外部 Agent 未提供分类时留空。
+- **多 Agent 与能力声明**：`Service` 提供 `ListAgents`、`ReconnectAgent`、`AuthenticateAgent`、`ReloadAgents`、`TestAgent` 与按需查询订阅额度的 `GetAgentQuota`；`NewSessionRequest` 携带 `AgentID`（空表示内置 Atlas），`SessionInfo` 与 `SessionState` 携带 `AgentID`、`AgentName` 与 `Capabilities`（分页、重命名、删除、插队与下一轮排队、可重载、图片、压缩、订阅额度、旁白、子代理），`SessionInfo` 另携带当前进程内的运行态 `Running`（内置会话含运行中主轮或活跃子代理），客户端按能力降级而不硬编码判断后端种类。`Usage` 除已用与窗口总量外，可选携带自动压缩预留量与分类明细（系统提示词、技能、工具、消息），外部 Agent 未提供分类时留空。
+- **子代理通道**：`Service` 提供 `StopSubagent`（单停指定子代理或空标识停全部）与 `FlushSubagentResults`（解除暂缓唤醒并立即交付待处理回报）；`SessionState` 携带当前会话的子代理快照（`Subagents`，含全部运行中与至多 `50` 条最近结束的子代理摘要、待投递数量与暂缓自动唤醒标记），子代理状态变化、移除与 250ms 尾沿合并进展经增量 `SubagentUpdate` 推送，子代理完成回执经 `SubagentResultChunk` 实时推送与历史回放。客户端按需经既有 `OpenSession`/`ListHistory`/`CloseSession` 只读订阅与观察 `subagent` 子会话，对子会话的直接写入与配置/重命名/删除请求一律返回 `ErrUnsupported`；不支持子代理的后端返回 `ErrUnsupported`。
 - **旁白通道**：`Service` 提供 `SendSidePrompt`（返回已激活的运行态，拒绝图片块）、`CancelSideTurn` 与 `ClearSideChat`；`SessionState` 携带当前会话内存中的旁白快照、代次与序号水位及运行态（`SideChat`），实时增量、定稿、运行态变化与清空经带 `Gen`/`Seq` 水位的 `SideChatUpdate` 推送给订阅者，用于重开去重与代次收敛。不支持旁白的后端（如当前外部 ACP Agent）返回 `ErrUnsupported`。
 - **配置项、工具与计划**：`ConfigOption` 支持通用 `Category`（如 `mode`、`model`、`thought_level`、`speed`、`model_config`）与 `Type`（`select`、`boolean`）；`ToolCallUpdate` 支持增量更新标题、类型与 `Locations`，`ToolCallContent` 支持文本/图片、`diff` 与 `terminal`；新增 `PlanUpdate`（支持条目清单、Markdown 与移除）及鉴权状态字段。`Subscriber.Receive` 由后端同步调用且必须快速返回，远程适配包需自行维护有界队列与断连恢复。
 
@@ -157,8 +159,9 @@ SendPrompt ───────────► 受理：独占会话，预检�
 - **加载与模型解析**：新会话仅存在于内存，首条用户消息落库时才创建数据库记录并写入系统提示词快照；已有会话先检查工作目录，再从 `context_from` 重放上下文，系统提示词变化时追加新快照。模型按「上次保存 → 默认模型 → 首个可用」解析，思考深度不兼容时回退到模型默认档。
 - **单轮运行与技能展开**：受理前校验工作目录与可用模型；单独发送 `/compact` 触发手动压缩；其余消息中以空白或边界分隔的 `/技能名` 展开为独立内容块（带引号的文件引用不触发技能识别），仅自动追加的技能块记录技能名供回放展示。单轮固定 `MaxRequests = 200`，工具内 panic 收敛为错误结果，其余 panic 以错误结束该轮并卸载失效会话。
 - **待发队列**：待发项仅存在于当前进程，实际发送时才落库。空闲时立即发送；运行中可按 `in_turn`（插在本轮下一次请求前）或 `next_turn`（自然结束后按序交接下一轮）排队，手动压缩期间允许排下一轮。修改、删除与领取在同一会话锁内按版本校验；异常、取消、达到上限或压缩失败时暂停自动发送并保留未发项。
-- **旁白运行**：与主会话并行运行，不占用主会话运行锁、不写库、不推进主会话上下文与用量。首次发起旁白时拍摄主会话当前上下文快照，后续追问在同一快照上续接以复用提示词缓存；工具定义与系统提示词原样复用主会话，执行层硬拦截 `write` 与 `edit`、放行只读工具与 `shell`（`shell` 由首条旁白提示词约束禁写，不做操作系统级沙箱），拒绝图片块且为内存旁白历史设体积上限；单轮上限 `15` 次请求且不触发压缩与队列；主会话失效时同步中止并广播旁白终态；`ClearSideChat` 递增代次、取消在途旁白并清空快照与内存历史，在途旁白协程全部退出前会话不卸载也不允许删除或并发重入。
-- **卸载条件**：会话无订阅者、主会话与旁白均空闲（含无收尾中的旁白协程）且队列为空时从内存卸载。
+- **子代理运行**：`core` 为内置非子代理会话装配单一 `subagent` 工具（支持 `start`/`send`/`stop`/`list`），子代理复用父会话工作目录、模型、思考深度、工作区指令、技能与基础工具（剔除 `subagent` 禁止嵌套递归），并使用独立的子代理系统提示词（不含主会话调度指引，明确后台子代理角色与汇报约定），持久化为 `session_type = "subagent"`、`owner_id = parentID` 的独立子会话，权威运行状态与步数/耗时/错误摘要写入 `sessions.meta`（冷加载时未落终态的 `running` 归一化为 `stopped`），默认单父会话最多 `6` 个同时运行中子代理，单轮请求上限取 `subagent_max_requests` 默认 `200`（`0` 不限）。`start` 与 `send` 均非阻塞立即返回（运行中 `send` 经 `in_turn` 注入且异常结束时如实汇报作废指令，已结束 `send` 同步父会话当前模型与系统提示词并基于历史上下文异步续跑）；子代理自然结束（完成、达上限或失败）后回报入父会话待投递队列，父会话运行中经 `PollSystem` 立即注入、空闲时经 `300ms` 短防抖合并后自动起轮唤醒；连续自主唤醒上限为 `8` 轮（显式用户交互重置），达限或父会话因主动取消/出错停下时置暂缓唤醒标记，新到达回报留待用户下条消息一并带入或经 `FlushSubagentResults` 手动交付（手动 `/compact` 不解除暂缓）；无人值守的定时任务异常结束时直接收尾子代理而不永久滞留；手动 `stop` 与 `StopSubagent` 不触发反向唤醒；`CancelTurn` 仅停主轮不误杀后台子代理；父会话失效、删除与进程关闭时同步中止并等待活跃子代理收尾再级联清理。
+- **旁白运行**：与主会话并行运行，不占用主会话运行锁、不写库、不推进主会话上下文与用量。首次发起旁白时拍摄主会话当前上下文快照，后续追问在同一快照上续接以复用提示词缓存；工具定义与系统提示词原样复用主会话，执行层硬拦截 `write`、`edit` 与 `subagent`、放行只读工具与 `shell`（`shell` 由首条旁白提示词约束禁写，不做操作系统级沙箱），拒绝图片块且为内存旁白历史设体积上限；单轮上限 `15` 次请求且不触发压缩与队列；主会话失效时同步中止并广播旁白终态；`ClearSideChat` 递增代次、取消在途旁白并清空快照与内存历史，在途旁白协程全部退出前会话不卸载也不允许删除或并发重入。
+- **卸载条件**：会话无订阅者、主会话与旁白均空闲（含无收尾中的旁白协程）、无活跃子代理与待投递子代理回报且队列为空时从内存卸载。
 
 ### `agent` 与 `llm`
 
@@ -175,6 +178,7 @@ type Input struct {
 	CacheTTL                  time.Duration
 	DisableContextMaintenance bool
 	ReadModel                 func() (Model, ThinkingLevel)
+	PollSystem                func(ending, atLimit bool) (messages []SystemMessage, waiting bool)
 	PollPrompts               func(acceptsImages, ending, atLimit bool) (prompts []UserMessage, waiting bool)
 	CompactionRange           func(start, end int) (fromSeq, toSeq int64)
 	Now                       func() time.Time
@@ -183,15 +187,15 @@ type Input struct {
 
 - **批处理工具结果折叠**：请求前先评估折叠，只在冷缓存（空闲达到全局 `CacheTTL` 或切换模型）或上下文达到软水位（70% 窗口或接近预留上限）且净节省达标时成批触发。跳过含图片的结果与上下文内重复出现的 `ToolCallID`；若本轮允许预压缩且折叠后仍需立即压缩，则跳过折叠直接交给压缩以保留原文首尾细节。
 - **增量摘要与超限恢复**：手动压缩优先保留最近完整轮次，工具调用与其结果保持成对；当摘要块数达到上限（6 块）、估算总量超过预算，或发生上下文超限恢复时，将已有摘要块一并归并为单块。摘要请求自身超限时优先保留最近任务的用户原文并逐轮缩减输入；重发与摘要重试均有次数上限。
-- **流适配边界（`llm`）**：支持 OpenAI Responses、OpenAI Chat Completions 与 Anthropic Messages 三种协议；保留历史正文与工具调用对，仅向生成推理项的同一模型回传原始推理项或思考签名，按各协议真实口径归一化 token 用量（OpenAI 扣除缓存项，Anthropic `input_tokens` 已为净输入）；带序号区间的摘要块附带 `atlas history` 区间回查提示。
+- **流适配边界（`llm`）**：支持 OpenAI Responses、OpenAI Chat Completions 与 Anthropic Messages 三种协议；保留历史正文与工具调用对，仅向生成推理项的同一模型回传原始推理项或思考签名，按各协议真实口径归一化 token 用量（OpenAI 扣除缓存项，Anthropic `input_tokens` 已为净输入）；带序号区间的摘要块附带 `atlas history` 区间回查提示，子代理完成通知（`subagent_notification`）在三套协议线格式上均映射为带 `<subagent_notification>` 标记的 `user` 输入块，并清洗头部控制字符与尖括号、转义正文内嵌的闭合/开启标记以防定界符注入。
 
 ### `store` 与本地数据
 
-SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/store/schema.go) 的 `schemaSQL` 为唯一权威（当前 `user_version = 2`），核心由三张表组成：
+SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/store/schema.go) 的 `schemaSQL` 为唯一权威（当前 `user_version = 3`），核心由三张表组成：
 
 | 表 | 职责与约束 |
 | --- | --- |
-| `sessions` | 会话元信息、`last_seq`、`context_from`、`session_type` 与 `owner_id`；`Append` 用 `last_seq` 乐观锁检测跨进程写冲突 |
+| `sessions` | 会话元信息、`last_seq`、`context_from`、`session_type`、`owner_id` 与不透明 JSON 对象列 `meta`；`Append` 用 `last_seq` 乐观锁检测跨进程写冲突 |
 | `messages` | 只追加的历史记录（`session_id`、`seq`、`kind`、`body`）；`body` 为合法 JSON 对象，但 `store` 不解析内容 |
 | `blobs` | 按 `(session_id, hash)` 去重存储图片等二进制，随会话外键级联删除；由 `core` 入库前外置、读出时按需还原 |
 
@@ -201,7 +205,7 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 | 文件 | 读写归属 | 用途 |
 | --- | --- | --- |
 | `atlas.db` | `store`（`core` 读写，`atlas-cli` 只读） | 会话与历史数据库（WAL 模式） |
-| `settings.json`、`auth.json` | `config`（`core` 只读，`gui` 设置页保存） | 模型服务、默认模型与思考深度、全局 `cache_ttl_seconds`、API Key 凭据 |
+| `settings.json`、`auth.json` | `config`（`core` 只读，`gui` 设置页保存） | 模型服务、默认模型与思考深度、全局 `cache_ttl_seconds` 与 `subagent_max_requests`、API Key 凭据 |
 | `agents.json` | `config`（`hub` 只读，`gui` 设置页保存，权限 `0o600`） | 外部 ACP Agent 配置列表（标识、名称、命令、参数、环境变量、启停）与默认 Agent |
 | `acp-sessions.json` | `hub` | 已使用或已同步的外部 ACP 会话本地索引（标识、归属 Agent、目录、标题、更新时间与可重载标记） |
 | `AGENTS.md` | `systemprompt` 读取，`gui` 全局指令页保存 | 对内置 Atlas 会话生效的全局系统提示词 |
@@ -230,7 +234,8 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 - **上下文折叠、压缩与重试**：软水位批处理遮蔽门槛与图片工具结果防误折叠、多块增量追加与达限（6 块）归并、普通回复与摘要请求的超限重试及用户原文保留、可重试 HTTP 5xx 故障自动重试、以及已取消半截助手回复在后续请求与摘要输入中的过滤（均经无头端到端黑盒链路验证）。
 - **独立 CLI、工具与图片处理**：`atlas` 真实二进制的 `history list/search/show/tool` 在当前与 v1 数据库上的只读查询、续页参数、10 KiB 截断与 `--byte-offset` 拼接；多级 `AGENTS.md` 系统提示词组装顺序与真实 `write`/`edit`/`read`（文本切片与 PNG 读取）/`shell`（超时日志清理）；`imaging` 真实图片缩放、透明度格式选择与 EXIF 方向转正；CLI 安装与卸载时的符号链接归属校验及 Windows 用户 `PATH` 注册表保留。
 - **单轮并发与队列**：跨进程写冲突使会话失效与重开恢复；一轮与连接解耦、`CancelTurn`、多订阅者分发、未订阅返回 `ErrNotFound`、忙碌立即发送返回 `ErrBusy`；待发队列按投递方式与版本串行处理及失败暂停；连续只读工具并发执行；单轮 `MaxRequests` 上限通知。
-- **旁白通道**：主会话运行中并行发起与取消旁白、原样复用工具声明且执行层硬拦截非只读工具（`write`/`edit`）并放行只读工具与 `shell`、旁白高水位与超限不触发压缩与工具折叠、旁白不污染主历史且多轮固定于首轮快照、运行中 `ClearSideChat` 代次屏蔽与快照刷新、跨连接与 `ws` 远程快照还原与清空同步、以及外部 ACP 会话按能力返回 `ErrUnsupported`。
+- **子代理通道**：无头端到端与 `ws` 集成验证异步 `start`/`send`（运行中 `in_turn` 注入与异常作废提示、结束后同步父模型并基于历史续跑）/`stop`/`list`、父运行中实时注入与父空闲 `300ms` 合并唤醒、连续自主唤醒预算（8 轮后暂缓）、取消主轮后暂缓唤醒（`/compact` 不误解暂缓）与 `FlushSubagentResults` 手动交付、单轮请求上限配置与并发上限（6）拦截、基于 `sessions.meta` 的历史状态与错误重载还原、按需只读订阅与写入拒绝、父会话运行中级联删除中止与清理，以及外部 ACP 会话按能力返回 `ErrUnsupported`；`llm` 集成测试覆盖三套协议的 `<subagent_notification>` 线格式映射与定界符转义，`atlas-cli` 覆盖子代理回报的列表、检索与详情展示，桌面与移动端 E2E 覆盖检查器/详情页订阅退订、切换防泄漏与运行脉冲。
+- **旁白通道**：主会话运行中并行发起与取消旁白、原样复用工具声明且执行层硬拦截非只读工具（`write`/`edit`）与 `subagent` 并放行只读工具与 `shell`、旁白高水位与超限不触发压缩与工具折叠、旁白不污染主历史且多轮固定于首轮快照、运行中 `ClearSideChat` 代次屏蔽与快照刷新、跨连接与 `ws` 远程快照还原与清空同步、以及外部 ACP 会话按能力返回 `ErrUnsupported`。
 - **桌面界面旅程与本地集成**：无头 GUI 下的实时流式对话与重开历史回放一致、多会话新建与切回隔离、同工作树运行中阻止切换分支与结束后切换、Git 更改检查器与文件面板加载、全局启动器检索及 MyGo 信号/副作用零告警；工作树移除与恢复记录校验、排他重命名、`gui.json` 与 `settings.json`/`auth.json`/`agents.json` 并发冲突保存与回滚。
 - **外部 ACP 客户端与路由**：`acpclient` 与双工假 Agent 及真实 `os/exec` stdio 子进程间的初始化能力映射、连接探测、`session/request_permission` 自动批准、`session/prompt` 异步运行与取消、`next_turn` 本地队列、`session/load` 重放与分页合并、事件翻译、鉴权错误、崩溃 stderr 诊断尾部保留与断连重连、配额并发；`hub` 命名空间路由、会话聚合、本地索引持久化与配置热更新。
 - **流式协议适配（`llm`）**：三种协议的流式工具参数分片拼接、推理块同模型回传与跨模型丢弃、Chat Completions 工具图片降级拆条、以及 Anthropic 角色交替归组与净输入用量口径。

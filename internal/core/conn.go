@@ -46,11 +46,14 @@ func (c *conn) Close() error {
 	return nil
 }
 
-// session 返回这个连接订阅着的会话。
-func (c *conn) session(id string) (*session, error) {
+// writableSession 返回这个连接订阅着且允许写入/控制的会话；子代理会话一律只读，返回 ErrUnsupported。
+func (c *conn) writableSession(id string) (*session, error) {
 	s, err := c.core.lookup(id)
 	if err != nil || !s.subscribed(c) {
 		return nil, protocol.ErrNotFound
+	}
+	if s.sessionType == protocol.SessionSubagent {
+		return nil, protocol.ErrUnsupported
 	}
 	return s, nil
 }
@@ -121,8 +124,12 @@ func (c *conn) ListSessions(
 	running := c.core.runningSessions()
 	var resp protocol.ListSessionsResponse
 	for _, info := range infos {
+		caps := protocol.BuiltinCapabilities()
+		if protocol.SessionType(info.Type) == protocol.SessionSubagent {
+			caps = subagentCapabilities()
+		}
 		resp.Sessions = append(resp.Sessions, protocol.SessionInfo{
-			SessionID: info.ID, AgentName: "Atlas", Capabilities: protocol.BuiltinCapabilities(),
+			SessionID: info.ID, AgentName: "Atlas", Capabilities: caps,
 			Cwd: info.Cwd, Title: info.Title, UpdatedAt: info.UpdatedAt,
 			Running: running[info.ID],
 			Type:    protocol.SessionType(info.Type), OwnerID: info.OwnerID,
@@ -150,29 +157,103 @@ func (c *conn) DeleteSession(ctx context.Context, req protocol.DeleteSessionRequ
 	defer unlock()
 	s, _ := c.core.lookup(req.SessionID)
 	if s != nil {
+		if s.sessionType == protocol.SessionSubagent {
+			return protocol.ErrUnsupported
+		}
 		done, err := s.begin()
 		if err != nil {
 			return err
 		}
 		defer done()
+		if err := s.stopAllSubagentsAndWait(ctx); err != nil {
+			return err
+		}
+		if err := c.core.stopOwnedSubagentsAndWait(ctx, req.SessionID); err != nil {
+			return err
+		}
 		s.writeMu.Lock()
 		defer s.writeMu.Unlock()
+	} else {
+		info, err := c.core.db.Get(ctx, req.SessionID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return mapStoreError(err)
+		}
+		if protocol.SessionType(info.Type) == protocol.SessionSubagent {
+			return protocol.ErrUnsupported
+		}
+		if err := c.core.stopOwnedSubagentsAndWait(ctx, req.SessionID); err != nil {
+			return err
+		}
 	}
-	err = c.core.db.Delete(ctx, req.SessionID)
+	unlockChildren, err := c.lockOwnedSubagents(ctx, req.SessionID)
+	if err != nil {
+		return err
+	}
+	defer unlockChildren()
+	err = c.core.db.DeleteWithOwned(ctx, req.SessionID, string(protocol.SessionSubagent))
 	if err != nil && !errors.Is(err, store.ErrNotFound) { // 还没保存的新会话不在库里
 		return err
 	}
+	c.core.forgetSubagents(req.SessionID)
 	if s != nil {
+		// 串行等待在途运行态与子代理广播结束并置失效，防止删库返回后发出幽灵广播。
+		s.runMu.Lock()
+		s.subMu.Lock()
 		s.mu.Lock()
 		s.runState.Invalidated = true
+		s.cancelSubagentWakeLocked()
+		s.cancelSubagentProgressLocked()
+		s.subagents.pending = nil
 		sideSubs, sideTerm := s.invalidateSideChatLocked()
 		s.mu.Unlock()
+		s.subMu.Unlock()
+		s.runMu.Unlock()
 		c.core.forget(s)
 		if sideTerm != nil {
 			s.deliverRaw(sideSubs, *sideTerm)
 		}
 	}
 	return nil
+}
+
+// lockOwnedSubagents 按确定顺序锁定归属 ownerID 的全部子代理会话及其写锁，
+// 防止父会话级联删库期间仍有子代理打开或落库写入。
+func (c *conn) lockOwnedSubagents(ctx context.Context, ownerID string) (func(), error) {
+	ids := c.core.subagentIDs(ownerID)
+	infos, err := c.core.db.List(ctx, store.Filter{
+		Type: string(protocol.SessionSubagent), OwnerID: ownerID,
+	}, nil, -1)
+	if err != nil {
+		return nil, mapStoreError(err)
+	}
+	for _, info := range infos {
+		ids = append(ids, info.ID)
+	}
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+
+	var cleanups []func()
+	releaseAll := func() {
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			cleanups[i]()
+		}
+	}
+	for _, id := range ids {
+		unlock, err := c.core.lockSession(ctx, id)
+		if err != nil {
+			releaseAll()
+			return nil, err
+		}
+		cleanups = append(cleanups, unlock)
+		if ch, err := c.core.lookup(id); err == nil {
+			ch.writeMu.Lock()
+			cleanups = append(cleanups, ch.writeMu.Unlock)
+		}
+	}
+	return releaseAll, nil
 }
 
 // CloseSession 取消这个连接对会话的订阅，不影响正在进行的一轮。
@@ -192,6 +273,22 @@ func (c *conn) RenameSession(ctx context.Context, req protocol.RenameSessionRequ
 		return err
 	}
 	defer end()
+	unlock, err := c.core.lockSession(ctx, req.SessionID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if s, err := c.core.lookup(req.SessionID); err == nil &&
+		s.sessionType == protocol.SessionSubagent {
+		return protocol.ErrUnsupported
+	}
+	info, err := c.core.db.Get(ctx, req.SessionID)
+	if err != nil {
+		return mapStoreError(err)
+	}
+	if protocol.SessionType(info.Type) == protocol.SessionSubagent {
+		return protocol.ErrUnsupported
+	}
 	if err := c.core.db.Rename(ctx, req.SessionID, req.Title); err != nil {
 		return mapStoreError(err)
 	}
@@ -209,7 +306,7 @@ func (c *conn) SendPrompt(
 		return protocol.SendPromptResponse{}, err
 	}
 	defer end()
-	s, err := c.session(req.SessionID)
+	s, err := c.writableSession(req.SessionID)
 	if err != nil {
 		return protocol.SendPromptResponse{}, err
 	}
@@ -238,7 +335,7 @@ func (c *conn) withPromptQueue(id string, action func(*session) error) error {
 		return err
 	}
 	defer end()
-	s, err := c.session(id)
+	s, err := c.writableSession(id)
 	if err != nil {
 		return err
 	}
@@ -252,7 +349,7 @@ func (c *conn) CancelTurn(_ context.Context, req protocol.CancelTurnRequest) err
 		return err
 	}
 	defer end()
-	s, err := c.session(req.SessionID)
+	s, err := c.writableSession(req.SessionID)
 	if err != nil {
 		return err
 	}
@@ -268,7 +365,7 @@ func (c *conn) SendSidePrompt(
 		return protocol.SendSidePromptResponse{}, err
 	}
 	defer end()
-	s, err := c.session(req.SessionID)
+	s, err := c.writableSession(req.SessionID)
 	if err != nil {
 		return protocol.SendSidePromptResponse{}, err
 	}
@@ -285,7 +382,7 @@ func (c *conn) CancelSideTurn(_ context.Context, req protocol.CancelSideTurnRequ
 		return err
 	}
 	defer end()
-	s, err := c.session(req.SessionID)
+	s, err := c.writableSession(req.SessionID)
 	if err != nil {
 		return err
 	}
@@ -299,12 +396,41 @@ func (c *conn) ClearSideChat(_ context.Context, req protocol.ClearSideChatReques
 		return err
 	}
 	defer end()
-	s, err := c.session(req.SessionID)
+	s, err := c.writableSession(req.SessionID)
 	if err != nil {
 		return err
 	}
 	s.clearSideChat()
 	return nil
+}
+
+func (c *conn) StopSubagent(_ context.Context, req protocol.StopSubagentRequest) error {
+	end, err := c.core.begin()
+	if err != nil {
+		return err
+	}
+	defer end()
+	s, err := c.writableSession(req.SessionID)
+	if err != nil {
+		return err
+	}
+	_, _, err = s.stopSubagent(req.SubagentID)
+	return err
+}
+
+func (c *conn) FlushSubagentResults(
+	_ context.Context, req protocol.FlushSubagentResultsRequest,
+) error {
+	end, err := c.core.begin()
+	if err != nil {
+		return err
+	}
+	defer end()
+	s, err := c.writableSession(req.SessionID)
+	if err != nil {
+		return err
+	}
+	return s.flushSubagentResults()
 }
 
 func (c *conn) SetConfigOption(
@@ -315,7 +441,7 @@ func (c *conn) SetConfigOption(
 		return protocol.SetConfigOptionResponse{}, err
 	}
 	defer end()
-	s, err := c.session(req.SessionID)
+	s, err := c.writableSession(req.SessionID)
 	if err != nil {
 		return protocol.SetConfigOptionResponse{}, err
 	}

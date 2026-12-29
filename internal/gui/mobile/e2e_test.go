@@ -4737,3 +4737,208 @@ func TestMobileIdleEvictionProtectionAndBackgroundSlimE2E(t *testing.T) {
 	}
 	assertReactiveHealth(t, tt)
 }
+
+// 移动端黑盒端到端测试：验证后台子代理状态条、点击进入 /subagent 只读详情页、
+// 快速返回再重进不被旧页面延迟清理误关订阅、页内选择器切换子代理后返回必能退订（无泄漏），
+// 以及子代理完成后实时同步与回流主会话。
+func TestMobileSubagentBarDetailAndBackReopenE2E(t *testing.T) {
+	releaseChild := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseChild) })
+
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw map[string]any
+		_ = json.UnmarshalRead(r.Body, &raw)
+		encoded, _ := json.Marshal(raw)
+		body := string(encoded)
+		isChild := !strings.Contains(body, `"name":"subagent"`)
+		if isChild {
+			switch {
+			case strings.Contains(body, "移动端排查指令B"):
+				select {
+				case <-releaseChild:
+					writeSSEText(w, "移动端排查结论B")
+				case <-r.Context().Done():
+				}
+			default:
+				select {
+				case <-releaseChild:
+					writeSSEText(w, "移动端排查结论A")
+				case <-r.Context().Done():
+				}
+			}
+			return
+		}
+		switch {
+		case strings.Contains(body, "<subagent_notification>\\nsubagent_id:"):
+			writeSSEText(w, "主代理汇总完成")
+		case strings.Contains(body, "派发移动端子代理"):
+			if strings.Contains(body, "已异步启动子代理") {
+				writeSSEText(w, "已派发移动端子代理")
+				return
+			}
+			argsA, _ := json.Marshal(map[string]any{
+				"action": "start", "description": "移动端排查A", "prompt": "移动端排查指令A",
+			})
+			argsB, _ := json.Marshal(map[string]any{
+				"action": "start", "description": "移动端排查B", "prompt": "移动端排查指令B",
+			})
+			w.Header().Set("Content-Type", "text/event-stream")
+			addedA, _ := json.Marshal(map[string]any{
+				"type": "response.output_item.added",
+				"item": map[string]any{
+					"type": "function_call", "id": "fc_msub_a",
+					"call_id": "call_m_sub_a", "name": "subagent", "arguments": string(argsA),
+				},
+			})
+			addedB, _ := json.Marshal(map[string]any{
+				"type": "response.output_item.added",
+				"item": map[string]any{
+					"type": "function_call", "id": "fc_msub_b",
+					"call_id": "call_m_sub_b", "name": "subagent", "arguments": string(argsB),
+				},
+			})
+			completed, _ := json.Marshal(map[string]any{
+				"type": "response.completed",
+				"response": map[string]any{
+					"status": "completed",
+					"usage": map[string]any{
+						"input_tokens": 10, "output_tokens": 5, "total_tokens": 15,
+					},
+					"output": []map[string]any{
+						{
+							"type": "function_call", "id": "fc_msub_a",
+							"call_id": "call_m_sub_a", "name": "subagent",
+							"arguments": string(argsA),
+						},
+						{
+							"type": "function_call", "id": "fc_msub_b",
+							"call_id": "call_m_sub_b", "name": "subagent",
+							"arguments": string(argsB),
+						},
+					},
+				},
+			})
+			fmt.Fprintf(w, "data: %s\n\ndata: %s\n\ndata: %s\n\n", addedA, addedB, completed)
+		default:
+			writeSSEText(w, "ok")
+		}
+	}))
+	t.Cleanup(func() {
+		release()
+		llmSrv.Close()
+	})
+
+	var spyMu sync.Mutex
+	var spies []*mobileCloseSpyService
+	totalSubCloses := func() int {
+		spyMu.Lock()
+		defer spyMu.Unlock()
+		total := 0
+		for _, sp := range spies {
+			sp.mu.Lock()
+			for _, cnt := range sp.closed {
+				total += cnt
+			}
+			sp.mu.Unlock()
+		}
+		return total
+	}
+	wrap := func(svc protocol.Service) protocol.Service {
+		sp := &mobileCloseSpyService{Service: svc}
+		spyMu.Lock()
+		spies = append(spies, sp)
+		spyMu.Unlock()
+		return sp
+	}
+	wsDir := t.TempDir()
+	stack := setupRemoteStackWithACP(t, llmSrv.URL, nil, wsDir, wrap)
+	_, tt := mountMobileApp(t)
+	pairFromLanding(t, tt, stack.newPairingURI(t))
+	sendMobilePrompt(t, tt, "派发移动端子代理")
+	waitForUI(t, tt, "主会话完成派发后继续展示底部运行态与停止子代理按钮（无输入上方条）", func() bool {
+		_, hasRunning := tt.Find("运行中")
+		_, hasStopSub := tt.Find("停止子代理")
+		return tt.HasText("已派发移动端子代理") && hasRunning && hasStopSub &&
+			!tt.HasText("个子代理运行中")
+	})
+
+	// 展开合并步骤组（验证步骤摘要为「已启动 2 个子代理」而非「个文件」），点击卡片进入 /subagent。
+	waitForUI(t, tt, "步骤组摘要显示已启动 2 个子代理", func() bool {
+		_, ok := tt.Find("已启动 2 个子代理")
+		return ok && !tt.HasText("个文件")
+	})
+	if err := tt.Click("已启动 2 个子代理"); err != nil {
+		t.Fatalf("展开子代理步骤组失败：%v", err)
+	}
+	waitForUI(t, tt, "展开后显示子代理卡片", func() bool {
+		_, ok := tt.Find("子代理：移动端排查A")
+		return ok
+	})
+	if err := tt.Click("子代理：移动端排查A"); err != nil {
+		t.Fatalf("点击子代理卡片进入详情失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "进入子代理详情页并加载指令", func() bool {
+		return tt.HasText("移动端排查指令A")
+	})
+
+	// 立即返回并在动画清理前再次进入，验证 PageGen 保护不误杀新页面订阅。
+	if err := tt.Click("返回"); err != nil {
+		t.Fatalf("点击返回失败：%v", err)
+	}
+	tt.Advance(50 * time.Millisecond)
+	if err := tt.Click("子代理：移动端排查A"); err != nil {
+		t.Fatalf("快速重进子代理详情失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "重进后仍正常显示子代理内容", func() bool {
+		return tt.HasText("移动端排查指令A")
+	})
+
+	// 在 /subagent 页内通过选择器切换到另一个子代理，确认退出页时新订阅也会被关闭（防泄漏）。
+	targetName := "移动端排查B"
+	targetPrompt := "移动端排查指令B"
+	if err := tt.Click("切换子代理"); err != nil {
+		t.Fatalf("打开移动端子代理选择器失败：%v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	if err := tt.Click(targetName); err != nil {
+		t.Fatalf("在选择器切换到 %s 失败：%v", targetName, err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "切换子代理后加载对应指令", func() bool {
+		return tt.HasText(targetPrompt)
+	})
+	closesBeforeBack := totalSubCloses()
+
+	// 放行子代理，确认详情页实时收到子代理输出。
+	release()
+	waitForUI(t, tt, "详情页实时收到子代理输出", func() bool {
+		return tt.HasText("移动端排查结论A") || tt.HasText("移动端排查结论B")
+	})
+
+	// 返回主对话，确认切换后的子代理也被正常 CloseSession 退订，且主对话连贯汇总（无回执条）。
+	if err := tt.Click("返回"); err != nil {
+		t.Fatalf("返回主对话失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "退出 /subagent 后退订切换后的子代理并回流主对话", func() bool {
+		_, stillStopSub := tt.Find("停止子代理")
+		return totalSubCloses() > closesBeforeBack &&
+			tt.HasText("主代理汇总完成") && !stillStopSub
+	})
+	if tt.HasText("子代理已完成") {
+		t.Fatal("移动端主对话流不应单独渲染「子代理已完成」回执提示条")
+	}
+
+	// 验证顶栏会话操作菜单提供「子代理」入口。
+	if err := tt.Click("会话操作"); err != nil {
+		t.Fatalf("打开顶栏会话操作菜单失败：%v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	waitForUI(t, tt, "会话操作菜单展示子代理入口", func() bool {
+		_, ok := tt.Find("子代理")
+		return ok
+	})
+	assertReactiveHealth(t, tt)
+}

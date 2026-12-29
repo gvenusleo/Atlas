@@ -336,9 +336,9 @@ func (c *conn) NewSession(
 	if req.AgentID == "" {
 		return c.builtin.NewSession(ctx, req)
 	}
-	if req.Type == protocol.SessionScheduled || req.OwnerID != "" {
+	if req.Type != "" && req.Type != protocol.SessionInteractive || req.OwnerID != "" {
 		return protocol.NewSessionResponse{}, fmt.Errorf(
-			"%w：定时任务当前仅支持内置 Atlas", protocol.ErrUnsupported,
+			"%w：仅内置 Atlas 支持非交互会话类型", protocol.ErrUnsupported,
 		)
 	}
 	cli, err := c.hub.client(req.AgentID)
@@ -379,7 +379,7 @@ func (c *conn) OpenSession(
 func (c *conn) ListSessions(
 	ctx context.Context, req protocol.ListSessionsRequest,
 ) (protocol.ListSessionsResponse, error) {
-	if req.Type == protocol.SessionScheduled || req.OwnerID != "" {
+	if req.Type != "" && req.Type != protocol.SessionInteractive || req.OwnerID != "" {
 		return c.builtin.ListSessions(ctx, req)
 	}
 	base, err := c.builtin.ListSessions(ctx, req)
@@ -714,6 +714,28 @@ func (c *conn) CancelSideTurn(ctx context.Context, req protocol.CancelSideTurnRe
 func (c *conn) ClearSideChat(ctx context.Context, req protocol.ClearSideChatRequest) error {
 	if _, _, isACP := parseSessionID(req.SessionID); !isACP {
 		return c.builtin.ClearSideChat(ctx, req)
+	}
+	if _, _, err := c.requireExternal(req.SessionID); err != nil {
+		return err
+	}
+	return protocol.ErrUnsupported
+}
+
+func (c *conn) StopSubagent(ctx context.Context, req protocol.StopSubagentRequest) error {
+	if _, _, isACP := parseSessionID(req.SessionID); !isACP {
+		return c.builtin.StopSubagent(ctx, req)
+	}
+	if _, _, err := c.requireExternal(req.SessionID); err != nil {
+		return err
+	}
+	return protocol.ErrUnsupported
+}
+
+func (c *conn) FlushSubagentResults(
+	ctx context.Context, req protocol.FlushSubagentResultsRequest,
+) error {
+	if _, _, isACP := parseSessionID(req.SessionID); !isACP {
+		return c.builtin.FlushSubagentResults(ctx, req)
 	}
 	if _, _, err := c.requireExternal(req.SessionID); err != nil {
 		return err

@@ -66,6 +66,7 @@ type App struct {
 	nav             sidebarState
 	optionsRefresh  int
 	chats           map[string]*chat // 已打开的会话，按会话 ID
+	subagentViews   map[string]*chat // 右侧检查器当前按需订阅的子会话 ID -> 所属父会话
 	chatUse         uint64
 	nowFn           func() time.Time           // 时钟接缝，空时使用 time.Now
 	windowHidden    bool                       // 主窗口是否已隐藏到托盘
@@ -238,6 +239,7 @@ func Run(
 func newApp() *App {
 	a := &App{
 		chats:           map[string]*chat{},
+		subagentViews:   map[string]*chat{},
 		badges:          map[string]sessionBadge{},
 		viewCache:       map[string]sessionViewMemo{},
 		currentSig:      ui.NewSignal[*chat](nil),
@@ -307,6 +309,7 @@ func (a *App) setCurrent(ch *chat) {
 	if prev != nil && prev != ch {
 		prev.stopWatch()
 		prev.stopWatchHead()
+		a.closeSubagentSubscription(prev)
 		a.markChatIdle(prev)
 	}
 	if ch != nil {
@@ -318,6 +321,13 @@ func (a *App) setCurrent(ch *chat) {
 	a.syncSelectedSession()
 	if ch != nil && ch != prev {
 		a.resumeActiveChat(ch)
+		if !a.windowHidden && !a.showTasks && ch.panelOpen(subagentPanel) && ch.hasSubagents() {
+			id := ""
+			if ch.subagentView != nil {
+				id = ch.subagentView.ActiveID
+			}
+			a.selectSubagent(ch, id)
+		}
 	}
 }
 
@@ -327,10 +337,18 @@ func (a *App) setShowTasks(v bool) {
 	setSig(a.showTasksSig, v)
 	a.syncSelectedSession()
 	if v && !was && a.current != nil {
+		a.closeSubagentSubscription(a.current)
 		a.current.stopWatch()
 		a.current.stopWatchHead()
 	} else if !v && was && a.current != nil {
 		a.resumeActiveChat(a.current)
+		if !a.windowHidden && a.current.panelOpen(subagentPanel) && a.current.hasSubagents() {
+			id := ""
+			if a.current.subagentView != nil {
+				id = a.current.subagentView.ActiveID
+			}
+			a.selectSubagent(a.current, id)
+		}
 	}
 }
 
@@ -430,6 +448,9 @@ func (a *App) refreshOpenEditorsAndTerminals(sc scheme) {
 		}
 		kit.RefreshToolThemes(ch.stream, ct, &codeFont)
 		kit.RefreshToolThemes(ch.side.Stream, ct, &codeFont)
+		if ch.subagentView != nil {
+			kit.RefreshToolThemes(ch.subagentView.Stream, ct, &codeFont)
+		}
 	}
 	if a.mermaidPreview != nil {
 		if p := a.mermaidPreview.Peek(); p != nil && p.source != nil {
@@ -459,6 +480,13 @@ func (a *App) refreshOpenEditorScrollbars() {
 				it.Call.Code.Refresh()
 			}
 		}
+		if ch.subagentView != nil {
+			for _, it := range ch.subagentView.Stream.Items {
+				if it.Call != nil && it.Call.Code != nil {
+					it.Call.Code.Refresh()
+				}
+			}
+		}
 	}
 	if a.mermaidPreview != nil {
 		if p := a.mermaidPreview.Peek(); p != nil && p.source != nil {
@@ -485,6 +513,10 @@ func (a *App) Receive(n protocol.Notification) {
 		}
 		ch := a.chats[n.SessionID]
 		if ch == nil {
+			if owner := a.subagentViews[n.SessionID]; owner != nil {
+				a.applySubagentNotification(owner, n)
+				return
+			}
 			if u, ok := n.Update.(protocol.RunStateUpdate); ok {
 				a.setSessionInfoRunning(n.SessionID, u.Running)
 			}
@@ -558,11 +590,14 @@ func (a *App) applyNotification(ch *chat, n protocol.Notification) {
 			return
 		}
 		ch.apply(u)
-		a.setSessionInfoRunning(ch.id, u.Running)
-		a.bumpNav()
 		if u.Invalidated {
+			ch.setSubagents(kit.SettleInvalidatedSubagents(ch.subagents))
 			ch.side.SettleInvalidated()
 			ch.recoverQueue()
+		}
+		a.setSessionInfoRunning(ch.id, u.Running || ch.hasRunningSubagent())
+		a.bumpNav()
+		if u.Invalidated {
 			a.askReopen(ch)
 		}
 		if ch.agentID != "" && (!u.Running || u.PreviousRunID != 0) {
@@ -591,6 +626,26 @@ func (a *App) applyNotification(ch *chat, n protocol.Notification) {
 	case protocol.SideChatUpdate:
 		ch.apply(u)
 		if ch != a.current && !ch.side.Run.Running {
+			a.markChatIdle(ch)
+			a.evictIdleChats()
+		}
+	case protocol.SubagentUpdate:
+		ch.apply(u)
+		a.setSessionInfoRunning(ch.id, ch.run.Running || ch.hasRunningSubagent())
+		if !ch.hasSubagents() {
+			a.closeSubagentSubscription(ch)
+			if ch.subagentView != nil {
+				ch.subagentView.Clear()
+			}
+			if ch.panelOpen(subagentPanel) {
+				ch.setInspectorOpen(false)
+			}
+		} else if ch == a.current && !a.windowHidden && !a.showTasks &&
+			ch.panelOpen(subagentPanel) && ch.subagentView != nil &&
+			ch.subagentView.ActiveID == "" && len(ch.subagents.Items) > 0 {
+			a.selectSubagent(ch, ch.subagents.Items[0].SessionID)
+		}
+		if ch != a.current && !ch.run.Running && !ch.hasRunningSubagent() {
 			a.markChatIdle(ch)
 			a.evictIdleChats()
 		}

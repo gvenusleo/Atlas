@@ -226,6 +226,13 @@ func (a *App) openCurrentSessionMenu(ch *chatSession) {
 			onTap: func() { a.openSideChat(ch) },
 		})
 	}
+	if len(ch.subagents.Items) > 0 {
+		actions = append(actions, menuAction{
+			icon:  kit.BotIcon,
+			label: "子代理",
+			onTap: func() { a.openSubagentView(ch, "") },
+		})
+	}
 	persisted := ch.id != "" && (ch.saved || len(ch.stream.Items) > 0)
 	if persisted {
 		actions = append(actions, a.sessionMenuActions(info)...)
@@ -498,6 +505,10 @@ func (a *App) deleteSession(id string, removeOnly bool) {
 			})
 			a.pruneCollapsedGroups()
 			bump(a.sessionsRev)
+			if a.subagentView != nil && a.subagentView.parent != nil &&
+				a.subagentView.parent.id == id {
+				a.leaveSubagentView()
+			}
 			if a.current != nil && a.current.id == id {
 				a.closeAllPickers()
 				a.startBlankSession(a.preferredWorkspace(), "")

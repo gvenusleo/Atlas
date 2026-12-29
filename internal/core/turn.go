@@ -25,13 +25,17 @@ const maxRequests = 200
 const titleRunes = 30
 
 type turn struct {
-	id        uint64
-	kind      protocol.RunKind
-	since     time.Time
-	ctx       context.Context
-	cancel    context.CancelFunc
-	accepting bool // 由会话锁保护
-	queued    protocol.QueuedPrompt
+	id             uint64
+	kind           protocol.RunKind
+	since          time.Time
+	ctx            context.Context
+	cancel         context.CancelFunc
+	accepting      bool // 由会话锁保护
+	queued         protocol.QueuedPrompt
+	pendingSubIDs  []uint64 // 本轮已领取但尚未写库的子代理结果通知 ID，由会话锁保护
+	droppedPrompts []string // 子代理异常结束时作废的未发送插队指令
+	onEvent        func(agent.Event)
+	onFinish       func(protocol.RunStateUpdate, []agent.Message, []string)
 }
 
 func (s *session) sendPrompt(req protocol.SendPromptRequest) error {
@@ -77,13 +81,27 @@ func (s *session) startTurn(blocks []protocol.ContentBlock) error {
 		t.cancel()
 		s.mu.Lock()
 		s.busy = nil
+		paused := s.scheduleSubagentWakeLocked()
+		if paused {
+			s.markSubagentMetaDirtyLocked()
+		}
 		s.mu.Unlock()
+		if paused {
+			s.publishSubagentDirty()
+		}
 		s.core.unloadIfIdle(s)
 		return err
 	}
-	// 客户端收到受理响应后即可发下一条消息，此前须公布本轮的标识。
+	s.mu.Lock()
+	initial, subChanged := s.consumePendingSubagentsLocked(t, kind, user)
+	s.mu.Unlock()
+	// 客户端收到受理响应后即可发下一条消息，此前须公布本轮的标识；
+	// 先推 RunStateUpdate 再推 SubagentUpdate，避免前端在衔接期误判为空闲而重置连续计时。
 	s.publishTurnStart(t)
-	s.core.working.Go(func() { s.runTurns(t, in, user) })
+	if subChanged {
+		s.publishSubagentDirty()
+	}
+	s.core.working.Go(func() { s.runTurns(t, in, initial) })
 	return nil
 }
 
@@ -143,10 +161,11 @@ func (s *session) prepareUserPrompt(
 }
 
 // runTurns 串行交接已预留的轮次。下一轮的预检失败时，队首仍留在队列中。
-func (s *session) runTurns(t *turn, in agent.Input, user agent.UserMessage) {
+func (s *session) runTurns(t *turn, in agent.Input, initial []agent.Message) {
 	defer s.core.unloadIfIdle(s)
 	for t != nil {
 		if t.queued.ID != 0 {
+			var user agent.UserMessage
 			var err error
 			in, user, err = s.prepareTurn(t, t.queued.Prompt)
 			if err != nil {
@@ -156,8 +175,21 @@ func (s *session) runTurns(t *turn, in agent.Input, user agent.UserMessage) {
 				s.finishTurn(t, turnResult(t, nil, false, err, nil))
 				return
 			}
+			s.mu.Lock()
+			var subChanged bool
+			initial, subChanged = s.consumePendingSubagentsLocked(t, t.kind, user)
+			s.mu.Unlock()
+			if subChanged {
+				s.publishSubagentDirty()
+			}
 		}
-		t = s.finishTurn(t, s.runTurn(t, in, user))
+		state, msgs := s.runTurn(t, in, initial)
+		onFinish := t.onFinish
+		next := s.finishTurn(t, state)
+		if onFinish != nil {
+			onFinish(state, msgs, t.droppedPrompts)
+		}
+		t = next
 	}
 }
 
@@ -189,24 +221,44 @@ func (s *session) finishTurn(t *turn, state protocol.RunStateUpdate) *turn {
 		defer s.writeMu.Unlock()
 	}
 	s.runMu.Lock()
-	defer s.runMu.Unlock()
 	s.mu.Lock()
 	if t.ctx.Err() != nil && state.Error == "" {
 		state.StopReason = protocol.StopCancelled
 	}
 	t.accepting = false
 	t.cancel()
+	restored := s.restoreUnsavedSubagentsLocked(t)
 	normal := state.Error == "" && state.StopReason == protocol.StopEndTurn
 	var queue *protocol.PromptQueueUpdate
 	if len(s.queue.Items) != 0 {
 		if !normal {
-			queue = new(s.pausePromptQueue(state.Error))
+			if s.sessionType == protocol.SessionSubagent {
+				for _, item := range s.queue.Items {
+					txt := strings.TrimSpace(
+						agent.TextOf(userMessage(item.Prompt).Content),
+					)
+					if txt != "" {
+						t.droppedPrompts = append(t.droppedPrompts, txt)
+					}
+				}
+				s.queue.Items = nil
+				queue = new(s.queueChanged())
+			} else {
+				queue = new(s.pausePromptQueue(state.Error))
+			}
 		} else if !s.queue.Paused {
 			next := s.reserveQueuedTurn()
 			run := s.activateTurn(next, state)
 			update := s.queueChanged()
+			if restored {
+				s.markSubagentMetaDirtyLocked()
+			}
 			s.mu.Unlock()
 			s.broadcast(run, update)
+			s.runMu.Unlock()
+			if restored {
+				s.publishSubagentDirty()
+			}
 			return next
 		}
 	}
@@ -218,8 +270,15 @@ func (s *session) finishTurn(t *turn, state protocol.RunStateUpdate) *turn {
 	if state.Invalidated {
 		sideSubs, sideTerm = s.invalidateSideChatLocked()
 	}
+	subChanged, cancelChildren := s.settleSubagentsOnTurnEndLocked(
+		state.Invalidated, normal, restored,
+	)
 	saved := s.saved
+	stillActive := !state.Invalidated && s.hasRunningSubagentLocked()
 	s.mu.Unlock()
+	for _, ch := range cancelChildren {
+		ch.cancelTurn(0)
+	}
 	if state.Invalidated {
 		s.core.forget(s)
 	}
@@ -230,20 +289,70 @@ func (s *session) finishTurn(t *turn, state protocol.RunStateUpdate) *turn {
 		s.broadcast(*queue)
 	}
 	s.broadcast(state)
-	if saved {
+	if saved && !stillActive {
 		s.broadcastListUpdate(new(false))
+	}
+	s.runMu.Unlock()
+	if state.Invalidated {
+		// 先等已取消的活跃子代理彻底收尾，再摘除并标失效，防止子代理竞态覆写状态或重开双实例冲突。
+		_ = s.core.stopOwnedSubagentsAndWait(context.Background(), s.id)
+		s.core.forgetSubagents(s.id)
+	} else if subChanged {
+		s.publishSubagentDirty()
 	}
 	return nil
 }
 
+// settleSubagentsOnTurnEndLocked 在一轮结束时收敛子代理唤醒、暂缓或定时任务收尾状态。
+// 调用方持有 s.mu。
+func (s *session) settleSubagentsOnTurnEndLocked(
+	invalidated, normal, restored bool,
+) (subChanged bool, cancelChildren []*session) {
+	subChanged = restored
+	switch {
+	case invalidated:
+		s.cancelSubagentWakeLocked()
+		s.cancelSubagentProgressLocked()
+		s.subagents.pending = nil
+		cancelChildren = s.markAllSubagentsStoppedLocked()
+	case !normal && s.sessionType == protocol.SessionScheduled:
+		// 无人值守的定时任务异常结束时直接收尾名下子代理并清空待唤醒队列，避免永久锁死后续定时触发。
+		hadPending := len(s.subagents.pending) > 0 || s.subagents.autoWakePaused
+		s.cancelSubagentWakeLocked()
+		s.subagents.pending = nil
+		s.subagents.autoWakePaused = false
+		cancelChildren = s.markAllSubagentsStoppedLocked()
+		if len(cancelChildren) > 0 || restored || hadPending {
+			subChanged = true
+		}
+	case !normal:
+		if s.hasRunningSubagentLocked() || s.hasUnsentPendingSubagentsLocked() {
+			s.subagents.autoWakePaused = true
+			s.cancelSubagentWakeLocked()
+			subChanged = true
+		}
+	case s.hasUnsentPendingSubagentsLocked() && !s.subagents.autoWakePaused:
+		if s.scheduleSubagentWakeLocked() {
+			subChanged = true
+		}
+	}
+	if subChanged && !invalidated {
+		s.markSubagentMetaDirtyLocked()
+	}
+	return subChanged, cancelChildren
+}
+
 // runTurn 的队列项在对应的用户消息写库后才移出。失败时取消循环，剩余项由 finishTurn 恢复。
 func (s *session) runTurn(
-	t *turn, in agent.Input, user agent.UserMessage,
-) protocol.RunStateUpdate {
+	t *turn, in agent.Input, initial []agent.Message,
+) (protocol.RunStateUpdate, []agent.Message) {
 	var runErr error
 	var pendingIDs []uint64
 	if t.queued.ID != 0 {
 		pendingIDs = append(pendingIDs, t.queued.ID)
+	}
+	in.PollSystem = func(ending, atLimit bool) ([]agent.SystemMessage, bool) {
+		return s.takeSubagentNotifications(t, ending, atLimit)
 	}
 	in.PollPrompts = func(acceptsImages, ending, atLimit bool) ([]agent.UserMessage, bool) {
 		items, waiting := s.takeTurnPrompts(t, ending, atLimit)
@@ -266,6 +375,9 @@ func (s *session) runTurn(
 		if runErr != nil {
 			return
 		}
+		if t.onEvent != nil {
+			t.onEvent(e)
+		}
 		limited = limited || e.Type == agent.EventLimit
 		var seq int64
 		var queue *protocol.PromptQueueUpdate
@@ -273,6 +385,10 @@ func (s *session) runTurn(
 			if seq, runErr = s.save(t.ctx, e.Message); runErr != nil {
 				t.cancel()
 				return
+			}
+			if sm, ok := e.Message.(agent.SystemMessage); ok &&
+				sm.Type == agent.SystemMessageTypeSubagent {
+				s.markSubagentPendingSaved(t)
 			}
 			if len(pendingIDs) != 0 && completesQueuedPrompt(t.kind, e.Message) {
 				queue = new(s.promptSaved(pendingIDs[0]))
@@ -292,9 +408,9 @@ func (s *session) runTurn(
 		if t.kind == protocol.RunCompaction {
 			return agent.Compact(t.ctx, in, emit)
 		}
-		return agent.Run(t.ctx, in, user, emit)
+		return agent.RunMessages(t.ctx, in, initial, emit)
 	})
-	return turnResult(t, messages, limited, runErr, crashed)
+	return turnResult(t, messages, limited, runErr, crashed), messages
 }
 
 func turnResult(
@@ -386,10 +502,14 @@ func (s *session) writeAndFold(
 	ctx, stop := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 	defer stop()
 	s.mu.Lock()
+	if s.runState.Invalidated {
+		s.mu.Unlock()
+		return 0, "", false, false, protocol.ErrNotFound
+	}
 	saved := s.saved
 	seq = s.seq
 	info := store.Info{ID: s.id, Cwd: s.cwd, Model: s.model.Ref, Thinking: string(s.thinking),
-		Type: string(s.sessionType), OwnerID: s.ownerID}
+		Type: string(s.sessionType), OwnerID: s.ownerID, Meta: s.initialMeta}
 	systemPrompt := s.systemPrompt
 	if sm, ok := m.(agent.SystemMessage); ok && sm.Type == agent.SystemMessageTypeCompaction {
 		entry.ContextFrom = s.contextFrom(sm)
@@ -402,7 +522,9 @@ func (s *session) writeAndFold(
 		if snapshot, err = encode(systemPromptSnapshot(systemPrompt)); err != nil {
 			return 0, "", false, false, err
 		}
-		if user, ok := m.(agent.UserMessage); ok {
+		if s.presetTitle != "" {
+			info.Title = s.presetTitle
+		} else if user, ok := m.(agent.UserMessage); ok {
 			info.Title = titleOf(user.Content)
 		}
 		info, err = s.core.db.Create(ctx, info, snapshot, entry)
@@ -427,7 +549,9 @@ func changesUsage(m agent.Message) bool {
 	case agent.AssistantMessage:
 		return m.StopReason != agent.StopReasonError && m.StopReason != agent.StopReasonCanceled
 	case agent.SystemMessage:
-		return m.Type == agent.SystemMessageTypeCompaction || m.Type == agent.SystemMessageTypeMask
+		return m.Type == agent.SystemMessageTypeCompaction ||
+			m.Type == agent.SystemMessageTypeMask ||
+			m.Type == agent.SystemMessageTypeSubagent
 	}
 	return false
 }

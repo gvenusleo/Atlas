@@ -47,8 +47,8 @@ func validateSystem(m SystemMessage) error {
 		if err := validateSeqRange(m.FromSeq, m.ToSeq); err != nil {
 			return err
 		}
-		if len(m.Masked) > 0 {
-			return errors.New("压缩记录不能包含折叠列表")
+		if len(m.Masked) > 0 || m.Subagent != nil {
+			return errors.New("压缩记录不能包含折叠或子代理字段")
 		}
 		for _, block := range m.Prior {
 			if strings.TrimSpace(block.Content) == "" {
@@ -59,8 +59,9 @@ func validateSystem(m SystemMessage) error {
 			}
 		}
 	case SystemMessageTypeMask:
-		if m.Content != "" || m.Kept != 0 || m.FromSeq != 0 || m.ToSeq != 0 || len(m.Prior) > 0 {
-			return errors.New("工具折叠记录不能包含摘要或序号字段")
+		if m.Content != "" || m.Kept != 0 || m.FromSeq != 0 || m.ToSeq != 0 ||
+			len(m.Prior) > 0 || m.Subagent != nil {
+			return errors.New("工具折叠记录不能包含摘要、序号或子代理字段")
 		}
 		if len(m.Masked) == 0 {
 			return errors.New("工具折叠记录不能为空")
@@ -70,6 +71,13 @@ func validateSystem(m SystemMessage) error {
 				return errors.New("工具折叠条目缺少调用 ID 或占位文本")
 			}
 		}
+	case SystemMessageTypeSubagent:
+		if m.Kept != 0 || m.FromSeq != 0 || m.ToSeq != 0 || len(m.Prior) > 0 || len(m.Masked) > 0 {
+			return errors.New("子代理回报记录不能包含压缩或折叠字段")
+		}
+		if m.Subagent == nil || m.Subagent.SessionID == "" || m.Subagent.Status == "" {
+			return errors.New("子代理回报记录缺少子会话 ID 或状态")
+		}
 	default:
 		return fmt.Errorf("未知系统消息类型 %q", m.Type)
 	}
@@ -77,8 +85,9 @@ func validateSystem(m SystemMessage) error {
 }
 
 func validateEmptySystemExtras(m SystemMessage) error {
-	if m.Kept != 0 || m.FromSeq != 0 || m.ToSeq != 0 || len(m.Prior) > 0 || len(m.Masked) > 0 {
-		return fmt.Errorf("%s 记录不能包含压缩或折叠字段", m.Type)
+	if m.Kept != 0 || m.FromSeq != 0 || m.ToSeq != 0 ||
+		len(m.Prior) > 0 || len(m.Masked) > 0 || m.Subagent != nil {
+		return fmt.Errorf("%s 记录不能包含压缩、折叠或子代理字段", m.Type)
 	}
 	return nil
 }

@@ -43,38 +43,40 @@ func thinkingKindName(kind thinkingKind) string {
 
 // modelsPage 是“模型服务”一类的状态。
 type modelsPage struct {
-	cfg           *config.Settings // 打开设置页时读到的，保存成功后更新；读不了时为空
-	snapshot      []byte           // 与 cfg 同时读取的原始内容，用于保存时检查外部修改冲突
-	keys          map[string]bool  // 各服务是否有可用的 API Key（auth.json 或内联 api_key）
-	pickModel     string           // 默认模型下拉中选中的模型引用，空表示自动
-	pickThinking  string           // 默认模型下拉中选中的思考深度，空表示模型默认
-	pickCacheTTL  *ui.Signal[int]  // 全局默认缓存失效时间（秒），0 表示停用
-	loadErr       string
-	saveErr       string
-	refreshErr    string
-	provider      string // 当前服务，空表示总览
-	providerForm  *providerSettingsForm
-	modelForm     *modelSettingsForm
-	leaveOpen     *ui.Signal[bool]
-	nextCategory  int
-	nextProvider  string
-	deleteOpen    *ui.Signal[bool]
-	serviceScroll *ui.ScrollState
-	modelScroll   *ui.ScrollState
-	formScroll    *ui.ScrollState
-	focusService  string
-	focusModel    string
-	focusAddModel bool
+	cfg             *config.Settings // 打开设置页时读到的，保存成功后更新；读不了时为空
+	snapshot        []byte           // 与 cfg 同时读取的原始内容，用于保存时检查外部修改冲突
+	keys            map[string]bool  // 各服务是否有可用的 API Key（auth.json 或内联 api_key）
+	pickModel       string           // 默认模型下拉中选中的模型引用，空表示自动
+	pickThinking    string           // 默认模型下拉中选中的思考深度，空表示模型默认
+	pickCacheTTL    *ui.Signal[int]  // 全局默认缓存失效时间（秒），0 表示停用
+	pickSubagentMax *ui.Signal[int]  // 子代理单轮最多请求次数，0 表示不限制
+	loadErr         string
+	saveErr         string
+	refreshErr      string
+	provider        string // 当前服务，空表示总览
+	providerForm    *providerSettingsForm
+	modelForm       *modelSettingsForm
+	leaveOpen       *ui.Signal[bool]
+	nextCategory    int
+	nextProvider    string
+	deleteOpen      *ui.Signal[bool]
+	serviceScroll   *ui.ScrollState
+	modelScroll     *ui.ScrollState
+	formScroll      *ui.ScrollState
+	focusService    string
+	focusModel      string
+	focusAddModel   bool
 }
 
 func newModelsPage() modelsPage {
 	return modelsPage{
-		pickCacheTTL:  ui.NewSignal(0),
-		leaveOpen:     ui.NewSignal(false),
-		deleteOpen:    ui.NewSignal(false),
-		serviceScroll: ui.NewScrollState(),
-		modelScroll:   ui.NewScrollState(),
-		formScroll:    ui.NewScrollState(),
+		pickCacheTTL:    ui.NewSignal(0),
+		pickSubagentMax: ui.NewSignal(config.DefaultSubagentMaxRequests),
+		leaveOpen:       ui.NewSignal(false),
+		deleteOpen:      ui.NewSignal(false),
+		serviceScroll:   ui.NewScrollState(),
+		modelScroll:     ui.NewScrollState(),
+		formScroll:      ui.NewScrollState(),
 	}
 }
 
@@ -98,6 +100,7 @@ func (a *App) loadModels() {
 	p.cfg, p.snapshot = cfg, snapshot
 	p.pickModel, p.pickThinking = cfg.DefaultModel, cfg.DefaultThinking
 	p.pickCacheTTL.Set(int(cfg.EffectiveCacheTTL().Seconds()))
+	p.pickSubagentMax.Set(cfg.EffectiveSubagentMaxRequests())
 	p.refreshKeys(dir)
 	a.bumpSettings()
 }
@@ -273,6 +276,7 @@ func (a *App) commitModels(edit func(next *config.Settings), changes ...config.K
 	a.tasks.modelConfig = &next
 	p.pickModel, p.pickThinking = next.DefaultModel, next.DefaultThinking
 	setSig(p.pickCacheTTL, int(next.EffectiveCacheTTL().Seconds()))
+	setSig(p.pickSubagentMax, next.EffectiveSubagentMaxRequests())
 	p.refreshKeys(dir)
 	if err != nil {
 		a.toastSettingsError(err.Error())
@@ -350,6 +354,56 @@ func (a *App) chooseCacheTTL() {
 	}); err != nil {
 		p.saveErr = "保存失败：" + err.Error()
 		p.pickCacheTTL.Set(prev)
+		a.bumpSettings()
+	}
+}
+
+var subagentMaxPresets = []int{0, 50, 100, 200, 500}
+
+func (p *modelsPage) subagentMaxOptions() []int {
+	options := slices.Clone(subagentMaxPresets)
+	cur := config.DefaultSubagentMaxRequests
+	if p.pickSubagentMax != nil {
+		cur = p.pickSubagentMax.Get()
+	}
+	if !slices.Contains(options, cur) {
+		options = append(options, cur)
+		slices.Sort(options)
+	}
+	return options
+}
+
+func formatSubagentMax(n int) string {
+	switch n {
+	case 0:
+		return "不限制"
+	case config.DefaultSubagentMaxRequests:
+		return fmt.Sprintf("%d 次（默认）", n)
+	default:
+		return fmt.Sprintf("%d 次", n)
+	}
+}
+
+func (a *App) chooseSubagentMax() {
+	p := &a.settings.models
+	if p.cfg == nil || p.pickSubagentMax == nil {
+		return
+	}
+	prev := p.cfg.EffectiveSubagentMaxRequests()
+	chosen := p.pickSubagentMax.Peek()
+	if chosen == prev {
+		return
+	}
+	p.saveErr = ""
+	if err := a.commitModels(func(next *config.Settings) {
+		if chosen == config.DefaultSubagentMaxRequests {
+			next.SubagentMaxRequests = nil
+		} else {
+			next.SubagentMaxRequests = new(chosen)
+		}
+	}); err != nil {
+		p.saveErr = "保存失败：" + err.Error()
+		p.pickSubagentMax.Set(prev)
 		a.bumpSettings()
 	}
 }

@@ -82,22 +82,34 @@ func (s *session) changeQueuedPrompt(id, version uint64, prompt *[]protocol.Cont
 
 func (s *session) resumePromptQueue() error {
 	s.runMu.Lock()
-	defer s.runMu.Unlock()
 	s.mu.Lock()
 	if s.runState.Invalidated {
 		s.mu.Unlock()
+		s.runMu.Unlock()
 		return protocol.ErrNotFound
 	}
 	if s.busy != nil {
 		s.mu.Unlock()
+		s.runMu.Unlock()
 		return protocol.ErrBusy
 	}
 	if len(s.queue.Items) == 0 {
 		s.mu.Unlock()
+		s.runMu.Unlock()
 		return nil
 	}
 	s.queue.Paused, s.queue.Error = false, ""
 	t := s.reserveQueuedTurn()
+	var subChanged bool
+	if t.kind == protocol.RunConversation {
+		subChanged = s.subagents.autoWakePaused
+		s.subagents.autoWakePaused = false
+		s.subagents.autoWakes = 0
+		s.cancelSubagentWakeLocked()
+		if subChanged {
+			s.markSubagentMetaDirtyLocked()
+		}
+	}
 	run := s.activateTurn(t, protocol.RunStateUpdate{})
 	update := s.queueChanged()
 	saved := s.saved
@@ -106,7 +118,35 @@ func (s *session) resumePromptQueue() error {
 	if saved {
 		s.broadcastListUpdate(new(true))
 	}
-	s.core.working.Go(func() { s.runTurns(t, agent.Input{}, agent.UserMessage{}) })
+	s.runMu.Unlock()
+	if subChanged {
+		s.publishSubagentDirty()
+	}
+	s.core.working.Go(func() { s.runTurns(t, agent.Input{}, nil) })
+	return nil
+}
+
+// enqueueSubagentInTurn 向运行中子代理注入补充消息，不走用户侧 /compact 校验，保持与 start/send 一致。
+func (s *session) enqueueSubagentInTurn(runID uint64, text string) error {
+	s.mu.Lock()
+	if s.runState.Invalidated {
+		s.mu.Unlock()
+		return protocol.ErrNotFound
+	}
+	if s.busy == nil || s.busy.turn == nil || s.busy.turn.id != runID ||
+		!s.busy.turn.accepting || s.busy.turn.ctx.Err() != nil {
+		s.mu.Unlock()
+		return protocol.ErrTurnChanged
+	}
+	id := s.core.versions.Add(1)
+	item := protocol.QueuedPrompt{
+		ID: id, Version: id, Delivery: protocol.PromptInTurn,
+		Prompt: []protocol.ContentBlock{protocol.Text(text)},
+	}
+	s.queue.Items = slices.Insert(s.queue.Items, s.followUpIndex(), item)
+	update := s.queueChanged()
+	s.mu.Unlock()
+	s.broadcast(update)
 	return nil
 }
 

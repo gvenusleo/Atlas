@@ -351,7 +351,7 @@ func TestQueuedImageUsesPreparedModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	stub(t, c, id, stream)
-	state := s.runTurn(queuedTurn, in, user)
+	state, _ := s.runTurn(queuedTurn, in, []agent.Message{user})
 	s.finishTurn(queuedTurn, state)
 	if state.StopReason != protocol.StopEndTurn || request.Model != "p/a" ||
 		request.ThinkingLevel != agent.ThinkingLow || len(request.Messages) == 0 {

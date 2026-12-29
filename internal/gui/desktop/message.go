@@ -63,6 +63,10 @@ func (a *App) streamViewOptions(ch *chat) *kit.StreamViewOptions {
 			ch.setInput(text)
 			ch.focusComposerNow()
 		},
+		SubagentsSig: ch.subagentsSig,
+		OnOpenSubagent: func(id string) {
+			a.openSubagentPanel(ch, id)
+		},
 	}
 }
 
@@ -91,9 +95,9 @@ func (a *App) showItemMarkdown(ch *chat, it *item) {
 	})
 }
 
-// runStatus 复用 kit.RunStatusView 渲染列表尾项加载动画与运行时长。
+// runStatus 复用 kit.RunStatusView 渲染列表尾项加载动画与整轮连续运行时长。
 func (a *App) runStatus(ch *chat, alpha *ui.Animated) {
-	kit.RunStatusView(ch.runSig, &ch.lastRunText, func() bool {
+	kit.RunStatusView(ch.taskRunSig, &ch.lastRunText, func() bool {
 		return a.currentSig.Get() == ch && !a.showTasksSig.Get()
 	}, alpha)
 }

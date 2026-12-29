@@ -44,48 +44,114 @@ CREATE TABLE blobs (
 ) STRICT;
 `
 
-// 版本 1 的库升级之后，结构与全新建的库一致，旧会话照常可读，都是普通会话、没有属主。
+// v2Schema 是版本 2 的结构，用来造一个升级前的存量库。
+const v2Schema = `
+CREATE TABLE sessions (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    cwd TEXT NOT NULL,
+    model TEXT NOT NULL,
+    thinking TEXT NOT NULL DEFAULT '',
+    last_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_seq >= 0),
+    context_from INTEGER NOT NULL DEFAULT 1 CHECK (context_from >= 1),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    session_type TEXT NOT NULL DEFAULT 'interactive',
+    owner_id TEXT NOT NULL DEFAULT ''
+) STRICT;
+CREATE INDEX sessions_type_updated ON sessions(session_type, updated_at DESC, id DESC);
+CREATE INDEX sessions_owner_updated ON sessions(owner_id, updated_at DESC, id DESC);
+CREATE INDEX sessions_cwd_updated ON sessions(cwd, updated_at DESC, id DESC);
+CREATE TABLE messages (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL CHECK (seq > 0),
+    kind TEXT NOT NULL CHECK (kind <> ''),
+    body TEXT NOT NULL CHECK (json_valid(body) AND json_type(body) = 'object'),
+    PRIMARY KEY (session_id, seq)
+) STRICT;
+CREATE INDEX messages_kind ON messages(session_id, kind, seq);
+CREATE TABLE blobs (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    hash TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    data BLOB NOT NULL,
+    PRIMARY KEY (session_id, hash)
+) STRICT;
+`
+
+// 版本 1 与版本 2 的库升级之后，结构均与全新建的库一致，旧会话照常可读。
 func TestMigrationMatchesFreshSchema(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
 
-	oldPath := filepath.Join(dir, "old.db")
-	raw, err := sql.Open("sqlite", oldPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, stmt := range []string{
-		v1Schema,
-		`INSERT INTO sessions (id, title, cwd, model, created_at, updated_at)
-         VALUES ('s1', '旧会话', '/', 'p/m', 1, 1)`,
-		"PRAGMA user_version = 1",
-	} {
-		if _, err := raw.ExecContext(ctx, stmt); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := raw.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	migrated, err := store.Open(ctx, oldPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = migrated.Close() })
 	freshPath := filepath.Join(dir, "fresh.db")
 	fresh, err := store.Open(ctx, freshPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = fresh.Close() })
+	wantShape := shape(t, freshPath)
 
-	if got, want := shape(t, oldPath), shape(t, freshPath); got != want {
-		t.Errorf("升级后的结构与全新建库不一致：\n升级的：\n%s\n全新的：\n%s", got, want)
-	}
-	info, err := migrated.Get(ctx, "s1")
-	if err != nil || info.Title != "旧会话" || info.Type != "interactive" || info.OwnerID != "" {
-		t.Errorf("旧会话 = %+v（%v），期望原样保留、类型是 interactive、没有属主", info, err)
+	for _, tc := range []struct {
+		name  string
+		stmts []string
+	}{
+		{
+			name: "v1_to_latest",
+			stmts: []string{
+				v1Schema,
+				`INSERT INTO sessions (id, title, cwd, model, created_at, updated_at)
+                 VALUES ('s1', '旧会话', '/', 'p/m', 1, 1)`,
+				"PRAGMA user_version = 1",
+			},
+		},
+		{
+			name: "v2_to_latest",
+			stmts: []string{
+				v2Schema,
+				`INSERT INTO sessions (id, title, cwd, model, created_at, updated_at, session_type, owner_id)
+                 VALUES ('s1', '旧会话', '/', 'p/m', 1, 1, 'interactive', '')`,
+				"PRAGMA user_version = 2",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldPath := filepath.Join(dir, tc.name+".db")
+			raw, err := sql.Open("sqlite", oldPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, stmt := range tc.stmts {
+				if _, err := raw.ExecContext(ctx, stmt); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := raw.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			migrated, err := store.Open(ctx, oldPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = migrated.Close() })
+
+			if got := shape(t, oldPath); got != wantShape {
+				t.Errorf("升级后的结构与全新建库不一致：\n升级的：\n%s\n全新的：\n%s", got, wantShape)
+			}
+			info, err := migrated.Get(ctx, "s1")
+			if err != nil || info.Title != "旧会话" || info.Type != "interactive" ||
+				info.OwnerID != "" || info.Meta != "" {
+				t.Errorf("旧会话 = %+v（%v），期望原样保留且 meta 为空", info, err)
+			}
+			if err := migrated.SetMeta(ctx, "s1", `{"status":"completed"}`); err != nil {
+				t.Fatalf("升级后写入 meta 失败：%v", err)
+			}
+			if info, err = migrated.Get(ctx, "s1"); err != nil ||
+				info.Meta != `{"status":"completed"}` {
+				t.Fatalf("升级后读取 meta 异常：%+v（%v）", info, err)
+			}
+		})
 	}
 }
 

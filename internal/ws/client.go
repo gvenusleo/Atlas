@@ -457,6 +457,16 @@ func (c *Client) ClearSideChat(ctx context.Context, req protocol.ClearSideChatRe
 	return c.call(ctx, methodSideClear, req, nil)
 }
 
+func (c *Client) StopSubagent(ctx context.Context, req protocol.StopSubagentRequest) error {
+	return c.call(ctx, methodSubagentStop, req, nil)
+}
+
+func (c *Client) FlushSubagentResults(
+	ctx context.Context, req protocol.FlushSubagentResultsRequest,
+) error {
+	return c.call(ctx, methodSubagentFlush, req, nil)
+}
+
 func (c *Client) SetConfigOption(
 	ctx context.Context, req protocol.SetConfigOptionRequest,
 ) (protocol.SetConfigOptionResponse, error) {

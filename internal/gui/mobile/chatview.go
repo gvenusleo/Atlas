@@ -27,9 +27,9 @@ func (a *App) workspaceView(ch *chatSession) {
 	}
 
 	runTarget := func() float32 {
-		r := ch.runSig.Get()
+		r := ch.taskRunSig.Get()
 		ch.stream.BlocksSig.Get()
-		if r.Running && r.Kind != protocol.RunCompaction && !ch.stream.IsCompacting() {
+		if r.Running && !ch.stream.IsCompacting() {
 			return 1
 		}
 		return 0
@@ -44,7 +44,8 @@ func (a *App) workspaceView(ch *chatSession) {
 		ch.side.RunSig.Get()
 		ch.side.Stream.BlocksSig.Get()
 		return len(ch.stream.BlocksSig.Get()) == 0 && !ch.loading &&
-			!ch.runSig.Get().Running && !showRun.Get() && !ch.side.HasContent()
+			!ch.runSig.Get().Running && !ch.taskRunSig.Get().Running &&
+			!showRun.Get() && !ch.side.HasContent()
 	})
 
 	ui.Column().Key(ch.key).Style(
@@ -112,7 +113,9 @@ func (a *App) workspaceTopBar(ch *chatSession, isWelcome *ui.Memo[bool]) {
 		ch.side.Rev.Get()
 		ch.side.RunSig.Get()
 		ch.side.Stream.BlocksSig.Get()
-		return ch.id != "" && (ch.saved || len(ch.stream.Items) > 0 || a.canOpenSideChat(ch))
+		hasSubagents := len(ch.subagentsSig.Get().Items) > 0
+		return ch.id != "" &&
+			(ch.saved || len(ch.stream.Items) > 0 || a.canOpenSideChat(ch) || hasSubagents)
 	}
 	showInspectorBtn := func() bool {
 		a.connRev.Get()
@@ -385,8 +388,8 @@ func (a *App) chatMessageRow(
 				return s.Pad(padTop, kit.Space4, kit.Space1, kit.Space4)
 			}),
 		).Children(func() {
-			kit.RunStatusView(ch.runSig, &ch.lastRunText, func() bool {
-				return a.currentSig.Get() == ch
+			kit.RunStatusView(ch.taskRunSig, &ch.lastRunText, func() bool {
+				return a.currentSig.Get() == ch && (a.router == nil || a.router.Path() == "/")
 			}, runAlpha)
 		})
 		return
@@ -432,6 +435,7 @@ func (a *App) composerInner(ch *chatSession) {
 		ui.Column().Key("m-composer-stack").Style(s.Width(s.Fill)).Children(func() {
 			a.contextBanners(ch)
 			a.chatPlanCard(ch)
+			a.subagentBar(ch)
 			a.sideChatBar(ch)
 			a.queuedPromptsStrip(ch)
 			a.composerCard(ch)
@@ -855,9 +859,23 @@ func (a *App) composerSendOrStop(ch *chatSession) {
 		ch.attachRev.Get()
 		return strings.TrimSpace(ch.inputSig.Get()) != "" || len(ch.attachments) > 0
 	}
+	hasRunningSub := func() bool {
+		return kit.RunningSubagents(ch.subagentsSig.Get()) > 0
+	}
 	showSend := func() bool {
-		running := ch.runSig.Get().Running
-		return !running || hasContent()
+		active := ch.runSig.Get().Running || hasRunningSub()
+		return !active || hasContent()
+	}
+	showStop := func() bool { return ch.runSig.Get().Running || hasRunningSub() }
+	stopDisabled := func() bool {
+		a.connRev.Get()
+		return a.connState != connConnected || a.client == nil
+	}
+	stopLabel := func() string {
+		if ch.runSig.Get().Running {
+			return "停止当前轮"
+		}
+		return "停止子代理"
 	}
 	ui.Row().Style(s.Align(s.Center), s.Gap(kit.Space1), s.NoShrink(true)).Children(func() {
 		ui.Show(showSend, func() {
@@ -894,8 +912,14 @@ func (a *App) composerSendOrStop(ch *chatSession) {
 				}))
 			})
 		})
-		ui.Show(func() bool { return ch.runSig.Get().Running }, func() {
-			ui.ButtonBase().Key("m-stop-btn").Label("停止当前轮").OnClick(func() { a.cancelTurn(ch) }).
+		ui.Show(showStop, func() {
+			ui.ButtonBase().Key("m-stop-btn").Label(stopLabel).
+				Disabled(stopDisabled).
+				OnClick(func() {
+					if !stopDisabled() {
+						a.stopMobilePrimaryOrSubagents(ch)
+					}
+				}).
 				Style(mComposerStopStyle).Children(func() {
 				ui.Icon(kit.StopIcon).Style(s.FontSize(mIconSM), s.TextColor(s.Palette.Danger))
 			})

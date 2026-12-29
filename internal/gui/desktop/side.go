@@ -5,6 +5,8 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 )
 
 var (
@@ -16,7 +18,7 @@ var (
 	)
 )
 
-// panelButtons 画标题栏右端的固定检查器开关：从左到右依次为终端、更改、文件。
+// panelButtons 画标题栏右端的检查器开关：条件出现的子代理，以及固定的终端、更改、文件。
 func (a *App) panelButtons(ch *chat) {
 	ui.Row().Style(s.Align(s.Center), s.Gap(barGap)).Children(func() {
 		a.inspectorButtons(ch, false)
@@ -45,6 +47,14 @@ func (a *App) inspectorButtons(ch *chat, expanded bool) {
 			return ch.inspectorOpenSig.Get() && ch.inspectorTabSig.Get() == tab
 		}
 	}
+	hasSubagents := func() bool {
+		return len(ch.subagentsSig.Get().Items) > 0
+	}
+	ui.Show(hasSubagents, func() {
+		panelButton(kit.BotIcon, "子代理", "子代理", panelOpen(subagentPanel),
+			func() bool { return false }, func() bool { return false },
+			pick(subagentPanel, a.toggleSubagents))
+	})
 	panelButton(terminalIcon, "终端", "终端 (⌃`)", panelOpen(termPanel),
 		func() bool { return false }, func() bool { return false },
 		pick(termPanel, a.toggleTerminal))
@@ -203,6 +213,8 @@ func (a *App) inspectorCard(ch *chat, cardW func() float32) {
 	).Children(func() {
 		ui.DynamicOn(ch.inspectorTabSig.Get, func(tab sidePanel) {
 			switch tab {
+			case subagentPanel:
+				a.subagentCard(ch)
 			case changesPanel:
 				ui.Show(func() bool {
 					ch.stateRev.Get()

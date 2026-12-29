@@ -93,7 +93,8 @@ func chatBusyForIdle(ch *chat) bool {
 	if ch == nil {
 		return false
 	}
-	if ch.run.Running || ch.side.Run.Running || ch.side.Sending || ch.side.Clearing ||
+	if ch.run.Running || ch.hasRunningSubagent() || ch.hasPendingAutoWake() ||
+		ch.side.Run.Running || ch.side.Sending || ch.side.Clearing ||
 		ch.loading || ch.paging || ch.choosing || ch.loadingRetry ||
 		ch.refreshingOptions != 0 || ch.resuming || ch.imageBusy() {
 		return true
@@ -301,6 +302,7 @@ func (a *App) evictChat(ch *chat) {
 		delete(a.tasks.launched, ch.job.task.ID)
 	}
 	ch.mdImages.Clear()
+	a.closeSubagentSubscription(ch)
 	ch.closePanels()
 	delete(a.chats, ch.id)
 	a.syncMountedChats()
@@ -353,6 +355,17 @@ func (a *App) restoreViewMemo(ch *chat) {
 		}
 	}
 	if memo.inspectorOpen {
-		a.switchInspectorTab(ch, memo.inspectorTab)
+		if memo.inspectorTab == subagentPanel {
+			if ch.hasSubagents() {
+				if ch == a.current && !a.windowHidden && !a.showTasks {
+					a.switchInspectorTab(ch, subagentPanel)
+				} else {
+					ch.setInspectorOpen(true)
+					ch.setInspectorTab(subagentPanel)
+				}
+			}
+		} else {
+			a.switchInspectorTab(ch, memo.inspectorTab)
+		}
 	}
 }

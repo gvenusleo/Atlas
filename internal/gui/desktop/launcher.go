@@ -182,6 +182,12 @@ func (a *App) actionResults(terms []string) []result {
 			run: a.toggleSideChat,
 		})
 	}
+	if !a.showTasks && a.current != nil && a.current.hasSubagents() {
+		actions = slices.Insert(actions, 6, result{
+			name: "切换子代理", icon: kit.BotIcon,
+			run: a.toggleSubagents,
+		})
+	}
 	if !a.showTasks && a.current != nil && a.current.hasOutline() {
 		actions = slices.Insert(actions, 6, result{
 			name: "会话大纲", icon: listIcon, trail: "⌘⇧O",
@@ -192,6 +198,11 @@ func (a *App) actionResults(terms []string) []result {
 		actions = slices.Insert(actions, 1, result{
 			name: "停止当前轮", icon: stopIcon, trail: "⌘.",
 			run: func() { a.cancelTurn(a.current) },
+		})
+	} else if !a.showTasks && a.current != nil && a.current.hasRunningSubagent() {
+		actions = slices.Insert(actions, 1, result{
+			name: "停止子代理", icon: stopIcon, trail: "⌘.",
+			run: func() { a.stopPrimaryOrSubagents(a.current) },
 		})
 	}
 	var results []result
