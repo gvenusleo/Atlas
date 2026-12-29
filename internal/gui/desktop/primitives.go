@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/egoist/mygo/plugins/loading"
@@ -584,6 +585,11 @@ func compactFindBar(spec findBarSpec) {
 		}
 		if spec.inputRef != nil {
 			*spec.inputRef = in
+			ui.OnCleanup(func() {
+				if *spec.inputRef == in {
+					*spec.inputRef = nil
+				}
+			})
 		}
 
 		ui.Text(spec.status).Role(ui.RoleStatus).Style(
@@ -601,8 +607,21 @@ func compactFindBar(spec findBarSpec) {
 	})
 }
 
+// openFindBar 展开紧凑查找栏，并将焦点移回输入框且全选已有关键词。
+func openFindBar(open *ui.Signal[bool], input **ui.TextInputElement) {
+	open.Set(true)
+	ui.Flush()
+	if input != nil && *input != nil && (*input).Valid() {
+		(*input).Focus()
+		(*input).SetTextSelection(0, math.MaxInt)
+	}
+}
+
 // atlasFindBar 为检查器窄面板（Markdown、CSV、终端）提供按匹配数步进的紧凑查找栏。
-func atlasFindBar(open *ui.Signal[bool], query *ui.Signal[string], matches func() int, current *ui.Signal[int]) {
+func atlasFindBar(
+	open *ui.Signal[bool], query *ui.Signal[string], inputRef **ui.TextInputElement,
+	matches func() int, current *ui.Signal[int],
+) {
 	ui.Show(open, func() {
 		count := ui.NewMemo(matches)
 		ui.Watch(func() [2]int { return [2]int{count.Get(), current.Get()} }, func(ni, _ [2]int) {
@@ -617,6 +636,7 @@ func atlasFindBar(open *ui.Signal[bool], query *ui.Signal[string], matches func(
 		}
 		compactFindBar(findBarSpec{
 			query:        query,
+			inputRef:     inputRef,
 			stepDisabled: func() bool { return count.Get() == 0 },
 			status: func() string {
 				if query.Get() == "" {

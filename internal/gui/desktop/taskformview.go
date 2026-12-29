@@ -122,9 +122,21 @@ func (a *App) triggerRows(f *taskForm) {
 }
 
 func timeField(f *taskForm) {
-	ui.TimeInput(f.at).Key("task-at").Label("时刻").Style(
-		s.Height(controlHeightMD), s.Background(s.Transparent),
-	)
+	ti := ui.TimeInput(f.at).
+		Label("时刻").
+		Style(
+			s.Height(controlHeightMD), s.Padding(0, space2), s.Radius(radiusSM),
+			s.Background(s.Transparent), s.BorderColor(s.Palette.Border),
+			s.FocusWithin(s.BorderColor(s.Palette.Focus)),
+		).
+		SegmentStyle(
+			s.FontSize(uiSize), s.Radius(radiusXS), s.Padding(0, space1/2),
+			s.Focused(s.Background(s.Palette.Accent), s.TextColor(s.Palette.AccentText)),
+		).
+		SeparatorStyle(
+			s.FontSize(uiSize), s.TextColor(s.Palette.TextMuted),
+		)
+	ti.Key("task-at")
 }
 
 var kindChoices = func() []int {

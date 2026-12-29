@@ -3118,3 +3118,174 @@ func TestDesktopE2ESubagentInspector(t *testing.T) {
 	})
 	assertUIReactiveHealth(t, tt)
 }
+
+// 桌面 GUI 黑盒端到端测试：紧凑查找栏重复 ⌘F 重聚焦全选及新版 TimeInput 表单交互。
+func TestGUIHeadlessFindBarRefocusAndTimeInputE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEText(w, "ok")
+	}))
+	t.Cleanup(server.Close)
+
+	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+	if err := os.WriteFile(
+		filepath.Join(homeDir, "notes.md"),
+		[]byte("# 查找文档\n\n第一段包含 alpha_token 关键词。\n\n第二段包含 beta_token 关键词。\n"),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	waitForUI(t, tt, "输入框就绪", func() bool {
+		_, ok := tt.Find(composerPlaceholder)
+		return ok
+	})
+
+	// 1. 打开文件面板 notes.md 预览，按 ⌘F 查找后切走焦点，再次按 ⌘F 验证查找框重聚焦并全选覆盖输入。
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
+	waitForUI(t, tt, "文件树列出 notes.md", func() bool {
+		return tt.HasText("notes.md")
+	})
+	if err := tt.Click("notes.md"); err != nil {
+		t.Fatalf("打开 notes.md 失败：%v", err)
+	}
+	waitForUI(t, tt, "notes.md 预览渲染完成", func() bool {
+		return tt.HasText("第一段包含 alpha_token 关键词。")
+	})
+	tt.Key(ui.Cmd, ui.KeyF)
+	waitForUI(t, tt, "Markdown 查找栏打开", func() bool {
+		_, ok := tt.AccessByRole(ui.RoleTextField, "查找")
+		return ok
+	})
+	tt.Type("alpha_token")
+	waitForUI(t, tt, "Markdown 查找命中 alpha_token", func() bool {
+		return tt.HasText("1/1")
+	})
+	// 点击预览正文将焦点移出查找框，再按一次 ⌘F，随后直接输入应覆盖原关键词而非丢字或追加。
+	if err := tt.Click("第一段包含 alpha_token 关键词。"); err != nil {
+		t.Fatalf("点击预览正文移出焦点失败：%v", err)
+	}
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyF)
+	tt.Type("beta_token")
+	waitForUI(t, tt, "重复 ⌘F 重聚焦查找框并全选替换为 beta_token", func() bool {
+		in, ok := tt.AccessByRole(ui.RoleTextField, "查找")
+		return ok && in.Value == "beta_token" && tt.HasText("1/1")
+	})
+
+	// 2. 打开定时任务新建表单，验证新版 TimeInputElement 正常挂载与键盘步进交互。
+	if err := tt.Click("定时任务"); err != nil {
+		t.Fatalf("点击定时任务失败：%v", err)
+	}
+	waitForUI(t, tt, "进入定时任务视图", func() bool {
+		_, ok := tt.Find("新建任务")
+		return ok
+	})
+	if err := tt.Click("新建任务"); err != nil {
+		t.Fatalf("点击新建任务失败：%v", err)
+	}
+	findHourSpin := func() (ui.AccessInfo, bool) {
+		for _, a := range tt.AccessAll() {
+			if a.Role == ui.RoleStepper &&
+				(strings.Contains(a.Name, "hours") || strings.Contains(a.Name, "小时")) {
+				return a, true
+			}
+		}
+		return ui.AccessInfo{}, false
+	}
+	var hourSpin ui.AccessInfo
+	waitForUI(t, tt, "新建定时任务表单展示时刻输入框分段", func() bool {
+		var ok bool
+		hourSpin, ok = findHourSpin()
+		return ok && hourSpin.Now == 9
+	})
+	tt.ClickAt(hourSpin.Bounds.Center())
+	tt.Key(0, ui.KeyUp)
+	waitForUI(t, tt, "时刻小时分段按上方向键递增为 10", func() bool {
+		a, ok := findHourSpin()
+		return ok && a.Now == 10
+	})
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	assertUIReactiveHealth(t, tt)
+}
+
+// 桌面 GUI 黑盒端到端测试：启动期自动更新回滚通知在可见启动立即消费展示，静默隐藏启动延后到首次显窗再消费且仅展示一次。
+func TestGUIHeadlessUpdaterRolledBackNoticeE2E(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeGUISSEText(w, "ok")
+	}))
+	t.Cleanup(server.Close)
+
+	mountWithRollback := func(ver string, hidden bool) (*desktop.App, *ui.Tester, *atomic.Int32) {
+		_, atlasDir, dbPath := setupGUIEnv(t, server.URL)
+		db, err := store.Open(t.Context(), dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := core.New(db, core.Options{})
+		h := hub.New(c.Connect, hub.Options{ConfigDir: atlasDir})
+		app := desktop.New(h.Connect)
+		if hidden {
+			app.SimulateHideWindow()
+		}
+		var calls atomic.Int32
+		app.SetRolledBackFunc(func() string {
+			if calls.Add(1) == 1 {
+				return ver
+			}
+			return ""
+		})
+		tt := ui.NewTester(app.View(), 1280, 820)
+		t.Cleanup(func() {
+			app.Close()
+			tt.Close()
+			_ = h.Close(context.Background())
+			_ = c.Close(context.Background())
+		})
+		app.Start()
+		tt.Frame()
+		return app, tt, &calls
+	}
+
+	// 1. 正常可见启动：首次挂载后立即读取一次并弹出回滚提示。
+	_, ttVisible, visibleCalls := mountWithRollback("2612.29.0", false)
+	wantVisible := "更新版本 2612.29.0 启动失败，已自动回退到当前版本"
+	waitForUI(t, ttVisible, "可见启动弹出自动更新回滚提示", func() bool {
+		return ttVisible.HasText(wantVisible)
+	})
+	if got := visibleCalls.Load(); got != 1 {
+		t.Fatalf("可见启动应仅调用一次 RolledBack，实际 %d 次", got)
+	}
+	assertUIReactiveHealth(t, ttVisible)
+
+	// 2. 登录静默隐藏启动：隐藏期间不提前调用 RolledBack（避免写盘消费 told），首次显窗时消费并弹出一次。
+	appHidden, ttHidden, hiddenCalls := mountWithRollback("2612.29.1", true)
+	wantHidden := "更新版本 2612.29.1 启动失败，已自动回退到当前版本"
+	ttHidden.Advance(200 * time.Millisecond)
+	if got := hiddenCalls.Load(); got != 0 {
+		t.Fatalf("主窗口隐藏期间不应提前调用 RolledBack 消耗落盘标记，实际调用 %d 次", got)
+	}
+	if ttHidden.HasText(wantHidden) {
+		t.Fatal("主窗口隐藏期间不应提前弹出自动更新回滚提示")
+	}
+	appHidden.SimulateRevealWindow()
+	ttHidden.Frame()
+	waitForUI(t, ttHidden, "首次显窗后弹出自动更新回滚提示", func() bool {
+		return ttHidden.HasText(wantHidden)
+	})
+	if got := hiddenCalls.Load(); got != 1 {
+		t.Fatalf("首次显窗后应仅调用一次 RolledBack，实际 %d 次", got)
+	}
+	ttHidden.Advance(9 * time.Second)
+	waitForUI(t, ttHidden, "回滚提示超时自动收起", func() bool {
+		return !ttHidden.HasText(wantHidden)
+	})
+	appHidden.SimulateHideWindow()
+	appHidden.SimulateRevealWindow()
+	ttHidden.Frame()
+	if got := hiddenCalls.Load(); got != 1 || ttHidden.HasText(wantHidden) {
+		t.Fatalf("后续显窗不应再次调用 RolledBack 或重复弹出提示（调用 %d 次）", got)
+	}
+	assertUIReactiveHealth(t, ttHidden)
+}

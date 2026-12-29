@@ -56,7 +56,7 @@ func (a *App) filesCard(ch *chat) {
 			}
 			if tb.ed != nil && peekSig(tb.renderSig) &&
 				(isMarkdown(tb.path) || isCSV(tb.path)) {
-				tb.findOpen.Set(true)
+				openFindBar(tb.findOpen, &tb.findField)
 			}
 		}).
 		OnKey(func(ev ui.KeyEvent) bool {
@@ -484,7 +484,7 @@ func (a *App) markdownFile(ch *chat, tb *fileTab) {
 		}
 	})
 	root.Children(func() {
-		atlasFindBar(findOpen, findQuery, found.Count, findCurrent)
+		atlasFindBar(findOpen, findQuery, &tb.findField, found.Count, findCurrent)
 		stage := ui.Box().Style(s.Grow(1), s.MinHeight(0))
 		stage.Children(func() {
 			var scrollEl ui.Element
@@ -656,7 +656,7 @@ func (a *App) fileTable(tb *fileTab) {
 		}
 	})
 	root.Children(func() {
-		atlasFindBar(findOpen, findQuery, func() int {
+		atlasFindBar(findOpen, findQuery, &tb.findField, func() int {
 			return len(matchRows.Get())
 		}, findCurrent)
 

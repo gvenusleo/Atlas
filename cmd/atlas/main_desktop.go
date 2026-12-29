@@ -33,6 +33,9 @@ func main() {
 		}
 		return
 	}
+	// 在打开数据库、执行迁移与读取配置之前先判定更新启动状态，确保启动早期失败退出时
+	// 下次启动也能自动回滚到上一版本，不必等到进入 mygo.App.Run()。
+	mygo.Updater.JudgeStart()
 	dir, err := config.Dir()
 	if err != nil {
 		log.Fatal(err)

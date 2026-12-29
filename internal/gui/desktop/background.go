@@ -107,6 +107,7 @@ func (a *App) onWindowReveal() {
 			a.selectSubagent(a.current, id)
 		}
 	}
+	a.flushRolledBackNotice()
 }
 
 // syncTray 让托盘图标与偏好一致：该显示而没有就建，不该显示而有就拆。

@@ -298,12 +298,7 @@ func (pt *pdfTab) openFind() {
 	if !pt.hasDocument() {
 		return
 	}
-	pt.findOpen.Set(true)
-	ui.Flush()
-	if pt.findField != nil && pt.findField.Valid() {
-		pt.findField.Focus()
-		pt.findField.SetTextSelection(0, math.MaxInt)
-	}
+	openFindBar(pt.findOpen, &pt.findField)
 }
 
 func (pt *pdfTab) closeFind() {
