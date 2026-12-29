@@ -2,11 +2,12 @@ package desktop
 
 import "github.com/egoist/mygo/ui"
 
-// sidePanel 是右侧检查器的三个页签：更改、文件、终端。
+// sidePanel 是右侧检查器的四个页签：子代理、终端、更改、文件。
 type sidePanel int
 
 const (
 	_ sidePanel = iota
+	subagentPanel
 	termPanel
 	changesPanel
 	filesPanel
@@ -36,12 +37,23 @@ func (a *App) togglePanel(p sidePanel) {
 
 // switchInspectorTab 在检查器顶栏页签间切换，确保目标页签已初始化并同步监视。
 func (a *App) switchInspectorTab(ch *chat, p sidePanel) {
-	if ch.panelOpen(p) || p == changesPanel && !a.hasRepos(ch) {
+	if ch.panelOpen(p) || p == changesPanel && !a.hasRepos(ch) ||
+		p == subagentPanel && !ch.hasSubagents() {
 		return
 	}
+	prev := ch.inspectorTab
 	ch.setInspectorOpen(true)
 	ch.setInspectorTab(p)
+	if prev == subagentPanel && p != subagentPanel {
+		a.closeSubagentSubscription(ch)
+	}
 	switch p {
+	case subagentPanel:
+		id := ""
+		if ch.subagentView != nil {
+			id = ch.subagentView.ActiveID
+		}
+		a.selectSubagent(ch, id)
 	case changesPanel:
 		a.openChangesPanel(ch)
 	case filesPanel:
@@ -58,6 +70,7 @@ func (a *App) switchInspectorTab(ch *chat, p sidePanel) {
 
 // closeInspector 收起右侧检查器，并取消扩展态。
 func (a *App) closeInspector(ch *chat) {
+	a.closeSubagentSubscription(ch)
 	ch.setInspectorOpen(false)
 	setSig(ch.inspectorExpandedSig, false)
 	a.syncWatch(ch)
@@ -82,6 +95,7 @@ func (ch *chat) closePanels() {
 
 func (a *App) closeAllPanels() {
 	for _, ch := range a.allOpenChats() {
+		a.closeSubagentSubscription(ch)
 		ch.closePanels()
 	}
 }

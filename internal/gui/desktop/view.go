@@ -103,9 +103,7 @@ func (a *App) view() {
 			}
 			return
 		}
-		if a.current.run.Running {
-			a.cancelTurn(a.current)
-		}
+		a.stopPrimaryOrSubagents(a.current)
 	})
 
 	navShown := ui.AnimateTo(func() float32 {
@@ -582,9 +580,9 @@ func (a *App) chatMain(ch *chat, navShown *ui.Animated) {
 // conversation 构建当前会话：新会话居中欢迎，其余为标题栏、消息列表与底部输入区。
 func (a *App) conversation(ch *chat, navShown *ui.Animated) {
 	runTarget := func() float32 {
-		r := ch.runSig.Get()
+		r := ch.taskRunSig.Get()
 		ch.stream.BlocksSig.Get()
-		if r.Running && r.Kind != protocol.RunCompaction && !ch.isCompacting() {
+		if r.Running && !ch.isCompacting() {
 			return 1
 		}
 		return 0
@@ -598,7 +596,8 @@ func (a *App) conversation(ch *chat, navShown *ui.Animated) {
 		ch.side.Rev.Get()
 		ch.side.RunSig.Get()
 		ch.side.Stream.BlocksSig.Get()
-		return len(ch.stream.BlocksSig.Get()) == 0 && !ch.loading && !ch.runSig.Get().Running &&
+		return len(ch.stream.BlocksSig.Get()) == 0 && !ch.loading &&
+			!ch.runSig.Get().Running && !ch.taskRunSig.Get().Running &&
 			!showRun.Get() && !ch.side.OpenSig.Get() && !ch.side.HasContent()
 	})
 

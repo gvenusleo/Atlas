@@ -492,6 +492,7 @@ func (a *App) resetInFlightState() {
 	if a.current != nil && (a.current.id == "" || a.chats[a.current.id] != a.current) {
 		a.current.resetInFlight()
 	}
+	a.resetSubagentInFlight()
 	bump(a.sessionsRev)
 }
 
@@ -499,6 +500,7 @@ func (a *App) resetInFlightState() {
 // 同机换地址重连时保留已持久化的抽屉折叠态，待刷新会话列表后再按实际目录裁剪。
 func (a *App) clearServerState(resetCollapsed bool) {
 	a.closeAllPickers()
+	a.leaveSubagentView()
 	for _, ch := range a.chats {
 		if ch.inspector != nil {
 			ch.inspector.cancelInFlight()
@@ -687,6 +689,11 @@ func (a *App) onConnected() {
 		if a.current.id != "" {
 			a.openSavedChat(a.current)
 			a.refreshInspectorOnReconnect(a.current)
+			if a.router != nil && a.router.Path() == "/subagent" &&
+				a.subagentView != nil && a.subagentView.parent != nil &&
+				a.subagentView.obs.ActiveID != "" {
+				a.selectMobileSubagent(a.subagentView.parent, a.subagentView.obs.ActiveID)
+			}
 			return
 		}
 		if a.current.cwd != "" {

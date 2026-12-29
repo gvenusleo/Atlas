@@ -23,7 +23,7 @@ func (a *App) streamViewOptions(ch *chatSession) *kit.StreamViewOptions {
 		RunSig:    ch.runSig,
 		ClockTick: a.clockTick,
 		Visible: func() bool {
-			return a.currentSig.Get() == ch
+			return a.currentSig.Get() == ch && (a.router == nil || a.router.Path() == "/")
 		},
 		HoldPlace: func() {
 			if ch.listEl != nil {
@@ -49,6 +49,10 @@ func (a *App) streamViewOptions(ch *chatSession) *kit.StreamViewOptions {
 			if ch.composerEl.Valid() {
 				ch.composerEl.Focus()
 			}
+		},
+		SubagentsSig: ch.subagentsSig,
+		OnOpenSubagent: func(id string) {
+			a.openSubagentView(ch, id)
 		},
 	}
 }
@@ -145,6 +149,9 @@ func (a *App) followLink(ch *chatSession, baseDir, dest string) bool {
 			return kit.ParseLinkTarget(baseDir, d, nil)
 		},
 		func(t kit.LinkTarget) {
+			if a.router != nil && a.router.Path() == "/subagent" {
+				a.router.Back()
+			}
 			a.openInspectorLink(ch, t)
 		},
 		a.showToast,

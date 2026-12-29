@@ -426,9 +426,10 @@ func (a *App) drawerSessionTrail(id string) {
 		a.sessionsRev.Get()
 		if ch := a.chats[id]; ch != nil {
 			ch.runSig.Get()
+			ch.subagentsSig.Get()
 			ch.rev.Get()
 			if ch.ready {
-				if ch.run.Running {
+				if ch.run.Running || ch.hasRunningSubagent() {
 					return trailRunning
 				}
 			} else if info, ok := a.findSessionInfo(id); ok && info.Running {

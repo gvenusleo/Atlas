@@ -114,6 +114,8 @@ type StreamViewOptions struct {
 	OnOpenFile     func(path string, line int)
 	OnRefillInput  func(text string)
 	OnRefillReply  func(text string)
+	SubagentsSig   *ui.Signal[protocol.SubagentState]
+	OnOpenSubagent func(sessionID string)
 }
 
 func (o *StreamViewOptions) holdPlace() {
@@ -794,6 +796,24 @@ func renderThinkStep(it *Item, card bool, opts *StreamViewOptions) {
 }
 
 func renderToolStep(it *Item, card bool, opts *StreamViewOptions) {
+	if !it.External && it.Tool == "subagent" && opts.OnOpenSubagent != nil {
+		ui.DynamicOn(func() bool {
+			it.Rev.Get()
+			d, ok := SubagentDetailsOf(it)
+			return ok && !it.Failed && d.SessionID != ""
+		}, func(asCard bool) {
+			if asCard {
+				RenderSubagentToolCard(it, card, opts)
+				return
+			}
+			renderStandardToolStep(it, card, opts)
+		})
+		return
+	}
+	renderStandardToolStep(it, card, opts)
+}
+
+func renderStandardToolStep(it *Item, card bool, opts *StreamViewOptions) {
 	info := ui.NewMemo(func() struct {
 		verb, subject, tip string
 		added, removed     int
@@ -1022,13 +1042,15 @@ func renderToolDetail(it *Item, opts *StreamViewOptions) {
 			renderDiffBody(it, v, opts)
 		case showDiffs:
 			renderToolDiffsBody(it, v, diffLines, opts)
+		case builtin && it.Tool == "subagent":
 		default:
 			if it.Args != "" {
 				ui.Text(Truncate(it.Args, bodyRunes)).Selectable().
 					Style(s.FontSize(CaptionSize), s.TextColor(s.Palette.TextMuted))
 			}
 		}
-		if it.Result != "" && (it.Failed || (builtin && it.Tool == "shell") || !builtin) {
+		if it.Result != "" &&
+			(it.Failed || (builtin && (it.Tool == "shell" || it.Tool == "subagent")) || !builtin) {
 			color := s.Palette.Text
 			if it.Failed && (!builtin || it.Tool != "shell") {
 				color = s.Palette.Danger
@@ -1188,7 +1210,9 @@ func renderToolFileContent(it *Item, v *CallView, opts *StreamViewOptions) {
 	w := v.Window
 	if w.Start < 1 || w.End < w.Start {
 		if it.Result != "" {
-			ui.Text(it.Result).Selectable().Style(s.FontSize(CaptionSize), s.TextColor(s.Palette.TextMuted))
+			ui.Text(it.Result).Selectable().Style(
+				s.FontSize(CaptionSize), s.TextColor(s.Palette.TextMuted),
+			)
 		}
 		return
 	}

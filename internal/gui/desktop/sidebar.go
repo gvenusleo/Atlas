@@ -641,9 +641,10 @@ func (a *App) sessionTrailKind(id string) sidebarTrailKind {
 	a.nav.rev.Get()
 	if ch := a.chats[id]; ch != nil {
 		ch.runSig.Get()
+		ch.subagentsSig.Get()
 		ch.stateRev.Get()
 		if ch.ready {
-			if ch.run.Running {
+			if ch.run.Running || ch.hasRunningSubagent() {
 				return trailRunning
 			}
 		} else if info, ok := a.findSessionInfo(id); ok && info.Running {

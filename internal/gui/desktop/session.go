@@ -192,12 +192,26 @@ func (a *App) finishOpen(
 			a.dialog.reopenOpen.Set(false)
 		}
 		ch.attach(resp.ConfigOptions, resp.State)
-		a.setSessionInfoRunning(ch.id, resp.State.Run.Running)
+		a.setSessionInfoRunning(ch.id, resp.State.Run.Running || ch.hasRunningSubagent())
 		if ch.agentID != "" && ch.agentStatus == protocol.AgentReady {
 			a.onAgentReadyForQuota(ch.agentID)
 		}
 		ch.stopWatch()
 		a.restoreViewMemo(ch)
+		if ch.panelOpen(subagentPanel) {
+			if !ch.hasSubagents() {
+				a.closeSubagentSubscription(ch)
+				ch.closePanel(subagentPanel)
+			} else if ch == a.current && !a.windowHidden && !a.showTasks {
+				target := ""
+				if ch.subagentView != nil {
+					if _, ok := kit.FindSubagent(ch.subagents, ch.subagentView.ActiveID); ok {
+						target = ch.subagentView.ActiveID
+					}
+				}
+				a.selectSubagent(ch, target)
+			}
+		}
 		a.syncWatch(ch)
 		if a.current == ch {
 			a.cwd = ch.cwd
@@ -635,6 +649,7 @@ func (a *App) dropChat(id string) {
 	if ch == nil {
 		return
 	}
+	a.closeSubagentSubscription(ch)
 	ch.closePanels()
 	delete(a.chats, id)
 	if a.current == ch {
@@ -921,6 +936,7 @@ func (a *App) modelRefreshFailed(err error) {
 // discard 让核心不再保留这个会话，并从已打开的会话里去掉它。
 func (a *App) discard(ch *chat) {
 	ch.starts++ // 使尚未返回的会话与分支结果失效
+	a.closeSubagentSubscription(ch)
 	ch.stopWatchHead()
 	ch.branch = branchState{}
 	id := ch.id

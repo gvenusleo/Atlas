@@ -1,6 +1,7 @@
 package kit
 
 import (
+	"cmp"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
@@ -60,7 +61,7 @@ type Item struct {
 	Seq       int64     // 用户消息记录序号
 
 	CallID     string // 工具卡片：调用 ID、名称、参数与结果
-	External   bool   // 外部 ACP 工具，走通用渲染而不套用内置 4 工具私有参数结构
+	External   bool   // 外部 ACP 工具，走通用渲染而不套用内置工具私有参数结构
 	Call       *CallView
 	Tool       string
 	TitleText  string
@@ -333,6 +334,10 @@ func (st *Stream) applyInner(u protocol.Update) ApplyResult {
 		st.EndStream()
 		st.add(ItemNotice, u.Title)
 		return ApplyResult{Handled: true, StructureChanged: true}
+	case protocol.SubagentResultChunk:
+		// 子代理回执保留在历史与模型上下文中；主对话流按同一完整任务连续衔接，不拆段渲染回执卡片。
+		st.EndStream()
+		return ApplyResult{Handled: true}
 	case protocol.RequestRetryUpdate:
 		st.EndStream()
 		st.Items = slices.DeleteFunc(st.Items, func(it *Item) bool {
@@ -778,12 +783,43 @@ func ReplySummary(items []*Item) (hasText bool, at time.Time) {
 // ---- 工具解析与步骤摘要 ----
 
 var toolVerbs = map[string][2]string{
-	"shell":     {"已运行", "运行中"},
-	"read":      {"已读取", "读取中"},
-	"write":     {"已写入", "写入中"},
-	"create":    {"已创建", "创建中"},
-	"overwrite": {"已覆盖", "覆盖中"},
-	"edit":      {"已编辑", "编辑中"},
+	"shell":          {"已运行", "运行中"},
+	"read":           {"已读取", "读取中"},
+	"write":          {"已写入", "写入中"},
+	"create":         {"已创建", "创建中"},
+	"overwrite":      {"已覆盖", "覆盖中"},
+	"edit":           {"已编辑", "编辑中"},
+	"subagent":       {"已调度", "调度中"},
+	"subagent_start": {"已启动", "启动中"},
+	"subagent_send":  {"已续发", "续发中"},
+	"subagent_stop":  {"已停止", "停止中"},
+	"subagent_list":  {"已查询", "查询中"},
+}
+
+// SubagentDetailsOf 解析 subagent 工具调用对应的目标子会话与动作。
+func SubagentDetailsOf(it *Item) (protocol.SubagentDetails, bool) {
+	if it == nil || it.External || it.Tool != "subagent" {
+		return protocol.SubagentDetails{}, false
+	}
+	var d protocol.SubagentDetails
+	if len(it.Details) > 0 && json.Unmarshal(it.Details, &d) == nil && d.Action != "" {
+		return d, true
+	}
+	if it.Args != "" {
+		var args struct {
+			Action      string `json:"action"`
+			Description string `json:"description"`
+			SubagentID  string `json:"subagent_id"`
+		}
+		if json.Unmarshal([]byte(it.Args), &args) == nil && args.Action != "" {
+			return protocol.SubagentDetails{
+				Action:    args.Action,
+				SessionID: args.SubagentID,
+				Title:     args.Description,
+			}, true
+		}
+	}
+	return protocol.SubagentDetails{}, false
 }
 
 var toolKindVerbs = map[protocol.ToolKind][2]string{
@@ -797,7 +833,7 @@ var toolKindVerbs = map[protocol.ToolKind][2]string{
 	protocol.ToolFetch:   {"已获取", "获取中"},
 }
 
-// ToolArgs 是内置 4 工具的结构化入参。
+// ToolArgs 是内置工作区工具的结构化入参。
 type ToolArgs struct {
 	Command string `json:"command"`
 	Path    string `json:"path"`
@@ -824,7 +860,7 @@ type CallView struct {
 	Diffs          []*editor.DiffState
 }
 
-// IsBuiltinTool 报告该项是否属于内置 4 工具。
+// IsBuiltinTool 报告该项是否属于内置工具。
 func (it *Item) IsBuiltinTool() bool {
 	if it.External {
 		return false
@@ -835,11 +871,21 @@ func (it *Item) IsBuiltinTool() bool {
 
 // VerbKey 返回工具展示动词的索引键。
 func (it *Item) VerbKey() string {
-	if it.Tool == "write" && it.Done && !it.Failed {
-		if it.View().Overwrote {
-			return "overwrite"
+	switch it.Tool {
+	case "write":
+		if it.Done && !it.Failed {
+			if it.View().Overwrote {
+				return "overwrite"
+			}
+			return "create"
 		}
-		return "create"
+	case "subagent":
+		if d, ok := SubagentDetailsOf(it); ok {
+			switch d.Action {
+			case "start", "send", "stop", "list":
+				return "subagent_" + d.Action
+			}
+		}
 	}
 	return it.Tool
 }
@@ -960,6 +1006,15 @@ func (it *Item) ToolTitle() (verb, subject, tip string) {
 		if v.Args.Path != "" {
 			subject, tip = filepath.Base(v.Args.Path), v.Args.Path
 		}
+	case "subagent":
+		if d, ok := SubagentDetailsOf(it); ok {
+			if d.Action == "list" {
+				subject = "子代理列表"
+			} else {
+				subject = cmp.Or(d.Title, "子代理")
+			}
+			tip = subject
+		}
 	}
 	return verb, subject, tip
 }
@@ -1004,6 +1059,9 @@ func stepGroupKey(it *Item) string {
 	if it.Kind == ItemThinking {
 		return thinkingKey
 	}
+	if it.External {
+		return otherKey
+	}
 	key := it.VerbKey()
 	if _, known := toolVerbs[key]; !known {
 		return otherKey
@@ -1029,6 +1087,15 @@ func (g stepTally) phrase() string {
 		out = fmt.Sprintf("已调用 %d 个工具", g.n)
 	case g.key == "shell":
 		out = fmt.Sprintf("%s %d 个命令", verb, g.n)
+	case g.key == "subagent_list" && g.running && g.n == 1:
+		out = "查询子代理列表中"
+	case g.key == "subagent_list" && g.n == 1:
+		out = "已查询子代理列表"
+	case g.key == "subagent_list":
+		out = fmt.Sprintf("%s %d 次子代理列表", verb, g.n)
+	case g.key == "subagent" || g.key == "subagent_start" ||
+		g.key == "subagent_send" || g.key == "subagent_stop":
+		out = fmt.Sprintf("%s %d 个子代理", verb, g.n)
 	case len(g.files) == 1:
 		out = verb + " " + filepath.Base(g.files[0])
 	default:

@@ -60,11 +60,16 @@ type chat struct {
 	usage        protocol.Usage
 	run          protocol.RunStateUpdate
 	runSig       *ui.Signal[protocol.RunStateUpdate]
+	taskRunSince time.Time
+	taskRunSig   *ui.Signal[protocol.RunStateUpdate]
 	runPromptSeq int64 // 本轮首条已保存的用户消息，用于重试
 	loadingRetry bool
 	queue        protocol.PromptQueue
 	stream       *kit.Stream
 	side         *kit.SideChat
+	subagents    protocol.SubagentState
+	subagentsSig *ui.Signal[protocol.SubagentState]
+	subagentView *kit.SubagentObserver
 	retry        string // 正在重试时的提示，下一个增量或这一轮结束时清掉
 	next         int    // 本地附件与待发草稿的自增键
 
@@ -149,10 +154,12 @@ func newChat(key, id, cwd, agentID, agentName string) *chat {
 		agentName:            agentName,
 		stream:               st,
 		side:                 kit.NewSideChat(),
+		subagentsSig:         ui.NewSignalFunc(protocol.SubagentState{}, kit.SubagentStateEqual),
 		inspectorTab:         changesPanel,
 		stateRev:             ui.NewSignal(0),
 		titleSig:             ui.NewSignal(""),
 		runSig:               ui.NewSignal(protocol.RunStateUpdate{}),
+		taskRunSig:           ui.NewSignal(protocol.RunStateUpdate{}),
 		inputSig:             ui.NewSignal(""),
 		inspectorOpenSig:     ui.NewSignal(false),
 		inspectorTabSig:      ui.NewSignal(changesPanel),
@@ -171,9 +178,18 @@ func newChat(key, id, cwd, agentID, agentName string) *chat {
 
 func (ch *chat) bump() { bump(ch.stateRev) }
 
-func (ch *chat) setTitle(title string)            { ch.title = title; setSig(ch.titleSig, title) }
-func (ch *chat) setRun(u protocol.RunStateUpdate) { ch.run = u; setSig(ch.runSig, u) }
-func (ch *chat) setInput(text string)             { ch.input = text; setSig(ch.inputSig, text) }
+func (ch *chat) setTitle(title string) { ch.title = title; setSig(ch.titleSig, title) }
+func (ch *chat) setRun(u protocol.RunStateUpdate) {
+	ch.run = u
+	setSig(ch.runSig, u)
+	ch.syncTaskRun()
+}
+func (ch *chat) syncTaskRun() {
+	next, since := kit.ComputeTaskRun(ch.taskRunSince, ch.run, ch.subagents)
+	ch.taskRunSince = since
+	setSig(ch.taskRunSig, next)
+}
+func (ch *chat) setInput(text string) { ch.input = text; setSig(ch.inputSig, text) }
 
 func (ch *chat) inputText() string {
 	if ch.inputSig != nil {
@@ -245,6 +261,7 @@ func (ch *chat) attach(options []protocol.ConfigOption, state protocol.SessionSt
 		// 后端跨代重建后版本号从零重新计数，先退回旧代待发队列再重置版本基线。
 		ch.recoverQueue()
 		ch.setRun(protocol.RunStateUpdate{})
+		ch.setSubagents(protocol.SubagentState{})
 		ch.queue = protocol.PromptQueue{}
 		ch.runPromptSeq, ch.lastPrompt, ch.lastPromptMsg = 0, nil, ""
 	}
@@ -262,6 +279,11 @@ func (ch *chat) attach(options []protocol.ConfigOption, state protocol.SessionSt
 	ch.caps = state.Capabilities
 	ch.plans = slices.Clone(state.Plans)
 	ch.side.Attach(state.SideChat)
+	if newEpoch {
+		ch.setSubagents(state.Subagents)
+	} else {
+		ch.applySubagentsSnapshot(state.Subagents)
+	}
 	ch.usage = state.Usage
 	joinedMidRun := state.Run.Running && state.Run.RunID != ch.run.RunID
 	ch.apply(state.Run)
@@ -332,6 +354,9 @@ func (ch *chat) apply(u protocol.Update) {
 	switch u := u.(type) {
 	case protocol.SideChatUpdate:
 		ch.side.Apply(u)
+		return
+	case protocol.SubagentUpdate:
+		ch.applySubagentUpdate(u)
 		return
 	case protocol.PlanUpdate:
 		ch.applyPlan(u)

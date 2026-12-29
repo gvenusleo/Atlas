@@ -69,6 +69,7 @@ var (
 	PlugIcon             = Icon("lucide/plug")
 	CircleIcon           = Icon("lucide/circle")
 	OpenFileIcon         = Icon("lucide/square-arrow-up-right")
+	BotIcon              = Icon("lucide/bot")
 	AtlasAgentIcon       = Icon("agents/atlas")
 	ClaudeAgentIcon      = Icon("agents/claude")
 	CodexAgentIcon       = Icon("agents/codex")

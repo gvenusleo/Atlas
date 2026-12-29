@@ -46,6 +46,7 @@ func (a *App) composer(ch *chat) {
 		ui.Column().Key("composer-stack").Children(func() {
 			a.contextBanner(ch)
 			a.planPanel(ch)
+			a.subagentBar(ch)
 			a.sideChatBar(ch)
 			a.promptQueuePanel(ch)
 			card := a.composerInput(ch)
@@ -418,11 +419,14 @@ func composerHint(ch *chat) string {
 }
 
 func (a *App) sendButton(ch *chat) {
+	hasRunningSub := func() bool {
+		return kit.RunningSubagents(ch.subagentsSig.Get()) > 0
+	}
 	showSend := func() bool {
 		ch.stateRev.Get()
 		ch.inputSig.Get()
-		running := ch.runSig.Get().Running
-		return ch.queueEditing == nil && (!running || ch.hasDraft())
+		active := ch.runSig.Get().Running || hasRunningSub()
+		return ch.queueEditing == nil && (!active || ch.hasDraft())
 	}
 	ui.Show(showSend, func() {
 		label := func() string {
@@ -461,10 +465,23 @@ func (a *App) sendButton(ch *chat) {
 			}))
 		})
 	})
-	ui.Show(func() bool { return ch.runSig.Get().Running }, func() {
+	showStop := func() bool { return ch.runSig.Get().Running || hasRunningSub() }
+	stopLabel := func() string {
+		if ch.runSig.Get().Running {
+			return "停止当前轮"
+		}
+		return "停止子代理"
+	}
+	stopTip := func() string {
+		if ch.runSig.Get().Running {
+			return "停止当前轮 (⌘.)"
+		}
+		return "停止子代理 (⌘.)"
+	}
+	ui.Show(showStop, func() {
 		ui.ButtonBase().Key("stop-btn").Style(composerStopStyle).
-			Label("停止当前轮").Tooltip("停止当前轮 (⌘.)").
-			OnClick(func() { a.cancelTurn(ch) }).Children(func() {
+			Label(stopLabel).Tooltip(stopTip).
+			OnClick(func() { a.stopPrimaryOrSubagents(ch) }).Children(func() {
 			ui.Icon(stopIcon).Style(s.FontSize(iconMD), s.TextColor(s.Palette.Danger))
 		})
 	})
