@@ -334,7 +334,7 @@ func (a *App) drawerGroup(key string, groups *ui.Memo[[]kit.SidebarGroup]) {
 	ui.Watch(func() bool {
 		return !a.collapsedFor(a.sidebar.Get()).Has(key)
 	}, func(want, _ bool) { open.Set(want) })
-	ui.Column().Key(key).Style(s.Width(s.Fill)).Children(func() {
+	ui.Column().Key(key).Style(s.Width(s.Fill), s.Gap(kit.Space1/2)).Children(func() {
 		ui.DynamicOn(func() bool { return findGroup().Title != "" }, func(hasTitle bool) {
 			if !hasTitle {
 				a.drawerGroupRows(findGroup)
@@ -343,7 +343,7 @@ func (a *App) drawerGroup(key string, groups *ui.Memo[[]kit.SidebarGroup]) {
 			co := ui.CollapsibleBase(open)
 			a.drawerGroupTrigger(co.Trigger, key, open, findGroup)
 			co.Panel(func(panel ui.Element) {
-				panel.Style(s.NoShrink(true), kit.CollapsiblePanelAttr)
+				panel.Style(s.NoShrink(true), s.Gap(kit.Space1/2), kit.CollapsiblePanelAttr)
 				a.drawerGroupRows(findGroup)
 			})
 		})
@@ -478,7 +478,7 @@ func (a *App) sessionRow(id string) {
 		}).
 		Label(titleFn).
 		Style(
-			s.Width(s.Fill), s.MinHeight(mDrawerRowH), s.Padding(kit.Space1, kit.Space2),
+			s.Width(s.Fill), s.MinHeight(mDrawerRowH), s.Padding(kit.Space3/2, kit.Space2),
 			s.Radius(kit.RadiusSM), s.Direction(s.Horizontal),
 			s.Align(s.Center), s.Gap(kit.Space2),
 			s.Hover(s.Background(kit.TokenFillHover)),
@@ -494,7 +494,7 @@ func (a *App) sessionRow(id string) {
 				s.When(isActive, s.TextColor(s.Palette.Text)),
 			)
 		})
-		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(kit.Space1)).Children(func() {
+		ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 			ui.Text(titleFn).Style(s.FontSize(mUISize), s.SingleLine(true))
 			ui.Show(func() bool { return detailFn() != "" }, func() {
 				ui.Text(detailFn).Style(
