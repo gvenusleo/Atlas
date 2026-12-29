@@ -4874,6 +4874,10 @@ func TestMobileSubagentBarDetailAndBackReopenE2E(t *testing.T) {
 		_, ok := tt.Find("子代理：移动端排查A")
 		return ok
 	})
+	drawer, ok := tt.Find("会话列表")
+	if !ok {
+		t.Fatal("未找到主会话顶栏按钮")
+	}
 	if err := tt.Click("子代理：移动端排查A"); err != nil {
 		t.Fatalf("点击子代理卡片进入详情失败：%v", err)
 	}
@@ -4881,6 +4885,11 @@ func TestMobileSubagentBarDetailAndBackReopenE2E(t *testing.T) {
 	waitForUI(t, tt, "进入子代理详情页并加载指令", func() bool {
 		return tt.HasText("移动端排查指令A")
 	})
+
+	// 两页共用根节点的安全区，返回按钮应与主会话顶栏按钮等高对齐。
+	if back, ok := tt.Find("返回"); !ok || math.Abs(float64(back.Y-drawer.Y)) > 1 {
+		t.Fatalf("子代理返回按钮与主会话顶栏未对齐，返回 Y=%.1f，主会话 Y=%.1f", back.Y, drawer.Y)
+	}
 
 	// 立即返回并在动画清理前再次进入，验证 PageGen 保护不误杀新页面订阅。
 	if err := tt.Click("返回"); err != nil {

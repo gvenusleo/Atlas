@@ -28,8 +28,6 @@ func (a *App) subagentBar(ch *chatSession) {
 }
 
 func (a *App) subagentPage() {
-	c := ui.Current()
-	safe := c.SafeArea()
 	v := a.ensureSubagentView()
 	pageGen := v.obs.PageGen
 	ui.OnCleanup(func() { a.closeSubagentSubscriptionIf(pageGen) })
@@ -54,10 +52,6 @@ func (a *App) subagentPage() {
 
 	ui.Column().Key("m-subagent-page").Style(
 		s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background),
-		s.Padding(func() s.Edges {
-			in := safe.Get()
-			return s.Pad(in.Top, in.Right, in.Bottom, in.Left)
-		}),
 	).Children(func() {
 		a.subagentPageTopBar(v, readActive)
 		a.subagentPageBody(v, readActive)
@@ -68,18 +62,18 @@ func (a *App) subagentPageTopBar(
 	v *mobileSubagentView,
 	readActive func(peek bool) (protocol.SubagentSummary, bool),
 ) {
-	c := ui.Current()
-	activeSummary := func() (protocol.SubagentSummary, bool) { return readActive(false) }
+	activeTitle := func() string {
+		sum, _ := readActive(false)
+		return cmp.Or(sum.Title, "子代理")
+	}
 	multi := func() bool {
 		v.obs.Rev.Get()
 		return v.parent != nil && len(v.parent.subagentsSig.Get().Items) > 1
 	}
 	isRunning := func() bool {
-		sum, ok := activeSummary()
+		sum, ok := readActive(false)
 		return ok && sum.Status == protocol.SubagentRunning
 	}
-	onPage := func() bool { return a.router != nil && a.router.Path() == "/subagent" }
-	tick := kit.SubagentRunTick(c, isRunning, onPage)
 
 	ui.Row().Style(
 		s.Width(s.Fill), s.MinHeight(mTopBarHeight), s.Padding(kit.Space1, kit.Space2),
@@ -94,72 +88,32 @@ func (a *App) subagentPageTopBar(
 			}).Style(mIconButtonStyle).Children(func() {
 			ui.Icon(kit.ChevronLeftIcon).Style(s.FontSize(mIconMD), s.TextColor(s.Palette.Text))
 		})
-		a.subagentTopBarTitle(v, multi, activeSummary, tick)
+		a.subagentTopBarTitle(v, multi, activeTitle)
 		a.subagentTopBarStop(v, isRunning, readActive)
 	})
 }
 
 func (a *App) subagentTopBarTitle(
-	v *mobileSubagentView,
-	multi func() bool,
-	activeSummary func() (protocol.SubagentSummary, bool),
-	tick *ui.Signal[int],
+	v *mobileSubagentView, multi func() bool, activeTitle func() string,
 ) {
-	activeStatus := func() protocol.SubagentStatus {
-		sum, ok := activeSummary()
-		if !ok {
-			return ""
-		}
-		return sum.Status
-	}
-	activeTitle := func() string {
-		sum, ok := activeSummary()
-		if !ok {
-			return "子代理"
-		}
-		return cmp.Or(sum.Title, "子代理")
-	}
-	activeMeta := func() string {
-		tick.Get()
-		sum, ok := activeSummary()
-		if !ok {
-			return ""
-		}
-		return kit.SubagentDurationText(sum)
-	}
-	renderInner := func(showChevron bool) {
-		ui.Column().Style(s.Align(s.Center), s.MinWidth(0), s.Shrink(1)).Children(func() {
-			ui.Row().Style(s.Align(s.Center), s.Gap(kit.Space1+2), s.MinWidth(0)).Children(func() {
-				ui.DynamicOn(activeStatus, kit.SubagentStatusDot)
-				ui.Text(activeTitle).Style(
-					s.FontSize(mUISize), s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
-				)
-				if showChevron {
-					ui.Icon(kit.ChevronDownIcon).Style(
-						s.FontSize(kit.IconXS), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
-					)
-				}
-			})
-			ui.Show(func() bool { return activeMeta() != "" }, func() {
-				ui.Text(activeMeta).Style(
-					s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
-				)
-			})
-		})
-	}
-	ui.Box().Style(
-		s.Grow(1), s.MinWidth(0), s.Justify(s.Center), s.Align(s.Center),
+	titleStyle := s.Of(
+		s.FontSize(mHeadingSize), s.FontWeight(s.Semibold),
+		s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+	)
+	ui.Row().Style(
+		s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Justify(s.Center),
 	).Children(func() {
 		ui.Show(multi, func() {
 			ui.ButtonBase().Key("m-subagent-title").Label("切换子代理").
 				OnClick(func() { v.obs.PickerOpen.Set(true) }).
-				Style(mTitleMenuButtonStyle).
-				Children(func() { renderInner(true) })
+				Style(mTitleMenuButtonStyle).Children(func() {
+				ui.Text(activeTitle).Style(titleStyle)
+				ui.Icon(kit.ChevronDownIcon).Style(
+					s.FontSize(kit.IconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+				)
+			})
 		}, func() {
-			ui.Row().Key("m-subagent-title-static").Style(
-				s.Align(s.Center), s.Padding(kit.Space1, kit.Space2),
-				s.MinWidth(0), s.MaxWidth(s.Percent(100)), s.Shrink(1),
-			).Children(func() { renderInner(false) })
+			ui.Text(activeTitle).Key("m-subagent-title-static").Style(titleStyle)
 		})
 	})
 }
