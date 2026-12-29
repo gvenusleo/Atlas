@@ -1,6 +1,7 @@
 package mobile
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/camera"
@@ -34,14 +37,51 @@ func (s connSubscriber) Receive(n protocol.Notification) {
 	})
 }
 
+func cleanDisplayLabel(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range strings.TrimSpace(raw) {
+		if r == utf8.RuneError || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+			r == '\u2028' || r == '\u2029' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	s := strings.TrimSpace(b.String())
+	if runes := []rune(s); len(runes) > 48 {
+		return strings.TrimSpace(string(runes[:48]))
+	}
+	return s
+}
+
+func (a *App) ensureLocalDeviceInfo() {
+	if a.localDevice.Name != "" || a.localDeviceLoading {
+		return
+	}
+	a.localDeviceLoading = true
+	getDevice := a.deviceInfo
+	go func() {
+		dev := loadLocalDeviceInfo(getDevice)
+		a.post(func() {
+			a.localDeviceLoading = false
+			if a.localDevice.Name == "" {
+				a.localDevice = dev
+				bump(a.connRev)
+			}
+		})
+	}()
+}
+
 func (a *App) applyCredentials(creds remoteCredentials, persist bool) {
 	url := strings.TrimSpace(creds.ServerURL)
+	srvName := cleanDisplayLabel(creds.ServerName)
 	fp := strings.TrimSpace(creds.Fingerprint)
 	tok := strings.TrimSpace(creds.Token)
 	devID := strings.TrimSpace(creds.DeviceID)
-	changed := a.serverURL != url || a.fingerprint != fp ||
+	changed := a.serverURL != url || a.serverName != srvName || a.fingerprint != fp ||
 		a.token != tok || a.deviceID != devID
 	a.serverURL = url
+	a.serverName = srvName
 	a.fingerprint = fp
 	a.token = tok
 	a.deviceID = devID
@@ -63,14 +103,14 @@ func (a *App) connectCurrent() {
 	a.autoRetryAttempt = 0
 	a.hapticOnConnect = true
 	a.connectGoHome = true
-	a.connectWith(a.serverURL, a.fingerprint, a.token, a.deviceID, false)
+	a.connectWith(a.serverURL, a.serverName, a.fingerprint, a.token, a.deviceID, false)
 }
 
 func (a *App) connectBackground() {
 	a.stopReconnectTimer()
 	a.hapticOnConnect = false
 	a.connectGoHome = false
-	a.connectWith(a.serverURL, a.fingerprint, a.token, a.deviceID, true)
+	a.connectWith(a.serverURL, a.serverName, a.fingerprint, a.token, a.deviceID, true)
 }
 
 func validateConnectTarget(rawURL, rawFP string) (target, fp string, err error) {
@@ -91,16 +131,12 @@ func validateConnectTarget(rawURL, rawFP string) (target, fp string, err error) 
 // connectWith 校验地址与指纹并在后台建立到桌面端的 WebSocket 连接。
 // 每次调用递增 connGen，连接返回时若代次已过期则立刻关闭新连接，避免旧请求覆盖当前状态。
 // background 为 true 且当前已在 connError 时保持静默探测，不切 connState、不清空 connErr，防止页面闪烁。
-func (a *App) connectWith(rawURL, rawFP, rawToken, deviceID string, background bool) {
+func (a *App) connectWith(
+	rawURL, serverName, rawFP, rawToken, deviceID string, background bool,
+) {
 	target, fp, err := validateConnectTarget(rawURL, rawFP)
 	if err != nil {
-		a.dialing = false
-		a.connState = connError
-		a.connErr = err.Error()
-		a.silentReconnecting = false
-		a.hapticOnConnect = false
-		a.finishBoot()
-		bump(a.connRev)
+		a.failConnectValidation(err)
 		return
 	}
 	diffHost := a.fingerprint != "" && fp != "" && a.fingerprint != fp
@@ -112,7 +148,7 @@ func (a *App) connectWith(rawURL, rawFP, rawToken, deviceID string, background b
 	a.manualDisconnect = false
 	a.authRevoked = false
 	a.applyCredentials(remoteCredentials{
-		ServerURL: target, Fingerprint: fp, Token: tok, DeviceID: deviceID,
+		ServerURL: target, ServerName: serverName, Fingerprint: fp, Token: tok, DeviceID: deviceID,
 	}, true)
 	if switchingServer {
 		a.clearServerState(!sameHost)
@@ -139,15 +175,28 @@ func (a *App) connectWith(rawURL, rawFP, rawToken, deviceID string, background b
 	}
 
 	sub := connSubscriber{app: a, gen: gen}
+	getDevice := a.deviceInfo
 	go func() {
+		dev := loadLocalDeviceInfo(getDevice)
 		ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
 		cli, err := ws.Dial(ctx, target, sub, ws.ClientOptions{
 			Fingerprint: fp,
 			Token:       tok,
+			Device:      dev,
 		})
 		cancel()
-		a.post(func() { a.finishDial(gen, cli, err) })
+		a.post(func() { a.finishDial(gen, cli, dev, err) })
 	}()
+}
+
+func (a *App) failConnectValidation(err error) {
+	a.dialing = false
+	a.connState = connError
+	a.connErr = err.Error()
+	a.silentReconnecting = false
+	a.hapticOnConnect = false
+	a.finishBoot()
+	bump(a.connRev)
 }
 
 func (a *App) closeActiveClient() {
@@ -157,7 +206,7 @@ func (a *App) closeActiveClient() {
 	}
 }
 
-func (a *App) finishDial(gen int, cli *ws.Client, err error) {
+func (a *App) finishDial(gen int, cli *ws.Client, dev ws.DeviceInfo, err error) {
 	if a.connGen != gen {
 		if cli != nil {
 			go func() { _ = cli.Close() }()
@@ -165,11 +214,16 @@ func (a *App) finishDial(gen int, cli *ws.Client, err error) {
 		return
 	}
 	a.dialing = false
+	a.localDevice = dev
 	if err != nil {
 		a.handleDialError(err)
 		return
 	}
 	a.client = cli
+	if name := cli.ServerName(); name != "" && name != a.serverName {
+		a.serverName = name
+		a.saveCredentials()
+	}
 	a.connState = connConnected
 	a.connErr = ""
 	a.silentReconnecting = false
@@ -259,16 +313,18 @@ func (a *App) pairWithURI(raw string) {
 	a.pairErr = ""
 	bump(a.connRev)
 
-	name := mobileDeviceName()
+	getDevice := a.deviceInfo
 	go func() {
+		dev := loadLocalDeviceInfo(getDevice)
 		ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
-		resp, err := ws.Pair(ctx, payload.URL, payload.Fingerprint, payload.Code, name)
+		resp, err := ws.PairDevice(ctx, payload.URL, payload.Fingerprint, payload.Code, dev)
 		cancel()
 		a.post(func() {
 			if a.pairGen != pgen {
 				return
 			}
 			a.pairing = false
+			a.localDevice = dev
 			if err != nil {
 				a.handlePairError(err)
 				return
@@ -279,7 +335,9 @@ func (a *App) pairWithURI(raw string) {
 			a.connDetailsOpen.Set(false)
 			a.hapticOnConnect = true
 			a.connectGoHome = true
-			a.connectWith(payload.URL, payload.Fingerprint, resp.Token, resp.DeviceID, false)
+			a.connectWith(
+				payload.URL, resp.ServerName, payload.Fingerprint, resp.Token, resp.DeviceID, false,
+			)
 		})
 	}()
 }
@@ -440,13 +498,7 @@ func (a *App) watchDisconnect(gen int, cli *ws.Client) {
 			}
 			a.client = nil
 			a.probing = false
-			if errors.Is(err, ws.ErrUnauthorized) {
-				a.authRevoked = true
-				a.connState = connError
-				a.silentReconnecting = false
-				a.connErr = "设备授权已被桌面端撤销，请重新配对"
-				a.resetInFlightState()
-				bump(a.connRev)
+			if a.handleServerClose(err) {
 				return
 			}
 			if a.canAutoReconnect() {
@@ -456,6 +508,33 @@ func (a *App) watchDisconnect(gen int, cli *ws.Client) {
 			a.markDisconnected(err)
 		})
 	}()
+}
+
+// handleServerClose 统一处理服务端明确下发的撤销（4003）与主动断开（4004）关闭码，
+// 防止断连监控与前台探活两条路径发生分流不一致或抢跑自动重连。
+func (a *App) handleServerClose(err error) bool {
+	switch {
+	case errors.Is(err, ws.ErrUnauthorized):
+		a.authRevoked = true
+		a.connState = connError
+		a.silentReconnecting = false
+		a.hapticOnConnect = false
+		a.connErr = "设备授权已被桌面端撤销，请重新配对"
+		a.resetInFlightState()
+		bump(a.connRev)
+		return true
+	case errors.Is(err, ws.ErrDisconnectedByServer):
+		a.manualDisconnect = true
+		a.connState = connError
+		a.silentReconnecting = false
+		a.hapticOnConnect = false
+		a.connErr = "已被桌面端断开连接，可点击重新连接"
+		a.resetInFlightState()
+		bump(a.connRev)
+		return true
+	default:
+		return false
+	}
 }
 
 func (a *App) markDisconnected(err error) {
@@ -634,12 +713,23 @@ func (a *App) probeActiveConnection() {
 			if err == nil {
 				return
 			}
+			discErr := err
+			if !errors.Is(discErr, ws.ErrUnauthorized) &&
+				!errors.Is(discErr, ws.ErrDisconnectedByServer) {
+				discErr = cmp.Or(cli.Err(), err)
+			}
+			if errors.Is(discErr, ws.ErrUnauthorized) ||
+				errors.Is(discErr, ws.ErrDisconnectedByServer) {
+				a.closeActiveClient()
+				a.handleServerClose(discErr)
+				return
+			}
 			if a.canAutoReconnect() {
 				a.startSilentReconnect()
 				return
 			}
 			a.closeActiveClient()
-			a.markDisconnected(err)
+			a.markDisconnected(discErr)
 		})
 	}()
 }

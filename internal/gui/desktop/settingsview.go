@@ -95,6 +95,7 @@ func (a *App) settingsView() {
 
 	a.confirmModelSettingsAction()
 	a.confirmAgentSettingsAction()
+	a.remoteDeviceDialogs()
 	a.settingsCloseDialog()
 }
 
@@ -104,7 +105,9 @@ func (a *App) settingsDialogOpen() bool {
 		(st.models.leaveOpen != nil && st.models.leaveOpen.Peek()) ||
 		(st.models.deleteOpen != nil && st.models.deleteOpen.Peek()) ||
 		(st.agents.leaveOpen != nil && st.agents.leaveOpen.Peek()) ||
-		(st.agents.deleteOpen != nil && st.agents.deleteOpen.Peek())
+		(st.agents.deleteOpen != nil && st.agents.deleteOpen.Peek()) ||
+		(st.remote.renameOpen != nil && st.remote.renameOpen.Peek()) ||
+		(st.remote.revokeOpen != nil && st.remote.revokeOpen.Peek())
 }
 
 func (a *App) settingsCloseDialog() {

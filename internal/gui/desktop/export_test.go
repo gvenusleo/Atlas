@@ -1,7 +1,6 @@
 package desktop
 
 import (
-	"strconv"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -35,9 +34,7 @@ func (a *App) SettingsView() func() {
 		diffBrowse:       ui.NewSignal(boolIndex(a.prefs.Diff.AllFiles)),
 		diffList:         ui.NewSignal(boolIndex(a.prefs.Diff.FlatList)),
 		diffWrap:         ui.NewSignal(!a.prefs.Diff.NoWrap),
-		remoteOn:         ui.NewSignal(a.prefs.Remote.Enabled),
-		remoteAdvanced:   ui.NewSignal(false),
-		remotePort:       ui.NewSignal(strconv.Itoa(a.prefs.Remote.effectivePort())),
+		remote:           newRemoteSettingsPage(a.prefs.Remote, a.remoteStatus().URLs),
 		global:           globalInstructions{text: ui.NewSignal("")},
 		models:           newModelsPage(),
 		agents:           newAgentsPage(),

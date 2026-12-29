@@ -4961,3 +4961,155 @@ func TestMobileSubagentBarDetailAndBackReopenE2E(t *testing.T) {
 	})
 	assertReactiveHealth(t, tt)
 }
+
+// TestMobileRemoteServerNameAndServerDisconnectE2E 验证移动端配对与握手双向同步设备元数据与
+// 桌面端主机名、设置页展示主机名与本机设备信息，以及桌面端单独断开（4004）后移动端保留授权、
+// 不自动抢连并支持用户手动点击「重新连接」恢复。
+func TestMobileRemoteServerNameAndServerDisconnectE2E(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "ok")
+	}))
+	defer llmSrv.Close()
+
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	atlasDir := filepath.Join(homeDir, ".atlas")
+	if err := os.MkdirAll(atlasDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	settings := fmt.Sprintf(`{
+		"default_model": "p/m1",
+		"providers": {
+			"p": {
+				"api": "openai-responses",
+				"base_url": %q,
+				"models": {"m1": {"name": "Model One", "context_window": 64000}}
+			}
+		}
+	}`, llmSrv.URL)
+	for name, content := range map[string]string{
+		"settings.json": settings,
+		"auth.json":     `{"p":"test-key"}`,
+	} {
+		if err := os.WriteFile(filepath.Join(atlasDir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	db, err := store.Open(t.Context(), filepath.Join(atlasDir, "atlas.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := core.New(db, core.Options{})
+	h := hub.New(c.Connect, hub.Options{ConfigDir: atlasDir})
+	auth, err := ws.OpenAuthStore(atlasDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := ws.NewServer(h.Connect, ws.ServerOptions{
+		CertDir:    atlasDir,
+		Auth:       auth,
+		ServerName: "书房的 MacBook Pro",
+		DefaultCwd: func() string { return homeDir },
+	})
+	st, err := srv.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("启动 ws.Server 失败：%v", err)
+	}
+	t.Cleanup(func() {
+		_ = srv.Close(context.Background())
+		_ = h.Close(context.Background())
+		_ = c.Close(context.Background())
+	})
+
+	p, err := auth.CreatePairing(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairURI := ws.BuildPairingURI(st.URLs[0], st.Fingerprint, p.Code)
+
+	app := mobile.New()
+	app.SetDeviceInfo(func() ws.DeviceInfo {
+		return ws.DeviceInfo{
+			Name:       "Pixel 9 Pro",
+			Platform:   "Android",
+			Model:      "Pixel 9 Pro",
+			OSVersion:  "15",
+			AppVersion: "2612.28.1",
+		}
+	})
+	tt := ui.NewTester(app.View(), 390, 844)
+	tt.SetInsets(59, 0, 34, 0)
+	t.Cleanup(func() {
+		app.Close()
+		tt.Close()
+	})
+	tt.Frame()
+
+	// 1. 粘贴配对码并完成配对建连。
+	if err := tt.Click(mobilePairPlaceholder); err != nil {
+		t.Fatalf("聚焦配对码输入框失败：%v", err)
+	}
+	tt.Type(pairURI)
+	tt.Frame()
+	if err := tt.Click("配对"); err != nil {
+		t.Fatalf("点击配对按钮失败：%v", err)
+	}
+	waitForUI(t, tt, "配对成功并进入工作区", func() bool {
+		return tt.HasText("今天想做点什么？") && len(srv.Status().Connections) == 1
+	})
+
+	// 校验服务端已收到完整移动端设备元数据。
+	devs := auth.ListDevices()
+	if len(devs) != 1 {
+		t.Fatalf("期望 1 台已配对设备，实际 %d", len(devs))
+	}
+	dev := devs[0]
+	if dev.Name != "Pixel 9 Pro" || dev.Platform != "Android" ||
+		dev.OSVersion != "15" || dev.AppVersion != "2612.28.1" || dev.LastIP != "127.0.0.1" {
+		t.Fatalf("服务端保存的移动端设备信息不匹配：%#v", dev)
+	}
+
+	// 2. 打开移动端设置页，核对展示桌面主机名与折叠详情中的本机设备摘要。
+	openDrawer(t, tt)
+	waitForUI(t, tt, "抽屉展示设置入口", func() bool {
+		_, ok := tt.Find("设置")
+		return ok
+	})
+	if err := tt.Click("设置"); err != nil {
+		t.Fatalf("打开移动端设置页失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "设置页展示桌面端主机名与已连接状态", func() bool {
+		return tt.HasText("书房的 MacBook Pro") && tt.HasText("已连接")
+	})
+	if err := tt.Click("连接详情"); err != nil {
+		t.Fatalf("展开连接详情失败：%v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	waitForUI(t, tt, "连接详情展示本机设备信息", func() bool {
+		return tt.HasText("本机设备") && tt.HasText("Pixel 9 Pro · Android 15")
+	})
+
+	// 3. 桌面端单独断开该设备连接（4004）并叠加回前台探活：移动端不触发自动重连、保留配对且可手动重连。
+	srv.DisconnectDevice(dev.ID)
+	app.SimulateForeground()
+	waitForUI(t, tt, "移动端收到桌面主动断开提示并展示重新连接按钮", func() bool {
+		return tt.HasText("已被桌面端断开连接，可点击重新连接") &&
+			tt.HasText("重新连接") && !tt.HasText("授权失效")
+	})
+	// 推进超过退避重连周期并再次回前台，确认不会自动抢连。
+	app.SimulateForeground()
+	tt.Advance(3 * time.Second)
+	if len(srv.Status().Connections) != 0 {
+		t.Fatalf("桌面端主动断开后移动端不应自动重连，实际连接数=%d", len(srv.Status().Connections))
+	}
+	if err := tt.Click("重新连接"); err != nil {
+		t.Fatalf("点击重新连接失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "手动重连后恢复连接", func() bool {
+		return len(srv.Status().Connections) == 1 && tt.HasText("今天想做点什么？")
+	})
+	assertReactiveHealth(t, tt)
+}

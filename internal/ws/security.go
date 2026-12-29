@@ -11,18 +11,23 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/hex"
+	"encoding/json/v2"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io/fs"
 	"math/big"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 )
@@ -32,6 +37,12 @@ const (
 	PairPath = "/pair"
 	// CloseUnauthorized 在设备令牌被撤销或鉴权失效时由服务端主动断开连接。
 	CloseUnauthorized = websocket.StatusCode(4003)
+	// CloseDisconnected 在桌面端主动断开设备连接（保留授权）时使用，客户端不触发自动重连。
+	CloseDisconnected = websocket.StatusCode(4004)
+
+	headerClientDevice = "X-Atlas-Device"
+	headerServerName   = "X-Atlas-Server-Name"
+	maxHeaderMetaBytes = 2048
 
 	tlsCertFile = "remote-tls.pem"
 )
@@ -39,6 +50,8 @@ const (
 var (
 	// ErrUnauthorized 表示远程连接缺少有效 Bearer 令牌或设备授权已被撤销。
 	ErrUnauthorized = errors.New("未授权或设备令牌已失效")
+	// ErrDisconnectedByServer 表示连接已被桌面端主动断开，授权仍有效，可由用户手动重连。
+	ErrDisconnectedByServer = errors.New("已被桌面端断开连接")
 	// ErrFingerprintMismatch 表示远端 TLS 证书 SHA-256 指纹与客户端钉扎值不一致。
 	ErrFingerprintMismatch = errors.New("服务端 TLS 证书指纹不匹配")
 )
@@ -333,6 +346,10 @@ func atomicWriteFile(path string, data []byte, perm fs.FileMode) error {
 		_ = tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
@@ -341,4 +358,92 @@ func atomicWriteFile(path string, data []byte, perm fs.FileMode) error {
 	}
 	cleanup = false
 	return nil
+}
+
+func defaultServerName() string {
+	host, err := os.Hostname()
+	if err != nil {
+		return "Atlas 桌面端"
+	}
+	host = sanitizeMetaField(host, maxMetaNameRunes)
+	lower := strings.ToLower(host)
+	for _, suffix := range []string{".local", ".lan"} {
+		if strings.HasSuffix(lower, suffix) {
+			host = strings.TrimSpace(host[:len(host)-len(suffix)])
+			break
+		}
+	}
+	return cmp.Or(host, "Atlas 桌面端")
+}
+
+func clientIP(remoteAddr string) string {
+	s := strings.TrimSpace(remoteAddr)
+	if s == "" {
+		return ""
+	}
+	host := s
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		host = h
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap().String()
+	}
+	return sanitizeMetaField(host, maxMetaFieldRunes)
+}
+
+func sanitizeMetaField(raw string, maxRunes int) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range strings.TrimSpace(raw) {
+		if r == utf8.RuneError || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) ||
+			r == '\u2028' || r == '\u2029' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	s := strings.TrimSpace(b.String())
+	if runes := []rune(s); len(runes) > maxRunes {
+		return strings.TrimSpace(string(runes[:maxRunes]))
+	}
+	return s
+}
+
+func encodeHeaderJSON(v any) string {
+	data, err := json.Marshal(v)
+	if err != nil || len(data) == 0 || len(data) > maxHeaderMetaBytes {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString(data)
+}
+
+func decodeHeaderJSON(raw string, dst any) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > base64.RawURLEncoding.EncodedLen(maxHeaderMetaBytes) {
+		return false
+	}
+	data, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil || len(data) == 0 || len(data) > maxHeaderMetaBytes {
+		return false
+	}
+	return json.Unmarshal(data, dst) == nil
+}
+
+func encodeHeaderString(s string) string {
+	clean := sanitizeMetaField(s, maxMetaNameRunes)
+	if clean == "" {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString([]byte(clean))
+}
+
+func decodeHeaderString(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > base64.RawURLEncoding.EncodedLen(maxHeaderMetaBytes) {
+		return ""
+	}
+	data, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil || len(data) == 0 || len(data) > maxHeaderMetaBytes {
+		return ""
+	}
+	return sanitizeMetaField(string(data), maxMetaNameRunes)
 }

@@ -66,6 +66,7 @@ type mobilePrefs struct {
 
 type remoteCredentials struct {
 	ServerURL   string `json:"serverUrl,omitempty"`
+	ServerName  string `json:"serverName,omitempty"`
 	Fingerprint string `json:"fingerprint,omitempty"`
 	Token       string `json:"token,omitempty"`
 	DeviceID    string `json:"deviceId,omitempty"`
@@ -123,9 +124,13 @@ type App struct {
 	exportingNative    atomic.Bool
 	pairErr            string
 	serverURL          string
+	serverName         string
 	fingerprint        string
 	token              string
 	deviceID           string
+	deviceInfo         func() ws.DeviceInfo
+	localDevice        ws.DeviceInfo
+	localDeviceLoading bool
 	pairInput          *ui.Signal[string]
 	connState          connState
 	connErr            string
@@ -137,6 +142,7 @@ type App struct {
 	scannerCam         *ui.Signal[*camera.Camera]
 	scannerOpen        *ui.Signal[bool]
 	secretsMu          sync.Mutex
+	secretsWG          sync.WaitGroup
 	secretsGen         atomic.Uint64
 
 	// 左侧会话抽屉、搜索、工作目录与 Agent 状态。
@@ -386,6 +392,7 @@ func (a *App) initPickerSignals() {
 func (a *App) openSettings() {
 	a.drawerOpen.Set(false)
 	a.closeAllPickers()
+	a.ensureLocalDeviceInfo()
 	if a.router.Path() != "/settings" {
 		a.router.Push("/settings")
 	}
@@ -524,6 +531,7 @@ func (a *App) closeAll() {
 		go func() { _ = cli.Close() }()
 	}
 	a.prefsWG.Wait()
+	a.secretsWG.Wait()
 }
 
 func (a *App) startBootGrace(c *ui.Context) {
@@ -637,6 +645,7 @@ func (a *App) saveCredentials() {
 	}
 	creds := remoteCredentials{
 		ServerURL:   a.serverURL,
+		ServerName:  a.serverName,
 		Fingerprint: a.fingerprint,
 		Token:       a.token,
 		DeviceID:    a.deviceID,
@@ -650,7 +659,7 @@ func (a *App) saveCredentials() {
 		return
 	}
 	gen := a.secretsGen.Add(1)
-	go func() {
+	a.secretsWG.Go(func() {
 		a.secretsMu.Lock()
 		defer a.secretsMu.Unlock()
 		if a.secretsGen.Load() != gen {
@@ -662,7 +671,7 @@ func (a *App) saveCredentials() {
 			!errors.Is(err, errors.ErrUnsupported) {
 			a.post(func() { a.showToast("保存配对凭据失败：" + err.Error()) })
 		}
-	}()
+	})
 }
 
 func (a *App) deleteSavedCredentials() {
@@ -670,14 +679,18 @@ func (a *App) deleteSavedCredentials() {
 		return
 	}
 	gen := a.secretsGen.Add(1)
-	go func() {
+	a.secretsWG.Go(func() {
 		a.secretsMu.Lock()
 		defer a.secretsMu.Unlock()
 		if a.secretsGen.Load() != gen {
 			return
 		}
-		_ = mygo.Secrets.Delete(secretCredsKey)
-	}()
+		if err := mygo.Secrets.Delete(secretCredsKey); err != nil &&
+			!errors.Is(err, mygo.ErrSecretNotFound) &&
+			!errors.Is(err, errors.ErrUnsupported) {
+			a.post(func() { a.showToast("清除配对凭据失败：" + err.Error()) })
+		}
+	})
 }
 
 func (a *App) setThemeSource(src mygo.ThemeSource) {
@@ -751,17 +764,6 @@ func bump(sig *ui.Signal[int]) { kit.Bump(sig) }
 
 func withTimeout() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), requestTimeout)
-}
-
-func mobileDeviceName() string {
-	switch runtime.GOOS {
-	case "ios":
-		return "iPhone / iPad"
-	case "android":
-		return "Android 设备"
-	default:
-		return "移动设备"
-	}
 }
 
 func (a *App) nextLocalChatKey() string {
