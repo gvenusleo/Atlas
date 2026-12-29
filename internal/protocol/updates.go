@@ -264,7 +264,7 @@ type AgentStateUpdate struct {
 	Auth         *AuthChallenge `json:"auth,omitempty"`
 }
 
-// SessionListUpdate 报告同进程内其他连接新建入库、重命名、删除或启停了会话，供订阅方同步列表。
+// SessionListUpdate 通知各连接同步会话列表。整组改名或解散时 SessionID 为空。
 // Running 非空时表示该会话的运行态发生变化（true 开始运行，false 结束运行）。
 type SessionListUpdate struct {
 	SessionID string `json:"sessionId,omitempty"`

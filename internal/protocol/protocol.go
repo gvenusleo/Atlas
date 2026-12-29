@@ -39,6 +39,8 @@ type Service interface {
 	OpenSession(ctx context.Context, req OpenSessionRequest) (OpenSessionResponse, error)
 	// ListSessions 按更新时间倒序列出已保存的会话。
 	ListSessions(ctx context.Context, req ListSessionsRequest) (ListSessionsResponse, error)
+	// OrganizeSession 更新交互会话的整理信息，不改变更新时间。
+	OrganizeSession(ctx context.Context, req OrganizeSessionRequest) error
 	// DeleteSession 删除空闲的会话；会话不存在时不报错。
 	DeleteSession(ctx context.Context, req DeleteSessionRequest) error
 	// CloseSession 取消当前连接对该会话的订阅，不影响正在进行的一轮。会话没有订阅者且
@@ -93,6 +95,19 @@ type Service interface {
 // 实现必须很快返回，不得在里面调用 Service。
 type Subscriber interface {
 	Receive(n Notification)
+}
+
+// SessionOrganizer 由路由层提供。核心在会话内串行提交整理操作和轮次变化，
+// 即使发起连接已经断开，仍能记录该轮的结果。
+type SessionOrganizer interface {
+	SaveSessionOrganization(OrganizeSessionRequest) error
+	RecordSessionRun(string, RunStateUpdate)
+}
+
+// SessionSubscriber 供路由层为内置后端的连接附带共享的整理信息存储。
+type SessionSubscriber struct {
+	Subscriber
+	Organizer SessionOrganizer
 }
 
 // ---- 会话 ----
@@ -188,9 +203,31 @@ type SessionInfo struct {
 	Title        string              `json:"title,omitempty"`
 	UpdatedAt    time.Time           `json:"updatedAt"`
 	Running      bool                `json:"running,omitzero"`
+	Pinned       bool                `json:"pinned,omitzero"`
+	Archived     bool                `json:"archived,omitzero"`
+	Group        string              `json:"group,omitempty"`
+	Unread       bool                `json:"unread,omitzero"`
+	Failed       bool                `json:"failed,omitzero"`
+	ActivityID   string              `json:"activityId,omitempty"`
+	ProjectKey   string              `json:"projectKey,omitempty"`
+	ProjectName  string              `json:"projectName,omitempty"`
+	ProjectCwd   string              `json:"projectCwd,omitempty"`
+	Branch       string              `json:"branch,omitempty"`
 	// Type 与 OwnerID 见 NewSessionRequest。
 	Type    SessionType `json:"type"`
 	OwnerID string      `json:"ownerId,omitempty"`
+}
+
+// OrganizeSessionRequest 仅修改指定字段。Group 为空串时移出组，ReadActivityID
+// 仅在匹配最近一轮结果时清除未读标记。整组改名时省略 SessionID，Group 指定原组名，
+// RenameGroupTo 指定新组名，空串表示解散。
+type OrganizeSessionRequest struct {
+	SessionID      string  `json:"sessionId,omitempty"`
+	Pinned         *bool   `json:"pinned,omitzero"`
+	Archived       *bool   `json:"archived,omitzero"`
+	Group          *string `json:"group,omitzero"`
+	ReadActivityID string  `json:"readActivityId,omitempty"`
+	RenameGroupTo  *string `json:"renameGroupTo,omitzero"`
 }
 
 type DeleteSessionRequest struct {

@@ -1,12 +1,13 @@
 package llm
 
 import (
-	"cmp"
 	"crypto/tls"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"regexp"
+	"strconv"
+	"strings"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	anthshared "github.com/anthropics/anthropic-sdk-go/shared"
@@ -19,6 +20,14 @@ import (
 // overflowText 匹配兼容各家 API 的“上下文超限”错误文字：错误码因厂商而异，文字更通用。
 var overflowText = regexp.MustCompile(`(?i)context[_ ]length|context window|maximum context|` +
 	`(prompt|input) is too long|request_too_large`)
+
+// quotaText 匹配账户余额或配额用尽错误，即使伴随 429 状态码也不应重试。
+var quotaText = regexp.MustCompile(`(?i)insufficient[_ ]quota`)
+
+// retryableText 匹配网关或流内错误帧将限流与上游暂态故障包装进消息的情形（如 429 Too Many Requests）。
+var retryableText = regexp.MustCompile(
+	`(?i)\b(429|502|503|504|529)\b|too[_ ]many[_ ]requests|rate[_ ]limit|overloaded`,
+)
 
 // failure 构造不含内容的失败消息。
 func failure(
@@ -56,7 +65,8 @@ func errorKind(err error) agent.ErrorKind {
 	switch {
 	case isOverflow(api):
 		return agent.ErrorKindContextOverflow
-	case api.Code == "insufficient_quota" || api.Type == "insufficient_quota":
+	case api.Code == "insufficient_quota" || api.Type == "insufficient_quota" ||
+		quotaText.MatchString(api.Message):
 		return ""
 	case retryableStatus(api.StatusCode):
 		return agent.ErrorKindRetryable
@@ -77,6 +87,9 @@ func streamErrorKind(se *openaisse.StreamError) agent.ErrorKind {
 		if overflowText.MatchString(se.Message) {
 			return agent.ErrorKindContextOverflow
 		}
+		if quotaText.MatchString(se.Message) {
+			return ""
+		}
 		return agent.ErrorKindRetryable
 	}
 	e := envelope.Error
@@ -86,17 +99,40 @@ func streamErrorKind(se *openaisse.StreamError) agent.ErrorKind {
 		_ = json.Unmarshal(e.Code, &codeStr)
 		_ = json.Unmarshal(e.Code, &codeNum)
 	}
-	switch {
-	case codeStr == "context_length_exceeded" ||
-		overflowText.MatchString(codeStr+" "+e.Type+" "+e.Message):
-		return agent.ErrorKindContextOverflow
-	case codeStr == "insufficient_quota" || e.Type == "insufficient_quota":
-		return ""
-	case retryableStatus(codeNum):
-		return agent.ErrorKindRetryable
-	default:
-		return cmp.Or(codeKind(codeStr), codeKind(e.Type))
+	if kind := eventErrorKind(codeStr, e.Type, e.Message); kind != "" {
+		return kind
 	}
+	if codeStr == "insufficient_quota" || e.Type == "insufficient_quota" ||
+		quotaText.MatchString(e.Message) {
+		return ""
+	}
+	if retryableStatus(codeNum) {
+		return agent.ErrorKindRetryable
+	}
+	return ""
+}
+
+// eventErrorKind 根据流内错误帧或 response.failed 的错误码、类型与消息分类：
+// 先判上下文超限与配额用尽，再识别标准错误码、数字状态码字符串及代理网关限流文案。
+func eventErrorKind(code, typ, msg string) agent.ErrorKind {
+	combined := code + " " + typ + " " + msg
+	switch {
+	case code == "context_length_exceeded" || overflowText.MatchString(combined):
+		return agent.ErrorKindContextOverflow
+	case code == "insufficient_quota" || typ == "insufficient_quota" ||
+		quotaText.MatchString(combined):
+		return ""
+	case codeKind(code) != "":
+		return codeKind(code)
+	case codeKind(typ) != "":
+		return codeKind(typ)
+	case retryableText.MatchString(combined):
+		return agent.ErrorKindRetryable
+	}
+	if n, err := strconv.Atoi(strings.TrimSpace(code)); err == nil && retryableStatus(n) {
+		return agent.ErrorKindRetryable
+	}
+	return ""
 }
 
 // isOverflow 报告 OpenAI API 错误是否是请求超出了上下文窗口：只看客户端错误，免得把限流误判进来。
@@ -148,7 +184,7 @@ func isAnthropicOverflow(api *anthropic.Error, typ anthshared.ErrorType) bool {
 // codeKind 判断事件流或失败响应里的错误码属于哪一类。
 func codeKind(code string) agent.ErrorKind {
 	switch code {
-	case "server_error", "rate_limit_exceeded":
+	case "server_error", "rate_limit_exceeded", "too_many_requests", "overloaded":
 		return agent.ErrorKindRetryable
 	case "context_length_exceeded":
 		return agent.ErrorKindContextOverflow

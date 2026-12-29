@@ -22,8 +22,9 @@ const listPage = 100
 // 运行、取消、换配置与关闭只对这个连接订阅着的会话有效：会话要先在这个连接上新建或打开。
 // 会话本身由核心持有，卸载或失效之后，连接上的后续请求同样得到 ErrNotFound。
 type conn struct {
-	core *Core
-	sub  protocol.Subscriber
+	core      *Core
+	sub       protocol.Subscriber
+	organizer protocol.SessionOrganizer
 }
 
 // Close 将该连接从 Core 连接表摘除并清理其尚未显式关闭的会话订阅，
@@ -140,6 +141,42 @@ func (c *conn) ListSessions(
 		resp.NextCursor = strconv.FormatInt(last.UpdatedAt.UnixMilli(), 10) + "/" + last.ID
 	}
 	return resp, nil
+}
+
+func (c *conn) OrganizeSession(ctx context.Context, req protocol.OrganizeSessionRequest) error {
+	if c.organizer == nil {
+		return protocol.ErrUnsupported
+	}
+	end, err := c.core.begin()
+	if err != nil {
+		return err
+	}
+	defer end()
+	unlock, err := c.core.lockSession(ctx, req.SessionID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	info, err := c.core.db.Get(ctx, req.SessionID)
+	if err != nil {
+		return mapStoreError(err)
+	}
+	if protocol.SessionType(info.Type) != protocol.SessionInteractive {
+		return protocol.ErrUnsupported
+	}
+	if req.Archived != nil && *req.Archived {
+		if s, err := c.core.lookup(req.SessionID); err == nil {
+			s.runMu.Lock()
+			defer s.runMu.Unlock()
+			s.mu.Lock()
+			active := s.runState.Running || s.hasRunningSubagentLocked()
+			s.mu.Unlock()
+			if active {
+				return protocol.ErrBusy
+			}
+		}
+	}
+	return c.organizer.SaveSessionOrganization(req)
 }
 
 // DeleteSession 删除空闲的会话；会话不存在时什么也不做。

@@ -19,9 +19,9 @@ func (a *App) sessionGroups() {
 	selectedSel := ui.NewSelector(a.nav.selectedSig)
 	groupKeys := ui.NewMemoFunc(func() []string {
 		a.nav.rev.Get()
-		out := make([]string, len(a.nav.groups))
-		for i, g := range a.nav.groups {
-			out[i] = g.key
+		out := make([]string, len(a.nav.sections))
+		for i, g := range a.nav.sections {
+			out[i] = g.Key
 		}
 		return out
 	}, slices.Equal)
@@ -120,23 +120,36 @@ func (a *App) moveGroup(from, gap int) bool {
 	return true
 }
 
+func (a *App) visibleSelection() string {
+	selected := a.nav.selectedSig.Peek()
+	for _, g := range a.nav.sections {
+		if a.nav.collapsed.PeekHas(g.Key) {
+			continue
+		}
+		for _, info := range g.Infos {
+			if info.SessionID == selected {
+				return selected
+			}
+		}
+	}
+	return ""
+}
+
 func (a *App) bindSessionListShortcuts(list ui.Element) {
 	list.OnShortcut(0, ui.KeyEnter, func() {
-		if selected := a.nav.selectedSig.Peek(); selected != "" {
+		if selected := a.visibleSelection(); selected != "" {
 			a.open(selected)
 			a.focusComposer()
 		}
-	}).OnShortcut(ui.Cmd, ui.KeyBackspace, func() {
-		if selected := a.nav.selectedSig.Peek(); selected != "" {
-			a.askDeleteSessionByID(selected)
-		}
-	}).OnShortcut(ui.Cmd, ui.KeyDelete, func() {
-		if selected := a.nav.selectedSig.Peek(); selected != "" {
-			a.askDeleteSessionByID(selected)
-		}
 	})
+	remove := func() {
+		if selected := a.visibleSelection(); selected != "" {
+			a.askDeleteSessionByID(selected)
+		}
+	}
+	list.OnShortcut(ui.Cmd, ui.KeyBackspace, remove).OnShortcut(ui.Cmd, ui.KeyDelete, remove)
 	rename := func() {
-		selected := a.nav.selectedSig.Peek()
+		selected := a.visibleSelection()
 		if selected == "" {
 			return
 		}

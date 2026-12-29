@@ -76,7 +76,10 @@ func New(db *store.DB, opts Options) *Core {
 // Connect 为一个客户端建连接：它订阅的会话的更新都推给 sub。
 func (c *Core) Connect(sub protocol.Subscriber) protocol.Service {
 	cn := &conn{core: c, sub: sub}
-	if sub != nil {
+	if routed, ok := sub.(protocol.SessionSubscriber); ok {
+		cn.sub, cn.organizer = routed.Subscriber, routed.Organizer
+	}
+	if cn.sub != nil {
 		c.mu.Lock()
 		c.conns = append(c.conns, cn)
 		c.mu.Unlock()
@@ -225,6 +228,7 @@ func (c *Core) open(
 		if s, err = c.load(ctx, id); err != nil {
 			return response, err
 		}
+		s.organizer = cn.organizer
 		c.register(s)
 	}
 	options, err := s.options()
@@ -242,6 +246,7 @@ func (c *Core) open(
 func (c *Core) adopt(s *session, cn *conn) protocol.SessionState {
 	// 新会话的标识尚未公布；先登记订阅再将它写进会话表。
 	s.subscribers = []*conn{cn}
+	s.organizer = cn.organizer
 	c.register(s)
 	s.mu.Lock()
 	defer s.mu.Unlock()

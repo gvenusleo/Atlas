@@ -107,19 +107,34 @@ func matchAll(s string, terms []string) bool {
 	return true
 }
 
-// sessionResults 同时匹配会话标题与目录名：标题前缀匹配的在前，其余保持更新时间的倒序。
+// sessionResults 同时匹配会话标题、项目、分支、自定义组、Agent 与目录名：标题前缀匹配的在前，
+// 其余保持更新时间的倒序。
 func (a *App) sessionResults(terms []string) []result {
 	infos := a.launch.infos
+	var navByID map[string]protocol.SessionInfo
 	if infos == nil {
 		infos = a.nav.infos
+	} else if len(a.nav.infos) > 0 {
+		navByID = make(map[string]protocol.SessionInfo, len(a.nav.infos))
+		for _, n := range a.nav.infos {
+			navByID[n.SessionID] = n
+		}
 	}
 	limit := launcherGroup
 	if len(terms) == 0 {
 		limit = launcherRecent
 	}
 	useAgentIcons := a.hasExternalAgents() || kit.HasExternalSession(infos)
-	var first, rest []result
+	var first, rest, archived []result
 	for _, info := range infos {
+		if info.Archived && len(terms) == 0 {
+			continue
+		}
+		if n, ok := navByID[info.SessionID]; ok {
+			info.ProjectName = cmp.Or(info.ProjectName, n.ProjectName)
+			info.Branch = cmp.Or(info.Branch, n.Branch)
+			info.Group = cmp.Or(info.Group, n.Group)
+		}
 		title := cmp.Or(info.Title, "新会话")
 		dir := filepath.Base(info.Cwd)
 		agentName := ""
@@ -128,7 +143,10 @@ func (a *App) sessionResults(terms []string) []result {
 			agentName = a.sessionAgentName(info)
 			hint = agentName + " · " + dir
 		}
-		haystack := strings.ToLower(title + " " + agentName + " " + dir)
+		haystack := strings.ToLower(
+			title + " " + agentName + " " + dir + " " +
+				info.ProjectName + " " + info.Branch + " " + info.Group,
+		)
 		if !matchAll(haystack, terms) {
 			continue
 		}
@@ -140,14 +158,17 @@ func (a *App) sessionResults(terms []string) []result {
 			group: "会话", id: info.SessionID, name: title, hint: hint, trail: ago(info.UpdatedAt),
 			icon: rowIcon, agentIcon: useAgentIcons, run: func() { a.openSession(info) },
 		}
-		if len(terms) > 0 && strings.HasPrefix(strings.ToLower(title), terms[0]) {
+		if info.Archived {
+			r.group = "已归档"
+			archived = append(archived, r)
+		} else if len(terms) > 0 && strings.HasPrefix(strings.ToLower(title), terms[0]) {
 			first = append(first, r)
 		} else {
 			rest = append(rest, r)
 		}
 	}
 	results := slices.Concat(first, rest)
-	return results[:min(len(results), limit)]
+	return slices.Concat(results[:min(len(results), limit)], archived[:min(len(archived), limit)])
 }
 
 // actionResults 列出名称包含全部词的操作；没有输入时是全部。

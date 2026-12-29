@@ -112,12 +112,9 @@ func (s *session) resumePromptQueue() error {
 	}
 	run := s.activateTurn(t, protocol.RunStateUpdate{})
 	update := s.queueChanged()
-	saved := s.saved
 	s.mu.Unlock()
-	s.broadcast(run, update)
-	if saved {
-		s.broadcastListUpdate(new(true))
-	}
+	s.publishRun(run)
+	s.broadcast(update)
 	s.runMu.Unlock()
 	if subChanged {
 		s.publishSubagentDirty()

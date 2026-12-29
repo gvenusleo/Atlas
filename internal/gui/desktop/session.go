@@ -84,6 +84,7 @@ func (a *App) openSession(info protocol.SessionInfo) bool {
 	if ch := a.chats[id]; ch != nil {
 		ch.unread = false
 		a.setCurrent(ch)
+		a.readCurrentActivity()
 		a.bumpNav()
 		a.evictIdleChats()
 		if ch.cwdGone && !ch.loading { // 目录可能已经恢复，重新打开一次
@@ -234,6 +235,8 @@ func (a *App) finishOpen(
 	if a.current != ch {
 		a.markChatIdle(ch)
 		a.evictIdleChats()
+	} else if historyErr == nil {
+		a.readCurrentActivity()
 	}
 }
 
@@ -484,13 +487,6 @@ func (a *App) setSessionInfoRunning(id string, running bool) bool {
 	}
 	changed := a.nav.infos[i].Running != running
 	a.nav.infos[i].Running = running
-	for gi := range a.nav.groups {
-		for ii := range a.nav.groups[gi].infos {
-			if a.nav.groups[gi].infos[ii].SessionID == id {
-				a.nav.groups[gi].infos[ii].Running = running
-			}
-		}
-	}
 	if changed {
 		a.bumpNav()
 	}
@@ -566,7 +562,17 @@ func (a *App) applySessionList(list sessionList, emptied map[string]bool) bool {
 			added = append(added, g.key)
 		}
 	}
+	customGroups := make(map[string]bool)
+	for _, name := range kit.CustomGroups(list.infos) {
+		customGroups[name] = true
+	}
 	collapsed = slices.DeleteFunc(collapsed, func(key string) bool {
+		if name, ok := strings.CutPrefix(key, viewFoldPrefix+"group:"); ok {
+			return !customGroups[name]
+		}
+		if strings.HasPrefix(key, viewFoldPrefix) {
+			return false
+		}
 		_, ok := byKey[key]
 		return emptied[key] || !ok && canClearGroupFold(list, key)
 	})
@@ -585,6 +591,7 @@ func (a *App) applySessionList(list sessionList, emptied map[string]bool) bool {
 	setSig(a.errSig, "")
 	a.nav.infos, a.nav.groups, a.nav.listed = list.infos, ordered, true
 	a.bumpNav()
+	a.readCurrentActivity()
 	return changed || a.nav.groupSaveRetry
 }
 
@@ -677,15 +684,16 @@ type groupDeletion struct {
 	removeOnlyCount int
 }
 
-func (a *App) askDeleteGroup(g group) {
-	if len(a.dialog.groupDelete.ids) > 0 || len(g.infos) == 0 {
+func (a *App) askDeleteGroup(g kit.SidebarGroup) {
+	if !g.Project || a.prefs.Sidebar.Filter != "" || len(g.Infos) == 0 ||
+		len(a.dialog.groupDelete.ids) > 0 {
 		return
 	}
-	ids := make([]string, 0, len(g.infos))
+	ids := make([]string, 0, len(g.Infos))
 	localOnly := make(map[string]bool)
 	cwds := make(map[string]struct{})
 	removeOnly := 0
-	for _, info := range g.infos {
+	for _, info := range g.Infos {
 		ids = append(ids, info.SessionID)
 		cwds[info.Cwd] = struct{}{}
 		if info.AgentID != "" && !info.Capabilities.Delete {
@@ -694,7 +702,7 @@ func (a *App) askDeleteGroup(g group) {
 		}
 	}
 	a.dialog.groupDelete = groupDeletion{
-		title: g.title, ids: ids, localOnly: localOnly,
+		title: g.Title, ids: ids, localOnly: localOnly,
 		cwdCount: len(cwds), removeOnlyCount: removeOnly,
 	}
 	bump(a.dialog.groupDeleteRev)

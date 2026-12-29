@@ -452,9 +452,6 @@ func (c *Client) DeleteSession(ctx context.Context, remoteID string) error {
 		s.mu.Unlock()
 		c.forgetSession(remoteID, s)
 	}
-	if c.opts.OnSessionRemoved != nil {
-		c.opts.OnSessionRemoved(remoteID)
-	}
 	return nil
 }
 

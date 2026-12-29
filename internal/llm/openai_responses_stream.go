@@ -64,7 +64,8 @@ func responsesStream(client openai.Client, modelID string) agent.StreamFn {
 					"流结束但未收到终态事件", agent.ErrorKindRetryable)
 			}
 			text := cmp.Or(detail.text, detail.code)
-			return failure(modelID, agent.StopReasonError, text, codeKind(detail.code))
+			return failure(modelID, agent.StopReasonError, text,
+				eventErrorKind(detail.code, "", detail.text))
 		}
 		return messageOf(*final, modelID)
 	}

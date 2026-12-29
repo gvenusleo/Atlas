@@ -34,6 +34,7 @@ Atlas 的会话核心只有一组对外接口 `protocol.Service`。桌面 GUI �
 | 计划（plan） | Agent 在会话中推送的结构化步骤清单或 Markdown 计划，支持按标识更新与移除 |
 | 定时任务 | 保存在 `schedule.json` 中的预设，由 `schedule` 读写、桌面端驱动，到点在指定目录新建内置任务会话并发送内容 |
 | 会话类型 | 创建后不变：`interactive` 为用户发起的交互会话，`scheduled` 为定时任务触发的任务会话（带属主 `ownerId`），`subagent` 为由内置主会话异步派发的子代理会话（属主 `ownerId` 为父会话标识） |
+| 会话整理 | 按完整会话标识保存的置顶、归档、单层自定义组和最近一轮的未读、异常标记。自定义组允许跨项目，每个会话最多归入一组 |
 | 检查器 / 启动器 | 检查器是主区右侧承载子代理、更改、文件与终端的本地面板；启动器是全局搜索会话、操作与文件的面板 |
 | 旁白（side chat） | 绑定在当前会话内存态的只读多轮并行对话，基于主会话上下文快照运行，不写入主历史与数据库 |
 | 子代理（subagent） | 归属内置主会话的异步后台子会话（`session_type = "subagent"`），拥有独立上下文与持久化历史，完成后按事件驱动自动向父会话投递回报与唤醒 |
@@ -74,7 +75,7 @@ cmd/icon ────── 生成应用图标与托盘图标的独立开发工�
 | `cmd/atlas-cli` | 独立轻量 CLI 入口（产物 `atlas`，禁止依赖 `mygo`/`gui`），提供 `history` 只读回查与 `version`，预留 `acp`、`ws` 扩展 |
 | `cmd/icon` | 独立开发工具，生成应用图标与托盘图标资源 |
 | `protocol` | 对外接口（`Service`、`Subscriber`）与请求、响应、更新、能力、错误类型；只有数据定义，不依赖其他内部包 |
-| `hub` | 实现 `protocol.Service`，按会话归属在 `core` 与外部 `acpclient` 实例间路由，聚合会话列表、维护本地 ACP 会话索引并支持外部 Agent 配置热更新 |
+| `hub` | 实现 `protocol.Service`，按会话归属在 `core` 与外部 `acpclient` 实例间路由，聚合会话列表、统一管理内置和外部会话的整理信息、维护本地 ACP 会话索引并支持外部 Agent 配置热更新 |
 | `acpclient` | 基于 `github.com/coder/acp-go-sdk` 的 ACP 客户端，托管单个外部 Agent 子进程、执行自动批准与本地 `next_turn` 队列，并将 ACP 协议与事件映射为 `protocol` |
 | `core` | 实现 `protocol.Service`，内置会话运行时数据的唯一权威，负责会话生命周期、并发协调、持久化编排、事件到更新的转换与模型解析；不感知外部 Agent |
 | `agent` | 消息与工具抽象、单轮执行循环、批处理工具结果折叠、增量压缩、`Fold` 规则与消息编解码；无状态，不做 IO，不感知具体工具 |
@@ -94,6 +95,13 @@ cmd/icon ────── 生成应用图标与托盘图标的独立开发工�
 | `ws` | 远程 WebSocket 服务端与客户端适配包，负责在 `protocol` 与 JSON/WebSocket 线上格式之间转换，并扩展纯 WS 工作区只读 RPC（`workspace.list/tree/search/read/changes/diff/branches/has_repos`）与 Per-Message Deflate 传输压缩，以及受同一鉴权保护的只读文件流式下载端点（`GET /file`），提供自签名 ECDSA TLS 证书与 SHA-256 指纹钉扎、一次性配对码换取单设备 Bearer 令牌（`/pair`）及设备撤销踢线；仅依赖 `protocol`、`workspace`、标准库与 WebSocket 库，客户端实现 `protocol.Service` |
 
 ## 核心数据流转
+
+### 会话列表与整理
+
+- `ListSessions` 的交互会话快照包含整理信息。`OrganizeSession` 按字段更新，持久化后通过 `SessionListUpdate` 通知各端刷新。置顶、归档与分组不改变会话更新时间，不调用外部 Agent 的删除接口，也不处理工作树。运行中禁止归档。
+- 一轮结束后记录未读与异常，客户端查看结果后确认已读。两端共享同一份标记，重新连接时从快照恢复。定时任务和子代理仍通过各自的入口查看。
+- 桌面端与 `ws` 服务端复用 `workspace` 的仓库与工作树识别逻辑，移动端直接使用服务端返回的项目归属和分支。普通目录按工作目录归组。
+- `gui/kit` 根据会话快照生成分组、筛选结果和详情摘要。分组方式、排序、显示密度和折叠偏好由各端独立保存，临时筛选不改变手动顺序。归档会话可单独查看、搜索和恢复。
 
 ### 一轮的时序
 
@@ -208,6 +216,7 @@ SQLite 表结构、索引与约束以 [internal/store/schema.go](../internal/sto
 | `settings.json`、`auth.json` | `config`（`core` 只读，`gui` 设置页保存） | 模型服务、默认模型与思考深度、全局 `cache_ttl_seconds` 与 `subagent_max_requests`、API Key 凭据 |
 | `agents.json` | `config`（`hub` 只读，`gui` 设置页保存，权限 `0o600`） | 外部 ACP Agent 配置列表（标识、名称、命令、参数、环境变量、启停）与默认 Agent |
 | `acp-sessions.json` | `hub` | 已使用或已同步的外部 ACP 会话本地索引（标识、归属 Agent、目录、标题、更新时间与可重载标记） |
+| `session-organization.json` | `hub` | 内置与外部交互会话的置顶、归档、自定义组与最近一轮未读、异常标记 |
 | `AGENTS.md` | `systemprompt` 读取，`gui` 全局指令页保存 | 对内置 Atlas 会话生效的全局系统提示词 |
 | `gui.json` | 仅 `gui` | 界面主题、配色、字体、工作树目录、托盘、侧栏分组、更改面板视图与远程访问监听偏好 |
 | `schedule.json` | `schedule`（由 `gui` 驱动） | 定时任务配置；损坏时改名备份而不阻止启动 |

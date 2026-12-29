@@ -275,6 +275,9 @@ func (s *Server) DisconnectDevice(deviceID string) {
 	for _, dl := range dlTargets {
 		dl.cancel()
 	}
+	if len(targets) > 0 {
+		s.emitChange()
+	}
 }
 
 // Status 返回当前服务端状态快照。
@@ -284,14 +287,18 @@ func (s *Server) Status() ServerStatus {
 	addr := s.addr
 	tlsOn := s.tlsOn
 	fp := s.fingerprint
-	clients := len(s.conns)
+	clients := 0
 	var online map[string]int
-	if clients > 0 {
-		online = make(map[string]int)
-		for c := range s.conns {
-			if c.deviceID != "" {
-				online[c.deviceID]++
+	for c := range s.conns {
+		if c.closed.Load() {
+			continue
+		}
+		clients++
+		if c.deviceID != "" {
+			if online == nil {
+				online = make(map[string]int)
 			}
+			online[c.deviceID]++
 		}
 	}
 	s.mu.Unlock()
@@ -637,7 +644,7 @@ func (c *serverConn) dispatch(
 	ctx context.Context, method string, params jsontext.Value,
 ) (any, error) {
 	switch method {
-	case methodSessionNew, methodSessionOpen, methodSessionList,
+	case methodSessionNew, methodSessionOpen, methodSessionList, methodSessionOrganize,
 		methodSessionDelete, methodSessionClose, methodSessionRename:
 		return c.dispatchSession(ctx, method, params)
 	case methodPromptSend, methodPromptQueueUpdate, methodPromptQueueDelete,
@@ -692,7 +699,16 @@ func (c *serverConn) dispatchSession(
 		})
 	case methodSessionList:
 		return decodeAndCall(params, func(in protocol.ListSessionsRequest) (any, error) {
-			return c.svc.ListSessions(ctx, in)
+			out, err := c.svc.ListSessions(ctx, in)
+			if err == nil && in.All && in.OwnerID == "" &&
+				(in.Type == "" || in.Type == protocol.SessionInteractive) {
+				populateSessionProjects(ctx, out.Sessions)
+			}
+			return out, err
+		})
+	case methodSessionOrganize:
+		return decodeAndCall(params, func(in protocol.OrganizeSessionRequest) (any, error) {
+			return nil, c.svc.OrganizeSession(ctx, in)
 		})
 	case methodSessionDelete:
 		return decodeAndCall(params, func(in protocol.DeleteSessionRequest) (any, error) {

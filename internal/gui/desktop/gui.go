@@ -369,7 +369,11 @@ func (a *App) syncSelectedSession() {
 	setSig(a.nav.selectedSig, sel)
 }
 
-func (a *App) bumpNav()      { bump(a.nav.rev) }
+func (a *App) bumpNav() {
+	a.nav.sections = a.prefs.Sidebar.Groups(a.nav.infos, a.prefs.SessionGroupOrder, a.now())
+	bump(a.nav.rev)
+}
+
 func (a *App) bumpAgents()   { bump(a.agentsRev) }
 func (a *App) bumpTasks()    { bump(a.tasksRev) }
 func (a *App) bumpSettings() { bump(a.settingsRev) }
@@ -545,7 +549,9 @@ func (a *App) Receive(n protocol.Notification) {
 				return
 			}
 			if u, ok := n.Update.(protocol.RunStateUpdate); ok {
-				a.setSessionInfoRunning(n.SessionID, u.Running)
+				if !a.setSessionInfoRunning(n.SessionID, u.Running) || !u.Running {
+					a.refresh()
+				}
 			}
 			return
 		}
@@ -585,8 +591,11 @@ func (a *App) applyAgentStateUpdate(u protocol.AgentStateUpdate) {
 	}
 	a.bumpAgents()
 	a.bumpSettings()
-	if u.Status == protocol.AgentReady {
+	switch u.Status {
+	case protocol.AgentReady:
 		a.onAgentReadyForQuota(u.AgentID)
+	case protocol.AgentDisconnected, protocol.AgentError:
+		a.refresh()
 	}
 }
 
@@ -623,7 +632,6 @@ func (a *App) applyNotification(ch *chat, n protocol.Notification) {
 			ch.recoverQueue()
 		}
 		a.setSessionInfoRunning(ch.id, u.Running || ch.hasRunningSubagent())
-		a.bumpNav()
 		if u.Invalidated {
 			a.askReopen(ch)
 		}
@@ -631,8 +639,8 @@ func (a *App) applyNotification(ch *chat, n protocol.Notification) {
 			a.markAgentQuotaDirty(ch.agentID)
 		}
 		if !u.Running {
-			// 普通会话出错时侧栏已经有红点。任务会话出错也标为未读。
-			ch.unread = ch != a.current && (ch.err == "" || ch.job != nil)
+			// 定时任务的状态点仅在本地维护，交互会话以列表快照为准。
+			ch.unread = ch.job != nil && ch != a.current
 			if ch != a.current {
 				a.markChatIdle(ch)
 			}

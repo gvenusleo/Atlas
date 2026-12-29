@@ -41,7 +41,7 @@ func messageOf(r responses.Response, model string) agent.AssistantMessage {
 	}
 	msg.StopReason, msg.ErrorMessage = stopOf(r, msg.Content)
 	if r.Status == responses.ResponseStatusFailed {
-		msg.ErrorKind = codeKind(string(r.Error.Code))
+		msg.ErrorKind = eventErrorKind(string(r.Error.Code), "", r.Error.Message)
 	}
 	return msg
 }

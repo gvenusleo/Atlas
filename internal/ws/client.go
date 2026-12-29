@@ -399,6 +399,10 @@ func (c *Client) ListSessions(
 	return out, err
 }
 
+func (c *Client) OrganizeSession(ctx context.Context, req protocol.OrganizeSessionRequest) error {
+	return c.call(ctx, methodSessionOrganize, req, nil)
+}
+
 func (c *Client) DeleteSession(ctx context.Context, req protocol.DeleteSessionRequest) error {
 	return c.call(ctx, methodSessionDelete, req, nil)
 }

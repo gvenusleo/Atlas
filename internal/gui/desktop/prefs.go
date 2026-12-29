@@ -12,6 +12,7 @@ import (
 
 	"github.com/egoist/mygo"
 
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/ws"
 )
 
@@ -21,6 +22,8 @@ import (
 const prefsFile = "gui.json"
 
 const (
+	sidebarPrefsKey   = "sidebar"
+	viewFoldPrefix    = "view:"
 	groupOrderKey     = "session_group_order"
 	groupCollapsedKey = "session_group_collapsed"
 	diffPrefsKey      = "diff"
@@ -58,6 +61,7 @@ type prefs struct {
 	CodeFont              string           `json:"code_font,omitempty"`
 	HideTray              bool             `json:"hide_tray,omitzero"`
 	WorktreeDir           string           `json:"worktree_dir,omitempty"`
+	Sidebar               kit.SidebarView  `json:"sidebar,omitzero"`
 	SessionGroupOrder     []string         `json:"session_group_order,omitempty"`
 	SessionGroupCollapsed []string         `json:"session_group_collapsed,omitempty"`
 	Diff                  diffPrefs        `json:"diff,omitzero"`
@@ -83,6 +87,12 @@ func loadPrefs(dir string) prefs {
 				delete(fields, key)
 			}
 		}
+		if value, ok := fields[sidebarPrefsKey]; ok {
+			var v kit.SidebarView
+			if json.Unmarshal(value, &v) != nil {
+				delete(fields, sidebarPrefsKey)
+			}
+		}
 		if value, ok := fields[diffPrefsKey]; ok {
 			var d diffPrefs
 			if json.Unmarshal(value, &d) != nil {
@@ -104,16 +114,17 @@ func loadPrefs(dir string) prefs {
 	if p.Theme != mygo.ThemeLight && p.Theme != mygo.ThemeDark {
 		p.Theme = ""
 	}
-	p.SessionGroupOrder = validGroupPaths(p.SessionGroupOrder)
-	p.SessionGroupCollapsed = validGroupPaths(p.SessionGroupCollapsed)
+	p.SessionGroupOrder = validGroupPaths(p.SessionGroupOrder, false)
+	p.SessionGroupCollapsed = validGroupPaths(p.SessionGroupCollapsed, true)
 	return p
 }
 
-// validGroupPaths 保留普通目录和带类型的 Git 公共目录标识。
-func validGroupPaths(paths []string) []string {
+// 非项目组只保存折叠偏好，不参与目录迁移与排序。
+func validGroupPaths(paths []string, folds bool) []string {
 	seen := make(map[string]bool, len(paths))
 	return slices.DeleteFunc(paths, func(path string) bool {
-		if seen[path] || !filepath.IsAbs(strings.TrimPrefix(path, repositoryGroupPrefix)) {
+		view := folds && strings.HasPrefix(path, viewFoldPrefix)
+		if seen[path] || !view && !filepath.IsAbs(strings.TrimPrefix(path, repositoryGroupPrefix)) {
 			return true
 		}
 		seen[path] = true

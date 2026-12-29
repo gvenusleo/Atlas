@@ -56,24 +56,24 @@ type chatSession struct {
 	reconnecting    bool
 	authenticating  bool
 
-	used        uint64
-	epoch       uint64
-	historyEnd  int64
-	starts      int
-	saved       bool
-	starting    bool
-	loading     bool
-	paging      bool
-	pagingErr   string
-	ready       bool
-	invalidated bool
-	sending     bool
-	resuming    bool
-	choosing    bool
-	unread      bool
-	err         string
-	retryNote   string
-	lastRunText string
+	used         uint64
+	epoch        uint64
+	historyEnd   int64
+	starts       int
+	saved        bool
+	starting     bool
+	loading      bool
+	paging       bool
+	pagingErr    string
+	ready        bool
+	invalidated  bool
+	sending      bool
+	resuming     bool
+	choosing     bool
+	readActivity string
+	err          string
+	retryNote    string
+	lastRunText  string
 
 	caps         protocol.SessionCapabilities
 	options      []protocol.ConfigOption
@@ -143,6 +143,7 @@ func (a *App) newChatSession(id string, info protocol.SessionInfo) *chatSession 
 }
 
 func (ch *chatSession) resetInFlight() {
+	ch.readActivity = ""
 	ch.ready = false
 	ch.starting = false
 	ch.loading = false
@@ -525,10 +526,6 @@ func (a *App) openSessionInfo(info protocol.SessionInfo) {
 		a.closeUnusedDraft(a.current)
 	}
 	ch := a.ensureChat(info.SessionID, info)
-	if ch.unread {
-		ch.unread = false
-		bump(a.sessionsRev)
-	}
 	alreadyOpen := a.current == ch && ch.ready && !ch.loading && !ch.invalidated
 	a.current = ch
 	a.reconcileInspectorTab(ch)
@@ -538,6 +535,8 @@ func (a *App) openSessionInfo(info protocol.SessionInfo) {
 	a.evictIdleChats()
 	if !alreadyOpen {
 		a.openSavedChat(ch)
+	} else {
+		a.confirmCurrentRead()
 	}
 }
 
@@ -626,6 +625,9 @@ func (a *App) openSavedChat(ch *chatSession) {
 			ch.pending = nil
 			for _, n := range pending {
 				a.handleNotification(n)
+			}
+			if histErr == nil && a.current == ch {
+				a.confirmCurrentRead()
 			}
 			bump(ch.rev)
 		})
@@ -823,6 +825,9 @@ func (a *App) applySessionListUpdate(u protocol.SessionListUpdate) {
 			a.menuOpen.Set(false)
 			a.menuSessionID = ""
 		}
+		if a.groupSessionID == u.SessionID {
+			a.groupFormOpen.Set(false)
+		}
 		if a.renameID == u.SessionID {
 			a.renameOpen.Set(false)
 			a.renameID = ""
@@ -935,9 +940,6 @@ func (a *App) applyRunStateUpdate(ch *chatSession, u protocol.RunStateUpdate) {
 			ch.err = u.Error
 		}
 		if wasRunning && !u.Running {
-			if a.current != ch {
-				ch.unread = true
-			}
 			if ch.agentID != "" {
 				a.markAgentQuotaDirty(ch.agentID)
 			}

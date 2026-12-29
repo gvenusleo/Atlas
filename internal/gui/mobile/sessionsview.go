@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/plugins/loading"
 	s "github.com/egoist/mygo/style"
@@ -68,6 +69,7 @@ func (a *App) drawerOverlay() {
 				s.Padding(kit.Space2, 0, 0, 0),
 			).Children(func() {
 				a.drawerEntries()
+				a.sidebarControls()
 				a.drawerSessionList()
 				a.drawerFooter()
 			})
@@ -171,15 +173,23 @@ func (a *App) sessionsListContent() {
 	showLoading := delayedFlag(
 		c, func() bool { return a.currentSessionsListMode() == modeLoading }, mLoadingDelay,
 	)
-	groupsMemo := ui.NewMemoFunc(func() []workspaceGroup {
+	day := ui.NewMemo(func() string {
+		a.clockTick.Get()
+		return time.Now().Format(time.DateOnly)
+	})
+	groupsMemo := ui.NewMemoFunc(func() []kit.SidebarGroup {
 		a.sessionsRev.Get()
-		return a.groupedSessions()
+		v := a.sidebar.Get()
+		if v.Mode == kit.ByTime {
+			day.Get()
+		}
+		return v.Groups(a.sessions, a.prefs.ProjectOrder, time.Now())
 	}, nil)
 	groupKeys := ui.NewMemoFunc(func() []string {
 		gs := groupsMemo.Get()
 		keys := make([]string, len(gs))
 		for i, g := range gs {
-			keys[i] = g.cwd
+			keys[i] = g.Key
 		}
 		return keys
 	}, slices.Equal)
@@ -211,11 +221,57 @@ func (a *App) sessionsListContent() {
 			})
 		case modeList:
 			ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space2), mPageFadeAttr).Children(func() {
-				ui.For(groupKeys, func(cwd string) string { return cwd }, func(cwd string) {
-					a.drawerWorkspaceGroup(cwd, groupsMemo)
+				ui.For(groupKeys, func(key string) string { return key }, func(key string) {
+					a.drawerGroup(key, groupsMemo)
+				})
+				ui.Show(func() bool { return len(groupKeys.Get()) == 0 }, func() {
+					a.drawerFilteredEmpty()
 				})
 				a.sessionsListErrorBar()
 			})
+		}
+	})
+}
+
+func (a *App) drawerFilteredEmpty() {
+	ui.DynamicOn(func() string {
+		a.sessionsRev.Get()
+		if filter := a.sidebar.Get().Filter; filter != "" {
+			return filter
+		}
+		if kit.HasArchived(a.sessions) {
+			return "archived-only"
+		}
+		return ""
+	}, func(state string) {
+		switch state {
+		case "archived-only":
+			kit.PanelEmpty(
+				nil, "没有活跃会话", "所有会话均已归档", mIconLG, mBodySize, mCaptionSize,
+				func() {
+					mSegmentButton(kit.BtnSecondary, nil, "查看已归档", false, func() {
+						a.setSidebarFilter(kit.FilterArchived)
+					})
+				},
+			)
+		case kit.FilterArchived:
+			kit.PanelEmpty(
+				nil, "没有已归档的会话", "", mIconLG, mBodySize, mCaptionSize,
+				func() {
+					mSegmentButton(kit.BtnSecondary, nil, "返回全部会话", false, func() {
+						a.setSidebarFilter("")
+					})
+				},
+			)
+		default:
+			kit.PanelEmpty(
+				nil, "没有符合条件的会话", "", mIconLG, mBodySize, mCaptionSize,
+				func() {
+					mSegmentButton(kit.BtnSecondary, nil, "清除筛选", false, func() {
+						a.setSidebarFilter("")
+					})
+				},
+			)
 		}
 	})
 }
@@ -265,61 +321,48 @@ func (a *App) sessionsListErrorBar() {
 	})
 }
 
-func (a *App) drawerWorkspaceGroup(cwd string, groupsMemo *ui.Memo[[]workspaceGroup]) {
-	findGroup := func() (workspaceGroup, bool) {
-		for _, g := range groupsMemo.Get() {
-			if g.cwd == cwd {
-				return g, true
+func (a *App) drawerGroup(key string, groups *ui.Memo[[]kit.SidebarGroup]) {
+	findGroup := func() kit.SidebarGroup {
+		for _, g := range groups.Get() {
+			if g.Key == key {
+				return g
 			}
 		}
-		return workspaceGroup{}, false
+		return kit.SidebarGroup{}
 	}
-	open := ui.NewSignal(!a.collapsedGroups.PeekHas(cwd))
+	open := ui.NewSignal(!a.collapsedFor(a.sidebar.Peek()).PeekHas(key))
 	ui.Watch(func() bool {
-		return !a.collapsedGroups.Has(cwd)
-	}, func(want, _ bool) {
-		if open.Peek() != want {
-			open.Set(want)
-		}
-	})
-	ui.Column().Key(cwd).Style(s.Width(s.Fill)).Children(func() {
-		co := ui.CollapsibleBase(open)
-		a.drawerGroupTrigger(co.Trigger, cwd, open, findGroup)
-		co.Panel(func(panel ui.Element) {
-			panel.Style(s.NoShrink(true), kit.CollapsiblePanelAttr)
-			a.drawerGroupRows(cwd, findGroup)
+		return !a.collapsedFor(a.sidebar.Get()).Has(key)
+	}, func(want, _ bool) { open.Set(want) })
+	ui.Column().Key(key).Style(s.Width(s.Fill)).Children(func() {
+		ui.DynamicOn(func() bool { return findGroup().Title != "" }, func(hasTitle bool) {
+			if !hasTitle {
+				a.drawerGroupRows(findGroup)
+				return
+			}
+			co := ui.CollapsibleBase(open)
+			a.drawerGroupTrigger(co.Trigger, key, open, findGroup)
+			co.Panel(func(panel ui.Element) {
+				panel.Style(s.NoShrink(true), kit.CollapsiblePanelAttr)
+				a.drawerGroupRows(findGroup)
+			})
 		})
 	})
 }
 
 func (a *App) drawerGroupTrigger(
-	trigger ui.Element, cwd string, open *ui.Signal[bool],
-	findGroup func() (workspaceGroup, bool),
+	trigger ui.Element, key string, open *ui.Signal[bool], findGroup func() kit.SidebarGroup,
 ) {
-	groupTitle := func() string {
-		if g, ok := findGroup(); ok {
-			return cmp.Or(g.title, kit.DirShortName(cwd))
-		}
-		return kit.DirShortName(cwd)
-	}
 	headerText := func() string {
-		t := groupTitle()
+		g := findGroup()
 		if !open.Get() {
-			if g, ok := findGroup(); ok {
-				return t + " · " + strconv.Itoa(len(g.sessions))
-			}
+			return g.Title + " · " + strconv.Itoa(len(g.Infos))
 		}
-		return t
+		return g.Title
 	}
-	trigger.Label(func() string { return "切换分组 " + groupTitle() }).
-		OnChange(func() {
-			a.setGroupCollapsed(cwd, !open.Peek())
-		}).
-		OnLongPress(func() {
-			if g, ok := findGroup(); ok {
-				a.openGroupMenu(g, !open.Peek())
-			}
-		}).
+	trigger.Label(func() string { return "切换分组 " + findGroup().Title }).
+		OnChange(func() { a.setGroupCollapsed(key, !open.Peek()) }).
+		OnLongPress(func() { a.openGroupMenu(findGroup(), !open.Peek()) }).
 		Style(
 			s.Width(s.Fill), s.MinHeight(mGroupHeaderH), s.Padding(kit.Space1, kit.Space2),
 			s.Radius(kit.RadiusSM), s.Direction(s.Horizontal),
@@ -332,6 +375,9 @@ func (a *App) drawerGroupTrigger(
 			s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
 			s.Grow(1), s.MinWidth(0),
 		)
+		ui.Show(func() bool { return !open.Get() }, func() {
+			ui.Dynamic(func() { collapsedSummary(findGroup()) })
+		})
 		ui.Icon(kit.ChevronIcon).Style(
 			s.FontSize(kit.IconSM), s.TextColor(s.Palette.TextMuted),
 			kit.ChevronAnimAttr,
@@ -345,54 +391,92 @@ func (a *App) drawerGroupTrigger(
 	})
 }
 
-func (a *App) drawerGroupRows(cwd string, findGroup func() (workspaceGroup, bool)) {
-	ui.Dynamic(func() {
-		g, ok := findGroup()
-		if !ok {
-			return
-		}
-		expanded := a.expandedGroups.Has(cwd)
+func (a *App) drawerGroupRows(findGroup func() kit.SidebarGroup) {
+	pages := ui.NewSignal(0)
+	visibleIDs := ui.NewMemoFunc(func() []string {
+		g := findGroup()
 		selectedID := ""
-		if len(g.sessions) > kit.GroupSessionLimit && !expanded {
-			if ch := a.currentSig.Get(); ch != nil {
-				selectedID = ch.id
-			}
+		if ch := a.currentSig.Get(); ch != nil {
+			selectedID = ch.id
 		}
-		showAgents := a.hasExternalAgents() || kit.HasExternalSession(a.sessions)
-		list := kit.VisibleGroupSessions(g.sessions, selectedID, expanded)
-		for _, info := range list {
-			a.sessionRow(info, showAgents)
+		list := kit.SidebarPage(g.Infos, selectedID, pages.Get())
+		ids := make([]string, len(list))
+		for i, info := range list {
+			ids[i] = info.SessionID
 		}
-		if len(g.sessions) > kit.GroupSessionLimit {
-			hidden := len(g.sessions) - len(list)
-			label := "收起"
-			if !expanded && hidden > 0 {
-				label = fmt.Sprintf("显示更多（%d）", hidden)
-			}
-			ui.ButtonBase().Label(label).OnClick(func() {
-				a.expandedGroups.Toggle(cwd)
-			}).Style(
-				s.Width(s.Fill), s.MinHeight(mDrawerRowH), s.Padding(kit.Space1, kit.Space2),
-				s.Radius(kit.RadiusSM), s.Justify(s.Start), s.Align(s.Center),
-				s.Hover(s.Background(kit.TokenFillHover)),
-				s.Pressed(s.Background(kit.TokenFillPressed)),
-			).Children(func() {
-				ui.Text(label).Style(s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted))
+		return ids
+	}, slices.Equal)
+	ui.For(visibleIDs, func(id string) string { return id }, func(id string) {
+		a.sessionRow(id)
+	})
+	canMore := func() bool {
+		return len(findGroup().Infos) > len(visibleIDs.Get())
+	}
+	canCollapse := func() bool {
+		return pages.Get() > 0 && len(findGroup().Infos) > kit.GroupSessionLimit
+	}
+	ui.Show(func() bool { return canMore() || canCollapse() }, func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+			ui.Show(canMore, func() {
+				label := func() string {
+					if hidden := len(findGroup().Infos) - len(visibleIDs.Get()); hidden > 0 {
+						return fmt.Sprintf("显示更多（%d）", hidden)
+					}
+					return "显示更多"
+				}
+				mCompactButton(kit.BtnGhost, nil, label, false, func() { bump(pages) })
 			})
-		}
+			ui.Show(canCollapse, func() {
+				mCompactButton(kit.BtnGhost, nil, "收起", false, func() { pages.Set(0) })
+			})
+		})
 	})
 }
 
-func (a *App) sessionRow(info protocol.SessionInfo, showAgents bool) {
-	title := cmp.Or(strings.TrimSpace(info.Title), "新会话")
+func (a *App) sessionRow(id string) {
+	infoFn := func() (protocol.SessionInfo, bool) {
+		a.sessionsRev.Get()
+		return a.findSessionInfo(id)
+	}
+	titleFn := func() string {
+		info, _ := infoFn()
+		return cmp.Or(strings.TrimSpace(info.Title), "新会话")
+	}
+	detailFn := func() string {
+		info, ok := infoFn()
+		if !ok {
+			return ""
+		}
+		return a.sidebar.Get().Detail(info)
+	}
 	isActive := func() bool {
 		ch := a.currentSig.Get()
-		return ch != nil && ch.id == info.SessionID
+		return ch != nil && ch.id == id
 	}
-	ui.ButtonBase().Key(info.SessionID).
-		OnClick(func() { a.openSessionInfo(info) }).
-		OnLongPress(func() { a.openSessionMenu(info) }).
-		Label(title).
+	type agentIconKey struct {
+		show      bool
+		agentID   string
+		agentName string
+	}
+	agentIconFn := func() agentIconKey {
+		info, ok := infoFn()
+		if !ok || !(a.hasExternalAgents() || kit.HasExternalSession(a.sessions)) {
+			return agentIconKey{}
+		}
+		return agentIconKey{show: true, agentID: info.AgentID, agentName: info.AgentName}
+	}
+	ui.ButtonBase().Key(id).
+		OnClick(func() {
+			if info, ok := a.findSessionInfo(id); ok {
+				a.openSessionInfo(info)
+			}
+		}).
+		OnLongPress(func() {
+			if info, ok := a.findSessionInfo(id); ok {
+				a.openSessionMenu(info)
+			}
+		}).
+		Label(titleFn).
 		Style(
 			s.Width(s.Fill), s.MinHeight(mDrawerRowH), s.Padding(kit.Space1, kit.Space2),
 			s.Radius(kit.RadiusSM), s.Direction(s.Horizontal),
@@ -401,77 +485,50 @@ func (a *App) sessionRow(info protocol.SessionInfo, showAgents bool) {
 			s.Pressed(s.Background(kit.TokenFillPressed)),
 			s.When(isActive, kit.SelectedFillStyle),
 		).Children(func() {
-		if showAgents {
-			ui.Icon(kit.AgentIcon(info.AgentID, info.AgentName)).Style(
+		ui.DynamicOn(agentIconFn, func(k agentIconKey) {
+			if !k.show {
+				return
+			}
+			ui.Icon(kit.AgentIcon(k.agentID, k.agentName)).Style(
 				s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
 				s.When(isActive, s.TextColor(s.Palette.Text)),
 			)
-		}
-		ui.Text(title).Style(
-			s.Grow(1), s.MinWidth(0), s.FontSize(mUISize), s.SingleLine(true),
-		)
-		a.drawerSessionTrail(info.SessionID)
+		})
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(kit.Space1)).Children(func() {
+			ui.Text(titleFn).Style(s.FontSize(mUISize), s.SingleLine(true))
+			ui.Show(func() bool { return detailFn() != "" }, func() {
+				ui.Text(detailFn).Style(
+					s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+				)
+			})
+		})
+		ui.Dynamic(func() {
+			if info, ok := infoFn(); ok {
+				a.drawerSessionTrail(info)
+			}
+		})
 	})
 }
 
-func (a *App) drawerSessionTrail(id string) {
-	type trailKind uint8
-	const (
-		trailTime trailKind = iota
-		trailRunning
-		trailError
-		trailUnread
-	)
-	kind := func() trailKind {
-		a.sessionsRev.Get()
-		if ch := a.chats[id]; ch != nil {
-			ch.runSig.Get()
-			ch.subagentsSig.Get()
-			ch.rev.Get()
-			if ch.ready {
-				if ch.run.Running || ch.hasRunningSubagent() {
-					return trailRunning
-				}
-			} else if info, ok := a.findSessionInfo(id); ok && info.Running {
-				return trailRunning
-			}
-			if ch.err != "" {
-				return trailError
-			}
-			if ch.unread {
-				return trailUnread
-			}
-			return trailTime
-		}
-		if info, ok := a.findSessionInfo(id); ok && info.Running {
-			return trailRunning
-		}
-		return trailTime
+func (a *App) drawerSessionTrail(info protocol.SessionInfo) {
+	switch {
+	case info.Running:
+		loading.Pulse(loading.Options{
+			Size: mRunningSize, Color: s.Palette.TextMuted,
+		}).Label("运行中")
+	case info.Failed:
+		kit.InlineStatusDot(s.Palette.Danger).Label("异常")
+	case info.Unread:
+		kit.InlineStatusDot(s.Palette.Accent).Label("未读")
+	case !info.UpdatedAt.IsZero():
+		ui.Text(func() string {
+			a.clockTick.Get()
+			return kit.Ago(info.UpdatedAt)
+		}).Style(
+			s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
+			s.SingleLine(true), s.NoShrink(true),
+		)
 	}
-	ui.DynamicOn(kind, func(k trailKind) {
-		switch k {
-		case trailRunning:
-			loading.Pulse(loading.Options{
-				Size: mRunningSize, Color: s.Palette.TextMuted,
-			}).Label("运行中")
-		case trailError:
-			kit.StatusDot(mRunningSize, s.Palette.Danger)
-		case trailUnread:
-			kit.StatusDot(mRunningSize, s.Palette.Accent)
-		default:
-			ui.Text(func() string {
-				a.sessionsRev.Get()
-				a.clockTick.Get()
-				if info, ok := a.findSessionInfo(id); ok && !info.UpdatedAt.IsZero() {
-					return kit.Ago(info.UpdatedAt)
-				}
-				return ""
-			}).Style(
-				s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted),
-				s.SingleLine(true), s.NoShrink(true),
-			)
-		}
-	})
 }
 
 func (a *App) reconnectBanner() {
