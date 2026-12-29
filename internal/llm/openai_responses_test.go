@@ -80,6 +80,78 @@ func TestResponsesStreamsToolArgumentsAndReplaysReasoning(t *testing.T) {
 	}
 }
 
+func TestResponsesAndCompletionsStreamErrorClassification(t *testing.T) {
+	cases := []struct {
+		name     string
+		api      string
+		sseEvent string
+		wantKind agent.ErrorKind
+	}{
+		{
+			name: "responses failed with gateway 429 message",
+			api:  "responses",
+			sseEvent: `data: {"type":"response.failed","response":{"status":"failed",` +
+				`"error":{"code":"api_error","message":"OpenAI API error: 429 Too Many Requests"}}}` + "\n\n",
+			wantKind: agent.ErrorKindRetryable,
+		},
+		{
+			name: "responses error event with string 429 code",
+			api:  "responses",
+			sseEvent: `data: {"type":"error","code":"429",` +
+				`"message":"OpenAI API error: 429 Too Many Requests"}` + "\n\n",
+			wantKind: agent.ErrorKindRetryable,
+		},
+		{
+			name: "completions stream error frame with gateway 429 message",
+			api:  "completions",
+			sseEvent: "event: error\n" +
+				`data: {"error":{"type":"upstream_error","message":"OpenAI API error: 429 Too Many Requests"}}` + "\n\n",
+			wantKind: agent.ErrorKindRetryable,
+		},
+		{
+			name: "responses failed with insufficient_quota stays non-retryable",
+			api:  "responses",
+			sseEvent: `data: {"type":"response.failed","response":{"status":"failed",` +
+				`"error":{"code":"insufficient_quota","message":"OpenAI API error: 429 insufficient_quota"}}}` + "\n\n",
+			wantKind: "",
+		},
+		{
+			name: "responses failed with invalid request stays non-retryable",
+			api:  "responses",
+			sseEvent: `data: {"type":"response.failed","response":{"status":"failed",` +
+				`"error":{"code":"invalid_request_error","message":"invalid parameter"}}}` + "\n\n",
+			wantKind: "",
+		},
+	}
+	user := agent.UserMessage{Content: []agent.Content{agent.TextContent{Text: "测试"}}}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, tc.sseEvent)
+			}))
+			t.Cleanup(server.Close)
+
+			var stream agent.StreamFn
+			if tc.api == "completions" {
+				stream = llm.OpenAICompletions(server.URL, "fixture", "a", false, 0, llm.Options{})
+			} else {
+				stream = llm.OpenAIResponses(server.URL, "fixture", "a", false, 0, llm.Options{})
+			}
+			got := stream(t.Context(), agent.StreamRequest{
+				Model:    "p/a",
+				Messages: []agent.Message{user},
+			}, func(agent.Delta) {})
+			if got.StopReason != agent.StopReasonError {
+				t.Fatalf("期望 StopReasonError，得到 %q", got.StopReason)
+			}
+			if got.ErrorKind != tc.wantKind {
+				t.Fatalf("错误分类不符：得到 %q，期望 %q（消息：%s）", got.ErrorKind, tc.wantKind, got.ErrorMessage)
+			}
+		})
+	}
+}
+
 var responsesFixture = []string{
 	`{"type":"response.reasoning_summary_text.delta","delta":"思考"}`,
 	`{"type":"response.output_text.delta","delta":"正文"}`,

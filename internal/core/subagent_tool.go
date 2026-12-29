@@ -27,16 +27,16 @@ func (s *session) subagentTool() agent.Tool {
 	return agent.Tool{
 		Name: "subagent",
 		Description: "在独立上下文的异步后台子会话中执行子任务。" +
-			"start 启动新子代理并立即返回 subagent_id（不要轮询等待，可继续其他工作或直接结束本轮，" +
-			"子代理完成后系统会自动通知并唤醒主会话）；send 向已有子代理发消息（运行中插队注入，" +
-			"已结束则保留历史恢复运行）；stop 停止指定运行中子代理；list 查看当前会话名下全部子代理状态。",
+			"start 启动新子代理并立即返回 subagent_id（不要轮询等待，可继续其他互不依赖的工作或直接结束本轮，" +
+			"子代理完成后系统会自动通知并唤醒主会话）；send 用于纠正运行中子代理的明显偏差，" +
+			"或在子代理结束后保留历史追问续做；stop 停止指定运行中子代理；list 查看当前会话名下全部子代理状态。",
 		Parameters: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"action": map[string]any{
 					"type":        "string",
 					"enum":        []string{"start", "send", "stop", "list"},
-					"description": "操作类型：start 启动新子代理，send 续发或中途补充，stop 停止，list 查看列表",
+					"description": "操作类型：start 启动新子代理，send 纠偏或结束后追问，stop 停止，list 查看列表",
 				},
 				"description": map[string]any{
 					"type":        "string",
@@ -44,7 +44,7 @@ func (s *session) subagentTool() agent.Tool {
 				},
 				"prompt": map[string]any{
 					"type":        "string",
-					"description": "action=start 或 send 必填：交给子代理的完整任务说明或补充指令",
+					"description": "action=start 或 send 必填：交给子代理的自包含任务说明、纠偏或追问指令",
 				},
 				"subagent_id": map[string]any{
 					"type":        "string",
