@@ -107,6 +107,7 @@ type fileTab struct {
 	anchorSig *ui.Signal[string]    // Markdown 预览挂载或切回时要定位的标题
 	mdView    *markdown.ViewElement // 当前挂载的 Markdown 预览，供重复跳转同一锚点
 	findOpen  *ui.Signal[bool]      // Markdown/CSV/PDF 预览查找条展开状态
+	findField *ui.TextInputElement  // 预览查找输入框，供重复按 Cmd+F 重聚焦并全选
 	scroll    *ui.ScrollState
 	edited    memo[uint64, bool] // 有没有未保存的修改，按缓冲区的 version 缓存
 	mdImages  markdownImages

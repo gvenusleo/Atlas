@@ -17,7 +17,8 @@ func (a *App) drawTerminalPanel(ch *chat) {
 	card.OnShortcut(ui.Cmd, ui.KeyT, func() { a.newTerminal(ch) }).
 		OnShortcut(ui.Cmd, ui.KeyF, func() {
 			if len(ch.terms) > 0 && ch.termTab >= 0 && ch.termTab < len(ch.terms) {
-				ch.terms[ch.termTab].findOpen.Set(true)
+				sh := ch.terms[ch.termTab]
+				openFindBar(sh.findOpen, &sh.findField)
 			}
 		}).
 		OnShortcut(ui.Cmd, ui.KeyW, func() {
@@ -85,7 +86,7 @@ func drawTerminalPane(sh *shell) {
 		}
 	})
 	ui.Column().Key(sh.id).Style(s.Grow(1), s.MinHeight(0)).Children(func() {
-		atlasFindBar(sh.findOpen, sh.findQuery, sh.findTotal.Get, sh.findCurrent)
+		atlasFindBar(sh.findOpen, sh.findQuery, &sh.findField, sh.findTotal.Get, sh.findCurrent)
 		terminal.View(sh.term).Ref(&sh.el).
 			Style(s.Grow(1), s.MinHeight(0), s.Padding(space2, space3, space3, space3))
 	})
@@ -169,7 +170,7 @@ func termStatusColor(sh *shell) (s.Color, bool) {
 func (a *App) buildTerminalContextMenu(m *ui.Menu, ch *chat, sh *shell) {
 	m.Separator()
 	m.Item("查找…").Shortcut(ui.Cmd, ui.KeyF).OnClick(func() {
-		sh.findOpen.Set(true)
+		openFindBar(sh.findOpen, &sh.findField)
 	})
 	m.Item("新建终端").Shortcut(ui.Cmd, ui.KeyT).OnClick(func() {
 		a.newTerminal(ch)

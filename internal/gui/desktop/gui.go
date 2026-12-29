@@ -116,6 +116,9 @@ type App struct {
 	toast           string // 无窗口测试时保留最近一条提示
 	lightbox        *ui.Signal[*imageLightbox]
 
+	rolledBackFn      func() string // 读取并消费启动前自动更新回滚版本号的接缝，仅首次显窗后调用一次
+	rolledBackChecked bool          // 是否已在主窗口可见后检查过自动更新回滚记录
+
 	dialog          sessionDialogs
 	openImageDialog func() ([]string, error) // 选图系统对话框接缝，默认调用 mygo.Dialog.Open
 
@@ -204,6 +207,7 @@ func Run(
 			a.windowHidden = true
 			a.hiddenAt = a.now()
 		}
+		a.rolledBackFn = mygo.Updater.RolledBack
 		a.win = mygo.NewWindow(mygo.WindowOptions{
 			Hidden:         openedHidden, // 登录时启动不弹窗口
 			Title:          "Atlas",
@@ -231,6 +235,11 @@ func Run(
 		a.refreshAgents()
 		a.start(a.current)
 		a.watchTasks()
+		if openedHidden {
+			// 登录静默启动不会触发窗口 OnShow，但隐藏窗口仍会挂载视图并完成首帧绘制；
+			// 等首帧就绪后再确认本次更新启动成功，既能拦住视图/首帧崩溃，也避免长驻后台遇异常终止误回滚。
+			a.win.OnReadyToShow(mygo.Updater.ConfirmStart)
+		}
 	})
 	return mygo.App.Run()
 }
@@ -376,6 +385,24 @@ func (a *App) showToast(msg string) {
 		return
 	}
 	a.toast = msg
+}
+
+// flushRolledBackNotice 在主窗口首次可见后再读取并提示一次自动更新回滚结果，
+// 避免登录静默启动时提前落盘消费 mygo-rolled-back 导致退出重开后漏看提示。
+func (a *App) flushRolledBackNotice() {
+	if a.rolledBackChecked || a.rolledBackFn == nil || a.windowHidden || a.mainCtx == nil {
+		return
+	}
+	a.rolledBackChecked = true
+	ver := a.rolledBackFn()
+	if ver == "" {
+		return
+	}
+	a.mainCtx.AddToast(ui.Toast{
+		ID:      "updater-rolled-back",
+		Title:   "更新版本 " + ver + " 启动失败，已自动回退到当前版本",
+		Timeout: 8 * time.Second,
+	})
 }
 
 // toastUndo 在主窗口弹出带撤销操作的操作提示。

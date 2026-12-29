@@ -122,6 +122,7 @@ func (a *App) view() {
 	a.taskFormDialog()
 	a.taskDialogs()
 	a.quitDialog()
+	c.Post(a.flushRolledBackNotice)
 }
 
 func (a *App) focusComposer() {

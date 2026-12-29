@@ -84,6 +84,9 @@ func (a *App) SetOpenImageDialog(fn func() ([]string, error)) { a.openImageDialo
 // SetClock 注入可控时钟，供无头端到端测试确定性推进空闲与隐藏窗口超时。
 func (a *App) SetClock(fn func() time.Time) { a.nowFn = fn }
 
+// SetRolledBackFunc 注入启动前更新回滚版本号读取接缝，供无头端到端测试验证延迟消费与单次提示。
+func (a *App) SetRolledBackFunc(fn func() string) { a.rolledBackFn = fn }
+
 // SimulateHideWindow 模拟用户关闭主窗口并隐藏到托盘。
 func (a *App) SimulateHideWindow() { a.onWindowHide() }
 

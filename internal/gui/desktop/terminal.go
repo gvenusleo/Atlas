@@ -25,6 +25,7 @@ type shell struct {
 	findQuery   *ui.Signal[string]
 	findCurrent *ui.Signal[int]
 	findTotal   *ui.Signal[int]
+	findField   *ui.TextInputElement
 	findSynced  int // 上次由 Ghostty OnSearch 同步的 0-based 序号，避免回调与 Watch 互触发
 	el          ui.Element
 }
@@ -185,7 +186,7 @@ func (a *App) newTerminalWith(ch *chat, command []string, extraEnv map[string]st
 func (a *App) handleTerminalKey(ch *chat, sh *shell, mods ui.Modifiers, key ui.Key) bool {
 	switch {
 	case mods == ui.Cmd && key == ui.KeyF:
-		sh.findOpen.Set(true)
+		openFindBar(sh.findOpen, &sh.findField)
 		return true
 	case mods == ui.Ctrl && key == ui.KeyBackquote:
 		a.toggleTerminal()
