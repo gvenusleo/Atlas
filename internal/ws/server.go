@@ -50,25 +50,42 @@ type ServerOptions struct {
 	Auth *AuthStore
 	// Authenticate 额外的升级前自定义鉴权钩子，可与 Auth 叠加使用。
 	Authenticate func(*http.Request) error
+	// ServerName 指定暴露给远端移动设备的桌面主机名，为空时默认取本机主机名。
+	ServerName string
 	// DefaultCwd 返回桌面端默认工作目录，用于 ListWorkspaces 的默认项。
 	DefaultCwd func() string
 }
 
-// ServerStatus 描述远程服务端的运行状态、监听地址、可达连接串、TLS 指纹与在线客户端数。
+// ConnectedClient 描述当前在线的一条 WebSocket 远程连接及其设备元信息。
+type ConnectedClient struct {
+	DeviceID    string
+	DeviceName  string
+	Platform    string
+	Model       string
+	OSVersion   string
+	AppVersion  string
+	RemoteIP    string
+	ConnectedAt time.Time
+}
+
+// ServerStatus 描述远程服务端的运行状态、监听地址、可达连接串、TLS 指纹与在线连接明细。
 type ServerStatus struct {
 	Running       bool
 	TLS           bool
 	Fingerprint   string
+	ServerName    string
 	Addr          string
 	URLs          []string
 	Clients       int
 	OnlineDevices map[string]int
+	Connections   []ConnectedClient
 }
 
 // Server 托管桌面端内置的 WebSocket 远程服务，负责把连接映射到 protocol.Service。
 type Server struct {
 	connect      func(protocol.Subscriber) protocol.Service
 	opts         ServerOptions
+	serverName   string
 	pathCache    *workspace.PathCache
 	workspaceSem chan struct{}
 	downloadSem  chan struct{}
@@ -94,9 +111,11 @@ func NewServer(connect func(protocol.Subscriber) protocol.Service, opts ServerOp
 	opts.QueueSize = cmp.Or(opts.QueueSize, defaultQueueSize)
 	opts.PingInterval = cmp.Or(opts.PingInterval, defaultPingInterval)
 	opts.ReadLimit = cmp.Or(opts.ReadLimit, defaultReadLimit)
+	serverName := cmp.Or(sanitizeMetaField(opts.ServerName, maxMetaNameRunes), defaultServerName())
 	return &Server{
 		connect:      connect,
 		opts:         opts,
+		serverName:   serverName,
 		pathCache:    workspace.NewPathCache(),
 		workspaceSem: make(chan struct{}, maxWorkspaceOps),
 		downloadSem:  make(chan struct{}, maxConcurrentDownloads),
@@ -238,28 +257,37 @@ func (s *Server) Close(ctx context.Context) error {
 	return s.Stop(ctx)
 }
 
-// RevokeDevice 撤销指定设备授权并立即断开该设备的全部在线连接。
+// RevokeDevice 撤销指定设备授权并立即以 4003 关闭码断开该设备的全部在线连接。
 func (s *Server) RevokeDevice(deviceID string) error {
 	if s.opts.Auth != nil {
 		if err := s.opts.Auth.Revoke(deviceID); err != nil {
 			return err
 		}
 	}
-	s.DisconnectDevice(deviceID)
+	s.disconnectDevice(deviceID, CloseUnauthorized, "device revoked")
 	return nil
 }
 
-// DisconnectDevice 立即以 4003 关闭码断开属于指定设备的全部在线 WebSocket 连接，
-// 并取消该设备正在进行的 HTTP 文件下载。
+// DisconnectDevice 保留设备授权并以 4004 关闭码断开属于指定设备的全部在线连接，
+// 同时取消该设备正在进行的 HTTP 文件下载；客户端不触发自动重连，可由用户手动重连。
 func (s *Server) DisconnectDevice(deviceID string) {
+	s.disconnectDevice(deviceID, CloseDisconnected, "disconnected by server")
+}
+
+func (s *Server) disconnectDevice(deviceID string, code websocket.StatusCode, reason string) {
 	if deviceID == "" {
 		return
 	}
 	s.mu.Lock()
-	var targets []*serverConn
-	for c := range s.conns {
-		if c.deviceID == deviceID {
-			targets = append(targets, c)
+	var closing []*serverConn
+	if !s.stopping {
+		for c := range s.conns {
+			if c.deviceID == deviceID && c.closed.CompareAndSwap(false, true) {
+				closing = append(closing, c)
+			}
+		}
+		if len(closing) > 0 {
+			s.wg.Add(len(closing))
 		}
 	}
 	var dlTargets []*activeDownload
@@ -269,13 +297,19 @@ func (s *Server) DisconnectDevice(deviceID string) {
 		}
 	}
 	s.mu.Unlock()
-	for _, c := range targets {
-		c.close(CloseUnauthorized, "device revoked")
-	}
+	// 优先立即取消全部在途文件下载，防止半开 WS 连接的关闭握手阻塞下载中止。
 	for _, dl := range dlTargets {
 		dl.cancel()
 	}
-	if len(targets) > 0 {
+	// 并行发送关闭帧，避免慢连接串行拖延其余踢线；WaitGroup 已在锁内登记，避免与 stopLocked 竞态。
+	for _, c := range closing {
+		go func() {
+			defer s.wg.Done()
+			_ = c.ws.Close(code, reason)
+			c.cancel()
+		}()
+	}
+	if len(closing) > 0 {
 		s.emitChange()
 	}
 }
@@ -289,11 +323,13 @@ func (s *Server) Status() ServerStatus {
 	fp := s.fingerprint
 	clients := 0
 	var online map[string]int
+	var activeConns []*serverConn
 	for c := range s.conns {
 		if c.closed.Load() {
 			continue
 		}
 		clients++
+		activeConns = append(activeConns, c)
 		if c.deviceID != "" {
 			if online == nil {
 				online = make(map[string]int)
@@ -309,11 +345,47 @@ func (s *Server) Status() ServerStatus {
 		Running:       true,
 		TLS:           tlsOn,
 		Fingerprint:   fp,
+		ServerName:    s.serverName,
 		Addr:          addr,
 		URLs:          reachableURLs(addr, tlsOn),
 		Clients:       clients,
 		OnlineDevices: online,
+		Connections:   s.snapshotConnections(activeConns),
 	}
+}
+
+func (s *Server) snapshotConnections(active []*serverConn) []ConnectedClient {
+	conns := make([]ConnectedClient, 0, len(active))
+	for _, c := range active {
+		cc := ConnectedClient{
+			DeviceID:    c.deviceID,
+			DeviceName:  c.deviceInfo.Name,
+			Platform:    c.deviceInfo.Platform,
+			Model:       c.deviceInfo.Model,
+			OSVersion:   c.deviceInfo.OSVersion,
+			AppVersion:  c.deviceInfo.AppVersion,
+			RemoteIP:    c.remoteIP,
+			ConnectedAt: c.connectedAt,
+		}
+		if s.opts.Auth != nil && c.deviceID != "" {
+			if dev, ok := s.opts.Auth.Device(c.deviceID); ok {
+				cc.DeviceName = cmp.Or(dev.Name, cc.DeviceName)
+				cc.Platform = cmp.Or(dev.Platform, cc.Platform)
+				cc.Model = cmp.Or(dev.Model, cc.Model)
+				cc.OSVersion = cmp.Or(dev.OSVersion, cc.OSVersion)
+				cc.AppVersion = cmp.Or(dev.AppVersion, cc.AppVersion)
+			}
+		}
+		conns = append(conns, cc)
+	}
+	slices.SortFunc(conns, func(a, b ConnectedClient) int {
+		return cmp.Or(
+			b.ConnectedAt.Compare(a.ConnectedAt),
+			cmp.Compare(a.DeviceID, b.DeviceID),
+			cmp.Compare(a.RemoteIP, b.RemoteIP),
+		)
+	})
+	return conns
 }
 
 // OnChange 订阅服务端启停或在线客户端数量变化，返回取消订阅函数。
@@ -350,7 +422,12 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "配对请求格式无效", http.StatusBadRequest)
 		return
 	}
-	dev, token, err := s.opts.Auth.ExchangePairing(req.Code, req.DeviceName)
+	var info DeviceInfo
+	if req.Device != nil {
+		info = *req.Device
+	}
+	info = normalizeDeviceInfo(info, req.DeviceName)
+	dev, token, err := s.opts.Auth.ExchangePairingInfo(req.Code, info, clientIP(r.RemoteAddr))
 	if err != nil {
 		if errors.Is(err, ErrUnauthorized) {
 			http.Error(w, "配对码无效或已过期", http.StatusUnauthorized)
@@ -359,7 +436,11 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "配对处理失败", http.StatusInternalServerError)
 		return
 	}
-	data, err := json.Marshal(PairResponse{DeviceID: dev.ID, Token: token})
+	data, err := json.Marshal(PairResponse{
+		DeviceID:   dev.ID,
+		Token:      token,
+		ServerName: s.serverName,
+	})
 	if err != nil {
 		http.Error(w, "编码配对响应失败", http.StatusInternalServerError)
 		return
@@ -374,6 +455,14 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusUnauthorized)
 		return
 	}
+	var devInfo DeviceInfo
+	if decodeHeaderJSON(r.Header.Get(headerClientDevice), &devInfo) {
+		devInfo = normalizeDeviceInfo(devInfo, "")
+	}
+	remoteIP := clientIP(r.RemoteAddr)
+	if enc := encodeHeaderString(s.serverName); enc != "" {
+		w.Header().Set(headerServerName, enc)
+	}
 	raw, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify:   true, // 移动端与原生客户端不带浏览器 Origin，由 Authenticate 承担鉴权
 		CompressionMode:      websocket.CompressionNoContextTakeover,
@@ -384,11 +473,42 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 	raw.SetReadLimit(s.opts.ReadLimit)
 
+	sc := s.newServerConn(raw, deviceID, devInfo, remoteIP)
+	if !s.registerConn(sc) {
+		sc.cancel()
+		_ = raw.Close(websocket.StatusGoingAway, "server stopping")
+		if closer, ok := sc.svc.(io.Closer); ok {
+			_ = closer.Close()
+		}
+		return
+	}
+	defer s.unregisterConn(sc)
+
+	// 在连接已注册进 s.conns 后二次确认授权未被并发撤销，彻底消除 Authenticate 与 Revoke 的 TOCTOU 窗口。
+	if s.opts.Auth != nil && !s.opts.Auth.HasDevice(deviceID) {
+		sc.close(CloseUnauthorized, "device revoked")
+		sc.cleanup()
+		return
+	}
+	if s.opts.Auth != nil && deviceID != "" {
+		s.opts.Auth.RecordConnection(deviceID, devInfo, remoteIP)
+	}
+	s.emitChange()
+
+	sc.serve()
+}
+
+func (s *Server) newServerConn(
+	raw *websocket.Conn, deviceID string, info DeviceInfo, remoteIP string,
+) *serverConn {
 	ctx, cancel := context.WithCancel(context.Background())
 	sc := &serverConn{
 		srv:          s,
 		ws:           raw,
 		deviceID:     deviceID,
+		deviceInfo:   info,
+		remoteIP:     remoteIP,
+		connectedAt:  time.Now().UTC(),
 		ctx:          ctx,
 		cancel:       cancel,
 		notifyCh:     make(chan protocol.Notification, s.opts.QueueSize),
@@ -399,45 +519,41 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		inflight:     make(map[uint64]context.CancelFunc),
 	}
 	sc.svc = s.connect(sc)
+	return sc
+}
 
+func (s *Server) registerConn(sc *serverConn) bool {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.stopping {
-		s.mu.Unlock()
-		cancel()
-		_ = raw.Close(websocket.StatusGoingAway, "server stopping")
-		if closer, ok := sc.svc.(io.Closer); ok {
-			_ = closer.Close()
-		}
-		return
+		return false
 	}
 	s.conns[sc] = struct{}{}
 	s.wg.Add(1)
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.conns, sc)
-		s.mu.Unlock()
-		s.wg.Done()
-		s.emitChange()
-	}()
-	// 在连接已注册进 s.conns 后二次确认授权未被并发撤销，彻底消除 Authenticate 与 Revoke 的 TOCTOU 窗口。
-	if s.opts.Auth != nil && !s.opts.Auth.HasDevice(deviceID) {
-		sc.close(CloseUnauthorized, "device revoked")
-		sc.cleanup()
-		return
-	}
-	s.emitChange()
+	return true
+}
 
-	sc.serve()
+func (s *Server) unregisterConn(sc *serverConn) {
+	s.mu.Lock()
+	delete(s.conns, sc)
+	s.mu.Unlock()
+	if s.opts.Auth != nil && sc.deviceID != "" {
+		s.opts.Auth.TouchLastSeen(sc.deviceID)
+	}
+	s.wg.Done()
+	s.emitChange()
 }
 
 type serverConn struct {
-	srv      *Server
-	ws       *websocket.Conn
-	svc      protocol.Service
-	deviceID string
-	ctx      context.Context
-	cancel   context.CancelFunc
+	srv         *Server
+	ws          *websocket.Conn
+	svc         protocol.Service
+	deviceID    string
+	deviceInfo  DeviceInfo
+	remoteIP    string
+	connectedAt time.Time
+	ctx         context.Context
+	cancel      context.CancelFunc
 
 	notifyCh chan protocol.Notification
 	respCh   chan frame

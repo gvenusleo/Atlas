@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -207,9 +206,7 @@ type settingsPage struct {
 	diffBrowse         *ui.Signal[int] // 0: 单文件, 1: 连续滚动
 	diffList           *ui.Signal[int] // 0: 目录树, 1: 平铺
 	diffWrap           *ui.Signal[bool]
-	remoteOn           *ui.Signal[bool]
-	remoteAdvanced     *ui.Signal[bool]
-	remotePort         *ui.Signal[string]
+	remote             remoteSettingsPage
 	cli                cliInstallState
 	global             globalInstructions
 	models             modelsPage
@@ -269,9 +266,7 @@ func (a *App) openSettings() {
 		diffBrowse:       ui.NewSignal(boolIndex(a.prefs.Diff.AllFiles)),
 		diffList:         ui.NewSignal(boolIndex(a.prefs.Diff.FlatList)),
 		diffWrap:         ui.NewSignal(!a.prefs.Diff.NoWrap),
-		remoteOn:         ui.NewSignal(a.prefs.Remote.Enabled),
-		remoteAdvanced:   ui.NewSignal(false),
-		remotePort:       ui.NewSignal(strconv.Itoa(a.prefs.Remote.effectivePort())),
+		remote:           newRemoteSettingsPage(a.prefs.Remote, a.remoteStatus().URLs),
 		global:           globalInstructions{text: ui.NewSignal("")},
 		models:           newModelsPage(),
 		agents:           newAgentsPage(),
@@ -326,6 +321,7 @@ func (a *App) confirmSettingsClose(e *mygo.CloseEvent) {
 	for _, dlg := range []*ui.Signal[bool]{
 		s.models.leaveOpen, s.models.deleteOpen,
 		s.agents.leaveOpen, s.agents.deleteOpen,
+		s.remote.addURLOpen, s.remote.renameOpen, s.remote.revokeOpen,
 	} {
 		if dlg != nil {
 			dlg.Set(false)

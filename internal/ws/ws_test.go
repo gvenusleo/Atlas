@@ -1435,3 +1435,143 @@ func writeWSSubagentCall(w http.ResponseWriter, callID, args string) {
 	})
 	fmt.Fprintf(w, "data: %s\n\ndata: %s\n\n", added, completed)
 }
+
+func TestDeviceMetadataSyncRenameAndDisconnect(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	auth, err := ws.OpenAuthStore(dir)
+	if err != nil {
+		t.Fatalf("初始化授权存储失败：%v", err)
+	}
+	srv := ws.NewServer(func(protocol.Subscriber) protocol.Service { return nil }, ws.ServerOptions{
+		CertDir:    dir,
+		Auth:       auth,
+		ServerName: "书房的 MacBook Pro",
+	})
+	st, err := srv.Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("启动 TLS 服务失败：%v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Close(ctx)
+	})
+	if st.ServerName != "书房的 MacBook Pro" {
+		t.Fatalf("期望 ServerName=书房的 MacBook Pro，实际 %q", st.ServerName)
+	}
+
+	// 1. 模拟旧版移动端仅以占位名配对，随后新版在 WS 握手时携带完整设备信息连入。
+	pairing, err := auth.CreatePairing(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairResp, err := ws.Pair(t.Context(), st.URLs[0], st.Fingerprint, pairing.Code, "Android 设备")
+	if err != nil {
+		t.Fatalf("配对失败：%v", err)
+	}
+	if pairResp.ServerName != "书房的 MacBook Pro" {
+		t.Fatalf("配对响应期望 ServerName=书房的 MacBook Pro，实际 %q", pairResp.ServerName)
+	}
+
+	cli, err := ws.Dial(t.Context(), st.URLs[0], nil, ws.ClientOptions{
+		Fingerprint: st.Fingerprint,
+		Token:       pairResp.Token,
+		Device: ws.DeviceInfo{
+			Name:       "Xiaomi 14 Pro",
+			Platform:   "Android",
+			Model:      "Xiaomi 14 Pro",
+			OSVersion:  "15",
+			AppVersion: "2612.28.1",
+		},
+	})
+	if err != nil {
+		t.Fatalf("鉴权建连失败：%v", err)
+	}
+	defer cli.Close()
+	if cli.ServerName() != "书房的 MacBook Pro" {
+		t.Fatalf("WS 握手期望 ServerName=书房的 MacBook Pro，实际 %q", cli.ServerName())
+	}
+
+	waitUntil(t, "服务端自动补全设备元数据并暴露连接明细", func() bool {
+		cur := srv.Status()
+		if len(cur.Connections) != 1 {
+			return false
+		}
+		c := cur.Connections[0]
+		return c.DeviceID == pairResp.DeviceID &&
+			c.DeviceName == "Xiaomi 14 Pro" &&
+			c.Platform == "Android" &&
+			c.Model == "Xiaomi 14 Pro" &&
+			c.OSVersion == "15" &&
+			c.AppVersion == "2612.28.1" &&
+			c.RemoteIP == "127.0.0.1" &&
+			!c.ConnectedAt.IsZero()
+	})
+
+	// 2. 手动重命名设备：拒绝空白与零宽字符名称，剥离 BiDi 控制符；改名后后续重连不得覆盖自定义名称。
+	if err := auth.Rename(pairResp.DeviceID, "   "); err == nil {
+		t.Fatal("空白设备名称应被拒绝")
+	}
+	if err := auth.Rename(pairResp.DeviceID, "\u200b\u202e\ufeff"); err == nil {
+		t.Fatal("仅含零宽/BiDi 控制符的设备名称应被拒绝")
+	}
+	if err := auth.Rename(pairResp.DeviceID, "我的\u202e主力手机\u2028"); err != nil {
+		t.Fatalf("重命名设备失败：%v", err)
+	}
+	if dev, ok := auth.Device(pairResp.DeviceID); !ok || dev.Name != "我的主力手机" {
+		t.Fatalf("重命名后期望剥离控制字符为 我的主力手机，实际：%#v", dev)
+	}
+
+	// 3. 单独断开设备连接（4004）应保留授权、返回 ErrDisconnectedByServer，且允许原令牌重连。
+	srv.DisconnectDevice(pairResp.DeviceID)
+	select {
+	case <-cli.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("断开设备后客户端未及时关闭")
+	}
+	if !errors.Is(cli.Err(), ws.ErrDisconnectedByServer) {
+		t.Fatalf("单独断开期望 ErrDisconnectedByServer，实际：%v", cli.Err())
+	}
+	if !auth.HasDevice(pairResp.DeviceID) {
+		t.Fatal("单独断开不应撤销设备授权")
+	}
+
+	cli2, err := ws.Dial(t.Context(), st.URLs[0], nil, ws.ClientOptions{
+		Fingerprint: st.Fingerprint,
+		Token:       pairResp.Token,
+		Device: ws.DeviceInfo{
+			Name:       "Xiaomi 14 Pro",
+			Platform:   "Android",
+			Model:      "Xiaomi 14 Pro",
+			OSVersion:  "15",
+			AppVersion: "2612.28.1",
+		},
+	})
+	if err != nil {
+		t.Fatalf("单独断开后手动重连失败：%v", err)
+	}
+	defer cli2.Close()
+
+	waitUntil(t, "重连保留自定义名并恢复在线状态", func() bool {
+		cur := srv.Status()
+		dev, ok := auth.Device(pairResp.DeviceID)
+		return ok && dev.Name == "我的主力手机" && dev.CustomName &&
+			len(cur.Connections) == 1 && cur.Connections[0].DeviceName == "我的主力手机"
+	})
+
+	// 4. 持久化重读验证自定义名、机型、系统、版本与上次 IP 均已落盘。
+	reloaded, err := ws.OpenAuthStore(dir)
+	if err != nil {
+		t.Fatalf("重读 remote-devices.json 失败：%v", err)
+	}
+	dev, ok := reloaded.Device(pairResp.DeviceID)
+	if !ok {
+		t.Fatal("重读后未找到已配对设备")
+	}
+	if dev.Name != "我的主力手机" || !dev.CustomName || dev.Model != "Xiaomi 14 Pro" ||
+		dev.Platform != "Android" || dev.OSVersion != "15" ||
+		dev.AppVersion != "2612.28.1" || dev.LastIP != "127.0.0.1" {
+		t.Fatalf("持久化字段不完整：%#v", dev)
+	}
+}

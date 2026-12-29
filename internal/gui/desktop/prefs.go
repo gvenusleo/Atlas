@@ -32,8 +32,10 @@ const (
 
 // remotePrefs 是桌面端远程连接偏好；零值表示关闭、使用默认端口监听局域网。
 type remotePrefs struct {
-	Enabled bool `json:"enabled,omitzero"`
-	Port    int  `json:"port,omitzero"`
+	Enabled     bool     `json:"enabled,omitzero"`
+	Port        int      `json:"port,omitzero"`
+	CustomURLs  []string `json:"custom_urls,omitempty"`
+	SelectedURL string   `json:"selected_url,omitempty"`
 }
 
 func (r remotePrefs) effectivePort() int {
@@ -116,7 +118,29 @@ func loadPrefs(dir string) prefs {
 	}
 	p.SessionGroupOrder = validGroupPaths(p.SessionGroupOrder, false)
 	p.SessionGroupCollapsed = validGroupPaths(p.SessionGroupCollapsed, true)
+	p.Remote.CustomURLs = cleanSavedRemoteURLs(p.Remote.CustomURLs)
+	p.Remote.SelectedURL = strings.TrimSpace(p.Remote.SelectedURL)
 	return p
+}
+
+func cleanSavedRemoteURLs(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		norm, err := normalizeCustomRemoteURL(item)
+		if err != nil || seen[norm] {
+			continue
+		}
+		seen[norm] = true
+		out = append(out, norm)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // 非项目组只保存折叠偏好，不参与目录迁移与排序。

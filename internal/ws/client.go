@@ -26,6 +26,8 @@ type ClientOptions struct {
 	Fingerprint string
 	// Token 指定单设备 Bearer 访问令牌，随升级请求 Authorization 头发送。
 	Token string
+	// Device 随升级请求头发送的客户端设备元数据，供服务端补全并实时展示设备信息。
+	Device DeviceInfo
 	// DialOptions 允许调用方进一步定制底层 WebSocket 建连选项。
 	DialOptions *websocket.DialOptions
 }
@@ -37,6 +39,7 @@ type Client struct {
 	sub         protocol.Subscriber
 	opts        ClientOptions
 	endpoint    string
+	serverName  string
 	httpClient  *http.Client
 	httpCleanup func()
 	ctx         context.Context
@@ -105,11 +108,16 @@ func Dial(
 	raw.SetReadLimit(opts.ReadLimit)
 
 	cctx, cancel := context.WithCancel(context.Background())
+	serverName := ""
+	if resp != nil {
+		serverName = decodeHeaderString(resp.Header.Get(headerServerName))
+	}
 	c := &Client{
 		ws:          raw,
 		sub:         sub,
 		opts:        opts,
 		endpoint:    target,
+		serverName:  serverName,
 		httpClient:  httpCli,
 		httpCleanup: cleanup,
 		ctx:         cctx,
@@ -168,8 +176,22 @@ func buildDialOptions(
 		hdr.Set("Authorization", "Bearer "+tok)
 		out.HTTPHeader = hdr
 	}
+	normDev := normalizeDeviceInfo(opts.Device, "")
+	if !normDev.empty() {
+		if enc := encodeHeaderJSON(normDev); enc != "" {
+			hdr := out.HTTPHeader.Clone()
+			if hdr == nil {
+				hdr = make(http.Header)
+			}
+			hdr.Set(headerClientDevice, enc)
+			out.HTTPHeader = hdr
+		}
+	}
 	return &out, httpCli, cleanup, nil
 }
+
+// ServerName 返回服务端在握手响应头中声明的桌面主机名；旧版服务端未提供时返回空串。
+func (c *Client) ServerName() string { return c.serverName }
 
 // Done 在连接关闭后关闭，供上层监听断连并触发重连。
 func (c *Client) Done() <-chan struct{} { return c.done }
@@ -193,7 +215,35 @@ func (c *Client) Ping(ctx context.Context) error {
 	if c.closed.Load() {
 		return cmp.Or(c.Err(), errors.New("连接已关闭"))
 	}
-	return c.ws.Ping(ctx)
+	if err := c.ws.Ping(ctx); err != nil {
+		mapped := mapCloseError(err)
+		if isServerCloseError(mapped) {
+			return mapped
+		}
+		if c.closed.Load() {
+			return cmp.Or(c.Err(), mapped)
+		}
+		return mapped
+	}
+	return nil
+}
+
+func mapCloseError(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch websocket.CloseStatus(err) {
+	case CloseUnauthorized:
+		return ErrUnauthorized
+	case CloseDisconnected:
+		return ErrDisconnectedByServer
+	default:
+		return err
+	}
+}
+
+func isServerCloseError(err error) bool {
+	return errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrDisconnectedByServer)
 }
 
 func (c *Client) run() {
@@ -206,10 +256,17 @@ func (c *Client) run() {
 }
 
 func (c *Client) finish(err error) {
-	if !c.closed.CompareAndSwap(false, true) {
+	err = mapCloseError(err)
+	c.mu.Lock()
+	if c.closed.Load() {
+		// writeLoop 抢先写入通用网络错误时，允许 readLoop 解析出的明确关闭码（4003/4004）覆盖。
+		if isServerCloseError(err) && c.closeErr != nil && !isServerCloseError(c.closeErr) {
+			c.closeErr = err
+		}
+		c.mu.Unlock()
 		return
 	}
-	c.mu.Lock()
+	c.closed.Store(true)
 	c.closeErr = err
 	pending := c.pending
 	c.pending = nil
@@ -234,9 +291,6 @@ func (c *Client) readLoop() {
 	for {
 		_, data, err := c.ws.Read(c.ctx)
 		if err != nil {
-			if websocket.CloseStatus(err) == CloseUnauthorized {
-				err = ErrUnauthorized
-			}
 			c.finish(err)
 			return
 		}

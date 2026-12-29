@@ -111,18 +111,42 @@ func (a *App) unpairedRemoteCard(showLandingHeader bool) {
 }
 
 func (a *App) pairedRemoteCard() {
+	hasServerName := func() bool {
+		a.connRev.Get()
+		return a.serverName != ""
+	}
 	ui.Column().Style(s.Width(s.Fill), mPageFadeAttr).Children(func() {
 		ui.Column().Style(
 			s.Width(s.Fill), s.Padding(kit.Space4), s.Gap(kit.Space3),
 		).Children(func() {
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(kit.Space2)).Children(func() {
-				ui.Text(func() string {
-					a.connRev.Get()
-					return remoteHostLabel(a.serverURL)
-				}).Style(
-					s.Grow(1), s.MinWidth(0), s.Font(mCodeFontFamily), s.FontSize(mBodySize),
-					s.FontWeight(s.Medium), s.SingleLine(true),
-				)
+				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(kit.Space1/2)).Children(func() {
+					ui.DynamicOn(hasServerName, func(named bool) {
+						if named {
+							ui.Text(func() string {
+								a.connRev.Get()
+								return a.serverName
+							}).Style(
+								s.FontSize(mBodySize), s.FontWeight(s.Semibold), s.SingleLine(true),
+							)
+							ui.Text(func() string {
+								a.connRev.Get()
+								return remoteHostLabel(a.serverURL)
+							}).Style(
+								s.Font(mCodeFontFamily), s.FontSize(mCaptionSize),
+								s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+							)
+							return
+						}
+						ui.Text(func() string {
+							a.connRev.Get()
+							return remoteHostLabel(a.serverURL)
+						}).Style(
+							s.Font(mCodeFontFamily), s.FontSize(mBodySize),
+							s.FontWeight(s.Medium), s.SingleLine(true),
+						)
+					})
+				})
 				a.connStatusPill()
 			})
 			a.remoteConnErrorBanner()
@@ -233,19 +257,28 @@ func (a *App) pairedRemoteDetails() {
 		)
 	})
 	type detailsKey struct {
-		url string
-		fp  string
+		url    string
+		fp     string
+		device string
 	}
 	details := func() detailsKey {
 		a.connRev.Get()
-		return detailsKey{url: a.serverURL, fp: a.fingerprint}
+		return detailsKey{
+			url:    a.serverURL,
+			fp:     a.fingerprint,
+			device: formatLocalDeviceLabel(a.localDevice),
+		}
 	}
 	co.Panel(func(panel ui.Element) {
 		panel.Style(s.Width(s.Fill), s.NoShrink(true), kit.CollapsiblePanelAttr)
 		ui.Column().Style(
-			s.Width(s.Fill), s.Padding(0, kit.Space4, kit.Space3, kit.Space4), s.Gap(kit.Space3),
+			s.Width(s.Fill), s.Gap(kit.Space3),
+			s.Padding(kit.Space2, kit.Space4, kit.Space3, kit.Space4),
 		).Children(func() {
 			ui.DynamicOn(details, func(d detailsKey) {
+				if d.device != "" {
+					a.readonlyMetaRow("本机设备", d.device)
+				}
 				if d.url != "" {
 					a.copyableMetaRow("连接地址", d.url, d.url)
 				}
@@ -256,6 +289,29 @@ func (a *App) pairedRemoteDetails() {
 				}
 			})
 		})
+	})
+}
+
+func formatLocalDeviceLabel(d ws.DeviceInfo) string {
+	var parts []string
+	if d.Name != "" {
+		parts = append(parts, d.Name)
+	}
+	osPart := strings.TrimSpace(strings.Join(
+		[]string{d.Platform, d.OSVersion}, " ",
+	))
+	if osPart != "" {
+		parts = append(parts, osPart)
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (a *App) readonlyMetaRow(label, display string) {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(kit.Space1)).Children(func() {
+		ui.Text(label).Style(s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted))
+		ui.Text(display).Selectable().Style(
+			s.FontSize(mUISize), s.TextColor(s.Palette.Text), s.MaxLines(2),
+		)
 	})
 }
 

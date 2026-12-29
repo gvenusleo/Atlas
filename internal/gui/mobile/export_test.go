@@ -6,6 +6,8 @@ import (
 	"encoding/json/v2"
 	"os"
 	"sync"
+
+	"github.com/gvenusleo/atlas/internal/ws"
 )
 
 // New 创建不读写本机偏好文件的无头移动端界面实例，仅在 go test 期间编译，供 mobile_test 使用。
@@ -81,6 +83,11 @@ func (a *App) SetDownloadCacheDir(fn func() (string, error)) {
 // SetWriteClipboard 注入系统剪贴板写入接缝，避免无头测试阻塞主线程并便于断言复制文本。
 func (a *App) SetWriteClipboard(fn func(string)) {
 	a.writeClipboard = fn
+}
+
+// SetDeviceInfo 注入客户端设备信息接缝，供端到端测试固定上报的机型与版本。
+func (a *App) SetDeviceInfo(fn func() ws.DeviceInfo) {
+	a.deviceInfo = fn
 }
 
 // View 返回移动端根视图函数，供挂载到 ui.NewTester。

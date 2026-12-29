@@ -1552,7 +1552,7 @@ func TestE2ERemoteAccessSettings(t *testing.T) {
 		st := remote.Status()
 		return st.Running && st.TLS && st.Fingerprint != "" && len(st.URLs) > 0 &&
 			tt.HasText("配对新设备") && tt.HasText("高级设置") &&
-			tt.HasText("已开启，等待手机连接") &&
+			tt.HasText("已开启，等待设备连接") &&
 			!tt.HasText("TLS 证书指纹（SHA-256）")
 	})
 	primaryURL := remote.Status().URLs[0]
@@ -1566,55 +1566,177 @@ func TestE2ERemoteAccessSettings(t *testing.T) {
 			tt.HasText("TLS 证书指纹（SHA-256）")
 	})
 
-	// 2. 点击「配对新设备」，验证二维码与配对码展示，并用真实客户端经钉扎 TLS 完成配对与建连。
+	// 2. 点击「配对新设备」，验证二维码、配对地址下拉及添加/移除 frp 自定义地址流程。
 	if err := tt.Click("配对新设备"); err != nil {
 		t.Fatalf("点击配对新设备失败：%v", err)
 	}
-	waitForUI(t, tt, "展示配对二维码与复制按钮", func() bool {
+	waitForUI(t, tt, "展示配对二维码、配对地址下拉与复制按钮", func() bool {
 		_, hasQR := tt.AccessByRole(ui.RoleImage, "远程配对二维码")
-		return hasQR && tt.HasText("复制配对码")
+		_, hasPicker := tt.AccessByRole(ui.RoleButton, "配对地址")
+		return hasQR && hasPicker && tt.HasText("复制配对码")
 	})
+	if err := tt.Click("配对地址"); err != nil {
+		t.Fatalf("打开配对地址下拉失败：%v", err)
+	}
+	waitForUI(t, tt, "地址菜单展示添加自定义地址入口", func() bool {
+		return tt.HasText("添加自定义地址…")
+	})
+	if err := tt.Click("添加自定义地址…"); err != nil {
+		t.Fatalf("打开添加自定义地址弹窗失败：%v", err)
+	}
+	waitForUI(t, tt, "弹出添加自定义地址模态框", func() bool {
+		return tt.HasText("添加自定义地址") && tt.HasText("添加")
+	})
+	tt.Type("ws://frp.example.com:19527")
+	tt.Key(0, ui.KeyEnter)
+	waitForUI(t, tt, "明文地址展示加密连接报错", func() bool {
+		return tt.HasText("自定义地址必须使用 wss:// 加密连接")
+	})
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("frp.example.com:19527")
+	if err := tt.Click("添加"); err != nil {
+		t.Fatalf("添加 frp 自定义地址失败：%v", err)
+	}
+	waitForUI(t, tt, "添加自定义地址后立即切换并同步高级设置地址", func() bool {
+		return !tt.HasText("添加自定义地址") &&
+			tt.HasText("frp.example.com:19527") &&
+			tt.HasText("wss://frp.example.com:19527/ws")
+	})
+	savedPrefs, err := os.ReadFile(filepath.Join(atlasDir, "gui.json"))
+	if err != nil || !strings.Contains(string(savedPrefs), "wss://frp.example.com:19527/ws") {
+		t.Fatalf("自定义地址未持久化至 gui.json：%v / %s", err, string(savedPrefs))
+	}
+	if err := tt.Click("配对地址"); err != nil {
+		t.Fatalf("再次打开配对地址下拉失败：%v", err)
+	}
+	waitForUI(t, tt, "地址下拉展示自定义地址移除按钮", func() bool {
+		_, ok := tt.AccessByRole(ui.RoleButton, "移除自定义地址 frp.example.com:19527")
+		return ok
+	})
+	if err := tt.Click("移除自定义地址 frp.example.com:19527"); err != nil {
+		t.Fatalf("点击移除自定义地址失败：%v", err)
+	}
+	waitForUI(t, tt, "移除自定义地址后回退为本机主地址", func() bool {
+		return tt.HasText(primaryURL) && !tt.HasText("wss://frp.example.com:19527/ws")
+	})
+	tt.Key(0, ui.KeyEscape)
+
+	// 用真实客户端携带完整设备信息完成配对与建连。
 	pairing, active := remoteAuth.ActivePairing()
 	if !active {
 		t.Fatal("期望生成有效配对码")
 	}
 	fp := remote.Status().Fingerprint
-	pairResp, err := ws.Pair(t.Context(), localURL, fp, pairing.Code, "测试手机")
+	devInfo := ws.DeviceInfo{
+		Name:       "iPhone 16 Pro",
+		Platform:   "iOS",
+		Model:      "iPhone 16 Pro",
+		OSVersion:  "18.2",
+		AppVersion: "2612.28.1",
+	}
+	pairResp, err := ws.PairDevice(t.Context(), localURL, fp, pairing.Code, devInfo)
 	if err != nil {
 		t.Fatalf("远端配对失败：%v", err)
 	}
-	waitForUI(t, tt, "已配对设备列表展示测试手机", func() bool {
-		return tt.HasText("测试手机") && tt.HasText("撤销")
+	waitForUI(t, tt, "已配对设备列表展示设备名与系统版本", func() bool {
+		return tt.HasText("iPhone 16 Pro") && tt.HasText("iOS 18.2") && tt.HasText("撤销…")
 	})
 
 	cli, err := ws.Dial(t.Context(), localURL, nil, ws.ClientOptions{
 		Fingerprint: fp,
 		Token:       pairResp.Token,
+		Device:      devInfo,
 	})
 	if err != nil {
 		t.Fatalf("鉴权客户端连入失败: %v", err)
 	}
-	waitForUI(t, tt, "界面更新在线设备数", func() bool {
-		return tt.HasText("已开启，当前已连接 1 台设备")
+	waitForUI(t, tt, "界面更新在线设备数与连接 IP 及断开入口", func() bool {
+		return tt.HasText("已开启，当前在线 1 台设备") &&
+			tt.HasText("127.0.0.1") && tt.HasText("Atlas 2612.28.1") && tt.HasText("断开")
 	})
 
-	// 3. 在桌面端点击「撤销」，在线客户端应被即时踢断且设备从列表消失。
-	if err := tt.Click("撤销"); err != nil {
-		t.Fatalf("点击撤销设备失败：%v", err)
+	// 3. 重命名设备：保存后显示自定义名称，副标题保留原始机型信息。
+	if err := tt.Click("重命名设备…"); err != nil {
+		t.Fatalf("打开重命名设备弹窗失败：%v", err)
+	}
+	waitForUI(t, tt, "弹出重命名设备模态框", func() bool {
+		return tt.HasText("重命名设备") && tt.HasText("保存")
+	})
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("我的主力手机")
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("点击保存重命名失败：%v", err)
+	}
+	waitForUI(t, tt, "设备重命名生效且保留机型摘要", func() bool {
+		return !tt.HasText("保存") &&
+			tt.HasText("我的主力手机") && tt.HasText("iPhone 16 Pro")
+	})
+
+	// 4. 点击「断开」仅断开在线连接（4004）并保留设备授权，客户端可重新连入。
+	if err := tt.Click("断开"); err != nil {
+		t.Fatalf("点击断开设备失败：%v", err)
 	}
 	select {
 	case <-cli.Done():
 	case <-time.After(3 * time.Second):
-		t.Fatal("撤销后在线客户端未被即时断开")
+		t.Fatal("断开后在线客户端未被即时断开")
 	}
-	if !errors.Is(cli.Err(), ws.ErrUnauthorized) {
-		t.Fatalf("撤销踢线期望 ErrUnauthorized，实际：%v", cli.Err())
+	if !errors.Is(cli.Err(), ws.ErrDisconnectedByServer) {
+		t.Fatalf("单独断开期望 ErrDisconnectedByServer，实际：%v", cli.Err())
 	}
-	waitForUI(t, tt, "撤销后恢复等待连接并清空设备列表", func() bool {
-		return tt.HasText("已开启，等待手机连接") && !tt.HasText("测试手机")
+	waitForUI(t, tt, "断开后设备转为离线但仍保留在列表", func() bool {
+		return tt.HasText("已开启，等待设备连接") &&
+			tt.HasText("我的主力手机") && !tt.HasText("断开")
 	})
 
-	// 4. 关闭开关，服务端停止并隐藏高级设置、连接地址与指纹。
+	cli2, err := ws.Dial(t.Context(), localURL, nil, ws.ClientOptions{
+		Fingerprint: fp,
+		Token:       pairResp.Token,
+		Device:      devInfo,
+	})
+	if err != nil {
+		t.Fatalf("断开后再次鉴权连入失败: %v", err)
+	}
+	waitForUI(t, tt, "重连后恢复在线并保留自定义名称", func() bool {
+		return tt.HasText("已开启，当前在线 1 台设备") && tt.HasText("我的主力手机")
+	})
+
+	// 5. 点击「撤销…」弹出二次确认框，先取消不撤销，再确认撤销并即时以 4003 踢下线。
+	if err := tt.Click("撤销…"); err != nil {
+		t.Fatalf("点击撤销设备失败：%v", err)
+	}
+	waitForUI(t, tt, "弹出点名撤销确认框", func() bool {
+		return tt.HasText("撤销「我的主力手机」的授权？") && tt.HasText("撤销授权")
+	})
+	if err := tt.Click("取消"); err != nil {
+		t.Fatalf("点击取消撤销失败：%v", err)
+	}
+	waitForUI(t, tt, "取消后保留设备与在线状态", func() bool {
+		return !tt.HasText("撤销「我的主力手机」的授权？") && tt.HasText("我的主力手机")
+	})
+
+	if err := tt.Click("撤销…"); err != nil {
+		t.Fatalf("再次点击撤销设备失败：%v", err)
+	}
+	waitForUI(t, tt, "再次弹出点名撤销确认框", func() bool {
+		return tt.HasText("撤销授权")
+	})
+	if err := tt.Click("撤销授权"); err != nil {
+		t.Fatalf("点击确认撤销授权失败：%v", err)
+	}
+	select {
+	case <-cli2.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("撤销后在线客户端未被即时断开")
+	}
+	if !errors.Is(cli2.Err(), ws.ErrUnauthorized) {
+		t.Fatalf("撤销踢线期望 ErrUnauthorized，实际：%v", cli2.Err())
+	}
+	waitForUI(t, tt, "撤销后恢复等待连接并清空设备列表", func() bool {
+		return tt.HasText("已开启，等待设备连接") && !tt.HasText("我的主力手机")
+	})
+
+	// 6. 关闭开关，服务端停止并隐藏高级设置、连接地址与指纹。
 	tt.ClickAt(ui.Point{
 		X: toggle.Bounds.X + toggle.Bounds.W/2,
 		Y: toggle.Bounds.Y + toggle.Bounds.H/2,

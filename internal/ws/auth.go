@@ -26,18 +26,68 @@ import (
 )
 
 const (
-	devicesFile        = "remote-devices.json"
-	pairingScheme      = "atlas-pair"
-	pairingHost        = "v1"
-	defaultPairingTTL  = 5 * time.Minute
-	maxPairBodyBytes   = 4096
-	maxPairingFailures = 10
+	devicesFile          = "remote-devices.json"
+	pairingScheme        = "atlas-pair"
+	pairingHost          = "v1"
+	defaultPairingTTL    = 5 * time.Minute
+	maxPairBodyBytes     = 4096
+	maxPairingFailures   = 10
+	maxMetaNameRunes     = 48
+	maxMetaFieldRunes    = 64
+	metaPersistMinDelay  = 10 * time.Second
+	lastSeenPersistDelay = 5 * time.Minute
 )
+
+// DeviceInfo 描述远程客户端上报的设备名称、平台、机型、系统版本与应用版本。
+type DeviceInfo struct {
+	Name       string `json:"name,omitempty"`
+	Platform   string `json:"platform,omitempty"`
+	Model      string `json:"model,omitempty"`
+	OSVersion  string `json:"osVersion,omitempty"`
+	AppVersion string `json:"appVersion,omitempty"`
+}
+
+func (d DeviceInfo) empty() bool {
+	return d.Name == "" && d.Platform == "" && d.Model == "" &&
+		d.OSVersion == "" && d.AppVersion == ""
+}
+
+func normalizeDeviceInfo(info DeviceInfo, fallbackName string) DeviceInfo {
+	out := DeviceInfo{
+		Name:       sanitizeMetaField(info.Name, maxMetaNameRunes),
+		Platform:   sanitizeMetaField(info.Platform, maxMetaFieldRunes),
+		Model:      sanitizeMetaField(info.Model, maxMetaFieldRunes),
+		OSVersion:  sanitizeMetaField(info.OSVersion, maxMetaFieldRunes),
+		AppVersion: sanitizeMetaField(info.AppVersion, maxMetaFieldRunes),
+	}
+	if out.Name == "" {
+		out.Name = sanitizeMetaField(fallbackName, maxMetaNameRunes)
+	}
+	if out.Name == "" {
+		out.Name = sanitizeMetaField(out.Model, maxMetaNameRunes)
+	}
+	return out
+}
+
+func isGenericDeviceName(name string) bool {
+	switch strings.TrimSpace(name) {
+	case "", "移动设备", "Android 设备", "iPhone / iPad":
+		return true
+	default:
+		return false
+	}
+}
 
 // PairedDevice 记录桌面端已授权的远程设备，磁盘上仅保存令牌 SHA-256 哈希。
 type PairedDevice struct {
 	ID         string    `json:"id"`
 	Name       string    `json:"name"`
+	CustomName bool      `json:"customName,omitzero"`
+	Platform   string    `json:"platform,omitempty"`
+	Model      string    `json:"model,omitempty"`
+	OSVersion  string    `json:"osVersion,omitempty"`
+	AppVersion string    `json:"appVersion,omitempty"`
+	LastIP     string    `json:"lastIP,omitempty"`
 	TokenHash  string    `json:"tokenHash"`
 	CreatedAt  time.Time `json:"createdAt"`
 	LastSeenAt time.Time `json:"lastSeenAt,omitzero"`
@@ -57,14 +107,16 @@ type PairingPayload struct {
 }
 
 type pairRequest struct {
-	Code       string `json:"code"`
-	DeviceName string `json:"deviceName,omitempty"`
+	Code       string      `json:"code"`
+	DeviceName string      `json:"deviceName,omitempty"`
+	Device     *DeviceInfo `json:"device,omitempty"`
 }
 
-// PairResponse 是桌面端验证一次性配对码后返回给移动端的长期设备凭据。
+// PairResponse 是桌面端验证一次性配对码后返回给移动端的长期设备凭据与服务端名称。
 type PairResponse struct {
-	DeviceID string `json:"deviceId"`
-	Token    string `json:"token"`
+	DeviceID   string `json:"deviceId"`
+	Token      string `json:"token"`
+	ServerName string `json:"serverName,omitempty"`
 }
 
 type persistedDevices struct {
@@ -77,6 +129,7 @@ type AuthStore struct {
 
 	mu           sync.Mutex
 	devices      []PairedDevice
+	lastPersist  map[string]time.Time
 	pairing      *PairingCode
 	pairFailures int
 	expireTimer  *time.Timer
@@ -91,8 +144,9 @@ func OpenAuthStore(dir string) (*AuthStore, error) {
 		return nil, errors.New("授权存储目录不能为空")
 	}
 	s := &AuthStore{
-		path:      filepath.Join(dir, devicesFile),
-		listeners: make(map[int]func()),
+		path:        filepath.Join(dir, devicesFile),
+		lastPersist: make(map[string]time.Time),
+		listeners:   make(map[int]func()),
 	}
 	data, err := os.ReadFile(s.path)
 	if err != nil {
@@ -202,8 +256,15 @@ func (s *AuthStore) CancelPairing() {
 }
 
 // ExchangePairing 校验并一次性消费配对码，签发 256 位随机 Bearer 令牌并落盘设备哈希。
-// 连续校验失败达到上限时立即作废当前配对码，防止局域网暴力尝试。
 func (s *AuthStore) ExchangePairing(code, deviceName string) (PairedDevice, string, error) {
+	return s.ExchangePairingInfo(code, DeviceInfo{Name: deviceName}, "")
+}
+
+// ExchangePairingInfo 校验并一次性消费配对码，保存完整设备元数据与来源 IP。
+// 连续校验失败达到上限时立即作废当前配对码，防止局域网暴力尝试。
+func (s *AuthStore) ExchangePairingInfo(
+	code string, info DeviceInfo, remoteIP string,
+) (PairedDevice, string, error) {
 	code = strings.TrimSpace(code)
 	if code == "" {
 		return PairedDevice{}, "", ErrUnauthorized
@@ -216,59 +277,190 @@ func (s *AuthStore) ExchangePairing(code, deviceName string) (PairedDevice, stri
 	if err != nil {
 		return PairedDevice{}, "", err
 	}
-	name := strings.TrimSpace(deviceName)
-	if name == "" {
-		name = "移动设备"
-	}
-	if len([]rune(name)) > 48 {
-		name = string([]rune(name)[:48])
+	norm := normalizeDeviceInfo(info, "")
+	now := time.Now().UTC()
+	dev := PairedDevice{
+		ID:         deviceID,
+		Name:       cmp.Or(norm.Name, "移动设备"),
+		Platform:   norm.Platform,
+		Model:      norm.Model,
+		OSVersion:  norm.OSVersion,
+		AppVersion: norm.AppVersion,
+		LastIP:     sanitizeMetaField(remoteIP, maxMetaFieldRunes),
+		TokenHash:  hashToken(token),
+		CreatedAt:  now,
 	}
 
 	s.mu.Lock()
-	if s.pairing == nil || time.Now().After(s.pairing.ExpiresAt) {
-		s.mu.Unlock()
-		return PairedDevice{}, "", ErrUnauthorized
-	}
-	if subtle.ConstantTimeCompare([]byte(s.pairing.Code), []byte(code)) != 1 {
-		s.pairFailures++
-		invalidated := s.pairFailures >= maxPairingFailures
-		if invalidated {
-			s.pairing = nil
-			s.pairFailures = 0
-			if s.expireTimer != nil {
-				s.expireTimer.Stop()
-				s.expireTimer = nil
-			}
-		}
+	invalidated, err := s.consumePairingLocked(code)
+	if err != nil {
 		s.mu.Unlock()
 		if invalidated {
 			s.emitChange()
 		}
-		return PairedDevice{}, "", ErrUnauthorized
+		return PairedDevice{}, "", err
+	}
+	s.devices = append(s.devices, dev)
+	if err := s.saveLocked(); err != nil {
+		s.devices = s.devices[:len(s.devices)-1]
+		s.mu.Unlock()
+		return PairedDevice{}, "", err
+	}
+	s.lastPersist[deviceID] = now
+	s.mu.Unlock()
+	s.emitChange()
+	return dev, token, nil
+}
+
+func (s *AuthStore) consumePairingLocked(code string) (invalidated bool, err error) {
+	if s.pairing == nil || time.Now().After(s.pairing.ExpiresAt) {
+		return false, ErrUnauthorized
+	}
+	if subtle.ConstantTimeCompare([]byte(s.pairing.Code), []byte(code)) != 1 {
+		s.pairFailures++
+		if s.pairFailures >= maxPairingFailures {
+			s.clearPairingLocked()
+			return true, ErrUnauthorized
+		}
+		return false, ErrUnauthorized
 	}
 	// 校验通过即刻消费，防止并发或重放使用同一配对码。
+	s.clearPairingLocked()
+	return false, nil
+}
+
+func (s *AuthStore) clearPairingLocked() {
 	s.pairing = nil
 	s.pairFailures = 0
 	if s.expireTimer != nil {
 		s.expireTimer.Stop()
 		s.expireTimer = nil
 	}
-	dev := PairedDevice{
-		ID:        deviceID,
-		Name:      name,
-		TokenHash: hashToken(token),
-		CreatedAt: time.Now().UTC(),
+}
+
+// Device 返回指定设备的最新持久化快照。
+func (s *AuthStore) Device(deviceID string) (PairedDevice, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := slices.IndexFunc(s.devices, func(d PairedDevice) bool { return d.ID == deviceID })
+	if idx < 0 {
+		return PairedDevice{}, false
 	}
-	s.devices = append(s.devices, dev)
-	err = s.saveLocked()
-	if err != nil {
-		s.devices = s.devices[:len(s.devices)-1]
+	return s.devices[idx], true
+}
+
+// Rename 修改已配对设备的显示名称并标记为自定义名称，避免后续重连被自动识别名覆盖。
+func (s *AuthStore) Rename(deviceID, name string) error {
+	clean := sanitizeMetaField(name, maxMetaNameRunes)
+	if clean == "" {
+		return errors.New("设备名称不能为空")
+	}
+	s.mu.Lock()
+	idx := slices.IndexFunc(s.devices, func(d PairedDevice) bool { return d.ID == deviceID })
+	if idx < 0 {
 		s.mu.Unlock()
-		return PairedDevice{}, "", err
+		return errors.New("设备不存在或已被撤销")
 	}
+	prev := s.devices[idx]
+	if prev.Name == clean && prev.CustomName {
+		s.mu.Unlock()
+		return nil
+	}
+	s.devices[idx].Name = clean
+	s.devices[idx].CustomName = true
+	if err := s.saveLocked(); err != nil {
+		s.devices[idx] = prev
+		s.mu.Unlock()
+		return err
+	}
+	s.lastPersist[deviceID] = time.Now().UTC()
 	s.mu.Unlock()
 	s.emitChange()
-	return dev, token, nil
+	return nil
+}
+
+// RecordConnection 在设备通过 WebSocket 握手后同步其最新元数据、来源 IP 与活跃时间。
+// 首次补全空元数据立即落盘，已存在字段高频变动按最小间隔节流，写盘失败回滚内存变更。
+func (s *AuthStore) RecordConnection(deviceID string, info DeviceInfo, remoteIP string) {
+	if deviceID == "" {
+		return
+	}
+	norm := normalizeDeviceInfo(info, "")
+	ip := sanitizeMetaField(remoteIP, maxMetaFieldRunes)
+	now := time.Now().UTC()
+
+	s.mu.Lock()
+	idx := slices.IndexFunc(s.devices, func(d PairedDevice) bool { return d.ID == deviceID })
+	if idx < 0 {
+		s.mu.Unlock()
+		return
+	}
+	prev := s.devices[idx]
+	next := prev
+	metaChanged, filledEmpty := mergeDeviceMeta(&next, norm, ip)
+	next.LastSeenAt = now
+
+	sincePersist := now.Sub(s.lastPersist[deviceID])
+	canPersistMeta := metaChanged && (filledEmpty || sincePersist >= metaPersistMinDelay)
+	shouldPersist := canPersistMeta || sincePersist >= lastSeenPersistDelay
+	if shouldPersist {
+		s.devices[idx] = next
+		if err := s.saveLocked(); err != nil {
+			// 写盘失败时回滚元数据，仅保留内存态活跃时间，避免内存与磁盘分裂。
+			prev.LastSeenAt = now
+			s.devices[idx] = prev
+			s.mu.Unlock()
+			return
+		}
+		s.lastPersist[deviceID] = now
+		s.mu.Unlock()
+		if metaChanged {
+			s.emitChange()
+		}
+		return
+	}
+	s.devices[idx].LastSeenAt = now
+	s.mu.Unlock()
+}
+
+func mergeDeviceMeta(dev *PairedDevice, norm DeviceInfo, ip string) (changed, filledEmpty bool) {
+	setIf := func(dst *string, val string) {
+		if val == "" || *dst == val {
+			return
+		}
+		if *dst == "" {
+			filledEmpty = true
+		}
+		*dst = val
+		changed = true
+	}
+	setIf(&dev.Platform, norm.Platform)
+	setIf(&dev.Model, norm.Model)
+	setIf(&dev.OSVersion, norm.OSVersion)
+	setIf(&dev.AppVersion, norm.AppVersion)
+	setIf(&dev.LastIP, ip)
+	if !dev.CustomName && norm.Name != "" && !isGenericDeviceName(norm.Name) &&
+		dev.Name != norm.Name {
+		if isGenericDeviceName(dev.Name) {
+			filledEmpty = true
+		}
+		dev.Name = norm.Name
+		changed = true
+	}
+	return changed, filledEmpty
+}
+
+// TouchLastSeen 在设备断连时刷新内存中的最近活跃时间，便于离线展示。
+func (s *AuthStore) TouchLastSeen(deviceID string) {
+	if deviceID == "" {
+		return
+	}
+	s.mu.Lock()
+	idx := slices.IndexFunc(s.devices, func(d PairedDevice) bool { return d.ID == deviceID })
+	if idx >= 0 {
+		s.devices[idx].LastSeenAt = time.Now().UTC()
+	}
+	s.mu.Unlock()
 }
 
 // HasDevice 报告指定设备当前是否仍在已授权列表中，用于握手注册后防范与撤销并发的 TOCTOU。
@@ -334,6 +526,7 @@ func (s *AuthStore) Revoke(deviceID string) error {
 		s.mu.Unlock()
 		return err
 	}
+	delete(s.lastPersist, deviceID)
 	s.mu.Unlock()
 	s.emitChange()
 	return nil
@@ -395,46 +588,37 @@ func ParsePairingURI(raw string) (PairingPayload, error) {
 func Pair(
 	ctx context.Context, wsURL, fingerprint, code, deviceName string,
 ) (PairResponse, error) {
-	normURL, err := NormalizeURL(wsURL)
-	if err != nil {
-		return PairResponse{}, err
-	}
-	normFP, err := NormalizeFingerprint(fingerprint)
-	if err != nil {
-		return PairResponse{}, err
-	}
-	u, err := url.Parse(normURL)
-	if err != nil {
-		return PairResponse{}, err
-	}
-	if normFP != "" && u.Scheme != "wss" {
-		return PairResponse{}, errors.New("配置了证书指纹时必须使用 wss:// 加密连接")
-	}
-	if u.Scheme == "wss" {
-		u.Scheme = "https"
-	} else {
-		u.Scheme = "http"
-	}
-	u.Path = PairPath
-	u.RawQuery = ""
+	return PairDevice(ctx, wsURL, fingerprint, code, DeviceInfo{Name: deviceName})
+}
 
+// PairDevice 携带完整设备信息向桌面端 /pair 交换长期 Bearer 令牌与桌面主机名。
+func PairDevice(
+	ctx context.Context, wsURL, fingerprint, code string, info DeviceInfo,
+) (PairResponse, error) {
+	pairURL, normFP, err := resolvePairEndpoint(wsURL, fingerprint)
+	if err != nil {
+		return PairResponse{}, err
+	}
 	tlsCfg, err := PinnedTLSConfig(normFP)
 	if err != nil {
 		return PairResponse{}, err
 	}
-	body, err := json.Marshal(pairRequest{Code: strings.TrimSpace(code), DeviceName: deviceName})
+	norm := normalizeDeviceInfo(info, "")
+	reqPayload := pairRequest{Code: strings.TrimSpace(code), DeviceName: norm.Name}
+	if !norm.empty() {
+		reqPayload.Device = &norm
+	}
+	body, err := json.Marshal(reqPayload)
 	if err != nil {
 		return PairResponse{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, pairURL, bytes.NewReader(body))
 	if err != nil {
 		return PairResponse{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	hc := &http.Client{
-		Transport: &http.Transport{TLSClientConfig: tlsCfg},
-	}
+	hc := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}}
 	defer hc.CloseIdleConnections()
 
 	resp, err := hc.Do(req)
@@ -443,6 +627,36 @@ func Pair(
 	}
 	defer resp.Body.Close()
 
+	return parsePairResponse(resp)
+}
+
+func resolvePairEndpoint(wsURL, fingerprint string) (string, string, error) {
+	normURL, err := NormalizeURL(wsURL)
+	if err != nil {
+		return "", "", err
+	}
+	normFP, err := NormalizeFingerprint(fingerprint)
+	if err != nil {
+		return "", "", err
+	}
+	u, err := url.Parse(normURL)
+	if err != nil {
+		return "", "", err
+	}
+	if normFP != "" && u.Scheme != "wss" {
+		return "", "", errors.New("配置了证书指纹时必须使用 wss:// 加密连接")
+	}
+	if u.Scheme == "wss" {
+		u.Scheme = "https"
+	} else {
+		u.Scheme = "http"
+	}
+	u.Path = PairPath
+	u.RawQuery = ""
+	return u.String(), normFP, nil
+}
+
+func parsePairResponse(resp *http.Response) (PairResponse, error) {
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxPairBodyBytes))
 	if err != nil {
 		return PairResponse{}, err
@@ -463,6 +677,8 @@ func Pair(
 	if out.Token == "" {
 		return PairResponse{}, errors.New("配对响应缺少访问令牌")
 	}
+	out.DeviceID = sanitizeMetaField(out.DeviceID, maxMetaFieldRunes)
+	out.ServerName = sanitizeMetaField(out.ServerName, maxMetaNameRunes)
 	return out, nil
 }
 
