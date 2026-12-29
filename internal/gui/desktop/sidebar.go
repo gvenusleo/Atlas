@@ -659,19 +659,21 @@ func (a *App) session(id, groupKey string, selectedSel *ui.Selector[string]) {
 			if meta.icon != nil {
 				sidebarAgentIcon(meta.icon, selectedFn)
 			}
+			trailSlot := a.trail(id, updatedFn, menu)
 			if meta.detail != "" {
-				left := float32(space2)
+				// SidebarItem 自带标题，图标和行尾跨两行，随两行文字整体居中。
+				var columns s.TrackList
 				if meta.icon != nil {
-					left += iconXS + space1 + 2
+					columns = s.Tracks(s.Fixed(iconXS), s.Fr(1), s.FitContent())
+				} else {
+					columns = s.Tracks(s.Fr(1), s.FitContent())
 				}
-				row.Style(s.Padding(space1+2, space2, space1+space4+4, space2))
+				row.Style(s.Columns(columns), s.GapY(0), s.Padding(space3/2, space2))
+				trailSlot.Style(s.RowSpan(2))
 				ui.Text(meta.detail).Style(
-					s.Position(s.Absolute), s.Left(left), s.Right(space2+moreSize+space1),
-					s.Bottom(space1+2), s.FontSize(captionSize),
-					s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+					s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
 				).IgnoreInput(true)
 			}
-			a.trail(id, updatedFn, menu)
 		})
 	})
 }
@@ -690,7 +692,7 @@ func (a *App) sessionAgentName(info protocol.SessionInfo) string {
 // sidebarAgentIcon 在会话标题左侧画单色 Agent 图标，通过 Order(-1) 排在 SidebarItem 标题之前。
 func sidebarAgentIcon(svg *ui.SVG, selected func() bool) {
 	ui.Row().Style(
-		s.Order(-1), s.Width(iconXS), s.Height(iconXS), s.NoShrink(true),
+		s.Order(-1), s.RowSpan(2), s.Width(iconXS), s.Height(iconXS), s.NoShrink(true),
 		s.Justify(s.Center), s.Align(s.Center),
 	).Children(func() {
 		ui.Icon(svg).Style(
@@ -726,8 +728,8 @@ func (a *App) sessionTrailKind(id string) sidebarTrailKind {
 }
 
 // trail 画行尾：平时是相对时间、运行中脉动或状态点，悬停或聚焦整行时由 Group 样式切换为 ⋯ 按钮。
-func (a *App) trail(id string, updatedFn func() time.Time, menu func(*ui.Menu)) {
-	ui.Row().Style(
+func (a *App) trail(id string, updatedFn func() time.Time, menu func(*ui.Menu)) ui.Element {
+	return ui.Row().Style(
 		s.MinWidth(moreSize), s.Height(moreSize), s.NoShrink(true),
 		s.Align(s.Center), s.Justify(s.End),
 	).Children(func() {
