@@ -53,8 +53,6 @@ type Options struct {
 	OnNotify      func(protocol.Notification)
 	// OnSessionTouched 在外部会话发生创建、发消息或标题更新时通知路由层刷新本地索引。
 	OnSessionTouched func(info protocol.SessionInfo, titleExplicit bool)
-	// OnSessionRemoved 在外部会话远端删除后通知路由层清理本地索引。
-	OnSessionRemoved func(remoteSessionID string)
 }
 
 type sessionGate struct {

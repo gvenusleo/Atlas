@@ -14,6 +14,7 @@ import (
 	"github.com/egoist/mygo/plugins/camera"
 	"github.com/egoist/mygo/plugins/imagepicker"
 
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 	"github.com/gvenusleo/atlas/internal/protocol"
 	"github.com/gvenusleo/atlas/internal/ws"
 )
@@ -44,6 +45,13 @@ func (a *App) applyCredentials(creds remoteCredentials, persist bool) {
 	a.fingerprint = fp
 	a.token = tok
 	a.deviceID = devID
+	// 旧版用户可能仅有钥匙串记录。首次配对时保存视图，避免下次启动误判为升级。
+	if !a.hasPrefs && url != "" {
+		if !persist {
+			a.sidebar.Set(kit.SidebarView{Mode: kit.ByProject, RecentProjects: true})
+		}
+		a.savePrefs()
+	}
 	if persist && changed {
 		a.saveCredentials()
 	}
@@ -482,7 +490,9 @@ func (a *App) disconnect() {
 
 // resetInFlightState 清理断连或切服时被中断的在途状态标记，避免按钮与额度视图永久卡在加载态。
 func (a *App) resetInFlightState() {
+	a.sessionsReqGen++
 	a.sessionsLoading = false
+	a.sessionsReadAgain = false
 	a.sessionsRefreshing.Set(false)
 	a.renameBusy.Set(false)
 	a.quotas.ResetInFlight()
@@ -522,10 +532,12 @@ func (a *App) clearServerState(resetCollapsed bool) {
 	a.currentSig.Set(nil)
 	a.drawerOpen.Set(false)
 	a.searchQuery.Set("")
+	a.setSidebarFilter("")
 	if resetCollapsed {
-		a.clearCollapsedGroups()
+		a.collapsedGroups.Clear()
+		a.prefs.ProjectOrder = nil
+		a.savePrefs()
 	}
-	a.expandedGroups.Clear()
 	a.renameOpen.Set(false)
 	a.renameID = ""
 	a.renameGen++
@@ -542,6 +554,8 @@ func (a *App) clearServerState(resetCollapsed bool) {
 // 防止 Android 后台冻结导致半开僵尸连接或 ECONNABORTED 晚于 onResume 到达而漏重连。
 func (a *App) onEnterForeground() {
 	a.inForeground = true
+	bump(a.clockTick)
+	a.confirmCurrentRead()
 	a.autoRetryAttempt = 0
 	a.ensureConnected()
 }

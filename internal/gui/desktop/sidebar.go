@@ -18,8 +18,6 @@ import (
 )
 
 const (
-	// groupLimit 是每组默认显示的会话数，其余收在“显示更多”之后。
-	groupLimit = kit.GroupSessionLimit
 	// moreSize 是行尾 ⋯ 按钮的边长，同时作为行尾槽最小宽度以防悬停时跳动。
 	moreSize = 20
 	// runningSize 是行尾运行中指示器的边长。
@@ -80,7 +78,8 @@ var (
 // sidebarState 集中管理侧栏会话列表、分组拖动、展开动画与布局状态。
 type sidebarState struct {
 	infos          []protocol.SessionInfo // 侧栏会话，按更新时间倒序
-	groups         []group                // 侧栏分组，按保存的顺序排列
+	groups         []group                // 原始项目组，供偏好迁移与拖动排序使用
+	sections       []kit.SidebarGroup     // 当前视图中实际显示的分组
 	listed         bool                   // 会话列表至少读到过一次；之前列表为空不说明没有会话
 	reading        bool
 	readAgain      bool
@@ -92,8 +91,7 @@ type sidebarState struct {
 	dragOverAfter  *ui.Signal[bool]
 	groupSaveRetry bool // 分组偏好上次保存失败，刷新后重试
 	foldSaveRetry  bool
-	collapsed      *ui.Set[string] // 已折叠的目录分组键
-	more           *ui.Set[string] // 已点“显示更多”的目录分组
+	collapsed      *ui.Set[string] // 已折叠的分组键
 	widthSig       *ui.Signal[float32]
 	hiddenSig      *ui.Signal[bool]
 	selectedSig    *ui.Signal[string]
@@ -108,7 +106,6 @@ func newSidebarState() sidebarState {
 		dragOverKey:   ui.NewSignal(""),
 		dragOverAfter: ui.NewSignal(false),
 		collapsed:     ui.NewSet[string](),
-		more:          ui.NewSet[string](),
 		widthSig:      ui.NewSignal[float32](sidebarDefault),
 		hiddenSig:     ui.NewSignal(false),
 		selectedSig:   ui.NewSignal(""),
@@ -120,19 +117,13 @@ func (a *App) sidebarKeyNav() bool {
 	return a.nav.listEl != (ui.Element{}) && a.nav.listEl.FocusVisible()
 }
 
-func (a *App) syncCollapsedSet() {
-	if a.nav.collapsed == nil {
-		return
-	}
-	a.nav.collapsed.Replace(a.prefs.SessionGroupCollapsed...)
-}
-
 // sidebar 构建左栏，底部工具栏在会话列表滚动时保持可见。
 func (a *App) sidebar() {
 	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Surface)).Children(func() {
 		// 顶部留给窗口控件，同时可以拖动窗口。
 		ui.Row().Style(titleBarHeightAttr()).DragWindow()
 		a.entries()
+		a.sidebarControls()
 		a.sidebarBody()
 		a.sidebarFooter()
 	})
@@ -156,7 +147,7 @@ func (a *App) sidebarBody() {
 			return modeLoading
 		case len(a.nav.infos) == 0 && err != "":
 			return modeError
-		case len(a.nav.infos) == 0:
+		case len(a.nav.sections) == 0:
 			return modeEmpty
 		default:
 			return modeList
@@ -169,7 +160,33 @@ func (a *App) sidebarBody() {
 		case modeLoading:
 			panelLoading("正在读取会话…")
 		case modeEmpty:
-			panelEmpty(nil, "没有会话", "发送消息后，会话会列在这里", "", nil)
+			ui.DynamicOn(func() string {
+				a.nav.rev.Get()
+				if a.prefs.Sidebar.Filter != "" {
+					return a.prefs.Sidebar.Filter
+				}
+				if kit.HasArchived(a.nav.infos) {
+					return "archived-only"
+				}
+				return ""
+			}, func(state string) {
+				switch state {
+				case "":
+					panelEmpty(nil, "没有会话", "发送消息后，会话会列在这里", "", nil)
+				case "archived-only":
+					panelEmpty(nil, "没有活跃会话", "所有会话均已归档", "查看已归档", func() {
+						a.filterSessions(kit.FilterArchived)
+					})
+				case kit.FilterArchived:
+					panelEmpty(nil, "没有已归档的会话", "", "返回全部会话", func() {
+						a.filterSessions("")
+					})
+				default:
+					panelEmpty(nil, "没有符合条件的会话", "", "清除筛选", func() {
+						a.filterSessions("")
+					})
+				}
+			})
 		case modeList:
 			listTooltipScope(a.sessionGroups)
 			ui.Show(func() bool { return a.errSig.Get() != "" }, func() {
@@ -284,16 +301,12 @@ func statusDotAccent() {
 	statusDot(s.Palette.Accent)
 }
 
-// groupView 构建一个目录分组：标题可折叠，折叠后标题尾部显示会话数；
-// 默认列出最近的会话和当前会话，其余收在“显示更多”之后。
+// 平铺列表不生成可折叠标题，仍沿用侧栏的键盘导航。
 func (a *App) groupView(groupKey string, selectedSel *ui.Selector[string]) {
-	findGroup := func() (group, int, bool) {
-		for i, g := range a.nav.groups {
-			if g.key == groupKey {
-				return g, i, true
-			}
-		}
-		return group{}, -1, false
+	initial, _ := a.findGroupByKey(groupKey)
+	if initial.Title == "" {
+		a.groupSessions(groupKey, selectedSel)
+		return
 	}
 	open := ui.NewSignal(!a.nav.collapsed.PeekHas(groupKey))
 	ui.Watch(func() bool {
@@ -306,7 +319,7 @@ func (a *App) groupView(groupKey string, selectedSel *ui.Selector[string]) {
 		s.Gap(space1/2), s.NoShrink(true),
 		s.Margin(func() s.Edges {
 			a.nav.rev.Get()
-			if _, idx, ok := findGroup(); ok && idx > 0 {
+			if len(a.nav.sections) > 0 && a.nav.sections[0].Key != groupKey {
 				return s.Pad(space1+2, 0, 0, 0)
 			}
 			return s.Edges{}
@@ -329,7 +342,7 @@ func (a *App) groupView(groupKey string, selectedSel *ui.Selector[string]) {
 		a.nav.dragOverAfter.Get()
 		section.Repaint()
 	})
-	if groupKey != "" {
+	if initial.Project && groupKey != "" {
 		a.bindGroupDrop(section, groupKey)
 	}
 
@@ -337,32 +350,36 @@ func (a *App) groupView(groupKey string, selectedSel *ui.Selector[string]) {
 		co := ui.CollapsibleBase(open)
 		title := func() string {
 			a.nav.rev.Get()
-			g, _, ok := findGroup()
+			g, ok := a.findGroupByKey(groupKey)
 			if !ok {
 				return ""
 			}
 			if a.nav.collapsed.Has(groupKey) {
-				return g.title + " · " + strconv.Itoa(len(g.infos))
+				return g.Title + " · " + strconv.Itoa(len(g.Infos))
 			}
-			return g.title
+			return g.Title
 		}
 		tooltip := func() string {
 			a.nav.rev.Get()
-			g, _, _ := findGroup()
-			return g.cwd
+			g, _ := a.findGroupByKey(groupKey)
+			if g.Project {
+				return g.Cwd
+			}
+			return g.Title
 		}
 		header := co.Trigger.Group().TabStop(false).Style(sidebarGroupHeadStyle).
 			Label(title).Tooltip(tooltip).KeepFocus().ContextMenu(func(m *ui.Menu) {
-			if g, _, ok := findGroup(); ok {
-				a.groupMenu(g)(m)
+			if g, ok := a.findGroupByKey(groupKey); ok {
+				a.groupMenu(m, g)
 			}
 		})
 		header.OnChange(func() {
-			a.setGroupOpen(groupKey, open.Peek())
+			a.setGroupsOpen([]string{groupKey}, open.Peek())
 		})
-		if groupKey != "" {
+		if initial.Project && groupKey != "" {
 			header.DragFrom(func() any {
-				if len(a.nav.groups) <= 1 || a.nav.hiddenSig.Peek() {
+				v := a.prefs.Sidebar
+				if v.Filter != "" || v.RecentProjects || len(a.nav.groups) <= 1 || a.nav.hiddenSig.Peek() {
 					return nil
 				}
 				return groupDragValue{groupKey}
@@ -388,21 +405,24 @@ func (a *App) groupView(groupKey string, selectedSel *ui.Selector[string]) {
 				s.FontSize(captionSize), s.FontWeight(s.Bold),
 				s.TextColor(s.Palette.TextMuted), s.Grow(1), s.SingleLine(true),
 			)
+			a.groupActions(groupKey)
 			c := ui.Current()
 			ui.Icon(func() *ui.SVG {
 				if c.Direction() == ui.RightToLeft {
 					return chevronLeftIcon
 				}
 				return chevronIcon
-			}).Style(sidebarGroupArrowStyle, chevronAnimAttr, s.Rotate(func() float32 {
-				if !open.Get() {
-					return 0
-				}
-				if c.Direction() == ui.RightToLeft {
-					return -90
-				}
-				return 90
-			}))
+			}).Style(sidebarGroupArrowStyle,
+				s.When(func() bool { return !open.Get() }, s.Opacity(1)),
+				chevronAnimAttr, s.Rotate(func() float32 {
+					if !open.Get() {
+						return 0
+					}
+					if c.Direction() == ui.RightToLeft {
+						return -90
+					}
+					return 90
+				}))
 		})
 		co.Panel(func(panel ui.Element) {
 			panel.Style(s.NoShrink(true), s.Gap(space1/2), collapsiblePanelAttr)
@@ -411,27 +431,84 @@ func (a *App) groupView(groupKey string, selectedSel *ui.Selector[string]) {
 	})
 }
 
-func (a *App) groupMenu(g group) func(*ui.Menu) {
-	return func(m *ui.Menu) {
-		if g.cwd != "" {
-			m.Item("在此组内新建会话").OnClick(func() {
-				a.newChatAt(g.cwd)
-			})
-			if a.hasExternalAgents() {
-				if a.defaultAgentID() != "" {
-					m.Item("在此组内用 Atlas（内置）新建会话").OnClick(func() {
-						a.newChatWithAgent(g.cwd, "")
+func (a *App) groupActions(key string) {
+	type summary struct {
+		cwd                     string
+		running, unread, failed int
+	}
+	ui.DynamicOn(func() summary {
+		a.nav.rev.Get()
+		g, _ := a.findGroupByKey(key)
+		var state summary
+		if g.Project {
+			state.cwd = g.Cwd
+		}
+		if a.nav.collapsed.Has(key) {
+			state.running, state.unread, state.failed = g.Running, g.Unread, g.Failed
+		}
+		return state
+	}, func(state summary) {
+		if state.cwd != "" {
+			iconButton(plusIcon, "在此项目中新建会话", moreSize, func() {
+				a.newChatAt(state.cwd)
+			}).Style(s.Invisible(true), s.GroupHover(s.Invisible(false)),
+				s.GroupFocusWithin(s.Invisible(false)))
+		}
+		for _, stat := range []struct {
+			count int
+			label string
+			color s.Color
+		}{
+			{state.running, "运行中", s.Palette.TextMuted},
+			{state.unread, "未读", s.Palette.Accent},
+			{state.failed, "异常", s.Palette.Danger},
+		} {
+			if stat.count > 0 {
+				label := stat.label + " " + compactCount(stat.count)
+				ui.Row().Style(s.Align(s.Center), s.NoShrink(true)).Label(label).Tooltip(label).
+					Children(func() {
+						if stat.label == "运行中" {
+							loading.Pulse(loading.Options{Size: runningSize, Color: stat.color})
+						} else {
+							statusDot(stat.color)
+						}
+						ui.Text(compactCount(stat.count)).Style(s.FontSize(captionSize), s.TextColor(stat.color))
 					})
-				}
-				for _, ag := range a.externalAgents() {
-					id := ag.ID
-					m.Item("在此组内用 " + ag.Name + " 新建会话").OnClick(func() {
-						a.newChatWithAgent(g.cwd, id)
-					})
-				}
 			}
-			m.Separator()
-			a.dirItems(m, g.cwd)
+		}
+	})
+}
+
+func (a *App) groupMenu(m *ui.Menu, g kit.SidebarGroup) {
+	if g.Custom != "" {
+		m.Item("重命名组…").OnClick(func() { a.editCustomGroup("", g.Custom) })
+		m.Item("解散组…").OnClick(func() {
+			a.dialog.groupName = g.Custom
+			a.dialog.dissolveOpen.Set(true)
+		})
+	}
+	if !g.Project {
+		return
+	}
+	if g.Cwd != "" {
+		m.Item("在此组内新建会话").OnClick(func() { a.newChatAt(g.Cwd) })
+		if a.hasExternalAgents() {
+			if a.defaultAgentID() != "" {
+				m.Item("在此组内用 Atlas（内置）新建会话").OnClick(func() {
+					a.newChatWithAgent(g.Cwd, "")
+				})
+			}
+			for _, ag := range a.externalAgents() {
+				m.Item("在此组内用 " + ag.Name + " 新建会话").OnClick(func() {
+					a.newChatWithAgent(g.Cwd, ag.ID)
+				})
+			}
+		}
+		m.Separator()
+		a.dirItems(m, g.Cwd)
+	}
+	if a.prefs.Sidebar.Filter == "" {
+		if g.Cwd != "" {
 			m.Separator()
 		}
 		m.Item("删除组内所有会话…").Disabled(len(a.dialog.groupDelete.ids) > 0).OnClick(func() {
@@ -440,28 +517,13 @@ func (a *App) groupMenu(g group) func(*ui.Menu) {
 	}
 }
 
-func (a *App) setGroupOpen(key string, open bool) {
-	collapsed := a.prefs.SessionGroupCollapsed
-	i := slices.Index(collapsed, key)
-	if open == (i < 0) {
-		return
-	}
-	if open {
-		a.prefs.SessionGroupCollapsed = slices.Delete(collapsed, i, i+1)
-	} else {
-		a.prefs.SessionGroupCollapsed = append(collapsed, key)
-	}
-	a.syncCollapsedSet()
-	a.post(a.saveSessionGroupCollapsed)
-}
-
-func (a *App) findGroupByKey(key string) (group, bool) {
-	for _, g := range a.nav.groups {
-		if g.key == key {
+func (a *App) findGroupByKey(key string) (kit.SidebarGroup, bool) {
+	for _, g := range a.nav.sections {
+		if g.Key == key {
 			return g, true
 		}
 	}
-	return group{}, false
+	return kit.SidebarGroup{}, false
 }
 
 func (a *App) findSessionInfo(id string) (protocol.SessionInfo, bool) {
@@ -474,13 +536,14 @@ func (a *App) findSessionInfo(id string) (protocol.SessionInfo, bool) {
 }
 
 func (a *App) groupSessions(groupKey string, selectedSel *ui.Selector[string]) {
+	pages := ui.NewSignal(0)
 	visibleIDs := ui.NewMemoFunc(func() []string {
 		a.nav.rev.Get()
 		g, ok := a.findGroupByKey(groupKey)
 		if !ok {
 			return nil
 		}
-		list := a.visible(g, a.nav.selectedSig.Get(), a.nav.more.Has(groupKey))
+		list := kit.SidebarPage(g.Infos, a.nav.selectedSig.Get(), pages.Get())
 		ids := make([]string, len(list))
 		for i, info := range list {
 			ids[i] = info.SessionID
@@ -490,46 +553,45 @@ func (a *App) groupSessions(groupKey string, selectedSel *ui.Selector[string]) {
 	ui.For(visibleIDs, func(id string) string { return id }, func(id string) {
 		a.session(id, groupKey, selectedSel)
 	})
-	ui.Show(func() bool {
+	canMore := func() bool {
 		a.nav.rev.Get()
 		g, ok := a.findGroupByKey(groupKey)
-		if !ok {
-			return false
-		}
-		shown := len(visibleIDs.Get())
-		return len(g.infos)-shown > 0 || (len(g.infos) > groupLimit && a.nav.more.Has(groupKey))
-	}, func() {
-		expanded := func() bool { return a.nav.more.Has(groupKey) }
-		label := func() string {
-			a.nav.rev.Get()
-			if expanded() {
-				return "收起"
-			}
-			g, ok := a.findGroupByKey(groupKey)
-			if !ok {
-				return "显示更多"
-			}
-			hidden := len(g.infos) - len(visibleIDs.Get())
-			if hidden > 0 {
-				return fmt.Sprintf("显示更多（%d）", hidden)
-			}
-			return "显示更多"
-		}
-		ui.ButtonBase().Style(sidebarShowMoreStyle).Label(label).OnClick(func() {
-			if a.nav.more.Has(groupKey) {
-				a.nav.more.Delete(groupKey)
-			} else {
-				a.nav.more.Add(groupKey)
-			}
-		}).Children(func() {
-			ui.Text(label).Style(s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted))
+		return ok && len(g.Infos) > len(visibleIDs.Get())
+	}
+	canCollapse := func() bool {
+		a.nav.rev.Get()
+		g, ok := a.findGroupByKey(groupKey)
+		return ok && pages.Get() > 0 && len(g.Infos) > kit.GroupSessionLimit
+	}
+	ui.Show(func() bool { return canMore() || canCollapse() }, func() {
+		ui.Row().Style(s.Align(s.Center), s.Gap(space1)).Children(func() {
+			ui.Show(canMore, func() {
+				label := func() string {
+					a.nav.rev.Get()
+					g, ok := a.findGroupByKey(groupKey)
+					if !ok {
+						return "显示更多"
+					}
+					if hidden := len(g.Infos) - len(visibleIDs.Get()); hidden > 0 {
+						return fmt.Sprintf("显示更多（%d）", hidden)
+					}
+					return "显示更多"
+				}
+				ui.ButtonBase().Style(sidebarShowMoreStyle).Label(label).OnClick(func() {
+					pages.Set(pages.Peek() + 1)
+				}).Children(func() {
+					ui.Text(label).Style(s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted))
+				})
+			})
+			ui.Show(canCollapse, func() {
+				ui.ButtonBase().Style(sidebarShowMoreStyle).Label("收起").OnClick(func() {
+					pages.Set(0)
+				}).Children(func() {
+					ui.Text("收起").Style(s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted))
+				})
+			})
 		})
 	})
-}
-
-// visible 保留最近的会话和选中的旧会话。“显示更多”展开其余会话。
-func (a *App) visible(g group, selected string, showAll bool) []protocol.SessionInfo {
-	return kit.VisibleGroupSessions(g.infos, selected, showAll)
 }
 
 // session 构建一个会话项：启用外部 Agent 或列表含外部会话时在标题左侧显示单色 Agent 图标，
@@ -537,9 +599,9 @@ func (a *App) visible(g group, selected string, showAll bool) []protocol.Session
 // 悬停或键盘聚焦时换成 ⋯ 菜单。右键菜单与 ⋯ 相同；悬停提示给出完整标题、目录与更新时间。
 func (a *App) session(id, groupKey string, selectedSel *ui.Selector[string]) {
 	type rowMeta struct {
-		label string
-		icon  *ui.SVG
-		cwd   string
+		label  string
+		icon   *ui.SVG
+		detail string
 	}
 	metaFn := func() rowMeta {
 		a.nav.rev.Get()
@@ -556,7 +618,7 @@ func (a *App) session(id, groupKey string, selectedSel *ui.Selector[string]) {
 		if a.showSidebarAgentIcons() {
 			svg = a.sessionAgentIcon(info)
 		}
-		return rowMeta{label: label, icon: svg, cwd: info.Cwd}
+		return rowMeta{label: label, icon: svg, detail: a.prefs.Sidebar.Detail(info)}
 	}
 	ui.DynamicOn(metaFn, func(meta rowMeta) {
 		if meta.label == "" {
@@ -565,7 +627,7 @@ func (a *App) session(id, groupKey string, selectedSel *ui.Selector[string]) {
 		menu := func(m *ui.Menu) {
 			if info, ok := a.findSessionInfo(id); ok {
 				g, _ := a.findGroupByKey(groupKey)
-				a.sessionMenu(info, g.cwd)(m)
+				a.sessionMenu(info, g)(m)
 			}
 		}
 		tipFn := func() string {
@@ -596,6 +658,18 @@ func (a *App) session(id, groupKey string, selectedSel *ui.Selector[string]) {
 		row.Children(func() {
 			if meta.icon != nil {
 				sidebarAgentIcon(meta.icon, selectedFn)
+			}
+			if meta.detail != "" {
+				left := float32(space2)
+				if meta.icon != nil {
+					left += iconXS + space1 + 2
+				}
+				row.Style(s.Padding(space1+2, space2, space1+space4+4, space2))
+				ui.Text(meta.detail).Style(
+					s.Position(s.Absolute), s.Left(left), s.Right(space2+moreSize+space1),
+					s.Bottom(space1+2), s.FontSize(captionSize),
+					s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+				).IgnoreInput(true)
 			}
 			a.trail(id, updatedFn, menu)
 		})
@@ -639,33 +713,13 @@ const (
 
 func (a *App) sessionTrailKind(id string) sidebarTrailKind {
 	a.nav.rev.Get()
-	if ch := a.chats[id]; ch != nil {
-		ch.runSig.Get()
-		ch.subagentsSig.Get()
-		ch.stateRev.Get()
-		if ch.ready {
-			if ch.run.Running || ch.hasRunningSubagent() {
-				return trailRunning
-			}
-		} else if info, ok := a.findSessionInfo(id); ok && info.Running {
-			return trailRunning
-		}
-		if ch.err != "" {
-			return trailError
-		}
-		if ch.unread {
-			return trailUnread
-		}
-		return trailTime
-	}
-	if info, ok := a.findSessionInfo(id); ok && info.Running {
+	info, _ := a.findSessionInfo(id)
+	switch {
+	case info.Running:
 		return trailRunning
-	}
-	b := a.badges[id]
-	if b.err != "" {
+	case info.Failed:
 		return trailError
-	}
-	if b.unread {
+	case info.Unread:
 		return trailUnread
 	}
 	return trailTime
@@ -711,10 +765,11 @@ func (a *App) trail(id string, updatedFn func() time.Time, menu func(*ui.Menu)) 
 func ago(at time.Time) string { return kit.Ago(at) }
 
 // sessionMenu 是会话的菜单，右键与行尾的 ⋯ 共用。
-func (a *App) sessionMenu(info protocol.SessionInfo, groupCwd string) func(*ui.Menu) {
+func (a *App) sessionMenu(info protocol.SessionInfo, g kit.SidebarGroup) func(*ui.Menu) {
 	canRename := info.AgentID == "" || info.Capabilities.Rename
 	canDelete := info.AgentID == "" || info.Capabilities.Delete
 	return func(m *ui.Menu) {
+		a.sessionOrganizationItems(m, info)
 		hasAbove := false
 		if canRename {
 			hasAbove = true
@@ -724,7 +779,7 @@ func (a *App) sessionMenu(info protocol.SessionInfo, groupCwd string) func(*ui.M
 				a.dialog.renameOpen.Set(true)
 			})
 		}
-		if info.Cwd != "" && info.Cwd != groupCwd {
+		if g.Project && info.Cwd != "" && info.Cwd != g.Cwd {
 			if hasAbove {
 				m.Separator()
 			}

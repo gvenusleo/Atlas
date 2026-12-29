@@ -487,6 +487,73 @@ func TestE2ECrossProcessWriteConflict(t *testing.T) {
 	sendE2ETurn(t, svcA, recA, created.SessionID, "重开后写入")
 }
 
+func TestE2ESessionOrganizationAndActivity(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "模型拒绝请求", http.StatusBadRequest)
+	}))
+	t.Cleanup(server.Close)
+	dir, dbPath := setupE2EEnv(t, server.URL, 64000, 1800)
+	h, _ := openE2EHub(t, dir, dbPath)
+	rec := newE2ERecorder()
+	a, b := h.Connect(rec), h.Connect(nil)
+	ctx := t.Context()
+	created, err := a.NewSession(ctx, protocol.NewSessionRequest{Cwd: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := created.SessionID
+	failTurn := func() {
+		t.Helper()
+		if _, err := a.SendPrompt(ctx, protocol.SendPromptRequest{
+			SessionID: id, Prompt: []protocol.ContentBlock{protocol.Text("出错")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if end := rec.waitEnd(t); end.Error == "" {
+			t.Fatal("预期模型请求失败")
+		}
+	}
+	info := func(svc protocol.Service) protocol.SessionInfo {
+		t.Helper()
+		out, err := svc.ListSessions(ctx, protocol.ListSessionsRequest{All: true})
+		if err != nil || len(out.Sessions) != 1 {
+			t.Fatalf("会话列表异常：%+v，%v", out, err)
+		}
+		return out.Sessions[0]
+	}
+	failTurn()
+	first := info(b)
+	if !first.Failed || !first.Unread || first.ActivityID == "" {
+		t.Fatalf("缺少失败轮次标记：%+v", first)
+	}
+	if err := b.OrganizeSession(ctx, protocol.OrganizeSessionRequest{
+		SessionID: id, ReadActivityID: first.ActivityID, Group: new("工作"), Pinned: new(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := info(a); !got.Failed || got.Unread || !got.Pinned || got.Group != "工作" ||
+		!got.UpdatedAt.Equal(first.UpdatedAt) {
+		t.Fatalf("跨端确认已读应保留异常和更新时间：%+v", got)
+	}
+	if err := b.OrganizeSession(ctx, protocol.OrganizeSessionRequest{
+		SessionID: id, Archived: new(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := info(a); !got.Archived || got.Pinned || !got.UpdatedAt.Equal(first.UpdatedAt) {
+		t.Fatalf("归档未保留原时间或未清除置顶：%+v", got)
+	}
+	failTurn()
+	if err := b.OrganizeSession(ctx, protocol.OrganizeSessionRequest{
+		SessionID: id, ReadActivityID: first.ActivityID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := info(a); got.Archived || !got.Unread || got.ActivityID == first.ActivityID {
+		t.Fatalf("过期确认影响了新一轮：%+v", got)
+	}
+}
+
 // 端到端验证：同进程多连接同时订阅同一内置会话时，轮次完成不会向已订阅连接回声
 // SessionListUpdate，未订阅该会话的其他连接也只收到单次增量广播（不随订阅者数量翻倍）。
 func TestE2ESessionListSyncNoEchoToSubscribers(t *testing.T) {
@@ -641,6 +708,12 @@ turn1Done:
 		t.Fatalf("运行中 ListSessions 应返回 Running=true：err=%v sessions=%+v", err, list.Sessions)
 	}
 
+	if err := svcC.OrganizeSession(ctx, protocol.OrganizeSessionRequest{
+		SessionID: created.SessionID, Archived: new(true),
+	}); !errors.Is(err, protocol.ErrBusy) {
+		t.Fatalf("归档运行中会话应返回 ErrBusy，实际：%v", err)
+	}
+
 	// 唯一订阅者中途退订后放行模型响应，未订阅连接仍应收到 Running=false。
 	closeReq := protocol.CloseSessionRequest{SessionID: created.SessionID}
 	if err := svcA.CloseSession(ctx, closeReq); err != nil {
@@ -660,6 +733,10 @@ turn1Done:
 	after, err := svcC.ListSessions(ctx, protocol.ListSessionsRequest{All: true})
 	if err != nil || len(after.Sessions) != 1 || after.Sessions[0].Running {
 		t.Fatalf("结束后 ListSessions 应返回 Running=false：err=%v sessions=%+v", err, after.Sessions)
+	}
+
+	if !after.Sessions[0].Unread || after.Sessions[0].ActivityID == "" {
+		t.Fatalf("退订后仍应记录未读结果：%+v", after.Sessions[0])
 	}
 
 	// 验证暂停队列恢复（ResumePromptQueue）同样广播 Running=true 与 Running=false。

@@ -14,12 +14,6 @@ import (
 	"github.com/gvenusleo/atlas/internal/ws"
 )
 
-type workspaceGroup struct {
-	cwd      string
-	title    string
-	sessions []protocol.SessionInfo
-}
-
 type menuAction struct {
 	icon     *ui.SVG
 	label    string
@@ -36,27 +30,37 @@ func (a *App) refreshSessions() {
 		a.sessionsRefreshing.Set(false)
 		return
 	}
+	if a.sessionsLoading {
+		a.sessionsReadAgain = true
+		return
+	}
 	a.sessionsReqGen++
 	reqGen, cgen := a.sessionsReqGen, a.connGen
 	needDefault := a.defaultCwd == ""
 	a.sessionsLoading = true
+	a.sessionsReadAgain = false
 	a.sessionsErr = ""
 	bump(a.sessionsRev)
 
 	go func() {
 		sessResp, sessErr, agResp, agErr, wsResp, wsErr := fetchSessionsSnapshot(cli, needDefault)
 		a.post(func() {
-			if a.connGen != cgen || a.sessionsReqGen != reqGen {
+			if a.client != cli || a.connGen != cgen || a.sessionsReqGen != reqGen {
 				return
 			}
 			a.sessionsLoading = false
-			a.sessionsRefreshing.Set(false)
+			again := a.sessionsReadAgain
+			a.sessionsReadAgain = false
+			if !again {
+				a.sessionsRefreshing.Set(false)
+			}
 			if sessErr != nil {
 				a.sessionsErr = sessErr.Error()
 			} else {
 				a.sessions = sessResp.Sessions
 				a.sessionsErr = ""
-				a.pruneCollapsedGroups()
+				a.syncProjectPrefs()
+				a.confirmCurrentRead()
 			}
 			if needDefault && wsErr == nil && wsResp.Default != "" {
 				a.defaultCwd = wsResp.Default
@@ -67,6 +71,9 @@ func (a *App) refreshSessions() {
 				a.agents = agResp.Agents
 			}
 			bump(a.sessionsRev)
+			if again {
+				a.refreshSessions()
+			}
 		})
 	}()
 }
@@ -118,23 +125,6 @@ func deriveWorkspaces(sessions []protocol.SessionInfo, def string) []string {
 	return out
 }
 
-func (a *App) groupedSessions() []workspaceGroup {
-	order := make([]string, 0)
-	byCwd := make(map[string][]protocol.SessionInfo)
-	for _, info := range a.sessions {
-		if _, ok := byCwd[info.Cwd]; !ok {
-			order = append(order, info.Cwd)
-		}
-		byCwd[info.Cwd] = append(byCwd[info.Cwd], info)
-	}
-	titles := kit.DisambiguateDirTitles(order)
-	out := make([]workspaceGroup, 0, len(order))
-	for _, cwd := range order {
-		out = append(out, workspaceGroup{cwd: cwd, title: titles[cwd], sessions: byCwd[cwd]})
-	}
-	return out
-}
-
 const recentSearchLimit = 8
 
 // searchSessions 返回全屏搜索页的扁平会话列表：空输入展示最近会话，
@@ -142,8 +132,16 @@ const recentSearchLimit = 8
 func (a *App) searchSessions(query string) []protocol.SessionInfo {
 	q := strings.ToLower(strings.TrimSpace(query))
 	if q == "" {
-		n := min(len(a.sessions), recentSearchLimit)
-		return slices.Clone(a.sessions[:n])
+		var recent []protocol.SessionInfo
+		for _, info := range a.sessions {
+			if !info.Archived {
+				recent = append(recent, info)
+				if len(recent) == recentSearchLimit {
+					break
+				}
+			}
+		}
+		return recent
 	}
 	var prefix, other []protocol.SessionInfo
 	for _, info := range a.sessions {
@@ -161,7 +159,7 @@ func (a *App) searchSessions(query string) []protocol.SessionInfo {
 
 func (a *App) matchesSession(info protocol.SessionInfo, q string) bool {
 	title := strings.ToLower(info.Title)
-	cwd := strings.ToLower(info.Cwd)
+	cwd := strings.ToLower(info.Cwd + " " + info.ProjectName + " " + info.Branch + " " + info.Group)
 	agent := strings.ToLower(a.agentDisplayName(info.AgentID, info.AgentName))
 	for term := range strings.FieldsSeq(q) {
 		if !strings.Contains(title, term) &&
@@ -235,6 +233,9 @@ func (a *App) openCurrentSessionMenu(ch *chatSession) {
 	}
 	persisted := ch.id != "" && (ch.saved || len(ch.stream.Items) > 0)
 	if persisted {
+		if latest, ok := a.findSessionInfo(ch.id); ok {
+			info = latest
+		}
 		actions = append(actions, a.sessionMenuActions(info)...)
 	} else if info.Cwd != "" {
 		cwd := info.Cwd
@@ -251,7 +252,7 @@ func (a *App) openCurrentSessionMenu(ch *chatSession) {
 }
 
 func (a *App) sessionMenuActions(info protocol.SessionInfo) []menuAction {
-	actions := make([]menuAction, 0, 3)
+	actions := a.organizeActions(info)
 	if info.AgentID == "" || info.Capabilities.Rename {
 		actions = append(actions, menuAction{
 			icon:  kit.PencilIcon,
@@ -305,9 +306,28 @@ func (a *App) openNewSessionAgentMenu() {
 	a.openActionMenu("", "新建会话", kit.DirShortName(cwd), actions)
 }
 
-func (a *App) openGroupMenu(g workspaceGroup, collapsed bool) {
-	cwd := g.cwd
-	title := cmp.Or(g.title, kit.DirShortName(cwd))
+func (a *App) openGroupMenu(g kit.SidebarGroup, collapsed bool) {
+	var actions []menuAction
+	if g.Project && g.Cwd != "" {
+		actions = a.projectActions(g)
+	}
+	if g.Custom != "" {
+		actions = a.customGroupActions(g.Custom)
+	}
+	toggleLabel := "收起分组"
+	if collapsed {
+		toggleLabel = "展开分组"
+	}
+	actions = append(actions, menuAction{
+		icon:  kit.ChevronIcon,
+		label: toggleLabel,
+		onTap: func() { a.setGroupCollapsed(g.Key, !collapsed) },
+	})
+	a.openActionMenu("", g.Title, g.Cwd, actions)
+}
+
+func (a *App) projectActions(g kit.SidebarGroup) []menuAction {
+	cwd := g.Cwd
 	actions := make([]menuAction, 0, len(a.agents)+3)
 	if a.hasExternalAgents() {
 		for _, ag := range a.agents {
@@ -325,23 +345,12 @@ func (a *App) openGroupMenu(g workspaceGroup, collapsed bool) {
 			onTap: func() { a.startBlankSession(cwd, "") },
 		})
 	}
-	toggleLabel := "收起分组"
-	if collapsed {
-		toggleLabel = "展开分组"
-	}
 	actions = append(actions, menuAction{
-		icon:  kit.ChevronIcon,
-		label: toggleLabel,
-		onTap: func() { a.toggleGroupCollapsed(cwd) },
+		icon:  kit.CopyIcon,
+		label: "复制目录路径",
+		onTap: func() { a.copyText(cwd) },
 	})
-	if cwd != "" {
-		actions = append(actions, menuAction{
-			icon:  kit.CopyIcon,
-			label: "复制目录路径",
-			onTap: func() { a.copyText(cwd) },
-		})
-	}
-	a.openActionMenu("", title, cwd, actions)
+	return append(actions, a.projectMoveActions(g.Key)...)
 }
 
 func (a *App) preferredWorkspace() string {
@@ -503,8 +512,7 @@ func (a *App) deleteSession(id string, removeOnly bool) {
 			a.sessions = slices.DeleteFunc(a.sessions, func(s protocol.SessionInfo) bool {
 				return s.SessionID == id
 			})
-			a.pruneCollapsedGroups()
-			bump(a.sessionsRev)
+			a.refreshSessions()
 			if a.subagentView != nil && a.subagentView.parent != nil &&
 				a.subagentView.parent.id == id {
 				a.leaveSubagentView()
@@ -521,64 +529,6 @@ func (a *App) deleteSession(id string, removeOnly bool) {
 			a.showToast("已删除会话")
 		})
 	}()
-}
-
-func (a *App) setGroupCollapsed(cwd string, collapsed bool) {
-	a.collapsedGroups.Set(cwd, collapsed)
-	if cwd == "" {
-		return
-	}
-	cur := a.prefs.CollapsedGroups
-	i := slices.Index(cur, cwd)
-	if collapsed == (i >= 0) {
-		return
-	}
-	if collapsed {
-		a.prefs.CollapsedGroups = append(cur, cwd)
-	} else {
-		a.prefs.CollapsedGroups = slices.Delete(cur, i, i+1)
-	}
-	a.savePrefs()
-}
-
-func (a *App) toggleGroupCollapsed(cwd string) {
-	a.setGroupCollapsed(cwd, !a.collapsedGroups.PeekHas(cwd))
-}
-
-// pruneCollapsedGroups 按最新会话列表裁掉已不存在的目录键，避免清空后的目录遗留折叠状态。
-func (a *App) pruneCollapsedGroups() {
-	if len(a.prefs.CollapsedGroups) == 0 && a.collapsedGroups.PeekLen() == 0 {
-		return
-	}
-	present := make(map[string]bool, len(a.sessions))
-	for _, info := range a.sessions {
-		present[info.Cwd] = true
-	}
-	next := slices.DeleteFunc(slices.Clone(a.prefs.CollapsedGroups), func(cwd string) bool {
-		return cwd == "" || !present[cwd]
-	})
-	if len(next) == 0 {
-		next = nil
-	}
-	changed := !slices.Equal(next, a.prefs.CollapsedGroups)
-	a.prefs.CollapsedGroups = next
-	for _, cwd := range a.collapsedGroups.PeekKeys() {
-		if !present[cwd] {
-			a.collapsedGroups.Delete(cwd)
-		}
-	}
-	if changed {
-		a.savePrefs()
-	}
-}
-
-func (a *App) clearCollapsedGroups() {
-	a.collapsedGroups.Clear()
-	if len(a.prefs.CollapsedGroups) == 0 {
-		return
-	}
-	a.prefs.CollapsedGroups = nil
-	a.savePrefs()
 }
 
 func (a *App) agentDisplayName(id, fallback string) string {

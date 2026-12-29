@@ -193,6 +193,12 @@ type sessionDialogs struct {
 	deleteRemoveOnly bool
 	deleteOpen       *ui.Signal[bool]
 
+	groupID      string
+	groupName    string
+	groupText    *ui.Signal[string]
+	groupOpen    *ui.Signal[bool]
+	dissolveOpen *ui.Signal[bool]
+
 	groupDelete       groupDeletion
 	groupDeleteOpen   *ui.Signal[bool]
 	groupDeletingOpen *ui.Signal[bool]
@@ -212,6 +218,9 @@ func newSessionDialogs() sessionDialogs {
 		renameText:        ui.NewSignal(""),
 		renameOpen:        ui.NewSignal(false),
 		deleteOpen:        ui.NewSignal(false),
+		groupText:         ui.NewSignal(""),
+		groupOpen:         ui.NewSignal(false),
+		dissolveOpen:      ui.NewSignal(false),
 		groupDeleteOpen:   ui.NewSignal(false),
 		groupDeletingOpen: ui.NewSignal(false),
 		groupDeleteRev:    ui.NewSignal(0),
@@ -314,6 +323,7 @@ func (a *App) dialogs() {
 	a.fileDeleteDialog()
 	a.fileRenameDialog()
 	a.drawBranchCreateDialog()
+	a.customGroupDialogs()
 	a.groupDeleteDialog()
 	a.showMermaidPreview()
 	a.showImageLightbox()

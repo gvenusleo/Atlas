@@ -131,6 +131,9 @@ func (a *App) searchSessionRow(info protocol.SessionInfo, showAgents bool) {
 				)
 			}
 		})
-		a.drawerSessionTrail(info.SessionID)
+		if info.Archived {
+			ui.Text("已归档").Style(mSectionTitleStyle, s.NoShrink(true))
+		}
+		a.drawerSessionTrail(info)
 	})
 }

@@ -1,19 +1,15 @@
 package desktop
 
 import (
-	"cmp"
 	"context"
-	"errors"
-	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/gvenusleo/atlas/internal/protocol"
-	"github.com/gvenusleo/atlas/internal/shellenv"
+	"github.com/gvenusleo/atlas/internal/workspace"
 )
 
-const repositoryGroupPrefix = "git:"
+const repositoryGroupPrefix = workspace.RepositoryGroupPrefix
 
 // group 汇集同一仓库或普通目录的会话。cwd 是可用于组标题菜单的目录。
 type group struct {
@@ -46,151 +42,34 @@ func readSessionList(
 func groupSessions(
 	ctx context.Context, infos []protocol.SessionInfo, recoveries map[string]worktreeRecovery,
 ) sessionList {
-	list := sessionList{infos: infos, realCwds: make(map[string]string)}
-	commonDirs, repositories := list.readRepositories(ctx, recoveries)
-	index := make(map[string]int)
-	for _, info := range infos {
-		record := recoveries[info.SessionID]
-		common := cmp.Or(record.Common, commonDirs[info.Cwd])
-		key, cwd, title := info.Cwd, info.Cwd, filepath.Base(info.Cwd)
-		repo := repositories[common]
-		if common != "" {
-			key, cwd, title = repositoryGroupPrefix+common, repo.cwd, repo.title
+	sources := make([]workspace.ProjectSource, len(infos))
+	for i, info := range infos {
+		r := recoveries[info.SessionID]
+		sources[i] = workspace.ProjectSource{
+			Cwd: info.Cwd, Common: r.Common, Main: r.Main, Branch: r.Branch,
 		}
-		i, ok := index[key]
+	}
+	projects, uncertain := workspace.ResolveSessionProjects(ctx, sources)
+	list := sessionList{infos: infos, realCwds: make(map[string]string), uncertain: uncertain}
+	index := make(map[string]int)
+	for i, p := range projects {
+		info := &list.infos[i]
+		info.ProjectKey, info.ProjectName = p.Key, p.Name
+		info.ProjectCwd, info.Branch = p.Cwd, p.Branch
+		if p.RealCwd != "" {
+			list.realCwds[info.Cwd] = p.RealCwd
+		}
+		j, ok := index[p.Key]
 		if !ok {
-			i = len(list.groups)
-			index[key] = i
+			j = len(list.groups)
+			index[p.Key] = j
 			list.groups = append(list.groups, group{
-				key: key, cwd: cwd, main: repo.main, title: title,
+				key: p.Key, cwd: p.Cwd, main: p.Main, title: p.Name,
 			})
 		}
-		list.groups[i].infos = append(list.groups[i].infos, info)
-	}
-	names := make(map[string]int, len(list.groups))
-	for _, g := range list.groups {
-		names[g.title]++
-	}
-	for i, g := range list.groups {
-		if names[g.title] > 1 {
-			path := cmp.Or(g.main, g.cwd, strings.TrimPrefix(g.key, repositoryGroupPrefix))
-			list.groups[i].title = filepath.Base(filepath.Dir(path)) + "/" + g.title
-		}
+		list.groups[j].infos = append(list.groups[j].infos, *info)
 	}
 	return list
-}
-
-type sessionRepository struct {
-	main, cwd, title string
-}
-
-func (list *sessionList) readRepositories(
-	ctx context.Context, recoveries map[string]worktreeRecovery,
-) (map[string]string, map[string]sessionRepository) {
-	commonDirs := make(map[string]string)
-	repositories := make(map[string]sessionRepository)
-	var env []string
-	for _, info := range list.infos {
-		if info.Cwd == "" || recoveries[info.SessionID].Common != "" {
-			continue
-		}
-		if _, seen := commonDirs[info.Cwd]; seen {
-			continue
-		}
-		if env == nil {
-			env = sidebarGitEnvironment()
-		}
-		lookup, cancel := context.WithTimeout(ctx, worktreeReadTimeout)
-		common, uncertain := readSessionCommonDir(lookup, info.Cwd, env)
-		list.uncertain = list.uncertain || uncertain
-		commonDirs[info.Cwd] = common
-		if common != "" {
-			list.realCwds[info.Cwd], _ = filepath.EvalSymlinks(info.Cwd)
-			if repo := repositories[common]; repo.title == "" {
-				repositories[common] = readSessionRepository(lookup, info.Cwd, common, env)
-			}
-		}
-		cancel()
-	}
-	for _, info := range list.infos {
-		record := recoveries[info.SessionID]
-		if record.Common != "" && repositories[record.Common].title == "" {
-			main := record.Main
-			repo := sessionRepository{main: main, title: filepath.Base(cmp.Or(main, record.Common))}
-			if !cwdMissing(main) {
-				// 恢复记录可能比磁盘状态旧，先确认原目录仍属于原仓库。
-				if env == nil {
-					env = sidebarGitEnvironment()
-				}
-				lookup, cancel := context.WithTimeout(ctx, worktreeReadTimeout)
-				actual, _ := readSessionCommonDir(lookup, main, env)
-				if actual == record.Common {
-					repo = readSessionRepository(lookup, main, actual, env)
-				}
-				cancel()
-			}
-			repositories[record.Common] = repo
-		}
-	}
-	return commonDirs, repositories
-}
-
-func sidebarGitEnvironment() []string {
-	env := slices.DeleteFunc(shellenv.Environ(), func(entry string) bool {
-		key, _, _ := strings.Cut(entry, "=")
-		// 这些变量可覆盖 Git 根据会话实际目录发现的仓库。
-		switch strings.ToUpper(key) {
-		case "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE",
-			"GIT_PREFIX", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-			"GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS":
-			return true
-		}
-		return false
-	})
-	return append(env, "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
-}
-
-func sidebarGit(ctx context.Context, cwd string, env []string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", cwd}, args...)...)
-	cmd.Env = env
-	return cmd.Output()
-}
-
-func readSessionCommonDir(ctx context.Context, cwd string, env []string) (string, bool) {
-	out, err := sidebarGit(ctx, cwd, env, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil {
-		if exit, ok := errors.AsType[*exec.ExitError](err); ok {
-			// Git 用同一退出码报告普通目录、仓库错误和访问失败。
-			if strings.HasPrefix(string(exit.Stderr), "fatal: not a git repository") {
-				return "", false
-			}
-		}
-		return "", true
-	}
-	common, err := filepath.EvalSymlinks(strings.TrimSuffix(string(out), "\n"))
-	return common, err != nil
-}
-
-func readSessionRepository(ctx context.Context, cwd, common string, env []string) sessionRepository {
-	repo := sessionRepository{title: filepath.Base(filepath.Dir(common))}
-	out, err := sidebarGit(ctx, cwd, env, "worktree", "list", "--porcelain", "-z")
-	if err != nil {
-		return repo
-	}
-	entries := parseWorktrees(string(out))
-	if len(entries) > 0 {
-		repo.title = filepath.Base(entries[0].cwd)
-		if !entries[0].bare {
-			repo.main = entries[0].cwd
-		}
-	}
-	for _, entry := range entries {
-		if !entry.bare && !entry.missing {
-			repo.cwd = entry.cwd
-			break
-		}
-	}
-	return repo
 }
 
 func canClearGroupFold(list sessionList, key string) bool {

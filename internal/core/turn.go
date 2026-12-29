@@ -198,12 +198,24 @@ func (s *session) publishTurnStart(t *turn) {
 	defer s.runMu.Unlock()
 	s.mu.Lock()
 	state := s.activateTurn(t, protocol.RunStateUpdate{})
-	saved := s.saved
 	s.mu.Unlock()
-	s.broadcast(state)
-	if saved {
-		s.broadcastListUpdate(new(true))
+	s.publishRun(state)
+}
+
+// 调用方持有 runMu。先记录结果，再通知各连接，保证收到结束通知即可读取新快照。
+func (s *session) publishRun(state protocol.RunStateUpdate) {
+	if s.sessionType == protocol.SessionInteractive && s.isSaved() {
+		if s.organizer != nil {
+			s.organizer.RecordSessionRun(s.id, state)
+		}
+		s.mu.Lock()
+		stillActive := !state.Invalidated && s.hasRunningSubagentLocked()
+		s.mu.Unlock()
+		if state.Running && state.PreviousRunID == 0 || !state.Running && !stillActive {
+			s.broadcastListUpdate(new(state.Running))
+		}
 	}
+	s.broadcast(state)
 }
 
 // activateTurn 的调用方持有会话锁。预留下轮时同时更新状态，取消与提交看到同一个目标。
@@ -254,7 +266,8 @@ func (s *session) finishTurn(t *turn, state protocol.RunStateUpdate) *turn {
 				s.markSubagentMetaDirtyLocked()
 			}
 			s.mu.Unlock()
-			s.broadcast(run, update)
+			s.publishRun(run)
+			s.broadcast(update)
 			s.runMu.Unlock()
 			if restored {
 				s.publishSubagentDirty()
@@ -273,8 +286,6 @@ func (s *session) finishTurn(t *turn, state protocol.RunStateUpdate) *turn {
 	subChanged, cancelChildren := s.settleSubagentsOnTurnEndLocked(
 		state.Invalidated, normal, restored,
 	)
-	saved := s.saved
-	stillActive := !state.Invalidated && s.hasRunningSubagentLocked()
 	s.mu.Unlock()
 	for _, ch := range cancelChildren {
 		ch.cancelTurn(0)
@@ -288,10 +299,7 @@ func (s *session) finishTurn(t *turn, state protocol.RunStateUpdate) *turn {
 	if queue != nil {
 		s.broadcast(*queue)
 	}
-	s.broadcast(state)
-	if saved && !stillActive {
-		s.broadcastListUpdate(new(false))
-	}
+	s.publishRun(state)
 	s.runMu.Unlock()
 	if state.Invalidated {
 		// 先等已取消的活跃子代理彻底收尾，再摘除并标失效，防止子代理竞态覆写状态或重开双实例冲突。

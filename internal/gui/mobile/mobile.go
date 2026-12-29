@@ -59,6 +59,8 @@ const (
 type mobilePrefs struct {
 	Theme           mygo.ThemeSource `json:"theme,omitempty"`
 	Palette         string           `json:"palette,omitempty"`
+	Sidebar         *kit.SidebarView `json:"sidebar"`
+	ProjectOrder    []string         `json:"project_order,omitempty"`
 	CollapsedGroups []string         `json:"collapsed_groups,omitempty"`
 }
 
@@ -141,13 +143,17 @@ type App struct {
 	drawerOpen         *ui.Signal[bool]
 	leftDrawerPull     *drawerPullHost
 	rightDrawerPull    *drawerPullHost
+	sidebar            *ui.Signal[kit.SidebarView]
+	sidebarOpen        *ui.Signal[bool]
+	hasPrefs           bool
+	filteredCollapsed  *ui.Set[string]
 	collapsedGroups    *ui.Set[string]
-	expandedGroups     *ui.Set[string]
 	sessions           []protocol.SessionInfo
 	workspaces         []string
 	defaultCwd         string
 	agents             []protocol.AgentInfo
 	sessionsLoading    bool
+	sessionsReadAgain  bool
 	sessionsErr        string
 	sessionsRefreshing *ui.Signal[bool]
 	sessionsRev        *ui.Signal[int]
@@ -173,6 +179,10 @@ type App struct {
 	renameOpen              *ui.Signal[bool]
 	renameGen               int
 	renameID                string
+	groupName               *ui.Signal[string]
+	groupFormOpen           *ui.Signal[bool]
+	groupSessionID          string
+	groupOriginal           string
 	renameInput             *ui.Signal[string]
 	renameBusy              *ui.Signal[bool]
 	renameErr               *ui.Signal[string]
@@ -238,41 +248,26 @@ func Run() error {
 	return mygo.App.Run()
 }
 
-func loadMobilePrefs(get func(string, any) bool) mobilePrefs {
+func loadMobilePrefs(get func(string, any) bool) (mobilePrefs, bool) {
 	p := mobilePrefs{Theme: mygo.ThemeSystem, Palette: kit.DefaultScheme}
-	if get == nil {
-		return p
-	}
+	p.Sidebar = &kit.SidebarView{RecentProjects: true}
 	var saved mobilePrefs
-	if get(prefsKey, &saved) {
-		if saved.Theme == mygo.ThemeLight || saved.Theme == mygo.ThemeDark {
-			p.Theme = saved.Theme
-		}
-		if saved.Palette != "" {
-			p.Palette = kit.SchemeChoices[kit.SchemeIndex(saved.Palette)].ID
-		}
-		p.CollapsedGroups = cleanCollapsedGroups(saved.CollapsedGroups)
+	if get == nil || !get(prefsKey, &saved) {
+		p.Sidebar.Mode = kit.ByRecent
+		return p, false
 	}
-	return p
-}
-
-func cleanCollapsedGroups(paths []string) []string {
-	if len(paths) == 0 {
-		return nil
+	if saved.Theme == mygo.ThemeLight || saved.Theme == mygo.ThemeDark {
+		p.Theme = saved.Theme
 	}
-	seen := make(map[string]bool, len(paths))
-	out := make([]string, 0, len(paths))
-	for _, path := range paths {
-		if path == "" || seen[path] {
-			continue
-		}
-		seen[path] = true
-		out = append(out, path)
+	if saved.Palette != "" {
+		p.Palette = kit.SchemeChoices[kit.SchemeIndex(saved.Palette)].ID
 	}
-	if len(out) == 0 {
-		return nil
+	if saved.Sidebar != nil {
+		p.Sidebar = saved.Sidebar
 	}
-	return out
+	p.ProjectOrder = saved.ProjectOrder
+	p.CollapsedGroups = saved.CollapsedGroups
+	return p, true
 }
 
 func newApp(persist bool) *App {
@@ -288,7 +283,7 @@ func newAppWithPrefs(
 	prefsSet func(string, any) error,
 ) *App {
 	registerEmbeddedFonts()
-	p := loadMobilePrefs(prefsGet)
+	p, hasPrefs := loadMobilePrefs(prefsGet)
 	router := newMobileRouter()
 	a := &App{
 		router:       router,
@@ -315,8 +310,11 @@ func newAppWithPrefs(
 		drawerOpen:         ui.NewSignal(false),
 		leftDrawerPull:     &drawerPullHost{},
 		rightDrawerPull:    &drawerPullHost{},
+		sidebar:            ui.NewSignal(*p.Sidebar),
+		sidebarOpen:        ui.NewSignal(false),
+		hasPrefs:           hasPrefs,
+		filteredCollapsed:  ui.NewSet[string](),
 		collapsedGroups:    ui.NewSet(p.CollapsedGroups...),
-		expandedGroups:     ui.NewSet[string](),
 		sessionsRefreshing: ui.NewSignal(false),
 		sessionsRev:        ui.NewSignal(0),
 		searchQuery:        ui.NewSignal(""),
@@ -368,6 +366,8 @@ func (a *App) initPickerSignals() {
 	a.configPickerRev = ui.NewSignal(0)
 	a.menuOpen = ui.NewSignal(false)
 	a.menuRev = ui.NewSignal(0)
+	a.groupFormOpen = ui.NewSignal(false)
+	a.groupName = ui.NewSignal("")
 	a.renameOpen = ui.NewSignal(false)
 	a.renameInput = ui.NewSignal("")
 	a.renameBusy = ui.NewSignal(false)
@@ -454,6 +454,8 @@ func (a *App) closeOverlaysExceptInspector() {
 	}
 	a.menuOpen.Set(false)
 	a.menuSessionID = ""
+	a.sidebarOpen.Set(false)
+	a.groupFormOpen.Set(false)
 	a.closeLightbox()
 	a.mermaidOpen.Set(false)
 }
@@ -573,8 +575,12 @@ func (a *App) savePrefs() {
 	if a.prefsSet == nil {
 		return
 	}
+	a.hasPrefs = true
 	p := a.prefs
-	p.CollapsedGroups = slices.Clone(a.prefs.CollapsedGroups)
+	p.Sidebar = new(a.sidebar.Peek())
+	p.ProjectOrder = slices.Clone(p.ProjectOrder)
+	p.CollapsedGroups = a.collapsedGroups.PeekKeys()
+	slices.Sort(p.CollapsedGroups)
 	set := a.prefsSet
 	gen := a.prefsGen.Add(1)
 	a.prefsWG.Go(func() {

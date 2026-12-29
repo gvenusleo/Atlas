@@ -278,10 +278,6 @@ func (idx *sessionIndex) saveLocked() {
 	if idx.path == "" {
 		return
 	}
-	target := idx.path
-	if realPath, err := filepath.EvalSymlinks(target); err == nil {
-		target = realPath
-	}
 	doc := indexDoc{Sessions: idx.items}
 	if len(idx.hidden) > 0 {
 		doc.Hidden = make(map[string][]string, len(idx.hidden))
@@ -297,33 +293,31 @@ func (idx *sessionIndex) saveLocked() {
 			doc.Hidden[agentID] = ids
 		}
 	}
-	data, err := json.Marshal(doc,
-		json.Deterministic(true), jsontext.WithIndent("  "))
-	if err != nil {
-		log.Printf("编码外部会话索引失败: %v", err)
-		return
+	if err := saveSessionJSON(idx.path, doc); err != nil {
+		log.Printf("保存外部会话索引失败: %v", err)
 	}
-	data = append(data, '\n')
+}
+
+func saveSessionJSON(target string, doc any) error {
+	if realPath, err := filepath.EvalSymlinks(target); err == nil {
+		target = realPath
+	}
+	data, err := json.Marshal(doc, json.Deterministic(true), jsontext.WithIndent("  "))
+	if err != nil {
+		return err
+	}
 	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		log.Printf("创建外部会话索引目录失败: %v", err)
-		return
+		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".acp-sessions-*")
+	tmp, err := os.CreateTemp(dir, ".atlas-sessions-*")
 	if err != nil {
-		log.Printf("创建外部会话索引临时文件失败: %v", err)
-		return
+		return err
 	}
 	defer os.Remove(tmp.Name())
-	_, err = tmp.Write(data)
-	if err == nil {
-		err = tmp.Chmod(0o600)
-	}
+	_, err = tmp.Write(append(data, '\n'))
 	if err = errors.Join(err, tmp.Close()); err != nil {
-		log.Printf("写入外部会话索引失败: %v", err)
-		return
+		return err
 	}
-	if err := os.Rename(tmp.Name(), target); err != nil {
-		log.Printf("替换外部会话索引失败: %v", err)
-	}
+	return os.Rename(tmp.Name(), target)
 }

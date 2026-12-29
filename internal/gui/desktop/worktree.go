@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 	"uuid"
+
+	"github.com/gvenusleo/atlas/internal/workspace"
 )
 
 const worktreeReadTimeout = 5 * time.Second
@@ -38,7 +40,17 @@ func readWorktrees(ctx context.Context, cwd string) (worktreeList, error) {
 	if err != nil {
 		return worktreeList{}, errors.New(gitError(err))
 	}
-	list := worktreeList{root: root, common: common, entries: parseWorktrees(string(out))}
+	entries, err := workspace.ParseWorktrees(ctx, out)
+	if err != nil {
+		return worktreeList{}, err
+	}
+	list := worktreeList{root: root, common: common}
+	for _, e := range entries {
+		list.entries = append(list.entries, worktreeEntry{
+			cwd: e.Cwd, branch: e.Branch, head: e.Head,
+			main: e.Main, bare: e.Bare, locked: e.Locked, missing: e.Missing,
+		})
+	}
 	if len(list.entries) > 0 && !list.entries[0].bare && !list.entries[0].missing {
 		list.main = list.entries[0].cwd
 	}
@@ -51,43 +63,6 @@ func worktreeGitPath(ctx context.Context, cwd string, args ...string) (string, e
 		return "", errors.New(gitError(err))
 	}
 	return filepath.EvalSymlinks(strings.TrimSuffix(string(out), "\n"))
-}
-
-func parseWorktrees(out string) []worktreeEntry {
-	var entries []worktreeEntry
-	var entry worktreeEntry
-	for line := range strings.SplitSeq(out, "\x00") {
-		key, value, _ := strings.Cut(line, " ")
-		switch key {
-		case "worktree":
-			entry.cwd = filepath.Clean(value)
-		case "HEAD":
-			entry.head = value
-		case "branch":
-			entry.branch = strings.TrimPrefix(value, "refs/heads/")
-		case "locked":
-			entry.locked = true
-		case "bare":
-			entry.bare = true
-		case "prunable":
-			entry.missing = true
-		case "":
-			if entry.cwd != "" {
-				entry.main = len(entries) == 0
-				entries = append(entries, entry)
-				entry = worktreeEntry{}
-			}
-		}
-	}
-	for i := range entries {
-		entry := &entries[i]
-		if resolved, err := filepath.EvalSymlinks(entry.cwd); err == nil {
-			entry.cwd = resolved
-		}
-		info, err := os.Stat(entry.cwd)
-		entry.missing = entry.missing || err != nil || !info.IsDir()
-	}
-	return entries
 }
 
 func createAtlasWorktree(

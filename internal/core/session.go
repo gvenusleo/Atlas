@@ -60,6 +60,7 @@ type session struct {
 	messages       []agent.Message // 上下文 = Fold(历史)
 	// seqs 是上下文里每条消息在历史中的序号，与 messages 一一对应；压缩时用它定出新的上下文起点。
 	seqs        []int64
+	organizer   protocol.SessionOrganizer
 	subscribers []*conn // 订阅该会话的连接
 	ids         int     // 已分配的消息 ID 数
 	side        sideChat

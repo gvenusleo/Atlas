@@ -282,27 +282,6 @@ func DisambiguateDirTitles(cwds []string) map[string]string {
 	return titles
 }
 
-// GroupSessionLimit 是侧栏与抽屉每个目录组默认展示的最近会话条数，其余收在「显示更多」后。
-const GroupSessionLimit = 8
-
-// VisibleGroupSessions 截取目录组当前可见的会话列表：保留前 GroupSessionLimit 条及当前选中的旧会话。
-func VisibleGroupSessions(
-	sessions []protocol.SessionInfo, selectedID string, showAll bool,
-) []protocol.SessionInfo {
-	if len(sessions) <= GroupSessionLimit || showAll {
-		return sessions
-	}
-	if selectedID == "" {
-		return sessions[:GroupSessionLimit]
-	}
-	for _, info := range sessions[GroupSessionLimit:] {
-		if info.SessionID == selectedID {
-			return append(slices.Clone(sessions[:GroupSessionLimit]), info)
-		}
-	}
-	return sessions[:GroupSessionLimit]
-}
-
 // OptionValueGroup 表示按提供方或协议分组归类后的一组配置项值。
 type OptionValueGroup struct {
 	Title  string

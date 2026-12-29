@@ -35,9 +35,10 @@ type Options struct {
 
 // Hub 持有内置后端连接工厂、各外部 ACP 客户端与本地外部会话索引。
 type Hub struct {
-	builtin func(protocol.Subscriber) protocol.Service
-	opts    Options
-	index   *sessionIndex
+	builtin      func(protocol.Subscriber) protocol.Service
+	opts         Options
+	index        *sessionIndex
+	organization *sessionOrganization
 
 	reloadMu sync.Mutex // 串行化 Reload 与 Close，防止关闭后复活子进程
 
@@ -56,11 +57,12 @@ func New(builtin func(protocol.Subscriber) protocol.Service, opts Options) *Hub 
 		}
 	}
 	h := &Hub{
-		builtin: builtin,
-		opts:    opts,
-		index:   loadSessionIndex(opts.ConfigDir),
-		cfg:     &config.AgentsConfig{},
-		clients: make(map[string]*acpclient.Client),
+		builtin:      builtin,
+		opts:         opts,
+		index:        loadSessionIndex(opts.ConfigDir),
+		organization: loadSessionOrganization(opts.ConfigDir),
+		cfg:          &config.AgentsConfig{},
+		clients:      make(map[string]*acpclient.Client),
 	}
 	if err := h.Reload(); err != nil {
 		log.Printf("加载外部 Agent 配置失败，将仅使用内置 Atlas: %v", err)
@@ -72,7 +74,7 @@ func New(builtin func(protocol.Subscriber) protocol.Service, opts Options) *Hub 
 func (h *Hub) Connect(sub protocol.Subscriber) protocol.Service {
 	c := &conn{
 		hub:        h,
-		builtin:    h.builtin(sub),
+		builtin:    h.builtin(protocol.SessionSubscriber{Subscriber: sub, Organizer: h}),
 		sub:        sub,
 		subscribed: make(map[string]bool),
 	}
@@ -165,6 +167,9 @@ func (h *Hub) newClient(a config.AgentConfig) *acpclient.Client {
 		OnNotify: func(n protocol.Notification) {
 			if n.SessionID != "" {
 				n.SessionID = encodeSessionID(agentID, n.SessionID)
+				if run, ok := n.Update.(protocol.RunStateUpdate); ok {
+					h.RecordSessionRun(n.SessionID, run)
+				}
 			}
 			h.broadcast(n)
 		},
@@ -183,10 +188,6 @@ func (h *Hub) newClient(a config.AgentConfig) *acpclient.Client {
 				running = new(info.Running)
 			}
 			h.broadcastExternalSessionList(fullID, running)
-		},
-		OnSessionRemoved: func(remoteID string) {
-			h.index.remove(agentID, remoteID)
-			h.broadcastSessionList(nil, encodeSessionID(agentID, remoteID), true)
 		},
 	})
 }
@@ -386,18 +387,15 @@ func (c *conn) ListSessions(
 	if err != nil {
 		return protocol.ListSessionsResponse{}, err
 	}
-	if req.Cursor != "" {
-		return base, nil
+	if req.Cursor == "" {
+		if ext := c.hub.listExternalSessions(ctx, req.Cwd); len(ext) != 0 {
+			base.Sessions = append(base.Sessions, ext...)
+			slices.SortFunc(base.Sessions, func(a, b protocol.SessionInfo) int {
+				return cmp.Or(b.UpdatedAt.Compare(a.UpdatedAt), cmp.Compare(a.SessionID, b.SessionID))
+			})
+		}
 	}
-	ext := c.hub.listExternalSessions(ctx, req.Cwd)
-	if len(ext) == 0 {
-		return base, nil
-	}
-	merged := slices.Concat(base.Sessions, ext)
-	slices.SortFunc(merged, func(a, b protocol.SessionInfo) int {
-		return cmp.Or(b.UpdatedAt.Compare(a.UpdatedAt), cmp.Compare(a.SessionID, b.SessionID))
-	})
-	base.Sessions = merged
+	c.hub.organization.populate(base.Sessions)
 	return base, nil
 }
 
@@ -522,41 +520,41 @@ func fetchConnectedRemoteSessions(
 
 func (c *conn) DeleteSession(ctx context.Context, req protocol.DeleteSessionRequest) error {
 	agentID, remoteID, isACP := parseSessionID(req.SessionID)
-	if !isACP {
-		if err := c.builtin.DeleteSession(ctx, req); err != nil {
-			return err
-		}
-		c.hub.broadcastSessionList(c, req.SessionID, true)
-		return nil
+	var err error
+	if isACP {
+		err = c.deleteACPSession(ctx, req, agentID, remoteID)
+	} else {
+		err = c.builtin.DeleteSession(ctx, req)
 	}
+	if err != nil {
+		return err
+	}
+	err = c.hub.forgetSession(req.SessionID)
+	c.hub.broadcastSessionList(c, req.SessionID, true)
+	return err
+}
+
+func (c *conn) deleteACPSession(
+	ctx context.Context, req protocol.DeleteSessionRequest, agentID, remoteID string,
+) error {
 	cli, err := c.hub.client(agentID)
 	if err != nil {
 		c.markSubscribed(req.SessionID, false)
 		c.hub.index.hide(agentID, remoteID)
-		c.hub.broadcastSessionList(c, req.SessionID, true)
 		return nil
 	}
 	// LocalOnly，或未连接且未声明支持远端删除时仅在本地隐藏，避免因二进制不可用而无法移除侧栏项。
 	if req.LocalOnly || (!cli.Connected() && !cli.Info(false).Capabilities.Delete) {
-		if err := c.hideACPSession(ctx, cli, agentID, remoteID, req.SessionID); err != nil {
-			return err
-		}
-		c.hub.broadcastSessionList(c, req.SessionID, true)
-		return nil
+		return c.hideACPSession(ctx, cli, agentID, remoteID, req.SessionID)
 	}
 	if err := cli.DeleteSession(ctx, remoteID); err != nil {
 		if !errors.Is(err, protocol.ErrUnsupported) {
 			return err
 		}
-		if err := c.hideACPSession(ctx, cli, agentID, remoteID, req.SessionID); err != nil {
-			return err
-		}
-		c.hub.broadcastSessionList(c, req.SessionID, true)
-		return nil
+		return c.hideACPSession(ctx, cli, agentID, remoteID, req.SessionID)
 	}
 	c.markSubscribed(req.SessionID, false)
 	c.hub.index.remove(agentID, remoteID)
-	c.hub.broadcastSessionList(c, req.SessionID, true)
 	return nil
 }
 

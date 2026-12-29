@@ -256,6 +256,39 @@ func TestHubRoutingIndexPersistenceAndReload(t *testing.T) {
 		t.Fatal("等待运行结束超时")
 	}
 
+	for _, id := range []string{"builtin-1", created.SessionID} {
+		if err := svc.OrganizeSession(ctx, protocol.OrganizeSessionRequest{
+			SessionID: id, Group: new("跨项目"), Pinned: new(true),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := svc.OrganizeSession(ctx, protocol.OrganizeSessionRequest{
+		Group: new("跨项目"), RenameGroupTo: new("新组名"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.OrganizeSession(ctx, protocol.OrganizeSessionRequest{
+		SessionID: created.SessionID, Group: new("保留组"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.OrganizeSession(ctx, protocol.OrganizeSessionRequest{
+		Group: new("新组名"), RenameGroupTo: new("保留组"),
+	}); err == nil {
+		t.Fatal("重命名为已存在的自定义组不应静默合并")
+	}
+	if err := svc.OrganizeSession(ctx, protocol.OrganizeSessionRequest{
+		SessionID: created.SessionID, Group: new("新组名"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.OrganizeSession(ctx, protocol.OrganizeSessionRequest{
+		SessionID: created.SessionID, Archived: new(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	// 新建第二个 Hub 验证本地索引无需启动子进程即可合并列出内置与外部会话。
 	h2 := hub.New(c.Connect, hub.Options{
 		ConfigDir: dir,
@@ -266,13 +299,31 @@ func TestHubRoutingIndexPersistenceAndReload(t *testing.T) {
 	})
 	defer func() { _ = h2.Close(context.Background()) }()
 	svc2 := h2.Connect(subFunc(func(protocol.Notification) {}))
-	list, err := svc2.ListSessions(ctx, protocol.ListSessionsRequest{})
+	list, err := svc2.ListSessions(ctx, protocol.ListSessionsRequest{All: true})
 	if err != nil || len(list.Sessions) != 2 {
 		t.Fatalf("聚合会话列表不符合预期：err=%v list=%+v", err, list.Sessions)
 	}
 	ids := []string{list.Sessions[0].SessionID, list.Sessions[1].SessionID}
 	if !slices.Contains(ids, "acp:stub:r-1") || !slices.Contains(ids, "builtin-1") {
 		t.Fatalf("聚合会话缺少内置或外部条目：%v", ids)
+	}
+
+	for _, item := range list.Sessions {
+		external := item.SessionID == created.SessionID
+		if item.Group != "新组名" || item.Archived != external || item.Pinned == external ||
+			item.Unread != external || (item.ActivityID != "") != external {
+			t.Fatalf("重启后会话整理信息不符：%+v", item)
+		}
+	}
+	if err := svc.OrganizeSession(ctx, protocol.OrganizeSessionRequest{
+		Group: new("新组名"), RenameGroupTo: new(""),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ungrouped, err := svc.ListSessions(ctx, protocol.ListSessionsRequest{All: true})
+	if err != nil || len(ungrouped.Sessions) != 2 || ungrouped.Sessions[0].Group != "" ||
+		ungrouped.Sessions[1].Group != "" {
+		t.Fatalf("解散组不应删除会话：%+v，%v", ungrouped, err)
 	}
 
 	// 不支持远端 Delete 时（stub 未声明 delete 能力），DeleteSession 应成功从本地索引移除。
@@ -614,6 +665,16 @@ func TestHubExternalSessionRunningSnapshotAndBroadcast(t *testing.T) {
 		}
 	}
 turn1Done:
+	if err := svcB.OrganizeSession(ctx, protocol.OrganizeSessionRequest{
+		SessionID: created.SessionID, Archived: new(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-listB:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待归档通知超时")
+	}
 
 	enter2, release2 := setHold()
 	if _, err := svcA.SendPrompt(ctx, protocol.SendPromptRequest{
@@ -637,11 +698,17 @@ turn1Done:
 	}
 
 	listed, err := svcB.ListSessions(ctx, protocol.ListSessionsRequest{All: true})
-	if err != nil || len(listed.Sessions) != 1 || !listed.Sessions[0].Running {
+	if err != nil || len(listed.Sessions) != 1 || !listed.Sessions[0].Running ||
+		listed.Sessions[0].Archived {
 		t.Fatalf("运行中外部会话 ListSessions 应返回 Running=true：err=%v list=%+v",
 			err, listed.Sessions)
 	}
 
+	if err := svcB.OrganizeSession(ctx, protocol.OrganizeSessionRequest{
+		SessionID: created.SessionID, Archived: new(true),
+	}); !errors.Is(err, protocol.ErrBusy) {
+		t.Fatalf("运行中的外部会话应拒绝归档：%v", err)
+	}
 	release2()
 	select {
 	case <-doneA:

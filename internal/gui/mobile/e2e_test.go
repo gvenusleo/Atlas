@@ -709,6 +709,7 @@ func TestMobileDesktopParityAndAutoHistoryE2E(t *testing.T) {
 
 	// 2. 验证独立设置页原生分段控件与带色标配色卡片。
 	openDrawer(t, tt)
+	tapDrawer(t, tt, "会话视图", "按项目", "完成")
 	waitForUI(t, tt, "同名目录自动补父目录消歧", func() bool {
 		return tt.HasText("alpha/proj") && tt.HasText("beta/proj")
 	})
@@ -1413,6 +1414,7 @@ func TestMobileUXLongPressSearchAndPickersE2E(t *testing.T) {
 	})
 
 	// 2. 长按目录分组头弹出分组菜单，点击「在此目录新建会话」直接切换到 beta-repo 目录空白页。
+	tapDrawer(t, tt, "会话视图", "按项目", "完成")
 	longPressLabel(t, tt, "切换分组 beta-repo")
 	waitForUI(t, tt, "长按目录分组头弹出分组菜单", func() bool {
 		return tt.HasText("在此目录新建会话") && tt.HasText("收起分组")
@@ -2075,6 +2077,7 @@ func TestMobileExternalAgentAndConfigPickersE2E(t *testing.T) {
 
 	// 1. 回归验证：抽屉长按目录分组头用外部 Agent 新建会话不卡「连接中…」且直接加载外部配置。
 	openDrawer(t, tt)
+	tapDrawer(t, tt, "会话视图", "按项目", "完成")
 	waitForUI(t, tt, "抽屉列出预置外部会话分组", func() bool {
 		return tt.HasText("workspace") && tt.HasText("very-long-mobile-workspace-dir")
 	})
@@ -2278,6 +2281,7 @@ func TestMobileConsistencyAndResilienceE2E(t *testing.T) {
 
 	// 1. 抽屉长按「新建会话」弹出按 Agent 新建菜单，且目录组支持平滑折叠与展开。
 	openDrawer(t, tt)
+	tapDrawer(t, tt, "会话视图", "按项目", "完成")
 	waitForUI(t, tt, "抽屉列出外部会话", func() bool {
 		return tt.HasText("画出流程") && tt.HasText("workspace")
 	})
@@ -3263,6 +3267,11 @@ func TestMobileDrawerGroupCollapsedPersistence(t *testing.T) {
 	alphaSessID := seedSessionTurns(t, stack.hub, dirAlpha, "架构梳理任务", 1)
 	seedSessionTurns(t, stack.hub, dirBeta, "发布脚本排查", 1)
 	prefsPath := filepath.Join(t.TempDir(), "mobile-prefs.json")
+	// 旧版仅保存外观偏好的用户升级后仍按项目紧凑显示。
+	legacy := `{"atlas.mobile.prefs":{"theme":"light"}}`
+	if err := os.WriteFile(prefsPath, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	// 1. 点击收起 alpha-repo，长按菜单收起再展开 beta-repo，关闭后重启应恢复对应状态。
 	_, tt1, close1 := mountMobileAppWithPrefs(t, prefsPath)
@@ -3442,6 +3451,7 @@ func TestMobileDrawerGroupCollapsedSwitchServer(t *testing.T) {
 	_, tt1, close1 := mountMobileAppWithPrefs(t, prefsPath)
 	pairFromLanding(t, tt1, stack1.newPairingURI(t))
 	openDrawer(t, tt1)
+	tapDrawer(t, tt1, "会话视图", "按项目", "完成")
 	waitForUI(t, tt1, "主机一列出 shared-repo", func() bool {
 		return tt1.HasText("主机一任务-1")
 	})

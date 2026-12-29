@@ -28,6 +28,7 @@ const (
 	methodSessionNew        = "session.new"
 	methodSessionOpen       = "session.open"
 	methodSessionList       = "session.list"
+	methodSessionOrganize   = "session.organize"
 	methodSessionDelete     = "session.delete"
 	methodSessionClose      = "session.close"
 	methodSessionRename     = "session.rename"

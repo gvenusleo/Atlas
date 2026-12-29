@@ -99,6 +99,7 @@ func (a *App) onWindowReveal() {
 	a.hiddenAt = time.Time{}
 	if wasHidden && a.current != nil {
 		a.resumeActiveChat(a.current)
+		a.readCurrentActivity()
 		if !a.showTasks && a.current.panelOpen(subagentPanel) && a.current.hasSubagents() {
 			id := ""
 			if a.current.subagentView != nil {
