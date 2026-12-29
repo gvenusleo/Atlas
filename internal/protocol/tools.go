@@ -26,3 +26,10 @@ type EditDetails struct {
 	// Starts 是各处替换在原文件中的起始行（从 1 起），顺序与 edits 一致。
 	Starts []int `json:"starts"`
 }
+
+// SubagentDetails 是 subagent 工具调用的 RawOutput，供界面定位子会话与动作类型。
+type SubagentDetails struct {
+	Action    string `json:"action"`
+	SessionID string `json:"sessionId,omitempty"`
+	Title     string `json:"title,omitempty"`
+}

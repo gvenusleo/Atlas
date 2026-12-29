@@ -16,13 +16,14 @@ import (
 
 // 记录的种类，也是 messages 表里 kind 列的取值。
 const (
-	kindUser         = "user"
-	kindAssistant    = "assistant"
-	kindToolResult   = "tool_result"
-	kindSystemPrompt = "system_prompt"
-	kindNotice       = "notice"
-	kindCompaction   = "compaction"
-	kindMask         = "mask"
+	kindUser                 = "user"
+	kindAssistant            = "assistant"
+	kindToolResult           = "tool_result"
+	kindSystemPrompt         = "system_prompt"
+	kindNotice               = "notice"
+	kindCompaction           = "compaction"
+	kindMask                 = "mask"
+	kindSubagentNotification = "subagent_notification"
 )
 
 // kindOf 给出消息的记录种类。
@@ -44,6 +45,8 @@ func kindOf(m agent.Message) string {
 			return kindCompaction
 		case agent.SystemMessageTypeMask:
 			return kindMask
+		case agent.SystemMessageTypeSubagent:
+			return kindSubagentNotification
 		}
 	}
 	return ""

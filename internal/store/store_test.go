@@ -74,6 +74,34 @@ func TestAppendAndRead(t *testing.T) {
 	if _, err := db.Range(ctx, "missing-session", 1, 10); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("Range(不存在) = %v，期望 ErrNotFound", err)
 	}
+
+	// 验证子会话 meta 持久化、非法 JSON 拒绝与 DeleteWithOwned 原子级联删除。
+	childID := uuid.NewV7().String()
+	if _, err := db.Create(ctx, store.Info{
+		ID: childID, Cwd: "/", Model: "p/m", Type: "subagent", OwnerID: id,
+		Meta: `{"status":"running"}`,
+	}, entry("user")); err != nil {
+		t.Fatalf("Create subagent 失败：%v", err)
+	}
+	if err := db.SetMeta(ctx, childID, "not-json"); err == nil {
+		t.Fatal("写入非法 JSON meta 应当被 CHECK 约束拒绝")
+	}
+	if err := db.SetMeta(ctx, childID, `{"status":"completed","requests":3}`); err != nil {
+		t.Fatalf("SetMeta 失败：%v", err)
+	}
+	if childInfo, err := db.Get(ctx, childID); err != nil ||
+		childInfo.Meta != `{"status":"completed","requests":3}` {
+		t.Fatalf("Get subagent meta 异常：%+v（%v）", childInfo, err)
+	}
+	if err := db.DeleteWithOwned(ctx, "", "subagent"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("空 ID 调用 DeleteWithOwned 应返回 ErrNotFound：%v", err)
+	}
+	if err := db.DeleteWithOwned(ctx, id, "subagent"); err != nil {
+		t.Fatalf("DeleteWithOwned 失败：%v", err)
+	}
+	if _, err := db.Get(ctx, childID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("级联删除后子会话应不存在：%v", err)
+	}
 }
 
 func TestOpenReadOnly(t *testing.T) {

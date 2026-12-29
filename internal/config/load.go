@@ -86,6 +86,9 @@ func (s *Settings) Validate() error {
 			return fmt.Errorf("cache_ttl_seconds 不能超过 %d", maxCacheTTLSeconds)
 		}
 	}
+	if s.SubagentMaxRequests != nil && *s.SubagentMaxRequests < 0 {
+		return errors.New("subagent_max_requests 不能为负数")
+	}
 	for name, p := range s.Providers {
 		switch p.WireAPI {
 		case "", WireAPIOpenAIResponses, WireAPIOpenAICompletions, WireAPIAnthropicMessages:

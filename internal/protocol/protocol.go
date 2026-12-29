@@ -5,8 +5,10 @@
 package protocol
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"time"
 )
 
@@ -59,6 +61,10 @@ type Service interface {
 	CancelSideTurn(ctx context.Context, req CancelSideTurnRequest) error
 	// ClearSideChat 取消在途旁白并清空会话内存中的旁白历史与上下文快照。
 	ClearSideChat(ctx context.Context, req ClearSideChatRequest) error
+	// StopSubagent 停止指定子代理当前运行轮；SubagentID 为空时停止该会话名下全部运行中子代理。
+	StopSubagent(ctx context.Context, req StopSubagentRequest) error
+	// FlushSubagentResults 解除暂缓自动唤醒并立即交付待处理的子代理回报。
+	FlushSubagentResults(ctx context.Context, req FlushSubagentResultsRequest) error
 	// SetConfigOption 更换模型或思考深度，保存后返回完整的配置项。
 	SetConfigOption(
 		ctx context.Context, req SetConfigOptionRequest,
@@ -97,6 +103,7 @@ type SessionType string
 const (
 	SessionInteractive SessionType = "interactive" // 用户自己发起、在其中来回对话的会话
 	SessionScheduled   SessionType = "scheduled"   // 定时任务触发的会话
+	SessionSubagent    SessionType = "subagent"    // 归属父会话的异步后台子代理会话
 )
 
 type NewSessionRequest struct {
@@ -146,6 +153,7 @@ type SessionState struct {
 	Queue        PromptQueue         `json:"queue"`
 	Plans        []PlanState         `json:"plans,omitempty"`
 	SideChat     SideChatState       `json:"sideChat,omitzero"`
+	Subagents    SubagentState       `json:"subagents,omitzero"`
 }
 
 // SideChatState 是会话内存中的旁白快照、水位与当前运行态，随 OpenSession / NewSession 返回。
@@ -293,6 +301,128 @@ type CancelSideTurnRequest struct {
 }
 
 type ClearSideChatRequest struct {
+	SessionID string `json:"sessionId"`
+}
+
+// ---- 子代理 ----
+
+// SubagentStatus 描述子代理会话的当前运行状态。
+type SubagentStatus string
+
+const (
+	SubagentRunning     SubagentStatus = "running"
+	SubagentCompleted   SubagentStatus = "completed"
+	SubagentMaxRequests SubagentStatus = "max_requests"
+	SubagentError       SubagentStatus = "error"
+	SubagentStopped     SubagentStatus = "stopped"
+)
+
+// SubagentSummary 是父会话内单个子代理的实时摘要。
+type SubagentSummary struct {
+	SessionID     string         `json:"sessionId"`
+	Title         string         `json:"title"`
+	Status        SubagentStatus `json:"status"`
+	Requests      int            `json:"requests,omitzero"`
+	CurrentAction string         `json:"currentAction,omitempty"`
+	StartedAt     time.Time      `json:"startedAt,omitzero"`
+	UpdatedAt     time.Time      `json:"updatedAt,omitzero"`
+	DurationMS    int64          `json:"durationMs,omitzero"`
+	Error         string         `json:"error,omitempty"`
+}
+
+// MaxSubagentItems 限制快照与客户端列表中保留的已结束子代理上限（运行中子代理始终完整保留）。
+const MaxSubagentItems = 50
+
+// SubagentState 是父会话名下全部子代理与待投递回报的快照。
+type SubagentState struct {
+	Version        uint64            `json:"version,omitzero"`
+	Items          []SubagentSummary `json:"items,omitempty"`
+	PendingCount   int               `json:"pendingCount,omitzero"`
+	AutoWakePaused bool              `json:"autoWakePaused,omitzero"`
+}
+
+// sortSubagentSummaries 按规范顺序排列子代理：运行中优先，其次按更新时间与标识倒序。
+func sortSubagentSummaries(items []SubagentSummary) {
+	slices.SortFunc(items, func(a, b SubagentSummary) int {
+		aRun := a.Status == SubagentRunning
+		bRun := b.Status == SubagentRunning
+		if aRun != bRun {
+			if aRun {
+				return -1
+			}
+			return 1
+		}
+		if !a.UpdatedAt.Equal(b.UpdatedAt) {
+			if a.UpdatedAt.After(b.UpdatedAt) {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(b.SessionID, a.SessionID)
+	})
+}
+
+// CapSubagentSummaries 保留全部运行中子代理与至多 MaxSubagentItems 条最近结束的子代理。
+func CapSubagentSummaries(items []SubagentSummary) []SubagentSummary {
+	sortSubagentSummaries(items)
+	finished := 0
+	out := items[:0]
+	for _, item := range items {
+		if item.Status != SubagentRunning {
+			if finished >= MaxSubagentItems {
+				continue
+			}
+			finished++
+		}
+		out = append(out, item)
+	}
+	return slices.Clip(out)
+}
+
+// ApplySnapshot 用 OpenSession / NewSession 返回的整份快照覆盖状态，拒绝更旧版本。
+func (s SubagentState) ApplySnapshot(snap SubagentState) (SubagentState, bool) {
+	if snap.Version != 0 && s.Version != 0 && snap.Version < s.Version {
+		return s, false
+	}
+	snap.Items = CapSubagentSummaries(slices.Clone(snap.Items))
+	return snap, true
+}
+
+// Apply 将增量 SubagentUpdate 合并到当前状态；版本更旧或重复时返回 false。
+func (s SubagentState) Apply(u SubagentUpdate) (SubagentState, bool) {
+	if u.Version != 0 && s.Version != 0 && u.Version <= s.Version {
+		return s, false
+	}
+	items := slices.Clone(s.Items)
+	if len(u.Removed) > 0 {
+		items = slices.DeleteFunc(items, func(it SubagentSummary) bool {
+			return slices.Contains(u.Removed, it.SessionID)
+		})
+	}
+	for _, upd := range u.Items {
+		if i := slices.IndexFunc(items, func(it SubagentSummary) bool {
+			return it.SessionID == upd.SessionID
+		}); i >= 0 {
+			items[i] = upd
+		} else {
+			items = append(items, upd)
+		}
+	}
+	items = CapSubagentSummaries(items)
+	return SubagentState{
+		Version:        cmp.Or(u.Version, s.Version),
+		Items:          items,
+		PendingCount:   u.PendingCount,
+		AutoWakePaused: u.AutoWakePaused,
+	}, true
+}
+
+type StopSubagentRequest struct {
+	SessionID  string `json:"sessionId"`
+	SubagentID string `json:"subagentId,omitempty"` // 为空时停止当前会话名下全部运行中子代理
+}
+
+type FlushSubagentResultsRequest struct {
 	SessionID string `json:"sessionId"`
 }
 

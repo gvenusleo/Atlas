@@ -11,16 +11,36 @@ import (
 // Run 把用户消息加进上下文，循环请求模型、执行工具，在请求之间接收插入的用户消息。
 // 事件从调用 goroutine 串行发出，in 不被修改。
 func Run(ctx context.Context, in Input, user UserMessage, emit func(Event)) []Message {
+	return RunMessages(ctx, in, []Message{user}, emit)
+}
+
+// RunMessages 把一组初始消息加进上下文后驱动完整一轮；用于用户消息或子代理回报唤醒。
+func RunMessages(ctx context.Context, in Input, initial []Message, emit func(Event)) []Message {
 	r := newRun(in, emit)
 	comp := &compactor{r: r}
-	r.add(user)
+	for _, m := range initial {
+		if ctx.Err() != nil {
+			return r.added
+		}
+		r.add(m)
+	}
 	var pending []UserMessage
+	var pendingSys []SystemMessage
 	for requests := 1; ctx.Err() == nil; requests++ {
-		if requests > 1 && len(pending) == 0 {
+		if requests > 1 && len(pending) == 0 && len(pendingSys) == 0 {
 			r.readModel()
+			if in.PollSystem != nil {
+				pendingSys, _ = in.PollSystem(false, false)
+			}
 			if in.PollPrompts != nil {
 				pending, _ = in.PollPrompts(r.Model.Images, false, false)
 			}
+		}
+		for _, sys := range pendingSys {
+			if ctx.Err() != nil {
+				return r.added
+			}
+			r.add(sys)
 		}
 		for _, prompt := range pending {
 			if ctx.Err() != nil {
@@ -32,9 +52,9 @@ func Run(ctx context.Context, in Input, user UserMessage, emit func(Event)) []Me
 		if ctx.Err() != nil {
 			break
 		}
-		keepMessages := len(pending)
+		keepMessages := len(pending) + len(pendingSys)
 		if requests == 1 {
-			keepMessages = 1
+			keepMessages = len(initial)
 		}
 		comp.prepareRequest(ctx, keepMessages)
 		if ctx.Err() != nil {
@@ -56,20 +76,26 @@ func Run(ctx context.Context, in Input, user UserMessage, emit func(Event)) []Me
 			break
 		}
 		atLimit := in.MaxRequests > 0 && requests >= in.MaxRequests
-		pending = nil
-		var waiting bool
-		if (ending || atLimit) && in.PollPrompts != nil {
-			// 收尾时领取的新消息须按下一次请求的模型校验图片。
+		pending, pendingSys = nil, nil
+		var waiting, sysWaiting bool
+		if ending || atLimit {
 			if !atLimit {
 				r.readModel()
 			}
-			pending, waiting = in.PollPrompts(r.Model.Images, ending, atLimit)
+			if in.PollSystem != nil {
+				pendingSys, sysWaiting = in.PollSystem(ending, atLimit)
+			}
+			if in.PollPrompts != nil {
+				// 当 PollSystem 已取出待注入消息延续本轮时，不得以 ending=true 关闭本轮受理。
+				promptEnding := ending && len(pendingSys) == 0
+				pending, waiting = in.PollPrompts(r.Model.Images, promptEnding, atLimit)
+			}
 		}
-		if atLimit && (!ending || waiting) {
+		if atLimit && (!ending || waiting || sysWaiting) {
 			stopAtLimit(r)
 			break
 		}
-		if ending && len(pending) == 0 {
+		if ending && len(pending) == 0 && len(pendingSys) == 0 {
 			break
 		}
 	}
@@ -147,15 +173,35 @@ func streamResponse(ctx context.Context, r *run, keepMessages int) AssistantMess
 	var onOverflow func() bool
 	if !r.DisableContextMaintenance {
 		onOverflow = func() bool {
-			cut := len(r.Messages) - keepMessages
+			// 多条子代理回报同时作为初始消息导致超限时，若保留整批后可压缩段不足或保留段本身已接近
+			// 窗口上限，则退化为仅保留最后一条，将其余上下文一并压缩。
 			prefix := SummaryPrefixLen(r.Messages)
+			retain := keepMessages
+			if retain > 1 {
+				cand := len(r.Messages) - retain
+				if cand <= prefix {
+					retain = 1
+				} else if r.Model.ContextWindow > 0 {
+					reserve, _ := limits(r.Model.ContextWindow)
+					if runTokens(r, r.Messages[cand:]) > r.Model.ContextWindow-reserve {
+						retain = 1
+					}
+				} else if estimateMessages(r.Messages[cand:]) >
+					estimateMessages(r.Messages[prefix:cand]) {
+					retain = 1
+				}
+			}
+			cut := len(r.Messages) - retain
 			// 超限恢复时若已有先前摘要块，整体归并为单块，避免追加新块反而扩大上下文。
 			recovery, _ = prepareCompaction(ctx, r, cut, prefix > 0)
 			if recovery.Content == "" {
 				return false
 			}
 			if streamed {
-				r.emit(Event{Type: EventRetry, Retry: RetryInfo{Attempt: 1, Max: 1, Error: "上下文超限"}})
+				r.emit(Event{
+					Type:  EventRetry,
+					Retry: RetryInfo{Attempt: 1, Max: 1, Error: "上下文超限"},
+				})
 			}
 			return true
 		}

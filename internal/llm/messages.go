@@ -157,6 +157,8 @@ func systemMessageText(v agent.SystemMessage) (string, error) {
 			)
 		}
 		return text, nil
+	case agent.SystemMessageTypeSubagent:
+		return formatSubagentNotification(v), nil
 	case agent.SystemMessageTypeSystemPrompt, agent.SystemMessageTypeNotice,
 		agent.SystemMessageTypeMask:
 		return "", fmt.Errorf("消息历史不能包含 %s 记录：系统提示词请通过 SystemPrompt 传入，"+
@@ -164,6 +166,87 @@ func systemMessageText(v agent.SystemMessage) (string, error) {
 	default:
 		return "", fmt.Errorf("消息历史中的未知 system 消息类型 %q", v.Type)
 	}
+}
+
+func formatSubagentNotification(v agent.SystemMessage) string {
+	var b strings.Builder
+	b.WriteString("<subagent_notification>\n")
+	if info := v.Subagent; info != nil {
+		fmt.Fprintf(&b, "subagent_id: %s\n", sanitizeSubagentHeader(info.SessionID))
+		if title := sanitizeSubagentHeader(info.Title); title != "" {
+			fmt.Fprintf(&b, "title: %s\n", title)
+		}
+		fmt.Fprintf(&b, "status: %s\n", sanitizeSubagentHeader(info.Status))
+		if info.Requests > 0 {
+			fmt.Fprintf(&b, "requests: %d\n", info.Requests)
+		}
+		if info.DurationMS > 0 {
+			d := (time.Duration(info.DurationMS) * time.Millisecond).Round(time.Second)
+			if d < time.Second {
+				d = time.Second
+			}
+			fmt.Fprintf(&b, "duration: %s\n", d)
+		}
+		if note := sanitizeSubagentHeader(info.ActiveNote); note != "" {
+			fmt.Fprintf(&b, "active_subagents: %s\n", note)
+		}
+	}
+	b.WriteString("---\n")
+	b.WriteString(escapeSubagentTags(strings.TrimSpace(v.Content)))
+	b.WriteString("\n</subagent_notification>")
+	return b.String()
+}
+
+// sanitizeSubagentHeader 清洗子代理回报头部的单行字段，防止换行或尖括号伪造元数据与闭合标签。
+func sanitizeSubagentHeader(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		switch {
+		case r == '<' || r == '>':
+			continue
+		case r == '\r' || r == '\n' || r == '\t':
+			b.WriteByte(' ')
+		case r < 0x20 || r == 0x7f:
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// escapeSubagentTags 转义正文里的 <subagent_notification> / </subagent_notification> 标记，
+// 防止子代理读取不可信内容后闭合外层回执框注入顶层用户指令。
+func escapeSubagentTags(text string) string {
+	const (
+		openTag  = "<subagent_notification"
+		closeTag = "</subagent_notification"
+	)
+	if !strings.Contains(text, "<") {
+		return text
+	}
+	var b strings.Builder
+	pos := 0
+	for pos < len(text) {
+		rel := strings.IndexByte(text[pos:], '<')
+		if rel < 0 {
+			b.WriteString(text[pos:])
+			break
+		}
+		idx := pos + rel
+		b.WriteString(text[pos:idx])
+		rest := text[idx:]
+		if (len(rest) >= len(openTag) && strings.EqualFold(rest[:len(openTag)], openTag)) ||
+			(len(rest) >= len(closeTag) && strings.EqualFold(rest[:len(closeTag)], closeTag)) {
+			b.WriteString("&lt;")
+			pos = idx + 1
+			continue
+		}
+		b.WriteByte('<')
+		pos = idx + 1
+	}
+	return b.String()
 }
 
 // validateImage 检查图片 MIME 非空及 base64 可解码；不验证图像格式或模型能力。

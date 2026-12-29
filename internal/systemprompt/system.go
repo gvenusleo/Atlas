@@ -16,34 +16,64 @@ import (
 	"github.com/gvenusleo/atlas/internal/skills"
 )
 
-const baseSystemPrompt = `你是名为 Atlas 的通用助手，通过工具和技能帮助用户完成任务。
+const (
+	primaryIdentity  = "你是名为 Atlas 的通用助手，通过工具和技能帮助用户完成任务。"
+	subagentIdentity = "你是 Atlas 派发的后台子代理，通过工具和技能独立完成给定子任务。"
 
-工作方式：
-- 修改已有文件前，先读取相关内容。
+	commonToolRules = `- 修改已有文件前，先读取相关内容。
 - 列目录和搜索文件使用 shell，读取文件内容使用 read。
-- 消息里的 @路径 指工作目录下的文件或目录（含空白时写作 @"路径"，可附 #L行号 或 #L起-L止 指明行范围），内容不在消息里：
-  文件用 read 读取，目录用 shell 列出。
 - 新建文件或完整重写使用 write，局部替换使用 edit。
 - 同一文件的多处独立修改，尽量合并为一次 edit 调用。
 - 互不依赖的工具调用，在同一轮内一并发出；需要用到前一个调用结果的，留到下一轮。
 - read 返回截断提示时，按提示继续读取所需部分。
 - 工具执行失败时，根据错误信息处理；无法完成时说明原因。
-- 完成操作后进行必要验证，区分已验证的结果和未验证的判断。
-- 回复简洁，明确指出相关文件路径。
+- 完成操作后进行必要验证，区分已验证的结果和未验证的判断。`
 
-指令文件：
-- AGENTS.md 提供用户可覆盖的默认指令；全局文件作用于整个会话，目录中的文件作用于该目录及其子目录。
-- 同一事项冲突时，优先级从高到低为：用户会话中的明确要求、任务所在目录的指令、上层目录的指令、全局指令；不冲突的指令继续生效。
-- 处理工作目录的子目录前，检查目标路径上是否有尚未加载的 AGENTS.md，并用 read 读取。`
+	primaryExtraWorkRules = `- 消息里的 @路径 指工作目录下的文件或目录（含空白时写作 @"路径"，可附 #L行号 或 #L起-L止 指明行范围），内容不在消息里：
+  文件用 read 读取，目录用 shell 列出。
+- 回复简洁，明确指出相关文件路径。`
+
+	subagentExtraWorkRules = "- 与主会话共享工作目录但没有主对话历史，无法直接向用户提问，也不能再派发子代理；" +
+		"遇到信息不足或阻塞时如实说明原因与已查证事实，不要反问或等待确认。\n" +
+		"- 只有你的最终回复会回传给主会话，回复须简洁、结构清晰，明确列出结论、关键依据及相关文件路径。"
+
+	parentSubagentPrompt = "子代理：\n" +
+		"- 仅在有可独立并行的调研、排查或长耗时子任务，或需隔离大量中间输出时使用 subagent；简单操作直接自行完成。\n" +
+		"- 子代理拥有独立上下文且看不到主对话历史，调用 start 时必须在 prompt 中提供自包含的背景、目标、约束、相关文件路径与期望输出。\n" +
+		"- 子代理与当前会话共享工作目录，同时派发多个子代理时以只读调研为主，或明确划分互不重叠的文件范围，避免并发修改同一文件。\n" +
+		"- subagent 为异步执行，启动后不要用 shell 休眠或反复调用 list 轮询等待；" +
+		"子代理完成后系统会自动以 <subagent_notification> 投递结果，须核实结论并对最终交付负责。"
+
+	instructionHead = "指令文件：\n" +
+		"- AGENTS.md 提供用户可覆盖的默认指令；全局文件作用于整个会话，目录中的文件作用于该目录及其子目录。\n"
+	instructionTail = "\n- 处理工作目录的子目录前，检查目标路径上是否有尚未加载的 AGENTS.md，并用 read 读取。"
+
+	primaryInstructionRules = instructionHead +
+		"- 同一事项冲突时，优先级从高到低为：用户会话中的明确要求、任务所在目录的指令、上层目录的指令、全局指令；不冲突的指令继续生效。" +
+		instructionTail
+
+	subagentInstructionRules = instructionHead +
+		"- 同一事项冲突时，优先级从高到低为：当前任务中的明确要求、任务所在目录的指令、上层目录的指令、全局指令；不冲突的指令继续生效。" +
+		instructionTail
+
+	primaryBasePrompt = primaryIdentity + "\n\n工作方式：\n" +
+		commonToolRules + "\n" + primaryExtraWorkRules +
+		"\n\n" + parentSubagentPrompt + "\n\n" + primaryInstructionRules
+
+	subagentBasePrompt = subagentIdentity + "\n\n工作方式：\n" +
+		commonToolRules + "\n" + subagentExtraWorkRules +
+		"\n\n" + subagentInstructionRules
+)
 
 const maxInstructionBytes = 10 << 20
 
 // Resources 是一次资源发现的结果，系统提示词和 skills 来自同一份快照。
 type Resources struct {
-	SystemPrompt string
-	SkillsPrompt string // SystemPrompt 中技能目录一段，供上下文占用分解单独计量
-	Skills       []skills.Skill
-	Diagnostics  []string
+	SystemPrompt         string // 主会话系统提示词（含子代理调度指引）
+	SubagentSystemPrompt string // 子代理系统提示词（不含主会话调度指引，附子代理角色说明）
+	SkillsPrompt         string // SystemPrompt 中技能目录一段，供上下文占用分解单独计量
+	Skills               []skills.Skill
+	Diagnostics          []string
 }
 
 // Build 在会话创建或恢复时组装系统提示词，并返回供会话和 App 共用的 skills 快照。
@@ -75,12 +105,12 @@ func Build(cwd string) (Resources, error) {
 		return Resources{}, err
 	}
 
-	sections := []string{baseSystemPrompt}
+	var tail []string
 	if len(instructions) > 0 {
-		sections = append(sections, "用户与工作区指令：\n\n"+strings.Join(instructions, "\n\n"))
+		tail = append(tail, "用户与工作区指令：\n\n"+strings.Join(instructions, "\n\n"))
 	}
 	if skillsPrompt != "" {
-		sections = append(sections, skillsPrompt)
+		tail = append(tail, skillsPrompt)
 	}
 
 	environment := struct {
@@ -92,12 +122,20 @@ func Build(cwd string) (Resources, error) {
 	if err != nil {
 		return Resources{}, fmt.Errorf("运行环境生成失败: %w", err)
 	}
-	sections = append(sections, string(data))
+	tail = append(tail, string(data))
+
+	joinPrompt := func(base string) string {
+		sections := make([]string, 0, 1+len(tail))
+		sections = append(sections, base)
+		sections = append(sections, tail...)
+		return strings.Join(sections, "\n\n")
+	}
 	return Resources{
-		SystemPrompt: strings.Join(sections, "\n\n"),
-		SkillsPrompt: skillsPrompt,
-		Skills:       discoveredSkills,
-		Diagnostics:  diagnostics,
+		SystemPrompt:         joinPrompt(primaryBasePrompt),
+		SubagentSystemPrompt: joinPrompt(subagentBasePrompt),
+		SkillsPrompt:         skillsPrompt,
+		Skills:               discoveredSkills,
+		Diagnostics:          diagnostics,
 	}, nil
 }
 

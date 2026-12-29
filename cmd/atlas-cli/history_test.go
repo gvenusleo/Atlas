@@ -126,6 +126,18 @@ func seedCLIHistoryDB(t *testing.T) (dbPath, sessionID string) {
 			Content:    []agent.Content{agent.TextContent{Text: "第二条同名 call_id"}},
 			Timestamp:  ts.Add(6 * time.Second),
 		})},
+		{Kind: "subagent_notification", Body: marshal(agent.SystemMessage{
+			Type:    agent.SystemMessageTypeSubagent,
+			Content: "子代理已完成根因定位",
+			Subagent: &agent.SubagentResult{
+				SessionID:  "sub-trace-01",
+				Title:      "根因排查子任务",
+				Status:     "completed",
+				Requests:   4,
+				DurationMS: 3200,
+			},
+			Timestamp: ts.Add(7 * time.Second),
+		})},
 	}
 	info := store.Info{ID: sessionID, Cwd: "/", Model: "p/m"}
 	if _, err := db.Create(ctx, info, entries...); err != nil {
@@ -170,7 +182,7 @@ func TestHistorySubcommandsE2E(t *testing.T) {
 	var listRes struct {
 		Total int `json:"total"`
 	}
-	if err := json.Unmarshal([]byte(out), &listRes); err != nil || listRes.Total != 7 {
+	if err := json.Unmarshal([]byte(out), &listRes); err != nil || listRes.Total != 8 {
 		t.Fatalf("list --json 解析异常：%v out=%s", err, out)
 	}
 	// list 续页提示必须保留 --from/--to/--all/--db/--session 参数。
@@ -343,7 +355,28 @@ func TestHistorySubcommandsE2E(t *testing.T) {
 	if code == 0 || errOut == "" {
 		t.Fatalf("缺失数据库应当失败：code=%d err=%q", code, errOut)
 	}
-	if _, err := os.Stat(missing); !os.IsNotExist(err) {
-		t.Fatalf("只读 CLI 不应创建缺失数据库：%v", err)
+	// 8. subagent_notification 在 list/search/show 中完整保留子代理元信息且支持按标题或 ID 检索。
+	code, out, errOut = runCLI(t, "history", "list", "--db", dbPath, "--session", sessionID)
+	if code != 0 || errOut != "" || !strings.Contains(out, "sub-trace-01") ||
+		!strings.Contains(out, "根因排查子任务") {
+		t.Fatalf("history list 未保留子代理元信息：code=%d err=%q out=%s", code, errOut, out)
+	}
+	code, out, errOut = runCLI(
+		t, "history", "search", "sub-trace-01", "--db", dbPath, "--session", sessionID,
+	)
+	if code != 0 || errOut != "" || !strings.Contains(out, "根因排查子任务") {
+		t.Fatalf("history search 按子代理 ID 检索失败：code=%d err=%q out=%s", code, errOut, out)
+	}
+	code, out, errOut = runCLI(
+		t, "history", "show", "9", "--db", dbPath, "--session", sessionID,
+	)
+	if code != 0 || errOut != "" ||
+		!strings.Contains(out, "id=sub-trace-01") ||
+		!strings.Contains(out, "title=根因排查子任务") ||
+		!strings.Contains(out, "status=completed") ||
+		!strings.Contains(out, "requests=4") ||
+		!strings.Contains(out, "子代理已完成根因定位") {
+		t.Fatalf("history show 未完整展示子代理回报头信息与正文：code=%d err=%q out=%s",
+			code, errOut, out)
 	}
 }

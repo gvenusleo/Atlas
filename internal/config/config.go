@@ -10,6 +10,9 @@ import (
 // DefaultCacheTTL 是未配置 cache_ttl_seconds 时的默认前缀缓存失效时间。
 const DefaultCacheTTL = 30 * time.Minute
 
+// DefaultSubagentMaxRequests 是未配置 subagent_max_requests 时的子代理默认单轮请求上限。
+const DefaultSubagentMaxRequests = 200
+
 // maxCacheTTLSeconds 限制 cache_ttl_seconds 上限（365 天），避免换算为 time.Duration 时溢出。
 const maxCacheTTLSeconds = 365 * 24 * 3600
 
@@ -28,8 +31,10 @@ type Settings struct {
 	DefaultModel    string `json:"default_model,omitempty"`
 	DefaultThinking string `json:"default_thinking,omitempty"` // 默认思考深度
 	// CacheTTLSeconds 是全局默认前缀缓存失效时间（秒）；未配置采用默认，0 表示停用。
-	CacheTTLSeconds *int                `json:"cache_ttl_seconds,omitzero"`
-	Providers       map[string]Provider `json:"providers,omitempty"`
+	CacheTTLSeconds *int `json:"cache_ttl_seconds,omitzero"`
+	// SubagentMaxRequests 是子代理单轮最多请求模型的次数；未配置采用默认 200，0 表示不限制。
+	SubagentMaxRequests *int                `json:"subagent_max_requests,omitzero"`
+	Providers           map[string]Provider `json:"providers,omitempty"`
 }
 
 // EffectiveCacheTTL 返回实际生效的全局前缀缓存失效时间；0 表示不按空闲超时触发遮蔽。
@@ -41,6 +46,17 @@ func (s *Settings) EffectiveCacheTTL() time.Duration {
 		return 0
 	}
 	return time.Duration(*s.CacheTTLSeconds) * time.Second
+}
+
+// EffectiveSubagentMaxRequests 返回实际生效的子代理单轮请求上限；0 表示不限制。
+func (s *Settings) EffectiveSubagentMaxRequests() int {
+	if s == nil || s.SubagentMaxRequests == nil {
+		return DefaultSubagentMaxRequests
+	}
+	if *s.SubagentMaxRequests <= 0 {
+		return 0
+	}
+	return *s.SubagentMaxRequests
 }
 
 // Provider 是一家厂商的接入参数与其模型清单。

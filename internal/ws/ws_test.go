@@ -541,6 +541,22 @@ func TestAllUpdateTypesAndAuthHook(t *testing.T) {
 				protocol.AgentMessageChunk{MessageID: "s1", Content: protocol.Text("side"), At: now},
 			},
 		}},
+		protocol.SubagentUpdate{
+			Version: 5,
+			Items: []protocol.SubagentSummary{{
+				SessionID: "sub-1", Title: "排查迁移", Status: protocol.SubagentRunning,
+				CurrentAction: "读取 schema.go", Requests: 2, DurationMS: 1200,
+				StartedAt: now, UpdatedAt: now,
+			}},
+			Removed:        []string{"sub-old"},
+			PendingCount:   1,
+			AutoWakePaused: true,
+		},
+		protocol.SubagentResultChunk{
+			MessageID: "m9", SessionID: "sub-1", Title: "排查迁移",
+			Status: protocol.SubagentCompleted, Requests: 2, DurationMS: 1500,
+			Content: "排查完成", Seq: 9, At: now,
+		},
 	}
 
 	subCh := make(chan protocol.Subscriber, 1)
@@ -1181,4 +1197,241 @@ func TestSideChatRejectsNestedUpdate(t *testing.T) {
 	}); err == nil {
 		t.Fatal("嵌套 side_chat_update 应被线协议编解码拒绝")
 	}
+}
+
+func TestWSSubagentRoundTripAndOnDemandSubscribe(t *testing.T) {
+	releaseChild := make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseChild) })
+	stopChildEntered := make(chan struct{}, 1)
+	releaseStopChild := make(chan struct{})
+	releaseStop := sync.OnceFunc(func() { close(releaseStopChild) })
+	t.Cleanup(func() {
+		release()
+		releaseStop()
+	})
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw map[string]any
+		if err := json.UnmarshalRead(r.Body, &raw); err != nil {
+			http.Error(w, "bad", http.StatusBadRequest)
+			return
+		}
+		encoded, _ := json.Marshal(raw)
+		body := string(encoded)
+		isChild := !strings.Contains(body, `"name":"subagent"`)
+		if isChild {
+			if strings.Contains(body, "远端可停任务") {
+				select {
+				case stopChildEntered <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseStopChild:
+					writeSSEText(w, "不应到达")
+				case <-r.Context().Done():
+				}
+				return
+			}
+			select {
+			case <-releaseChild:
+				writeSSEText(w, "远端排查结论")
+			case <-r.Context().Done():
+			}
+			return
+		}
+		switch {
+		case strings.Contains(body, "测试远端停止"):
+			if strings.Contains(body, "call_ws_stop") && strings.Contains(body, "已异步启动子代理") {
+				writeSSEText(w, "已派发可停子任务")
+				return
+			}
+			args, _ := json.Marshal(map[string]any{
+				"action": "start", "description": "WS可停任务", "prompt": "远端可停任务",
+			})
+			writeWSSubagentCall(w, "call_ws_stop", string(args))
+		case strings.Contains(body, "远端排查结论"):
+			writeSSEText(w, "主会话收到远端回报")
+		case strings.Contains(body, "发起远端测试"):
+			if strings.Contains(body, "已异步启动子代理") {
+				writeSSEText(w, "已派发")
+				return
+			}
+			args, _ := json.Marshal(map[string]any{
+				"action": "start", "description": "WS子任务", "prompt": "远端排查任务",
+			})
+			writeWSSubagentCall(w, "call_ws_sub", string(args))
+		default:
+			writeSSEText(w, "ok")
+		}
+	})
+
+	_, wsURL, _, workDir := setupStack(t, handler, ws.ServerOptions{})
+	rec := newRecorder()
+	cli, err := ws.Dial(t.Context(), wsURL, rec, ws.ClientOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	created, err := cli.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: workDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentID := created.SessionID
+	if _, err := cli.SendPrompt(t.Context(), protocol.SendPromptRequest{
+		SessionID: parentID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("发起远端测试")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitSessionEnd := func(targetID, label string) {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case n := <-rec.got:
+				if rs, ok := n.Update.(protocol.RunStateUpdate); ok &&
+					n.SessionID == targetID && !rs.Running {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("等待 %s 结束超时", label)
+			}
+		}
+	}
+	waitSessionEnd(parentID, "父会话首轮")
+
+	var state protocol.SubagentState
+	waitSubState := func(label string, match func(protocol.SubagentState) bool) protocol.SubagentState {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		rec.mu.Lock()
+		for _, n := range rec.notes {
+			if su, ok := n.Update.(protocol.SubagentUpdate); ok && n.SessionID == parentID {
+				if next, applied := state.Apply(su); applied {
+					state = next
+				}
+			}
+		}
+		rec.mu.Unlock()
+		if match(state) {
+			return state
+		}
+		for {
+			select {
+			case n := <-rec.got:
+				if su, ok := n.Update.(protocol.SubagentUpdate); ok && n.SessionID == parentID {
+					if next, applied := state.Apply(su); applied {
+						state = next
+					}
+					if match(state) {
+						return state
+					}
+				}
+			case <-deadline:
+				t.Fatalf("等待经 ws 收到 %s 超时，当前状态：%+v", label, state)
+			}
+		}
+	}
+
+	st := waitSubState("子代理运行中", func(s protocol.SubagentState) bool {
+		return len(s.Items) == 1 && s.Items[0].Status == protocol.SubagentRunning
+	})
+	subID := st.Items[0].SessionID
+
+	// 按需经 ws 只读打开子会话并真正调用 ListHistory 验证历史往返。
+	opened, err := cli.OpenSession(t.Context(), protocol.OpenSessionRequest{SessionID: subID})
+	if err != nil {
+		t.Fatalf("经 ws 打开子会话失败: %v", err)
+	}
+	hist, err := cli.ListHistory(t.Context(), protocol.ListHistoryRequest{
+		SessionID: subID, Before: opened.LastSeq + 1, Limit: 50,
+	})
+	if err != nil || len(hist.Updates) == 0 {
+		t.Fatalf("经 ws 读取子会话历史失败: updates=%d err=%v", len(hist.Updates), err)
+	}
+
+	// 放行子代理并真正等待父会话唤醒轮完成与 SubagentResultChunk 到达。
+	release()
+	waitSessionEnd(parentID, "父会话唤醒轮")
+	rec.mu.Lock()
+	gotResult := false
+	for _, n := range rec.notes {
+		if rc, ok := n.Update.(protocol.SubagentResultChunk); ok && rc.SessionID == subID {
+			gotResult = true
+			break
+		}
+	}
+	rec.mu.Unlock()
+	if !gotResult {
+		t.Fatal("父会话唤醒完成后未收到对应的 SubagentResultChunk")
+	}
+	if err := cli.CloseSession(t.Context(), protocol.CloseSessionRequest{SessionID: subID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.FlushSubagentResults(t.Context(), protocol.FlushSubagentResultsRequest{
+		SessionID: parentID,
+	}); err != nil {
+		t.Fatalf("经 ws 调用 FlushSubagentResults 失败: %v", err)
+	}
+
+	// 验证经 ws 调用 StopSubagent 停止运行中子代理。
+	if _, err := cli.SendPrompt(t.Context(), protocol.SendPromptRequest{
+		SessionID: parentID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("测试远端停止")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitSessionEnd(parentID, "派发可停子任务轮")
+	<-stopChildEntered
+	st2 := waitSubState("第二个子代理运行中", func(s protocol.SubagentState) bool {
+		for _, it := range s.Items {
+			if it.Title == "WS可停任务" && it.Status == protocol.SubagentRunning {
+				return true
+			}
+		}
+		return false
+	})
+	var stopID string
+	for _, it := range st2.Items {
+		if it.Title == "WS可停任务" {
+			stopID = it.SessionID
+		}
+	}
+	if err := cli.StopSubagent(t.Context(), protocol.StopSubagentRequest{
+		SessionID: parentID, SubagentID: stopID,
+	}); err != nil {
+		t.Fatalf("经 ws 调用 StopSubagent 失败: %v", err)
+	}
+	waitSubState("第二个子代理已停止", func(s protocol.SubagentState) bool {
+		for _, it := range s.Items {
+			if it.SessionID == stopID && it.Status == protocol.SubagentStopped {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func writeWSSubagentCall(w http.ResponseWriter, callID, args string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	added, _ := json.Marshal(map[string]any{
+		"type": "response.output_item.added",
+		"item": map[string]any{
+			"type": "function_call", "id": "fc_" + callID,
+			"call_id": callID, "name": "subagent", "arguments": args,
+		},
+	})
+	completed, _ := json.Marshal(map[string]any{
+		"type": "response.completed",
+		"response": map[string]any{
+			"status": "completed",
+			"usage":  map[string]any{"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+			"output": []map[string]any{{
+				"type": "function_call", "id": "fc_" + callID,
+				"call_id": callID, "name": "subagent", "arguments": args,
+			}},
+		},
+	})
+	fmt.Fprintf(w, "data: %s\n\ndata: %s\n\n", added, completed)
 }

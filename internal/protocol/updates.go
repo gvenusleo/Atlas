@@ -280,6 +280,29 @@ type SideChatUpdate struct {
 	Update  Update `json:"update,omitempty"`
 }
 
+// SubagentUpdate 增量报告父会话名下子代理的状态变化、移除或待投递回报数。
+// 客户端按 SessionID 原地合并 Items 并剔除 Removed。
+type SubagentUpdate struct {
+	Version        uint64            `json:"version,omitzero"`
+	Items          []SubagentSummary `json:"items,omitempty"`
+	Removed        []string          `json:"removed,omitempty"`
+	PendingCount   int               `json:"pendingCount,omitzero"`
+	AutoWakePaused bool              `json:"autoWakePaused,omitzero"`
+}
+
+// SubagentResultChunk 是子代理结束后自动投递回父会话的回执，用于历史持久化、回放与模型上下文交付。
+type SubagentResultChunk struct {
+	MessageID  string         `json:"messageId"`
+	SessionID  string         `json:"sessionId"`
+	Title      string         `json:"title"`
+	Status     SubagentStatus `json:"status"`
+	Requests   int            `json:"requests,omitzero"`
+	DurationMS int64          `json:"durationMs,omitzero"`
+	Content    string         `json:"content"`
+	Seq        int64          `json:"seq,omitzero"`
+	At         time.Time      `json:"at,omitzero"`
+}
+
 func (UserMessageChunk) Type() string        { return "user_message_chunk" }
 func (AgentMessageChunk) Type() string       { return "agent_message_chunk" }
 func (AgentThoughtChunk) Type() string       { return "agent_thought_chunk" }
@@ -298,3 +321,5 @@ func (AvailableCommandsUpdate) Type() string { return "available_commands_update
 func (AgentStateUpdate) Type() string        { return "agent_state_update" }
 func (SessionListUpdate) Type() string       { return "session_list" }
 func (SideChatUpdate) Type() string          { return "side_chat_update" }
+func (SubagentUpdate) Type() string          { return "subagent_update" }
+func (SubagentResultChunk) Type() string     { return "subagent_result_chunk" }

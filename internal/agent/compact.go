@@ -149,7 +149,7 @@ func manualCutPoint(messages []Message, window int64) int {
 	prefix := SummaryPrefixLen(messages)
 	var kept int64
 	lastBoundary, fittingBoundary := -1, -1
-	lastUser, fittingUser := -1, -1
+	lastTurn, fittingTurn := -1, -1
 	for i := len(messages) - 1; i >= prefix; i-- {
 		message := messages[i]
 		kept += estimateMessage(message)
@@ -161,26 +161,37 @@ func manualCutPoint(messages []Message, window int64) int {
 				fittingBoundary = i
 			}
 		}
-		if user, ok := message.(UserMessage); ok && !user.InTurn {
-			if lastUser < 0 {
-				lastUser = i
+		if isTurnStart(message) {
+			if lastTurn < 0 {
+				lastTurn = i
 			}
 			if kept > keep {
 				break
 			}
-			fittingUser = i
+			fittingTurn = i
 		}
 	}
 	switch {
-	case canCut(messages, fittingUser):
-		return fittingUser
-	case fittingUser >= 0:
-		return lastUser
+	case canCut(messages, fittingTurn):
+		return fittingTurn
+	case fittingTurn >= 0:
+		return lastTurn
 	case fittingBoundary >= 0:
 		return fittingBoundary
 	default:
 		return lastBoundary
 	}
+}
+
+// isTurnStart 报告消息是否开启一个独立轮次（顶层用户消息或子代理完成回报）。
+func isTurnStart(m Message) bool {
+	switch v := m.(type) {
+	case UserMessage:
+		return !v.InTurn
+	case SystemMessage:
+		return v.Type == SystemMessageTypeSubagent
+	}
+	return false
 }
 
 func canCut(messages []Message, cut int) bool {
@@ -442,8 +453,15 @@ func transcript(messages []Message, limit int) []string {
 	for _, m := range messages {
 		switch m := m.(type) {
 		case SystemMessage:
-			if m.Type == SystemMessageTypeCompaction {
+			switch m.Type {
+			case SystemMessageTypeCompaction:
 				parts = append(parts, "[此前的摘要]\n"+m.Content)
+			case SystemMessageTypeSubagent:
+				title := ""
+				if m.Subagent != nil {
+					title = m.Subagent.Title
+				}
+				parts = append(parts, fmt.Sprintf("[子代理回报 %s]: %s", title, clip(m.Content, limit)))
 			}
 		case UserMessage:
 			if text := TextOf(m.Content); text != "" {
@@ -602,11 +620,13 @@ func cutPoint(messages []Message, keep int64) int {
 	return cut
 }
 
-// isBoundary 报告消息能否作为保留段的起点：用户消息或助手消息。
+// isBoundary 报告消息能否作为保留段的起点：用户消息、助手消息或子代理回报。
 func isBoundary(m Message) bool {
-	switch m.(type) {
+	switch v := m.(type) {
 	case UserMessage, AssistantMessage:
 		return true
+	case SystemMessage:
+		return v.Type == SystemMessageTypeSubagent
 	}
 	return false
 }

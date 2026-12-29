@@ -47,8 +47,10 @@ type Info struct {
 	Thinking string
 	// Type 是会话的类型，不理解它的含义，只用来筛选；建会话时留空就是 defaultSessionType。
 	// OwnerID 是会话的属主，没有时为空串。两者建会话之后不变。
+	// Meta 是调用方自管的不透明 JSON 对象元信息（为空或合法 JSON 对象），store 不解析其内容。
 	Type    string
 	OwnerID string
+	Meta    string
 	// LastSeq 是最后一条记录的序号，从 1 起；0 表示还没有记录。
 	LastSeq int64
 	// ContextFrom 是上下文的起点：读出上下文只需要从这个序号开始的记录。
@@ -171,10 +173,11 @@ func (d *DB) Create(ctx context.Context, info Info, first ...Entry) (Info, error
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO sessions
         (id, title, cwd, model, thinking, last_seq, context_from, created_at, updated_at,
-         session_type, owner_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         session_type, owner_id, meta)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		info.ID, info.Title, info.Cwd, info.Model, info.Thinking, info.LastSeq,
-		info.ContextFrom, now.UnixMilli(), now.UnixMilli(), info.Type, info.OwnerID); err != nil {
+		info.ContextFrom, now.UnixMilli(), now.UnixMilli(), info.Type, info.OwnerID,
+		info.Meta); err != nil {
 		return Info{}, err
 	}
 	for i, e := range first {
@@ -189,7 +192,7 @@ func (d *DB) Create(ctx context.Context, info Info, first ...Entry) (Info, error
 }
 
 const infoColumns = "id, title, cwd, model, thinking, last_seq, context_from, " +
-	"created_at, updated_at, session_type, owner_id"
+	"created_at, updated_at, session_type, owner_id, meta"
 
 type scanner interface {
 	Scan(...any) error
@@ -200,7 +203,8 @@ func scanInfo(row scanner) (Info, error) {
 	var info Info
 	var created, updated int64
 	err := row.Scan(&info.ID, &info.Title, &info.Cwd, &info.Model, &info.Thinking,
-		&info.LastSeq, &info.ContextFrom, &created, &updated, &info.Type, &info.OwnerID)
+		&info.LastSeq, &info.ContextFrom, &created, &updated, &info.Type, &info.OwnerID,
+		&info.Meta)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Info{}, ErrNotFound
 	}
@@ -274,9 +278,50 @@ func (d *DB) Rename(ctx context.Context, id, title string) error {
 	return d.change(ctx, "UPDATE sessions SET title = ? WHERE id = ?", title, id)
 }
 
+// SetMeta 更新会话的不透明 JSON 元信息，并同步推进更新时间。
+func (d *DB) SetMeta(ctx context.Context, id, meta string) error {
+	return d.change(ctx,
+		"UPDATE sessions SET meta = ?, updated_at = max(updated_at, ?) WHERE id = ?",
+		meta, time.Now().UTC().UnixMilli(), id)
+}
+
 // Delete 删除会话，消息由外键级联删除。
 func (d *DB) Delete(ctx context.Context, id string) error {
 	return d.change(ctx, "DELETE FROM sessions WHERE id = ?", id)
+}
+
+// DeleteWithOwned 在单事务内原子删除指定类型的全部子会话及主会话本身。
+func (d *DB) DeleteWithOwned(ctx context.Context, id, childType string) error {
+	if id == "" {
+		return ErrNotFound
+	}
+	tx, err := d.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if childType != "" {
+		if _, err := tx.ExecContext(ctx,
+			"DELETE FROM sessions WHERE session_type = ? AND owner_id = ?",
+			childType, id); err != nil {
+			return err
+		}
+	}
+	res, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE id = ?", id)
+	if err != nil {
+		return err
+	}
+	count, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if count == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // change 执行单会话的更新或删除，没有匹配的会话时返回 ErrNotFound。

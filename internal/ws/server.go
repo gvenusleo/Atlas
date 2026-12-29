@@ -642,7 +642,8 @@ func (c *serverConn) dispatch(
 		return c.dispatchSession(ctx, method, params)
 	case methodPromptSend, methodPromptQueueUpdate, methodPromptQueueDelete,
 		methodPromptQueueResume, methodTurnCancel, methodSidePromptSend,
-		methodSideTurnCancel, methodSideClear, methodConfigSet:
+		methodSideTurnCancel, methodSideClear, methodSubagentStop,
+		methodSubagentFlush, methodConfigSet:
 		return c.dispatchTurn(ctx, method, params)
 	case methodHistoryList:
 		return c.handleListHistory(ctx, params)
@@ -751,6 +752,14 @@ func (c *serverConn) dispatchTurn(
 	case methodSideClear:
 		return decodeAndCall(params, func(in protocol.ClearSideChatRequest) (any, error) {
 			return nil, c.svc.ClearSideChat(ctx, in)
+		})
+	case methodSubagentStop:
+		return decodeAndCall(params, func(in protocol.StopSubagentRequest) (any, error) {
+			return nil, c.svc.StopSubagent(ctx, in)
+		})
+	case methodSubagentFlush:
+		return decodeAndCall(params, func(in protocol.FlushSubagentResultsRequest) (any, error) {
+			return nil, c.svc.FlushSubagentResults(ctx, in)
 		})
 	default:
 		return decodeAndCall(params, func(in protocol.SetConfigOptionRequest) (any, error) {

@@ -170,6 +170,22 @@ func updatesOf(m agent.Message, seq int64, id string) []protocol.Update {
 				Status: protocol.CompactionCompleted, Summary: m.Content})
 		case agent.SystemMessageTypeNotice:
 			out = append(out, protocol.Notice{Severity: "info", Title: m.Content})
+		case agent.SystemMessageTypeSubagent:
+			var info agent.SubagentResult
+			if m.Subagent != nil {
+				info = *m.Subagent
+			}
+			out = append(out, protocol.SubagentResultChunk{
+				MessageID:  id,
+				SessionID:  info.SessionID,
+				Title:      info.Title,
+				Status:     protocol.SubagentStatus(info.Status),
+				Requests:   info.Requests,
+				DurationMS: info.DurationMS,
+				Content:    m.Content,
+				Seq:        seq,
+				At:         m.Timestamp,
+			})
 		}
 	}
 	return out

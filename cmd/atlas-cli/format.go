@@ -8,6 +8,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gvenusleo/atlas/internal/agent"
@@ -54,7 +55,8 @@ func printListText(
 		if meta != "" {
 			meta += "  "
 		}
-		fmt.Fprintf(w, "#%-4d %s  %-11s  %s%s\n", item.Seq, ts, item.Kind, meta, item.Preview)
+		fmt.Fprintf(w, "#%-4d %s  %-11s  %s%s\n",
+			item.Seq, ts, listKindLabel(item.Kind), meta, item.Preview)
 	}
 	if end < total {
 		fmt.Fprintf(w, "提示：还有 %d 条，继续查看请运行：%s --offset %d --limit %d\n",
@@ -87,8 +89,27 @@ func formatListMeta(item historyItem) string {
 		if item.Images > 0 {
 			return fmt.Sprintf("[图片×%d]", item.Images)
 		}
+	case "subagent_notification":
+		if sub := item.Subagent; sub != nil {
+			var parts []string
+			if sub.Title != "" {
+				parts = append(parts, sub.Title)
+			}
+			parts = append(parts, fmt.Sprintf("id=%s, status=%s", sub.SessionID, sub.Status))
+			if sub.Requests > 0 {
+				parts = append(parts, fmt.Sprintf("%d 步", sub.Requests))
+			}
+			return "[" + strings.Join(parts, ", ") + "]"
+		}
 	}
 	return ""
+}
+
+func listKindLabel(kind string) string {
+	if kind == "subagent_notification" {
+		return "subagent"
+	}
+	return kind
 }
 
 func printSearchMatch(w io.Writer, item historyItem, snippets []string) {
@@ -223,9 +244,15 @@ func summarizeRecord(r store.Record, m agent.Message) historyItem {
 	switch v := m.(type) {
 	case agent.SystemMessage:
 		item.Timestamp = v.Timestamp
-		if v.Type == agent.SystemMessageTypeMask {
+		switch v.Type {
+		case agent.SystemMessageTypeMask:
 			item.Preview = fmt.Sprintf("折叠 %d 个工具输出", len(v.Masked))
-		} else {
+		case agent.SystemMessageTypeSubagent:
+			if v.Subagent != nil {
+				item.Subagent = new(*v.Subagent)
+			}
+			item.Preview = singleLine(v.Content, previewMaxRunes)
+		default:
 			item.Preview = singleLine(v.Content, previewMaxRunes)
 		}
 	case agent.UserMessage:
@@ -254,13 +281,16 @@ func summarizeRecord(r store.Record, m agent.Message) historyItem {
 func formatFullRecord(r store.Record, m agent.Message) string {
 	switch v := m.(type) {
 	case agent.SystemMessage:
-		if v.Type == agent.SystemMessageTypeMask {
+		switch v.Type {
+		case agent.SystemMessageTypeMask:
 			ids := make([]string, 0, len(v.Masked))
 			for _, item := range v.Masked {
 				ids = append(ids, item.ToolCallID)
 			}
 			return fmt.Sprintf("#%d [mask] 已折叠 %d 个工具输出：%s",
 				r.Seq, len(v.Masked), strings.Join(ids, ", "))
+		case agent.SystemMessageTypeSubagent:
+			return formatFullSubagentRecord(r.Seq, v)
 		}
 		return fmt.Sprintf("#%d [%s]\n%s", r.Seq, r.Kind, v.Content)
 	case agent.UserMessage:
@@ -291,9 +321,44 @@ func formatFullRecord(r store.Record, m agent.Message) string {
 	return fmt.Sprintf("#%d [%s]", r.Seq, r.Kind)
 }
 
+func formatFullSubagentRecord(seq int64, v agent.SystemMessage) string {
+	var parts []string
+	if sub := v.Subagent; sub != nil {
+		if sub.SessionID != "" {
+			parts = append(parts, "id="+sub.SessionID)
+		}
+		if sub.Title != "" {
+			parts = append(parts, "title="+sub.Title)
+		}
+		if sub.Status != "" {
+			parts = append(parts, "status="+sub.Status)
+		}
+		if sub.Requests > 0 {
+			parts = append(parts, fmt.Sprintf("requests=%d", sub.Requests))
+		}
+		if sub.DurationMS > 0 {
+			d := (time.Duration(sub.DurationMS) * time.Millisecond).Round(time.Second)
+			if d < time.Second {
+				d = time.Second
+			}
+			parts = append(parts, "duration="+d.String())
+		}
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("#%d [subagent_notification]\n%s", seq, v.Content)
+	}
+	return fmt.Sprintf("#%d [subagent_notification %s]\n%s",
+		seq, strings.Join(parts, " "), v.Content)
+}
+
 func messageSearchText(m agent.Message) string {
 	switch v := m.(type) {
 	case agent.SystemMessage:
+		if v.Type == agent.SystemMessageTypeSubagent && v.Subagent != nil {
+			return strings.Join([]string{
+				v.Subagent.SessionID, v.Subagent.Title, v.Subagent.Status, v.Content,
+			}, "\n")
+		}
 		return v.Content
 	case agent.UserMessage:
 		return formatContentBlocks(v.Content)

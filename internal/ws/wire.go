@@ -39,6 +39,8 @@ const (
 	methodSidePromptSend    = "side.prompt.send"
 	methodSideTurnCancel    = "side.turn.cancel"
 	methodSideClear         = "side.clear"
+	methodSubagentStop      = "subagent.stop"
+	methodSubagentFlush     = "subagent.flush"
 	methodConfigSet         = "config.set"
 	methodHistoryList       = "history.list"
 	methodHistoryUsers      = "history.user_messages"
@@ -292,6 +294,10 @@ func decodeUpdateDepth(w wireUpdate, depth int) (protocol.Update, error) {
 			return nil, errors.New("ws: 不允许嵌套 side_chat_update")
 		}
 		return decodeSideChatUpdate(w.Data, depth+1)
+	case "subagent_update":
+		return decodeConcrete[protocol.SubagentUpdate](w.Data)
+	case "subagent_result_chunk":
+		return decodeConcrete[protocol.SubagentResultChunk](w.Data)
 	default:
 		return nil, fmt.Errorf("ws: 未知更新类型 %q", w.Type)
 	}

@@ -133,7 +133,18 @@ const (
 	SystemMessageTypeNotice       SystemMessageType = "notice"
 	SystemMessageTypeCompaction   SystemMessageType = "compaction"
 	SystemMessageTypeMask         SystemMessageType = "mask"
+	SystemMessageTypeSubagent     SystemMessageType = "subagent_notification"
 )
+
+// SubagentResult 是子代理结束后向父会话投递的结构化回报元信息。
+type SubagentResult struct {
+	SessionID  string `json:"session_id"`
+	Title      string `json:"title"`
+	Status     string `json:"status"`
+	Requests   int    `json:"requests,omitzero"`
+	DurationMS int64  `json:"duration_ms,omitzero"`
+	ActiveNote string `json:"active_note,omitempty"`
+}
 
 // SummaryBlock 是一段不可变的历史摘要块及其覆盖的原始历史序号范围。
 type SummaryBlock struct {
@@ -159,6 +170,7 @@ type SystemMessage struct {
 	ToSeq     int64             `json:"to_seq,omitzero"`
 	Prior     []SummaryBlock    `json:"prior,omitempty"`
 	Masked    []MaskedTool      `json:"masked,omitempty"`
+	Subagent  *SubagentResult   `json:"subagent,omitempty"`
 	Timestamp time.Time         `json:"timestamp"`
 }
 
@@ -380,6 +392,9 @@ type Input struct {
 	// PollPrompts 按下一次请求的图片支持情况取本轮的新消息。ending 表示没有工具需要继续，
 	// atLimit 表示只检查是否有待发消息，此时不得取出消息。
 	PollPrompts func(acceptsImages, ending, atLimit bool) (prompts []UserMessage, waiting bool)
+	// PollSystem 在请求之间领取待注入父会话的系统消息（如子代理完成回报）。
+	// atLimit 为真时只报告是否有待投递消息，不得取出。
+	PollSystem func(ending, atLimit bool) (messages []SystemMessage, waiting bool)
 	// CompactionRange 返回当前上下文切片 [start:end) 在历史中的起止序号；未提供时返回 0。
 	CompactionRange func(start, end int) (fromSeq, toSeq int64)
 	// Now 返回当前时间；为空时使用 time.Now。

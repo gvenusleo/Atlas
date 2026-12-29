@@ -23,7 +23,7 @@ const sideMaxHistoryBytes = 4 << 20
 // sidePromptPreamble 注入在首条旁白用户消息之前，约束模型优先直接作答且严禁写操作。
 const sidePromptPreamble = "【只读旁白说明】这是与主会话并行的临时旁白对话，不会写入主对话历史。" +
 	"请优先直接基于已有上下文回答，尽量不调用工具；仅在必须核实上下文未覆盖的代码或历史事实时，" +
-	"才使用只读方式查询；严禁修改任何文件、写入磁盘或更改工作区与 Git 状态。"
+	"才使用只读方式查询；严禁修改任何文件、写入磁盘、调度子代理或更改工作区与 Git 状态。"
 
 // sideChat 保存单个会话内存中的旁白状态，与主会话并行运行且不落盘。
 type sideChat struct {
@@ -185,9 +185,13 @@ func sideTools(list []agent.Tool) []agent.Tool {
 		if out[i].ReadOnly || out[i].Name == "shell" {
 			continue
 		}
+		name := out[i].Name
 		out[i].Execute = func(
 			context.Context, string, jsontext.Value,
 		) (agent.ToolResult, error) {
+			if name == "subagent" {
+				return agent.ToolResult{}, errors.New("当前是只读旁白，不能调度子代理")
+			}
 			return agent.ToolResult{},
 				errors.New("当前是只读旁白，禁止修改文件；请勿通过 shell 执行写入或变更操作")
 		}
