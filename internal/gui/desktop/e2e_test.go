@@ -1566,14 +1566,62 @@ func TestE2ERemoteAccessSettings(t *testing.T) {
 			tt.HasText("TLS 证书指纹（SHA-256）")
 	})
 
-	// 2. 点击「配对新设备」，验证二维码与配对码展示，并用真实客户端携带完整设备信息配对与建连。
+	// 2. 点击「配对新设备」，验证二维码、配对地址下拉及添加/移除 frp 自定义地址流程。
 	if err := tt.Click("配对新设备"); err != nil {
 		t.Fatalf("点击配对新设备失败：%v", err)
 	}
-	waitForUI(t, tt, "展示配对二维码与复制按钮", func() bool {
+	waitForUI(t, tt, "展示配对二维码、配对地址下拉与复制按钮", func() bool {
 		_, hasQR := tt.AccessByRole(ui.RoleImage, "远程配对二维码")
-		return hasQR && tt.HasText("复制配对码")
+		_, hasPicker := tt.AccessByRole(ui.RoleButton, "配对地址")
+		return hasQR && hasPicker && tt.HasText("复制配对码")
 	})
+	if err := tt.Click("配对地址"); err != nil {
+		t.Fatalf("打开配对地址下拉失败：%v", err)
+	}
+	waitForUI(t, tt, "地址菜单展示添加自定义地址入口", func() bool {
+		return tt.HasText("添加自定义地址…")
+	})
+	if err := tt.Click("添加自定义地址…"); err != nil {
+		t.Fatalf("打开添加自定义地址弹窗失败：%v", err)
+	}
+	waitForUI(t, tt, "弹出添加自定义地址模态框", func() bool {
+		return tt.HasText("添加自定义地址") && tt.HasText("添加")
+	})
+	tt.Type("ws://frp.example.com:19527")
+	tt.Key(0, ui.KeyEnter)
+	waitForUI(t, tt, "明文地址展示加密连接报错", func() bool {
+		return tt.HasText("自定义地址必须使用 wss:// 加密连接")
+	})
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("frp.example.com:19527")
+	if err := tt.Click("添加"); err != nil {
+		t.Fatalf("添加 frp 自定义地址失败：%v", err)
+	}
+	waitForUI(t, tt, "添加自定义地址后立即切换并同步高级设置地址", func() bool {
+		return !tt.HasText("添加自定义地址") &&
+			tt.HasText("frp.example.com:19527") &&
+			tt.HasText("wss://frp.example.com:19527/ws")
+	})
+	savedPrefs, err := os.ReadFile(filepath.Join(atlasDir, "gui.json"))
+	if err != nil || !strings.Contains(string(savedPrefs), "wss://frp.example.com:19527/ws") {
+		t.Fatalf("自定义地址未持久化至 gui.json：%v / %s", err, string(savedPrefs))
+	}
+	if err := tt.Click("配对地址"); err != nil {
+		t.Fatalf("再次打开配对地址下拉失败：%v", err)
+	}
+	waitForUI(t, tt, "地址下拉展示自定义地址移除按钮", func() bool {
+		_, ok := tt.AccessByRole(ui.RoleButton, "移除自定义地址 frp.example.com:19527")
+		return ok
+	})
+	if err := tt.Click("移除自定义地址 frp.example.com:19527"); err != nil {
+		t.Fatalf("点击移除自定义地址失败：%v", err)
+	}
+	waitForUI(t, tt, "移除自定义地址后回退为本机主地址", func() bool {
+		return tt.HasText(primaryURL) && !tt.HasText("wss://frp.example.com:19527/ws")
+	})
+	tt.Key(0, ui.KeyEscape)
+
+	// 用真实客户端携带完整设备信息完成配对与建连。
 	pairing, active := remoteAuth.ActivePairing()
 	if !active {
 		t.Fatal("期望生成有效配对码")

@@ -30,18 +30,20 @@ func (a *App) remoteSettings() {
 		return a.remoteStatus()
 	}, nil)
 	statusFn := statusMemo.Get
-	urlsMemo := ui.NewMemoFunc(func() []string {
+	localURLsMemo := ui.NewMemoFunc(func() []string {
 		return statusFn().URLs
 	}, slices.Equal)
-	ui.Watch(func() string { return strings.Join(urlsMemo.Get(), "\n") }, func(_, _ string) {
-		urls := urlsMemo.Get()
-		if len(urls) == 0 {
-			setSig(rm.pairURL, "")
-			return
-		}
-		if !slices.Contains(urls, peekSig(rm.pairURL)) {
-			setSig(rm.pairURL, urls[0])
-		}
+	customURLsMemo := ui.NewMemoFunc(func() []string {
+		_ = a.settingsRev.Get()
+		_, custom := a.remoteURLGroups(localURLsMemo.Get())
+		return custom
+	}, slices.Equal)
+	urlWatchKey := func() string {
+		return strings.Join(localURLsMemo.Get(), "\n") + "\x00" +
+			strings.Join(customURLsMemo.Get(), "\n")
+	}
+	ui.Watch(urlWatchKey, func(_, _ string) {
+		a.syncRemotePairURL()
 	})
 	showAdvanced := func() bool {
 		return rm.on.Get() || statusFn().Running
@@ -56,11 +58,11 @@ func (a *App) remoteSettings() {
 
 	a.remoteSwitchCard(statusFn)
 	ui.Show(func() bool { return statusFn().Running }, func() {
-		a.remotePairingCard(statusFn, urlsMemo.Get)
+		a.remotePairingCard(statusFn, localURLsMemo.Get, customURLsMemo.Get)
 	})
 	a.remoteDevicesSection(statusFn)
 	ui.Show(showAdvanced, func() {
-		a.remoteAdvancedCard(statusFn, urlsMemo.Get, portErr)
+		a.remoteAdvancedCard(statusFn, localURLsMemo.Get, customURLsMemo.Get, portErr)
 	})
 
 	ui.Show(func() bool {
@@ -115,7 +117,9 @@ func (a *App) remoteSwitchCard(statusFn func() ws.ServerStatus) {
 }
 
 func (a *App) remoteAdvancedCard(
-	statusFn func() ws.ServerStatus, urlsFn func() []string, portErr func() string,
+	statusFn func() ws.ServerStatus,
+	localFn, customFn func() []string,
+	portErr func() string,
 ) {
 	rm := &a.settings.remote
 	summary := func() string {
@@ -148,7 +152,7 @@ func (a *App) remoteAdvancedCard(
 			})
 			ui.Show(func() bool { return statusFn().Running }, func() {
 				ui.Divider()
-				a.remoteAddressRow(urlsFn)
+				a.remoteAddressRow(localFn, customFn)
 				ui.Show(func() bool { return statusFn().Fingerprint != "" }, func() {
 					ui.Divider()
 					a.remoteFingerprintRow(statusFn)
@@ -164,10 +168,10 @@ func remoteAdvancedRow(label, control func()) {
 	})
 }
 
-func (a *App) remoteAddressRow(urlsFn func() []string) {
+func (a *App) remoteAddressRow(localFn, customFn func() []string) {
 	rm := &a.settings.remote
 	activeURL := func() string {
-		return a.selectedRemoteURL(urlsFn(), rm.pairURL.Get())
+		return resolveSelectedRemoteURL(localFn(), customFn(), rm.pairURL.Get())
 	}
 	remoteAdvancedRow(func() {
 		ui.Text("连接地址").Style(s.FontSize(uiSize))
@@ -175,16 +179,21 @@ func (a *App) remoteAddressRow(urlsFn func() []string) {
 			s.Font(a.codeFontFamily), s.FontSize(codeSize),
 			s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
 		).Selectable().Tooltip(func() string {
-			return strings.Join(urlsFn(), "\n")
+			all := append(slices.Clone(localFn()), customFn()...)
+			return strings.Join(all, "\n")
 		})
 	}, func() {
-		uiButton(btnSecondary, copyIcon, "复制",
-			func() bool { return activeURL() == "" },
-			func() {
-				if u := a.selectedRemoteURL(urlsFn(), peekSig(rm.pairURL)); u != "" {
-					a.copyRemoteText(u, "已复制连接地址")
-				}
-			})
+		ui.Row().Style(s.Align(s.Center), s.Gap(space2), s.NoShrink(true)).Children(func() {
+			a.remoteAddressPicker("settings-remote-adv-url", "连接地址", localFn, customFn)
+			uiButton(btnSecondary, copyIcon, "复制",
+				func() bool { return activeURL() == "" },
+				func() {
+					u := resolveSelectedRemoteURL(localFn(), customFn(), peekSig(rm.pairURL))
+					if u != "" {
+						a.copyRemoteText(u, "已复制连接地址")
+					}
+				})
+		})
 	})
 }
 
@@ -212,13 +221,15 @@ type pairingCardKey struct {
 	expiresAt int64
 }
 
-func (a *App) remotePairingCard(statusFn func() ws.ServerStatus, urlsFn func() []string) {
+func (a *App) remotePairingCard(
+	statusFn func() ws.ServerStatus, localFn, customFn func() []string,
+) {
 	if a.remoteAuth() == nil {
 		return
 	}
 	cardKey := func() pairingCardKey {
 		auth := a.remoteAuth()
-		if auth == nil || len(urlsFn()) == 0 {
+		if auth == nil || (len(localFn()) == 0 && len(customFn()) == 0) {
 			return pairingCardKey{}
 		}
 		_ = a.remoteRev.Get()
@@ -245,16 +256,18 @@ func (a *App) remotePairingCard(statusFn func() ws.ServerStatus, urlsFn func() [
 			})
 			return
 		}
-		a.remotePairingActiveCard(statusFn, urlsFn, k)
+		a.remotePairingActiveCard(statusFn, localFn, customFn, k)
 	})
 }
 
 func (a *App) remotePairingActiveCard(
-	statusFn func() ws.ServerStatus, urlsFn func() []string, k pairingCardKey,
+	statusFn func() ws.ServerStatus,
+	localFn, customFn func() []string,
+	k pairingCardKey,
 ) {
 	rm := &a.settings.remote
 	uriMemo := ui.NewMemo(func() string {
-		activeURL := a.selectedRemoteURL(urlsFn(), rm.pairURL.Get())
+		activeURL := resolveSelectedRemoteURL(localFn(), customFn(), rm.pairURL.Get())
 		return ws.BuildPairingURI(activeURL, statusFn().Fingerprint, k.code)
 	})
 	expText := fmt.Sprintf(
@@ -275,8 +288,12 @@ func (a *App) remotePairingActiveCard(
 				ui.Text(expText).Style(
 					s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
 				)
-				ui.Show(func() bool { return len(urlsFn()) > 1 }, func() {
-					a.remotePairURLSelect(urlsFn)
+				ui.Row().Style(s.Align(s.Center), s.Gap(space2)).Children(func() {
+					ui.Text("配对地址").Style(
+						s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+						s.NoShrink(true),
+					)
+					a.remoteAddressPicker("settings-remote-pair-url", "配对地址", localFn, customFn)
 				})
 				ui.Row().Style(s.Gap(space2), s.Wrap(true)).Children(func() {
 					uiButton(btnSecondary, copyIcon, "复制配对码", false, func() {
@@ -290,14 +307,95 @@ func (a *App) remotePairingActiveCard(
 	})
 }
 
-func (a *App) remotePairURLSelect(urlsFn func() []string) {
+func (a *App) remoteAddressPicker(
+	key, label string, localFn, customFn func() []string,
+) {
 	rm := &a.settings.remote
-	ui.Row().Style(s.Align(s.Center), s.Gap(space2)).Children(func() {
-		ui.Text("配对地址").Style(
-			s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+	open := ui.NewSignal(false)
+	activeURL := func() string {
+		return resolveSelectedRemoteURL(localFn(), customFn(), rm.pairURL.Get())
+	}
+	btn := ui.ButtonBase().Key(key)
+	styleSelectTrigger(btn, label, nil, func() string {
+		return formatRemoteURLHost(activeURL())
+	}, true, false).Tooltip(activeURL)
+	btn.OnClick(func() { open.Set(!open.Peek()) })
+
+	btnSize := btn.Size()
+	ui.PopoverBase(btn, open, func(panel ui.Element) {
+		popupPanel(panel).Style(
+			s.MinWidth(func() s.Length { return s.Px(max(btnSize.Get().Width, 240)) }),
+			s.MaxWidth(340),
 		)
-		fieldSelect("settings-remote-pair-url", "配对地址", rm.pairURL,
-			urlsFn, formatRemoteURLHost, false, nil)
+		a.remoteAddressMenuItems(open, localFn, customFn)
+	}, ui.Placement{Offset: space1})
+}
+
+func (a *App) remoteAddressMenuItems(
+	open *ui.Signal[bool], localFn, customFn func() []string,
+) {
+	rm := &a.settings.remote
+	isCur := ui.NewSelector(rm.pairURL)
+	ui.Dynamic(func() {
+		local, custom := localFn(), customFn()
+		for _, item := range local {
+			a.remoteAddressOptionRow(item, false, isCur, open)
+		}
+		if len(custom) > 0 {
+			if len(local) > 0 {
+				ui.Divider().Style(s.Margin(space1, space2))
+			}
+			for _, item := range custom {
+				a.remoteAddressOptionRow(item, true, isCur, open)
+			}
+		}
+	})
+	ui.Divider().Style(s.Margin(space1, space1))
+	addBtn := popupHoverItem(ui.ButtonBase().Key("add-remote-url")).Style(
+		s.Justify(s.Start), s.Align(s.Center), s.Gap(space2),
+	).Label("添加自定义地址…").OnClick(func() {
+		open.Set(false)
+		a.openAddRemoteURL()
+	})
+	addBtn.Children(func() {
+		ui.Icon(plusIcon).Style(s.FontSize(iconSM), s.TextColor(s.Palette.Accent))
+		ui.Text("添加自定义地址…").Style(s.FontSize(uiSize), s.TextColor(s.Palette.Accent))
+	})
+}
+
+func (a *App) remoteAddressOptionRow(
+	item string, custom bool, isCur *ui.Selector[string], open *ui.Signal[bool],
+) {
+	label := formatRemoteURLHost(item)
+	checked := func() bool { return isCur.Is(item) }
+	if !custom {
+		row := popupHoverItem(ui.ButtonBase()).Style(
+			s.Justify(s.Start), s.Align(s.Center), s.Gap(space2),
+		).Label(label).Tooltip(item).OnClick(func() {
+			open.Set(false)
+			a.chooseRemoteURL(item)
+		})
+		row.Children(func() {
+			menuChoiceText(label, checked)
+			menuCheckSlot(checked)
+		})
+		return
+	}
+	ui.Row().Style(s.Align(s.Center), s.Gap(space1)).Children(func() {
+		row := popupHoverItem(ui.ButtonBase()).Style(
+			s.Grow(1), s.MinWidth(0), s.NoShrink(false), s.Shrink(1),
+			s.Justify(s.Start), s.Align(s.Center), s.Gap(space2),
+		).Label(label).Tooltip(item).OnClick(func() {
+			open.Set(false)
+			a.chooseRemoteURL(item)
+		})
+		row.Children(func() {
+			menuChoiceText(label, checked)
+			menuCheckSlot(checked)
+		})
+		iconButton(trashIcon, "移除自定义地址 "+label, controlHeightSM, func() {
+			a.removeCustomRemoteURL(item)
+		})
 	})
 }
 
@@ -561,6 +659,7 @@ func formatRemoteDeviceTooltip(dev ws.PairedDevice, conns []ws.ConnectedClient) 
 
 func (a *App) remoteDeviceDialogs() {
 	rm := &a.settings.remote
+	a.remoteAddURLDialog()
 	compactModal("remote-rename-device", rm.renameOpen, func(_ ui.Element) {
 		ui.Text("重命名设备").Style(s.FontSize(headingSize), s.FontWeight(s.Bold))
 		in := uiTextField("remote-rename-input", rm.renameText, "输入设备名称", func() bool {
@@ -594,4 +693,32 @@ func (a *App) remoteDeviceDialogs() {
 		true,
 		func() { a.revokeRemoteDevice(rm.revokeID) },
 	)
+}
+
+func (a *App) remoteAddURLDialog() {
+	rm := &a.settings.remote
+	compactModal("remote-add-url", rm.addURLOpen, func(_ ui.Element) {
+		ui.Text("添加自定义地址").Style(s.FontSize(headingSize), s.FontWeight(s.Bold))
+		ui.Text("适用于 frp 等端口转发场景，自动使用 wss:// 加密连接与本机证书指纹").Style(
+			s.Width(340), s.FontSize(captionSize), s.TextColor(s.Palette.TextMuted),
+		)
+		in := uiTextField("remote-add-url-input", rm.addURLText,
+			"例如 frp.example.com:19527", func() bool {
+				return rm.addURLErr.Get() != ""
+			}).OnChange(func() {
+			if peekSig(rm.addURLErr) != "" {
+				setSig(rm.addURLErr, "")
+			}
+		}).OnSubmit(a.saveAddRemoteURL)
+		in.Label("自定义地址").AutoFocus().Style(s.Width(340))
+		ui.Show(func() bool { return rm.addURLErr.Get() != "" }, func() {
+			ui.Text(rm.addURLErr).Style(
+				s.Width(340), s.FontSize(captionSize), s.TextColor(s.Palette.Danger),
+			)
+		})
+		ui.Row().Style(s.Gap(space2), s.Justify(s.End)).Children(func() {
+			uiButton(btnSecondary, nil, "取消", false, a.closeAddRemoteURL)
+			uiButton(btnPrimary, nil, "添加", false, a.saveAddRemoteURL)
+		})
+	})
 }

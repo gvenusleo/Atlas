@@ -106,6 +106,7 @@ func (a *App) settingsDialogOpen() bool {
 		(st.models.deleteOpen != nil && st.models.deleteOpen.Peek()) ||
 		(st.agents.leaveOpen != nil && st.agents.leaveOpen.Peek()) ||
 		(st.agents.deleteOpen != nil && st.agents.deleteOpen.Peek()) ||
+		(st.remote.addURLOpen != nil && st.remote.addURLOpen.Peek()) ||
 		(st.remote.renameOpen != nil && st.remote.renameOpen.Peek()) ||
 		(st.remote.revokeOpen != nil && st.remote.revokeOpen.Peek())
 }

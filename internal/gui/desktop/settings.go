@@ -321,7 +321,7 @@ func (a *App) confirmSettingsClose(e *mygo.CloseEvent) {
 	for _, dlg := range []*ui.Signal[bool]{
 		s.models.leaveOpen, s.models.deleteOpen,
 		s.agents.leaveOpen, s.agents.deleteOpen,
-		s.remote.renameOpen, s.remote.revokeOpen,
+		s.remote.addURLOpen, s.remote.renameOpen, s.remote.revokeOpen,
 	} {
 		if dlg != nil {
 			dlg.Set(false)
