@@ -400,6 +400,17 @@ func (a *App) fillBlankWorkspace() {
 	}
 }
 
+// restartDraftSession 清理失效的未落库草稿标识，并按当前目录与 Agent 重建草稿会话。
+func (a *App) restartDraftSession(ch *chatSession) {
+	if ch.id != "" {
+		delete(a.chats, ch.id)
+		ch.id = ""
+	}
+	if ch.cwd != "" {
+		a.startDraftSession(ch)
+	}
+}
+
 // startDraftSession 为空白主页调用 NewSession（不写 SQLite）以获取实时模型与配置项。
 func (a *App) startDraftSession(ch *chatSession) {
 	cli := a.client
@@ -600,6 +611,9 @@ func (a *App) openSavedChat(ch *chatSession) {
 					ch.side.SettleInvalidated()
 					ch.pending = nil
 					bump(ch.rev)
+					if !ch.side.HasContent() && a.current == ch && ch.cwd != "" {
+						a.startDraftSession(ch)
+					}
 					return
 				}
 				ch.err = "打开会话失败：" + openErr.Error()
@@ -1266,16 +1280,28 @@ func (a *App) reconnectAgent(ch *chatSession) {
 				return
 			}
 			a.markAgentQuotaDirty(agentID)
-			if ch.id != "" {
-				if a.chats[ch.id] == ch {
-					a.openSavedChat(ch)
-				}
-			} else if ch.cwd != "" && a.current == ch {
-				a.startDraftSession(ch)
-			}
+			a.reopenAgentChat(ch)
 			bump(ch.rev)
 		})
 	}()
+}
+
+func (a *App) reopenAgentChat(ch *chatSession) {
+	if ch.fresh() && len(ch.lastPrompt) == 0 {
+		if a.current == ch {
+			a.restartDraftSession(ch)
+		}
+		return
+	}
+	if ch.id != "" {
+		if a.chats[ch.id] == ch {
+			a.openSavedChat(ch)
+		}
+		return
+	}
+	if ch.cwd != "" && a.current == ch {
+		a.startDraftSession(ch)
+	}
 }
 
 func (a *App) authenticateAgent(ch *chatSession, methodID string) {
@@ -1306,9 +1332,7 @@ func (a *App) authenticateAgent(ch *chatSession, methodID string) {
 				return
 			}
 			a.markAgentQuotaDirty(agentID)
-			if ch.id != "" && a.chats[ch.id] == ch {
-				a.openSavedChat(ch)
-			}
+			a.reopenAgentChat(ch)
 			bump(ch.rev)
 		})
 	}()

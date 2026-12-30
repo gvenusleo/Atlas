@@ -5113,3 +5113,130 @@ func TestMobileRemoteServerNameAndServerDisconnectE2E(t *testing.T) {
 	})
 	assertReactiveHealth(t, tt)
 }
+
+// 空白新建会话页（外部 Agent 与内置 Atlas）停留在未发消息状态时切后台断连再回前台，
+// 重连后应重建草稿会话而非把已卸载草稿当成已存会话 OpenSession 报错，且配置切换与发消息均可用。
+func TestMobileBlankDraftReconnectRebuildsSessionE2E(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeSSEText(w, "ok")
+	}))
+	t.Cleanup(llmSrv.Close)
+
+	cwd := t.TempDir()
+	ag := newFakeMobileACPAgent(nil, "外部草稿重连后回复")
+	stack := setupRemoteStackWithACP(t, llmSrv.URL, ag, cwd, nil)
+	desktop := stack.hub.Connect(nil)
+	if err := desktop.ReconnectAgent(
+		t.Context(), protocol.ReconnectAgentRequest{AgentID: "ext"},
+	); err != nil {
+		t.Fatalf("预连接外部 Agent 失败：%v", err)
+	}
+
+	proxy := newFaultyTCPProxy(t, stack.addr)
+	p, err := stack.auth.CreatePairing(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uri := ws.BuildPairingURI("wss://"+proxy.addr()+ws.Path, stack.fp, p.Code)
+
+	app, tt := mountMobileApp(t)
+	pairFromLanding(t, tt, uri)
+	waitForUI(t, tt, "空白主页就绪且加载内置模型", func() bool {
+		_, hasAgent := tt.Find("选择 Agent")
+		return tt.HasText("今天想做点什么？") && hasAgent &&
+			tt.HasExactText("Model One") && tt.HasExactText("High")
+	})
+
+	// 1. 切换至外部 Agent 空白新建页并停留，再模拟切后台断连回前台：
+	//    不得出现「打开会话失败：会话工作目录 "" 不是绝对路径」，且配置切换与发送消息正常。
+	if err := tt.Click("选择 Agent"); err != nil {
+		t.Fatalf("打开 Agent 选择面板失败：%v", err)
+	}
+	tt.Advance(300 * time.Millisecond)
+	if err := tt.Click("ExtCoder"); err != nil {
+		t.Fatalf("切换至外部 Agent 失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "外部 Agent 空白草稿就绪", func() bool {
+		return tt.HasText("ExtCoder") && tt.HasText("编程") && tt.HasText("Sonnet")
+	})
+
+	app.SimulateBackground()
+	extBefore := proxy.connCount.Load()
+	proxy.dropAll()
+	waitForUI(t, tt, "外部草稿断连后服务端释放旧订阅并卸载内存草稿", func() bool {
+		return stack.wsServer.Status().Clients == 0 && tt.HasText("重新连接")
+	})
+	app.SimulateForeground()
+	waitForUI(t, tt, "外部草稿回前台重连后重建就绪且可打开模式面板", func() bool {
+		joined := strings.Join(tt.Texts(), "\n")
+		if strings.Contains(joined, "打开会话失败") || strings.Contains(joined, "不是绝对路径") {
+			t.Fatalf("外部草稿回前台重连出现错误横幅：%s", joined)
+		}
+		if proxy.connCount.Load() <= extBefore || stack.wsServer.Status().Clients < 1 ||
+			tt.HasText("重新连接") || tt.HasText("连接中…") ||
+			!tt.HasText("ExtCoder") || !tt.HasText("编程") {
+			return false
+		}
+		if !tt.HasText("规划") {
+			_ = tt.Click("模式")
+		}
+		return tt.HasText("规划")
+	})
+	tt.Advance(300 * time.Millisecond)
+	if err := tt.Click("规划"); err != nil {
+		t.Fatalf("重连后切换外部模式失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "外部草稿重连后模式切换生效", func() bool {
+		return tt.HasText("规划") && !tt.HasText("编程")
+	})
+
+	sendMobilePrompt(t, tt, "验证外部草稿重连可发送")
+	waitForUI(t, tt, "外部草稿重连后发送首条消息并收到回复", func() bool {
+		return tt.HasText("外部草稿重连后回复")
+	})
+
+	// 2. 新建内置 Atlas 空白草稿页，同样切后台断连再回前台：应重建草稿并支持切换思考深度。
+	openDrawer(t, tt)
+	if err := tt.Click("新建会话"); err != nil {
+		t.Fatalf("打开内置空白新建页失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "内置空白草稿就绪", func() bool {
+		return tt.HasText("今天想做点什么？") && tt.HasExactText("Model One") && tt.HasExactText("High")
+	})
+
+	app.SimulateBackground()
+	bgConns := proxy.connCount.Load()
+	proxy.dropAll()
+	waitForUI(t, tt, "内置草稿断连后服务端释放旧订阅", func() bool {
+		return stack.wsServer.Status().Clients == 0 && tt.HasText("重新连接")
+	})
+	app.SimulateForeground()
+	waitForUI(t, tt, "内置草稿回前台重连后重建就绪且可打开模型面板", func() bool {
+		if tt.HasText("打开会话失败") {
+			t.Fatalf("内置草稿回前台重连出现错误横幅：%v", tt.Texts())
+		}
+		if proxy.connCount.Load() <= bgConns || stack.wsServer.Status().Clients < 1 ||
+			tt.HasText("重新连接") || !tt.HasExactText("High") {
+			return false
+		}
+		if !tt.HasText("Low") {
+			_ = tt.Click("模型配置")
+		}
+		return tt.HasText("Low")
+	})
+	tt.Advance(300 * time.Millisecond)
+	if err := tt.Click("Low"); err != nil {
+		t.Fatalf("重连后切换内置思考深度为 Low 失败：%v", err)
+	}
+	if err := tt.Click("完成"); err != nil {
+		t.Fatalf("关闭模型面板失败：%v", err)
+	}
+	tt.Advance(450 * time.Millisecond)
+	waitForUI(t, tt, "内置草稿重连后切换思考深度生效", func() bool {
+		return tt.HasExactText("Low") && !tt.HasExactText("High")
+	})
+	assertReactiveHealth(t, tt)
+}

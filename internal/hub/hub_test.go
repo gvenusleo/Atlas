@@ -729,3 +729,54 @@ turn1Done:
 			err, after.Sessions)
 	}
 }
+
+// TestHubOpenUnloadedExternalDraftReturnsNotFound 验证未落库的外部草稿在连接关闭卸载后，
+// 再次 OpenSession 应返回 protocol.ErrNotFound，而非拿空目录触发 checkCwd 报错。
+func TestHubOpenUnloadedExternalDraftReturnsNotFound(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	dir := filepath.Join(homeDir, ".atlas")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.AgentsConfig{
+		Agents: []config.AgentConfig{{
+			ID: "stub", Name: "StubACP", Command: "stub", Enabled: true,
+		}},
+	}
+	if _, err := config.SaveAgents(dir, cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	ag := &stubAgent{}
+	dial := func(_ context.Context, _ config.AgentConfig) (*acpclient.Transport, error) {
+		c2aR, c2aW := io.Pipe()
+		a2cR, a2cW := io.Pipe()
+		ag.conn = acp.NewAgentSideConnection(ag, a2cW, c2aR)
+		return &acpclient.Transport{
+			Stdin: c2aW, Stdout: a2cR,
+			Close: func() error { _ = c2aW.Close(); _ = a2cW.Close(); return nil },
+		}, nil
+	}
+
+	c := openRealCore(t, filepath.Join(dir, "atlas.db"))
+	h := hub.New(c.Connect, hub.Options{ConfigDir: dir, Dial: dial})
+	t.Cleanup(func() { _ = h.Close(context.Background()) })
+
+	ctx, cwd := t.Context(), t.TempDir()
+	svcA := h.Connect(nil)
+	created, err := svcA.NewSession(ctx, protocol.NewSessionRequest{Cwd: cwd, AgentID: "stub"})
+	if err != nil {
+		t.Fatalf("创建外部草稿失败：%v", err)
+	}
+	if err := svcA.CloseSession(ctx, protocol.CloseSessionRequest{
+		SessionID: created.SessionID,
+	}); err != nil {
+		t.Fatalf("关闭未落库外部草稿失败：%v", err)
+	}
+
+	svcB := h.Connect(nil)
+	_, err = svcB.OpenSession(ctx, protocol.OpenSessionRequest{SessionID: created.SessionID})
+	if !errors.Is(err, protocol.ErrNotFound) {
+		t.Fatalf("打开已卸载未落库外部草稿应返回 ErrNotFound，实际：%v", err)
+	}
+}

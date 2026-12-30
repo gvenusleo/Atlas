@@ -790,6 +790,12 @@ func friendlyConnError(err error, dialing bool) string {
 func (a *App) onConnected() {
 	a.refreshSessions()
 	if a.current != nil {
+		if a.current.fresh() && len(a.current.lastPrompt) == 0 {
+			a.restartDraftSession(a.current)
+			a.probeSessionRepos(a.current)
+			a.refreshInspectorOnReconnect(a.current)
+			return
+		}
 		if a.current.id != "" {
 			a.openSavedChat(a.current)
 			a.refreshInspectorOnReconnect(a.current)

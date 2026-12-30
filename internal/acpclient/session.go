@@ -133,6 +133,10 @@ func (c *Client) OpenSession(
 	if existing := c.reuseSession(remoteID, cwd, title); existing != nil {
 		return c.openResponse(existing), nil
 	}
+	// 内存中已卸载且未提供工作目录（如未落库草稿从未写入本地索引）时，按会话不存在处理。
+	if cwd == "" {
+		return protocol.OpenSessionResponse{}, protocol.ErrNotFound
+	}
 	return c.loadRemoteSession(ctx, conn, remoteID, cwd, title)
 }
 
