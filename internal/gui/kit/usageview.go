@@ -461,7 +461,7 @@ func quotaMeterRemaining(m protocol.QuotaMeter) (float64, bool) {
 
 func quotaMeterLabel(m protocol.QuotaMeter) string {
 	winText := quotaWindowDisplayName(m.Window)
-	if m.Label != "" && (winText == "" || !isGenericWindowLabel(m.Label)) {
+	if m.Label != "" && (winText == "" || genericWindowDisplayName(m.Label) != winText) {
 		return m.Label
 	}
 	if winText != "" {
@@ -488,15 +488,27 @@ func quotaWindowDisplayName(window string) string {
 	}
 }
 
-func isGenericWindowLabel(label string) bool {
-	switch strings.ToLower(strings.TrimSpace(label)) {
-	case "5h", "5h limit", "5 hour", "5-hour", "5 hours",
-		"daily", "daily limit", "24h", "24h limit",
-		"weekly", "weekly limit", "7d", "7d limit",
-		"monthly", "monthly limit", "monthly spend limit":
-		return true
+func genericWindowDisplayName(label string) string {
+	name := strings.ToLower(strings.TrimSpace(label))
+	if trimmed, ok := strings.CutSuffix(name, " remaining"); ok {
+		name = strings.TrimSpace(trimmed)
+	}
+	if trimmed, ok := strings.CutSuffix(name, " spend limit"); ok {
+		name = strings.TrimSpace(trimmed)
+	} else if trimmed, ok := strings.CutSuffix(name, " limit"); ok {
+		name = strings.TrimSpace(trimmed)
+	}
+	switch name {
+	case "5h", "5 hour", "5-hour", "5 hours", "five hour", "five-hour", "five hours":
+		return "5 小时"
+	case "daily", "24h", "24 hour", "24-hour", "24 hours", "1d", "1 day", "1-day":
+		return "每日"
+	case "weekly", "7d", "7 day", "7-day", "7 days", "1w", "1 week", "1-week":
+		return "每周"
+	case "monthly", "30d", "1m", "1 month", "1-month":
+		return "每月"
 	default:
-		return false
+		return ""
 	}
 }
 

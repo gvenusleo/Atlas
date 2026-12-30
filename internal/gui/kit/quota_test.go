@@ -210,6 +210,128 @@ func TestQuotaSectionACPModes(t *testing.T) {
 	}
 }
 
+// 验证桌面浮层宽度（240 DIP）下：Antigravity 等后端返回的泛化周期英文标签会被折叠为简短中文，
+// 且即使存在超长自定义标签，百分比与倒计时也不被压缩截断。
+func TestQuotaSectionDesktopNarrowLayout(t *testing.T) {
+	store := kit.NewQuotaStore()
+	themeCfg := ui.NewSignal(kit.ThemeConfig{})
+	reset5h := time.Now().Add(3*time.Hour + 25*time.Minute).UTC()
+	reset7d := time.Now().Add(5*24*time.Hour + 22*time.Hour + 41*time.Minute).UTC()
+
+	resp := protocol.GetAgentQuotaResponse{
+		FetchedAt: time.Now(),
+		Pools: []protocol.QuotaPool{
+			{
+				ID:    "Gemini Models",
+				Label: "Gemini Models",
+				Meters: []protocol.QuotaMeter{
+					{
+						ID:          "gemini-5h",
+						Label:       "Five Hour Limit Remaining",
+						Window:      "PT5H",
+						UsedPercent: new(10.0),
+						ResetsAt:    reset5h,
+					},
+					{
+						ID:          "gemini-weekly",
+						Label:       "Weekly Limit Remaining",
+						Window:      "P7D",
+						UsedPercent: new(17.0),
+						ResetsAt:    reset7d,
+					},
+				},
+			},
+			{
+				ID:    "Custom Models",
+				Label: "Custom Models",
+				Meters: []protocol.QuotaMeter{
+					{
+						ID:          "long-custom",
+						Label:       "Very Long Custom Model Quota Remaining",
+						UsedPercent: new(15.0),
+						ResetsAt:    reset7d,
+					},
+				},
+			},
+		},
+	}
+
+	fetch := func(_ context.Context, _ protocol.GetAgentQuotaRequest) (
+		protocol.GetAgentQuotaResponse, error,
+	) {
+		return resp, nil
+	}
+
+	var post func(func())
+	tt := ui.NewTester(func() {
+		c := ui.Current()
+		post = c.Post
+		ui.Column().Style(
+			s.Width(240), s.Padding(kit.Space3), s.Background(s.Palette.Surface),
+		).Children(func() {
+			kit.QuotaSection(kit.QuotaSectionOptions{
+				Store:           store,
+				AgentID:         "antigravity",
+				Title:           func() string { return "Google AI Ultra" },
+				ThemeCfg:        themeCfg,
+				OnRefresh:       func() {},
+				HeaderFont:      kit.UISize,
+				CaptionFont:     kit.CaptionSize,
+				SectionGap:      kit.Space2,
+				GroupGap:        kit.Space3,
+				ActionSlotSize:  20,
+				ActionIconSize:  kit.IconXS,
+				LoadingIconSize: kit.IconSM,
+				ScrollMaxHeight: 240,
+			})
+		})
+	}, 240, 360)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+
+	store.Load("antigravity", false, fetch, post, func() bool { return true })
+	waitQuotaText(t, tt, "90%")
+
+	// 1. Antigravity 泛化周期标签应折叠为中文周期名，不显示冗长英文。
+	for _, want := range []string{"5 小时", "每周", "90%", "83%"} {
+		if _, ok := tt.Find(want); !ok {
+			t.Fatalf("未渲染预期文本 %q", want)
+		}
+	}
+	for _, raw := range []string{"Five Hour Limit Remaining", "Weekly Limit Remaining"} {
+		if _, ok := tt.Find(raw); ok {
+			t.Fatalf("泛化周期标签 %q 未折叠为中文周期名", raw)
+		}
+	}
+
+	// 2. 长自定义标签行中，百分比与重置倒计时不得被压缩到小于自然宽度。
+	refPct, ok := tt.Find("90%")
+	if !ok {
+		t.Fatal("未找到基准百分比 90%")
+	}
+	longPct, ok := tt.Find("85%")
+	if !ok {
+		t.Fatal("未找到长标签行百分比 85%")
+	}
+	if longPct.W+0.5 < refPct.W {
+		t.Fatalf("长标签挤压了百分比宽度：85%% 宽 %.1f < 基准 90%% 宽 %.1f", longPct.W, refPct.W)
+	}
+	longLabel, ok := tt.Find("Very Long Custom Model Quota Remaining")
+	if !ok {
+		t.Fatal("未找到长自定义标签")
+	}
+	if longLabel.W <= 0 || longLabel.W >= 200 {
+		t.Fatalf("长自定义标签应在可用空间内收缩截断，实际宽度 %.1f", longLabel.W)
+	}
+
+	if untracked := tt.Untracked(); len(untracked) > 0 {
+		t.Fatalf("存在未追踪信号读取：%+v", untracked)
+	}
+	if staticEffects := tt.StaticEffects(); len(staticEffects) > 0 {
+		t.Fatalf("存在静态无依赖 Effect：%+v", staticEffects)
+	}
+}
+
 func waitQuotaText(t *testing.T, tt *ui.Tester, text string) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)

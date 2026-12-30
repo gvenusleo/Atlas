@@ -480,7 +480,7 @@ func drawQuotaMeter(
 				Children(func() {
 					ui.Text(func() string { return quotaMeterLabel(meterFn()) }).Style(
 						s.FontSize(opts.CaptionFont), s.TextColor(s.Palette.TextMuted),
-						s.SingleLine(true),
+						s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
 					)
 					drawQuotaMeterValue(opts.CaptionFont, meterFn, hasRatioFn)
 				})
@@ -498,7 +498,7 @@ func drawQuotaMeter(
 			ui.Show(func() bool { return resetText() != "" }, func() {
 				ui.Text(resetText).Style(
 					s.FontSize(opts.CaptionFont), s.TextColor(s.Palette.TextMuted),
-					s.SingleLine(true),
+					s.SingleLine(true), s.NoShrink(true),
 				)
 			})
 		})
@@ -519,12 +519,12 @@ func drawQuotaMeterValue(
 			rem, _ := quotaMeterRemaining(meterFn())
 			return fmt.Sprintf("%.0f%%", math.Round(rem*100))
 		}).ContentTransition(ui.ContentTransition{Numeric: true}).Style(
-			s.FontSize(captionFont), s.SingleLine(true),
+			s.FontSize(captionFont), s.SingleLine(true), s.NoShrink(true),
 		)
 		ui.Show(func() bool { return formatQuotaLimitDetail(meterFn()) != "" }, func() {
 			ui.Text(func() string { return formatQuotaLimitDetail(meterFn()) }).Style(
 				s.FontSize(captionFont), s.TextColor(s.Palette.TextMuted),
-				s.SingleLine(true),
+				s.SingleLine(true), s.NoShrink(true),
 			)
 		})
 	}, func() {
@@ -541,7 +541,7 @@ func drawQuotaMeterValue(
 					return s.Palette.Text
 				}
 			}),
-			s.SingleLine(true),
+			s.SingleLine(true), s.NoShrink(true),
 		)
 	})
 }
