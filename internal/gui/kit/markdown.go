@@ -27,7 +27,7 @@ func NewMarkdownTheme(fontSize, codeSize float32) *markdown.Theme {
 }
 
 // InitMarkdownOptions 初始化带逐字流式显现、美元符号公式与 frontmatter 的共享 Markdown 选项。
-// 接收指针而非值返回，避免拷贝 markdown.Options 内部的 sync.Map。
+// 按指针初始化，避免复制 markdown.Options 内部的图片缓存与锁。
 func InitMarkdownOptions(
 	o *markdown.Options, fontSize, codeSize float32, math *MathRenderer,
 ) {

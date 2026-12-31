@@ -82,9 +82,7 @@ func (a *App) showItemMarkdown(ch *chat, it *item) {
 	}
 	// MyGo markdown.build 挂载时按值拷贝主题并缓存代码块 spans，仅在配色或代码字体变化时重建。
 	ui.DynamicOn(a.codeThemeKey, func(codeThemeKey) {
-		opts := a.makeMarkdownOptions(
-			base, &ch.mdImages, nil, ch.cwd, &it.Mermaid, nil, nil,
-		)
+		opts := a.makeMarkdownOptions(base, nil, ch.cwd, &it.Mermaid, nil, nil)
 		if it.Kind == kit.ItemAssistant && !it.DoneSig.Peek() {
 			if it.StreamRendered {
 				opts.Reveal = &markdown.Reveal{Unit: markdown.AtOnce}

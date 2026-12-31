@@ -515,12 +515,14 @@ func (a *App) markdownFileView(
 			type markdownFileKey struct {
 				canEdit bool
 				code    codeThemeKey
+				stat    fileStat
 			}
 			ui.DynamicOn(func() markdownFileKey {
-				return markdownFileKey{canEdit: editable(), code: a.codeThemeKey()}
+				// 同路径图片可能已更新，即使重载的 Markdown 正文完全相同。
+				return markdownFileKey{canEdit: editable(), code: a.codeThemeKey(), stat: tb.stat}
 			}, func(k markdownFileKey) {
 				opts := a.makeMarkdownOptions(
-					&a.mdFile, &tb.mdImages, tb.anchorSig, filepath.Dir(tb.path),
+					&a.mdFile, tb.anchorSig, filepath.Dir(tb.path),
 					&tb.diagrams, tb.scroll, scrollEl,
 				)
 				attachHeadingTracker(opts, tracker)

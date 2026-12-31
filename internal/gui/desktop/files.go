@@ -110,8 +110,7 @@ type fileTab struct {
 	findField *ui.TextInputElement  // 预览查找输入框，供重复按 Cmd+F 重聚焦并全选
 	scroll    *ui.ScrollState
 	edited    memo[uint64, bool] // 有没有未保存的修改，按缓冲区的 version 缓存
-	mdImages  markdownImages
-	diagrams  mermaidLayouts // 跨编辑保留的 Mermaid 布局缓存，仅在重新加载文件时清空
+	diagrams  mermaidLayouts     // 跨编辑保留的 Mermaid 布局缓存，仅在重新加载文件时清空
 	md        memo[uint64, *markdownPreview]
 	svg       memo[uint64, svgImage] // SVG 解析出来的图，按缓冲区的 version 缓存
 	csv       memo[uint64, csvTable] // 表格，按缓冲区的 version 缓存
@@ -169,7 +168,6 @@ func (tb *fileTab) close() {
 	tb.closed = true
 	tb.pdfSuspended = false
 	tb.pdfResumePage = 0
-	tb.mdImages.Clear()
 	tb.closePDF()
 }
 
@@ -452,7 +450,6 @@ func (tb *fileTab) load(a *App, content tabContent) {
 	tb.edited.forget() // 新的缓冲区，旧的缓存不能用
 	tb.md = memo[uint64, *markdownPreview]{}
 	tb.diagrams = nil
-	tb.mdImages.ForgetLocalImages()
 	tb.svg.forget()
 	tb.csv.forget()
 	setSig(tb.findOpen, false)

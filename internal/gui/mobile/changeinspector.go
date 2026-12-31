@@ -13,7 +13,6 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 
 	"github.com/gvenusleo/atlas/internal/gui/kit"
-	"github.com/gvenusleo/atlas/internal/imaging"
 	"github.com/gvenusleo/atlas/internal/ws"
 )
 
@@ -339,12 +338,12 @@ func decodeMobileDiffImage(src *ws.DiffImageData) *mobileDiffImage {
 	if err != nil {
 		return nil
 	}
-	bmp, err := imaging.Decode(raw, mImageMaxEdge)
+	bmp, err := kit.DecodePreviewBitmap(raw, mImageMaxEdge)
 	if err != nil {
 		return nil
 	}
 	return &mobileDiffImage{
-		bmp:    ui.NewBitmap(bmp),
+		bmp:    bmp,
 		width:  src.Width,
 		height: src.Height,
 		size:   src.Size,

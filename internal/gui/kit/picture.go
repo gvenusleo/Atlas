@@ -2,6 +2,7 @@ package kit
 
 import (
 	"encoding/base64"
+	"fmt"
 
 	"github.com/egoist/mygo/ui"
 
@@ -70,20 +71,36 @@ func DecodePicture(img protocol.ContentBlock, edge int) (*ui.Bitmap, error) {
 	if err != nil {
 		return nil, err
 	}
-	decoded, err := imaging.Decode(data, edge)
-	if err != nil {
-		return nil, err
-	}
-	return ui.NewBitmap(decoded), nil
+	return DecodePreviewBitmap(data, edge)
 }
 
 // DecodeFullBitmap 将压缩图片字节按与模型一致的清晰度上限解码为位图。
 func DecodeFullBitmap(raw []byte) (*ui.Bitmap, error) {
-	decoded, err := imaging.Decode(raw, imaging.MaxEdge)
+	return DecodePreviewBitmap(raw, imaging.MaxEdge)
+}
+
+// DecodePreviewBitmap 在 MyGo 解码前沿用 Atlas 对源图像素数的限制。
+func DecodePreviewBitmap(data []byte, edge int) (*ui.Bitmap, error) {
+	if _, _, err := imaging.FitDimensions(data, edge); err != nil {
+		return nil, err
+	}
+	return ui.DecodeBitmapScaled(data, edge)
+}
+
+// DecodePreviewImage 保留 SVG 的矢量数据，只对位图限制长边。
+func DecodePreviewImage(data []byte, svg bool, edge int) (ui.ImageSource, error) {
+	if svg {
+		img, err := ui.ParseSVG(data)
+		if err != nil {
+			return nil, fmt.Errorf("无法解析 SVG：%w", err)
+		}
+		return img, nil
+	}
+	bmp, err := DecodePreviewBitmap(data, edge)
 	if err != nil {
 		return nil, err
 	}
-	return ui.NewBitmap(decoded), nil
+	return bmp, nil
 }
 
 // decodePicture 解码缩略图并计算完整清晰度尺寸；当需要大图重解码或压缩字节显著小于展开 RGBA 时
@@ -99,11 +116,10 @@ func decodePicture(
 	if err != nil {
 		return nil, nil, 0, 0, err
 	}
-	decoded, err := imaging.Decode(data, edge)
+	bmp, err = ui.DecodeBitmapScaled(data, edge)
 	if err != nil {
 		return nil, nil, 0, 0, err
 	}
-	bmp = ui.NewBitmap(decoded)
 	w, h := bmp.Size()
 	if len(data) < 2*w*h || fullW > w || fullH > h {
 		return bmp, data, fullW, fullH, nil

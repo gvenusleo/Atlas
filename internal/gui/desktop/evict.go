@@ -22,8 +22,8 @@ const (
 	idleChatTTL = 30 * time.Minute
 	// idleMountedTTL 是非当前挂载视图的超时卸载时长（仅卸 UI 树，会话留在 a.chats）。
 	idleMountedTTL = 10 * time.Minute
-	// idleResourceTTL 是因终端或草稿无法整体回收的后台会话降级释放只读 PDF 与图片缓存的时长。
-	idleResourceTTL = 15 * time.Minute
+	// 因终端或草稿无法整体回收的后台会话仍可挂起只读 PDF。
+	idlePDFTTL = 15 * time.Minute
 	// hiddenWindowDelay 是主窗口隐藏到托盘后执行全面瘦身的宽限时长。
 	hiddenWindowDelay = 10 * time.Minute
 )
@@ -138,7 +138,7 @@ func (a *App) canEvictChat(ch *chat) bool {
 
 // sweepIdleChats 由主窗口每分钟时钟驱动：回收超时空闲会话、卸载超时非当前挂载视图，
 // 并在窗口隐藏到托盘超过宽限期时收紧后台资源；对因终端或草稿无法整体回收的后台会话，
-// 同步降级释放可重建的只读 PDF 查看器与 Markdown 图片缓存。
+// 挂起可按需重建的只读 PDF 查看器。
 func (a *App) sweepIdleChats() {
 	now := a.now()
 	for _, ch := range a.chats {
@@ -177,25 +177,14 @@ func (a *App) sweepIdleChats() {
 	}
 
 	for _, ch := range a.chats {
-		if ch == a.current || chatBusyForIdle(ch) {
+		if ch == a.current || ch.files == nil || chatBusyForIdle(ch) {
 			continue
 		}
-		if hiddenSweep || (!ch.idleSince.IsZero() && now.Sub(ch.idleSince) >= idleResourceTTL) {
-			a.trimBackgroundChat(ch)
+		if hiddenSweep || (!ch.idleSince.IsZero() && now.Sub(ch.idleSince) >= idlePDFTTL) {
+			for _, tb := range ch.files.tabs {
+				tb.suspendPDF()
+			}
 		}
-	}
-}
-
-// trimBackgroundChat 无损释放后台留存会话中可按需重建的附属重资源：清空 Markdown 图片缓存，
-// 并挂起无密码的只读 PDF 查看器（保留路径与页码，切回标签时自动恢复）。
-func (a *App) trimBackgroundChat(ch *chat) {
-	ch.mdImages.Clear()
-	if ch.files == nil {
-		return
-	}
-	for _, tb := range ch.files.tabs {
-		tb.mdImages.Clear()
-		tb.suspendPDF()
 	}
 }
 
@@ -301,7 +290,6 @@ func (a *App) evictChat(ch *chat) {
 	if ch.job != nil && a.tasks.launched[ch.job.task.ID] == ch {
 		delete(a.tasks.launched, ch.job.task.ID)
 	}
-	ch.mdImages.Clear()
 	a.closeSubagentSubscription(ch)
 	ch.closePanels()
 	delete(a.chats, ch.id)

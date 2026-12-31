@@ -2,6 +2,7 @@ package mobile
 
 import (
 	"cmp"
+	"context"
 	"encoding/base64"
 	"errors"
 
@@ -62,14 +63,12 @@ func (a *App) renderItemMarkdown(ch *chatSession, it *kit.Item) {
 	if it.Kind == kit.ItemAssistant {
 		base = &a.md
 	}
-	var images *kit.MarkdownImages
 	baseDir := ""
 	if ch != nil {
-		images = &ch.mdImages
 		baseDir = ch.cwd
 	}
 	ui.DynamicOn(func() string { return a.themeCfg.Get().Palette }, func(palette string) {
-		opts := a.makeMarkdownOptions(base, palette, ch, images, baseDir, nil, &it.Mermaid)
+		opts := a.makeMarkdownOptions(base, palette, ch, baseDir, nil, &it.Mermaid)
 		if it.Kind == kit.ItemAssistant && !it.DoneSig.Peek() {
 			if it.StreamRendered {
 				opts.Reveal = &markdown.Reveal{Unit: markdown.AtOnce}
@@ -81,7 +80,7 @@ func (a *App) renderItemMarkdown(ch *chatSession, it *kit.Item) {
 }
 
 func (a *App) makeMarkdownOptions(
-	base *markdown.Options, palette string, ch *chatSession, images *kit.MarkdownImages,
+	base *markdown.Options, palette string, ch *chatSession,
 	baseDir string, anchor *ui.Signal[string], layouts *kit.MermaidLayouts,
 ) *markdown.Options {
 	o := kit.CloneMarkdownOptions(base, palette, mCodeFontFamily)
@@ -89,16 +88,15 @@ func (a *App) makeMarkdownOptions(
 	if ch != nil && ch.cwd != "" {
 		cwd = ch.cwd
 	}
-	kit.BindMarkdownBlocks(o, images, baseDir, kit.MarkdownImageOptions{
-		PrepareLocal: func(p string) (func() (ui.ImageSource, error), error) {
-			cli := a.client
-			if cli == nil {
-				return nil, errors.New("未连接到桌面端")
-			}
+	kit.BindMarkdownBlocks(o, baseDir, kit.MarkdownImageOptions{
+		WorkspaceImage: func(p string) *ui.Async[ui.ImageSource] {
 			rel := kit.NormalizeRelativePath(cwd, p)
-			return func() (ui.ImageSource, error) {
-				return fetchRemoteMarkdownImage(cli, cwd, rel)
-			}, nil
+			return ui.NewAsync(func() *ws.Client {
+				a.connRev.Get()
+				return a.client
+			}, func(ctx context.Context, cli *ws.Client) (ui.ImageSource, error) {
+				return fetchRemoteMarkdownImage(ctx, cli, cwd, rel)
+			})
 		},
 		MaxEdge:     mImageMaxEdge,
 		CaptionSize: mCaptionSize,
@@ -115,8 +113,13 @@ func (a *App) makeMarkdownOptions(
 	return o
 }
 
-func fetchRemoteMarkdownImage(cli *ws.Client, cwd, rel string) (ui.ImageSource, error) {
-	ctx, cancel := withTimeout()
+func fetchRemoteMarkdownImage(
+	ctx context.Context, cli *ws.Client, cwd, rel string,
+) (ui.ImageSource, error) {
+	if cli == nil {
+		return nil, errors.New("未连接到桌面端")
+	}
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	res, err := cli.ReadWorkspaceFile(ctx, ws.ReadWorkspaceFileRequest{
 		Cwd:     cwd,
 		Rel:     rel,
