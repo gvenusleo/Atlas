@@ -1,12 +1,14 @@
 package desktop
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"image"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/egoist/mygo/ui"
 
@@ -43,7 +45,7 @@ func parseSVG(text string) svgImage {
 
 // readImage 将图片读取结果整理成文件标签所需的数据与错误提示。
 func readImage(p string) tabContent {
-	img, stat, err := readImageFile(p)
+	img, stat, err := readImageFile(context.Background(), p)
 	content := tabContent{img: img, stat: stat}
 	switch {
 	case errors.Is(err, errImageTooBig):
@@ -56,7 +58,10 @@ func readImage(p string) tabContent {
 }
 
 // readImageFile 只读普通文件。位图按 EXIF 方向转正，长边缩到 imageEdge 以内。
-func readImageFile(p string) (ui.ImageSource, fileStat, error) {
+func readImageFile(ctx context.Context, p string) (ui.ImageSource, fileStat, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fileStat{}, err
+	}
 	info, err := os.Stat(p)
 	if err != nil {
 		return nil, fileStat{}, err
@@ -72,6 +77,9 @@ func readImageFile(p string) (ui.ImageSource, fileStat, error) {
 	defer file.Close()
 	data, err := readImageData(file)
 	if err != nil {
+		return nil, stat, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, stat, err
 	}
 	img, err := decodePreviewImage(data, isSVG(p))
@@ -110,7 +118,8 @@ func releaseBitmapAfterShow(c *ui.Context, src ui.ImageSource, restore func() (i
 
 // releaseBitmapFromPath 为来自磁盘路径的位图安排首帧显示后的像素释放。
 func releaseBitmapFromPath(c *ui.Context, src ui.ImageSource, p string, edge int) {
-	if p == "" {
+	// 恢复回调只接收 image.Image，无法复用 MyGo 对有损 WebP 的颜色校正。
+	if p == "" || strings.EqualFold(filepath.Ext(p), ".webp") {
 		return
 	}
 	releaseBitmapAfterShow(c, src, func() (image.Image, error) {

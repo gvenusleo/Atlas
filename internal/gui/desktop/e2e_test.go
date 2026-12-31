@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/netimage"
 
 	"github.com/gvenusleo/atlas/internal/core"
 	"github.com/gvenusleo/atlas/internal/gui/desktop"
@@ -127,7 +128,11 @@ func sendComposerPrompt(t *testing.T, tt *ui.Tester, text string) {
 		t.Fatalf("聚焦输入框失败：%v", err)
 	}
 	tt.Type(text)
-	tt.Frame()
+	// 新会话显示输入框时，后台可能仍在创建会话。
+	waitForUI(t, tt, "可以发送", func() bool {
+		btn, ok := tt.AccessNamed("发送")
+		return ok && !btn.Disabled
+	})
 	if err := tt.Click("发送"); err != nil {
 		t.Fatalf("点击发送失败：%v", err)
 	}
@@ -646,7 +651,7 @@ func TestGUIHeadlessImagePreviewE2E(t *testing.T) {
 	runGUIGit(t, homeDir, "add", "pic.png", "strip.png", "icon.svg", "zero.svg")
 	runGUIGit(t, homeDir, "commit", "-m", "图片与 SVG")
 
-	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	app, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
 	waitForUI(t, tt, "界面就绪", func() bool {
 		_, ok := tt.Find(composerPlaceholder)
 		return ok && tt.HasText("main")
@@ -699,8 +704,20 @@ func TestGUIHeadlessImagePreviewE2E(t *testing.T) {
 	assertRectNear(t, "Markdown 宽图", wideBtn, wideBtn.W, wideBtn.W/2)
 	assertRectNear(t, "Markdown 小图", smallBtn, 60, 40)
 
-	// 修改工作区图片后打开更改面板，验证新旧两张对比图都按自然尺寸展开。
+	// 后台更新了图片，Markdown 正文未变。恢复窗口时重读文档也要刷新同路径图片。
+	app.SimulateHideWindow()
 	writeSolidPNG(t, filepath.Join(homeDir, "pic.png"), 80, 50, color.RGBA{R: 0, G: 200, B: 255, A: 255})
+	modified := time.Now().Add(time.Minute)
+	if err := os.Chtimes(filepath.Join(homeDir, "gallery.md"), modified, modified); err != nil {
+		t.Fatal(err)
+	}
+	app.SimulateRevealWindow()
+	waitForUI(t, tt, "文档重载后刷新同路径图片", func() bool {
+		btn, ok := tt.AccessByRole(ui.RoleButton, "小图")
+		return ok && btn.Bounds.W == 80 && btn.Bounds.H == 50
+	})
+
+	// 更改面板的新旧两张对比图都应按自然尺寸展开。
 	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
 	waitForUI(t, tt, "更改面板列出 pic.png", func() bool {
 		return tt.HasText("审阅范围：未提交") && tt.HasText("pic.png")
@@ -2978,7 +2995,7 @@ func TestIdleSessionDecayWatchAndTraySlimE2E(t *testing.T) {
 	assertUIReactiveHealth(t, tt)
 }
 
-func TestMarkdownImageCacheLimitAndBackgroundTrimE2E(t *testing.T) {
+func TestMarkdownImageSharedAcrossSessionsE2E(t *testing.T) {
 	var pngBuf bytes.Buffer
 	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
 	img.Set(0, 0, color.RGBA{R: 30, G: 120, B: 220, A: 255})
@@ -2987,119 +3004,43 @@ func TestMarkdownImageCacheLimitAndBackgroundTrimE2E(t *testing.T) {
 	}
 	pngBytes := pngBuf.Bytes()
 
-	var img0Hits atomic.Int32
 	var totalHits atomic.Int32
 	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		totalHits.Add(1)
-		// 令 /0.png 首次请求失败，验证被后续 69 张图挤出 LRU 缓存后点击重试仍能恢复。
-		if r.URL.Path == "/0.png" && img0Hits.Add(1) == 1 {
-			http.Error(w, "temporary failure", http.StatusInternalServerError)
-			return
-		}
 		w.Header().Set("Content-Type", "image/png")
 		_, _ = w.Write(pngBytes)
 	}))
 	t.Cleanup(imgSrv.Close)
 
-	var mdReply strings.Builder
-	for i := range 70 {
-		if i > 0 {
-			mdReply.WriteByte(' ')
-		}
-		fmt.Fprintf(&mdReply, "![img-%d](%s/%d.png)", i, imgSrv.URL, i)
-	}
-	replyText := mdReply.String()
-
+	// 仅测试对端使用回环地址，生产环境沿用 MyGo 的默认访问策略。
+	netimage.SetClient(imgSrv.Client())
+	t.Cleanup(func() { netimage.SetClient(nil) })
+	url := imgSrv.URL + "/shared.png"
+	var replies atomic.Int32
 	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeGUISSEText(w, replyText)
+		writeGUISSEText(w, fmt.Sprintf("![配图%d](%s)", replies.Add(1), url))
 	}))
 	t.Cleanup(llmSrv.Close)
 
 	_, atlasDir, dbPath := setupGUIEnv(t, llmSrv.URL)
-	db, err := store.Open(t.Context(), dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := core.New(db, core.Options{})
-	h := hub.New(c.Connect, hub.Options{ConfigDir: atlasDir})
-	spy := &closeSpyService{}
-	app := desktop.New(func(sub protocol.Subscriber) protocol.Service {
-		spy.Service = h.Connect(sub)
-		return spy
-	})
-	var mu sync.Mutex
-	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	app.SetClock(func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return now
-	})
-	tt := ui.NewTester(app.View(), 1280, 820)
-	t.Cleanup(func() {
-		app.Close()
-		tt.Close()
-		_ = h.Close(context.Background())
-		_ = c.Close(context.Background())
-	})
-	app.Start()
-	tt.Frame()
-
-	waitForUI(t, tt, "空白会话输入框就绪", func() bool {
-		_, ok := tt.Find(composerPlaceholder)
-		return ok && tt.HasText("m")
-	})
-	sendComposerPrompt(t, tt, "渲染大量图片")
-	var s1 string
-	waitForUI(t, tt, "回复完成且 70 张图片首次请求结束", func() bool {
-		if _, stopping := tt.Find("停止"); stopping {
-			return false
+	t.Cleanup(func() { netimage.Forget(url) })
+	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
+	for i := 1; i <= 2; i++ {
+		if i == 2 {
+			tt.Key(ui.Cmd, ui.KeyN)
 		}
-		resp, err := spy.ListSessions(t.Context(), protocol.ListSessionsRequest{All: true})
-		if err != nil || len(resp.Sessions) == 0 {
-			return false
-		}
-		s1 = resp.Sessions[0].SessionID
-		_, hasRetry0 := tt.Find("重试加载图片：img-0")
-		return !tt.HasText("没有会话") && hasRetry0 && totalHits.Load() >= 70 &&
-			!tt.HasText("正在加载：img-69")
-	})
-
-	// img-0 已被后续 69 张图挤出 64 条 LRU 缓存，点击重试按钮仍应触发重新请求并恢复图片。
-	if err := tt.Click("重试加载图片：img-0"); err != nil {
-		t.Fatalf("点击已淘汰失败图片的重试按钮失败：%v", err)
+		waitForUI(t, tt, "空白会话就绪", func() bool {
+			return tt.HasText("今天想做点什么？") && tt.HasText("m")
+		})
+		sendComposerPrompt(t, tt, fmt.Sprintf("展示图片%d", i))
+		waitForUI(t, tt, "当前会话的配图可以预览", func() bool {
+			_, ok := tt.AccessByRole(ui.RoleButton, fmt.Sprintf("配图%d", i))
+			return ok
+		})
 	}
-	waitForUI(t, tt, "已淘汰失败图片点击重试后重新请求并加载成功", func() bool {
-		_, stillFailed := tt.Find("重试加载图片：img-0")
-		return !stillFailed && img0Hits.Load() >= 2
-	})
-
-	// 留下一段未发草稿使 S1 无法整体回收，切去新会话并推进 16 分钟验证后台重资源降级。
-	if err := tt.Focus(composerPlaceholder); err != nil {
-		t.Fatalf("聚焦 S1 输入框失败：%v", err)
+	if got := totalHits.Load(); got != 1 {
+		t.Fatalf("两个会话显示同一网络图片共请求 %d 次，期望 1 次", got)
 	}
-	tt.Type("保留草稿但清理缓存")
-	tt.Frame()
-
-	hitsBeforeAway := totalHits.Load()
-	if err := tt.Click("新建会话"); err != nil {
-		t.Fatalf("切换新建会话失败：%v", err)
-	}
-	tt.Frame()
-	mu.Lock()
-	now = now.Add(16 * time.Minute)
-	mu.Unlock()
-	tt.Advance(time.Minute)
-	tt.Frame()
-
-	if spy.closedCount(s1) != 0 {
-		t.Fatal("留有草稿的 S1 不应被整体回收")
-	}
-	if err := tt.Click("渲染大量图片"); err != nil {
-		t.Fatalf("切回 S1 失败：%v", err)
-	}
-	waitForUI(t, tt, "切回 S1 后草稿仍在且后台清空的缓存按需重新请求图片", func() bool {
-		return tt.HasText("保留草稿但清理缓存") && totalHits.Load() > hitsBeforeAway
-	})
 	assertUIReactiveHealth(t, tt)
 }
 

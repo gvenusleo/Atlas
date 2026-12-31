@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"image"
+	"net/http"
 
 	"github.com/egoist/mygo/plugins/loading"
 	s "github.com/egoist/mygo/style"
@@ -36,7 +37,8 @@ func decodePicture(img protocol.ContentBlock, edge int) (*ui.Bitmap, error) {
 }
 
 func releasePictureAfterShow(c *ui.Context, p *picture) {
-	if !p.CanReleasePixels() {
+	// 保留 MyGo 解码的 WebP 像素，避免重新上传纹理时出现色差。
+	if !p.CanReleasePixels() || http.DetectContentType(p.Raw) == "image/webp" {
 		return
 	}
 	raw, edge := p.Raw, p.Edge

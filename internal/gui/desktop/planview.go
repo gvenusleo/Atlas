@@ -16,7 +16,7 @@ func (a *App) planPanel(ch *chat) {
 	}, ch.planOpen, func(md string) {
 		ui.DynamicOn(a.codeThemeKey, func(codeThemeKey) {
 			opts := a.makeMarkdownOptions(
-				&a.mdNote, &ch.mdImages, nil, ch.cwd, &ch.planMermaid, nil, nil,
+				&a.mdNote, nil, ch.cwd, &ch.planMermaid, nil, nil,
 			)
 			markdown.View(md, opts)
 		})

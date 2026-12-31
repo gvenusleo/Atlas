@@ -102,7 +102,6 @@ type chat struct {
 	mainBox     ui.Element // 当前会话主区容器，用于读取精确可用宽度
 	sideFocus   ui.Element // 当前会话右侧检查器焦点容器
 	outline     outline    // 会话大纲
-	mdImages    markdownImages
 
 	lastWheelUp          time.Time
 	ignoreScrollMomentum bool // 点击「回到最新」后，忽略上一段滚动的惯性

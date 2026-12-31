@@ -96,7 +96,6 @@ type chatSession struct {
 	side         *kit.SideChat
 	subagents    protocol.SubagentState
 	subagentsSig *ui.Signal[protocol.SubagentState]
-	mdImages     kit.MarkdownImages
 	pending      []protocol.Notification // 历史加载期间到达的实时通知
 
 	rev          *ui.Signal[int]
@@ -326,7 +325,6 @@ func (a *App) evictIdleChatsLimit(limit int) {
 		if ch.inspector != nil {
 			ch.inspector.cancelInFlight()
 		}
-		ch.mdImages.Clear()
 		if a.subagentView != nil && a.subagentView.parent == ch {
 			a.closeSubagentSubscription()
 			a.subagentView.parent = nil

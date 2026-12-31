@@ -1,13 +1,13 @@
 package desktop
 
 import (
+	"context"
+
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
 
 	"github.com/gvenusleo/atlas/internal/gui/kit"
 )
-
-type markdownImages = kit.MarkdownImages
 
 func (a *App) initMarkdown() {
 	math := kit.NewMathRenderer()
@@ -19,17 +19,17 @@ func (a *App) initMarkdown() {
 
 // makeMarkdownOptions 为单个 Markdown 视图生成独立的选项副本，避免不同视图共享回调时相互覆盖。
 func (a *App) makeMarkdownOptions(
-	base *markdown.Options, images *markdownImages, anchor *ui.Signal[string], baseDir string,
+	base *markdown.Options, anchor *ui.Signal[string], baseDir string,
 	layouts *mermaidLayouts, scroll *ui.ScrollState, scrollEl *ui.Element,
 ) *markdown.Options {
 	k := a.peekCodeThemeKey()
 	o := kit.CloneMarkdownOptions(base, k.Palette, k.CodeFont)
-	kit.BindMarkdownBlocks(o, images, baseDir, kit.MarkdownImageOptions{
-		PrepareLocal: func(p string) (func() (ui.ImageSource, error), error) {
-			return func() (ui.ImageSource, error) {
-				src, _, err := readImageFile(p)
+	kit.BindMarkdownBlocks(o, baseDir, kit.MarkdownImageOptions{
+		WorkspaceImage: func(p string) *ui.Async[ui.ImageSource] {
+			return ui.NewAsync(nil, func(ctx context.Context, _ struct{}) (ui.ImageSource, error) {
+				src, _, err := readImageFile(ctx, p)
 				return src, err
-			}, nil
+			})
 		},
 		MaxEdge:     imageEdge,
 		CaptionSize: captionSize,

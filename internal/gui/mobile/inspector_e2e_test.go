@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -900,7 +901,9 @@ func TestMobileMarkdownEmbeddedImagesE2E(t *testing.T) {
 			`<rect width="48" height="48" rx="8" fill="#3a86ff"/></svg>`,
 	)
 
+	var hits atomic.Int32
 	imgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
 		w.Header().Set("Content-Type", "image/png")
 		_, _ = w.Write(pngBytes)
 	}))
@@ -913,7 +916,7 @@ func TestMobileMarkdownEmbeddedImagesE2E(t *testing.T) {
 		"",
 		"![网络图片](" + imgSrv.URL + "/net.png)",
 		"",
-		"![待补图片](assets/later.png)",
+		"![待补图片](assets/later.png) ![同图引用](assets/later.png)",
 		"",
 		"[查看画廊](docs/gallery.md)",
 	}, "\n")
@@ -937,19 +940,17 @@ func TestMobileMarkdownEmbeddedImagesE2E(t *testing.T) {
 	})
 	sendMobilePrompt(t, tt, "展示内嵌图片")
 
-	// 1. 工作区位图、工作区 SVG 与网络图片应完成加载；缺失图片进入可重试错误态。
-	waitForUI(t, tt, "三类内嵌图片加载成功且缺失图片显示重试按钮", func() bool {
-		_, okLocal := tt.Find("工作区位图")
-		_, okSVG := tt.Find("矢量图标")
+	// 工作区经已配对的桌面端读取，消息中的回环地址不应触发本机下载。
+	waitForUI(t, tt, "工作区图片就绪且缺失图片显示重试按钮", func() bool {
+		_, okLocal := tt.AccessByRole(ui.RoleButton, "工作区位图")
+		_, okSVG := tt.AccessByRole(ui.RoleButton, "矢量图标")
 		_, okNet := tt.Find("网络图片")
 		_, okRetry := tt.Find("重试加载图片：待补图片")
-		return okLocal && okSVG && okNet && okRetry &&
-			!tt.HasText("正在加载：工作区位图") &&
-			!tt.HasText("正在加载：矢量图标") &&
-			!tt.HasText("正在加载：网络图片")
+		_, okOther := tt.Find("重试加载图片：同图引用")
+		return okLocal && okSVG && okNet && okRetry && okOther
 	})
 
-	// 2. 点击 SVG 可打开全屏缩放预览并正常关闭。
+	// 点击 SVG 可打开全屏缩放预览并正常关闭。
 	if err := tt.Click("矢量图标"); err != nil {
 		t.Fatalf("点击 SVG 图片失败：%v", err)
 	}
@@ -967,18 +968,18 @@ func TestMobileMarkdownEmbeddedImagesE2E(t *testing.T) {
 		return !ok
 	})
 
-	// 3. 补齐磁盘文件后点击失败重试按钮，图片恢复加载成功。
+	// 同一段落重复引用缺失图片，补齐文件后只需重试一次。
 	writeRepoFile(t, repo, "assets/later.png", string(pngBytes))
 	if err := tt.Click("重试加载图片：待补图片"); err != nil {
 		t.Fatalf("点击失败重试按钮失败：%v", err)
 	}
-	waitForUI(t, tt, "重试后待补图片加载成功", func() bool {
-		_, okImg := tt.Find("待补图片")
-		_, hasRetry := tt.Find("重试加载图片：待补图片")
-		return okImg && !hasRetry && !tt.HasText("正在加载：待补图片")
+	waitForUI(t, tt, "重试一次后同一图片的两处引用均可预览", func() bool {
+		_, okImg := tt.AccessByRole(ui.RoleButton, "待补图片")
+		_, okOther := tt.AccessByRole(ui.RoleButton, "同图引用")
+		return okImg && okOther
 	})
 
-	// 4. 点开 docs/gallery.md，验证文件面板 Markdown 预览同样按文档目录解析并渲染相对路径图片。
+	// 文件面板的 Markdown 预览也按文档目录解析相对路径图片。
 	galleryRect, ok := tt.Find("查看画廊")
 	if !ok {
 		t.Fatalf("未找到查看画廊链接，当前文本：%q", tt.Texts())
@@ -990,11 +991,14 @@ func TestMobileMarkdownEmbeddedImagesE2E(t *testing.T) {
 	tt.Advance(300 * time.Millisecond)
 	waitForUI(t, tt, "文件面板 Markdown 预览成功渲染相对路径图片", func() bool {
 		_, hasCode := tt.Find("查看源码")
-		_, okGalleryImg := tt.Find("画廊本地图")
+		_, okGalleryImg := tt.AccessByRole(ui.RoleButton, "画廊本地图")
 		return hasCode && okGalleryImg && !tt.HasText("正在加载：画廊本地图") &&
 			!tt.HasText("加载失败（点击重试）：画廊本地图")
 	})
 
+	if got := hits.Load(); got != 0 {
+		t.Fatalf("自动请求了回环地址图片 %d 次", got)
+	}
 	assertReactiveHealth(t, tt)
 }
 

@@ -572,7 +572,7 @@ func (a *App) inspectorMarkdownPreview(ch *chatSession, fv *mobileFileView) {
 			ui.DynamicOn(func() string { return a.themeCfg.Get().Palette }, func(palette string) {
 				baseDir := kit.LinkBaseDir(ch.cwd, fv.rel)
 				opts := a.makeMarkdownOptions(
-					&a.md, palette, ch, &fv.mdImages, baseDir, fv.anchorSig, &fv.mermaid,
+					&a.md, palette, ch, baseDir, fv.anchorSig, &fv.mermaid,
 				)
 				view := markdown.View(fv.text, opts)
 				fv.mdView = view

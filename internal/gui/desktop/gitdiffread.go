@@ -1,9 +1,7 @@
 package desktop
 
 import (
-	"bytes"
 	"context"
-	"image"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
@@ -90,22 +88,16 @@ func readChange(cwd string, c fileChange, force bool) changeData {
 }
 
 func decodeChangeImage(src *workspace.DiffImageData) (*changeImage, error) {
-	bmp, err := imaging.Decode(src.Raw, imageEdge)
+	w, h, err := imaging.FitDimensions(src.Raw, 0)
 	if err != nil {
 		return nil, err
 	}
-	b := bmp.Bounds()
-	w, h := b.Dx(), b.Dy()
-	// 优先展示原始像素尺寸，同时沿用 EXIF 转正后的横纵方向。
-	if cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(src.Raw)); cfgErr == nil &&
-		cfg.Width > 0 && cfg.Height > 0 {
-		w, h = cfg.Width, cfg.Height
-		if (w > h) != (b.Dx() > b.Dy()) {
-			w, h = h, w
-		}
+	bmp, err := ui.DecodeBitmapScaled(src.Raw, imageEdge)
+	if err != nil {
+		return nil, err
 	}
 	return &changeImage{
-		src:         ui.NewBitmap(bmp),
+		src:         bmp,
 		width:       w,
 		height:      h,
 		size:        src.Size,

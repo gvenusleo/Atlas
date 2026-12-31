@@ -14,7 +14,6 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 
 	"github.com/gvenusleo/atlas/internal/gui/kit"
-	"github.com/gvenusleo/atlas/internal/imaging"
 	"github.com/gvenusleo/atlas/internal/ws"
 )
 
@@ -38,7 +37,6 @@ type mobileFileView struct {
 	renderSig      *ui.Signal[bool]
 	sortSig        *ui.Signal[ui.SortOrder]
 	mermaid        kit.MermaidLayouts
-	mdImages       kit.MarkdownImages
 	pendingPos     *editor.Pos           // 0 起始目标源码行列，加载完成后自动定位
 	pendingHeading string                // Markdown 标题锚点，加载完成后在预览中滚动定位
 	anchorSig      *ui.Signal[string]    // 供 markdown.Options.Anchor 监听的当前标题锚点
@@ -388,9 +386,7 @@ func (a *App) fetchInspectorFile(
 		var decodedImg *ui.Bitmap
 		if err == nil && !res.Unchanged && res.Kind == ws.FileImage && res.ImageData != "" {
 			if raw, dErr := base64.StdEncoding.DecodeString(res.ImageData); dErr == nil {
-				if img, iErr := imaging.Decode(raw, mImageMaxEdge); iErr == nil {
-					decodedImg = ui.NewBitmap(img)
-				}
+				decodedImg, _ = kit.DecodePreviewBitmap(raw, mImageMaxEdge)
 			}
 		}
 		a.post(func() {
@@ -449,7 +445,6 @@ func (fv *mobileFileView) applyContent(
 	fv.img, fv.svg, fv.text = nil, nil, ""
 	fv.csv = kit.CSVTable{}
 	fv.mermaid = kit.MermaidLayouts{}
-	fv.mdImages.ForgetLocalImages()
 	switch res.Kind {
 	case ws.FilePDF:
 		fv.ed, fv.pendingPos, fv.pendingHeading = nil, nil, ""
