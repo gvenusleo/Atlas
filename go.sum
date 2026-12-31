@@ -62,8 +62,8 @@ github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
 github.com/ebitengine/purego v0.11.3 h1:OB+JLpdm7ioymhyA+6s5kbb/uOuYycAgL8NNTFc5MLg=
 github.com/ebitengine/purego v0.11.3/go.mod h1:DCHPP08djqhNSoTfImcnHYQRZmd0qhakvrozqaEYhGQ=
-github.com/egoist/mygo v1.0.0-beta.18.0.20261229020508-b80c8d11e5b5 h1:gqZvH7P/eXUIAFqiOJtmN+2PYBH7hPiCTGudX0WrVF0=
-github.com/egoist/mygo v1.0.0-beta.18.0.20261229020508-b80c8d11e5b5/go.mod h1:caWCQxEGkin28tUqc515hTKY7sRpXbkVDRs9/kBNCGc=
+github.com/egoist/mygo v1.0.0-beta.19.0.20261231031227-682119e06013 h1:IE1NVJaPrxnzFg+mPVgpipt6tM8I5WzUcjeB9iRagGU=
+github.com/egoist/mygo v1.0.0-beta.19.0.20261231031227-682119e06013/go.mod h1:caWCQxEGkin28tUqc515hTKY7sRpXbkVDRs9/kBNCGc=
 github.com/felixge/httpsnoop v1.0.4 h1:NFTV2Zj1bL4mc9sqWACXbQFVBBg2W3GPvqp8/ESS2Wg=
 github.com/felixge/httpsnoop v1.0.4/go.mod h1:m8KPJKqk1gH5J9DgRY2ASl2lWCfGKXixSwevea8zH2U=
 github.com/firede/limu v0.6.0 h1:U5DpiYI/9i64XAGB1Oh78nF3w33NMRzj+aOvPXpqZnI=
