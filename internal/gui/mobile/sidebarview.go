@@ -114,12 +114,12 @@ func collapsedSummary(g kit.SidebarGroup) {
 				continue
 			}
 			countText := strconv.Itoa(stat.count)
-			ui.Row().Style(s.Align(s.Center), s.Gap(kit.Space1), s.NoShrink(true)).
+			ui.Row().Style(s.Align(s.Center), s.NoShrink(true)).
 				Label(stat.label + " " + countText).Children(func() {
 				if stat.label == "运行中" {
 					loading.Pulse(loading.Options{Size: kit.IconSM, Color: stat.color})
 				} else {
-					kit.InlineStatusDot(stat.color)
+					kit.StatusDot(kit.IconSM, stat.color)
 				}
 				ui.Text(countText).Style(s.FontSize(mCaptionSize), s.TextColor(stat.color))
 			})

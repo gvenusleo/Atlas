@@ -46,8 +46,12 @@ func (a *App) streamViewOptions(ch *chatSession) *kit.StreamViewOptions {
 			a.openInspectorFileAt(ch, p, line)
 		},
 		OnRefillInput: func(text string) {
+			if ch.queueEditing != nil {
+				a.showToast("请先结束编辑待发消息")
+				return
+			}
 			ch.inputSig.Set(text)
-			if ch.composerEl.Valid() {
+			if ch.composerEl != nil && ch.composerEl.Valid() {
 				ch.composerEl.Focus()
 			}
 		},

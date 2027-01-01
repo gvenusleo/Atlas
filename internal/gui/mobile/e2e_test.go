@@ -5242,3 +5242,155 @@ func TestMobileBlankDraftReconnectRebuildsSessionE2E(t *testing.T) {
 	})
 	assertReactiveHealth(t, tt)
 }
+
+func TestMobileQueuedPromptEditE2E(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		reqCount int
+		bodies   []string
+	)
+	firstBlocked := make(chan struct{}, 1)
+	releaseFirst := make(chan struct{})
+	var released atomic.Bool
+	release := func() {
+		if released.CompareAndSwap(false, true) {
+			close(releaseFirst)
+		}
+	}
+	t.Cleanup(release)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		reqCount++
+		n := reqCount
+		bodies = append(bodies, string(raw))
+		mu.Unlock()
+		if n == 1 {
+			select {
+			case firstBlocked <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseFirst:
+			case <-r.Context().Done():
+				return
+			}
+			writeSSEText(w, "第一轮完成")
+			return
+		}
+		writeSSEText(w, "第二轮收到修改后的消息")
+	}))
+	t.Cleanup(server.Close)
+
+	stack := setupRemoteStack(t, server.URL)
+	_, tt := mountMobileApp(t)
+	pairFromLanding(t, tt, stack.newPairingURI(t))
+
+	// 1. 发起阻塞轮次，排队两条待发消息。
+	sendMobilePrompt(t, tt, "阻塞首轮")
+	select {
+	case <-firstBlocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待首轮请求阻塞超时")
+	}
+	waitForUI(t, tt, "进入运行态", func() bool {
+		_, ok := tt.Find("输入要排队发送的消息…")
+		return ok
+	})
+
+	enqueue := func(text string) {
+		if err := tt.Focus("输入要排队发送的消息…"); err != nil {
+			t.Fatalf("聚焦输入框失败：%v", err)
+		}
+		tt.Type(text)
+		tt.Frame()
+		waitForUI(t, tt, "出现下一轮发送按钮", func() bool {
+			_, ok := tt.Find("下一轮发送")
+			return ok
+		})
+		if err := tt.Click("下一轮发送"); err != nil {
+			t.Fatalf("点击下一轮发送失败：%v", err)
+		}
+		waitForUI(t, tt, "待发队列显示 "+text, func() bool { return tt.HasText(text) })
+	}
+	enqueue("原待发消息一")
+	enqueue("原待发消息二")
+
+	// 2. 在输入框留一份当前草稿，测试编辑取消能原样恢复。
+	if err := tt.Focus("输入要排队发送的消息…"); err != nil {
+		t.Fatalf("聚焦输入框写草稿失败：%v", err)
+	}
+	tt.Type("未发出的当前草稿")
+	tt.Frame()
+
+	if err := tt.Click("编辑待发消息"); err != nil {
+		t.Fatalf("点击编辑待发消息失败：%v，当前文本 %q", err, tt.Texts())
+	}
+	waitForUI(t, tt, "进入待发编辑态", func() bool {
+		_, hasCancel := tt.Find("取消编辑")
+		_, hasSave := tt.Find("保存")
+		_, hasSend := tt.Find("下一轮发送")
+		_, hasStop := tt.Find("停止当前轮")
+		return hasCancel && hasSave && !hasSend && hasStop && tt.HasText("编辑中")
+	})
+	if err := tt.Click("取消编辑"); err != nil {
+		t.Fatalf("点击取消编辑失败：%v", err)
+	}
+	waitForUI(t, tt, "取消编辑后退出编辑态并恢复原草稿", func() bool {
+		_, hasCancel := tt.Find("取消编辑")
+		return !hasCancel && tt.HasText("未发出的当前草稿")
+	})
+
+	// 3. 再次编辑第一条待发消息并保存，确认服务端队列更新且恢复原草稿。
+	if err := tt.Click("编辑待发消息"); err != nil {
+		t.Fatalf("再次点击编辑待发消息失败：%v", err)
+	}
+	waitForUI(t, tt, "再次进入待发编辑态", func() bool {
+		_, ok := tt.Find("保存")
+		return ok
+	})
+	tt.Type("已修改")
+	tt.Frame()
+	if err := tt.Click("保存"); err != nil {
+		t.Fatalf("点击保存待发消息失败：%v", err)
+	}
+	waitForUI(t, tt, "待发消息原地更新并恢复原草稿", func() bool {
+		_, hasSave := tt.Find("保存")
+		return !hasSave && tt.HasText("原待发消息一已修改") && tt.HasText("未发出的当前草稿")
+	})
+
+	// 4. 编辑期间原消息开始发送触发冲突，确认可保留为本地草稿且不丢编辑内容。
+	if err := tt.Click("编辑待发消息"); err != nil {
+		t.Fatalf("第三次点击编辑待发消息失败：%v", err)
+	}
+	waitForUI(t, tt, "进入冲突测试编辑态", func() bool {
+		_, ok := tt.Find("保存")
+		return ok
+	})
+	tt.Type("冲突草稿")
+	tt.Frame()
+	// 放行第一轮，让第一条待发消息开始发送并离开可编辑状态。
+	release()
+	waitForUI(t, tt, "原消息开始发送后编辑栏切为保留为草稿", func() bool {
+		_, hasKeep := tt.Find("保留为草稿")
+		return hasKeep
+	})
+	if err := tt.Click("保留为草稿"); err != nil {
+		t.Fatalf("点击保留为草稿失败：%v", err)
+	}
+	waitForUI(t, tt, "冲突修改稿转入未发送的草稿并恢复原输入", func() bool {
+		return tt.HasText("未发送的草稿") && tt.HasText("冲突草稿") && tt.HasText("未发出的当前草稿")
+	})
+	waitForUI(t, tt, "排队修改后的消息自动发出并收到回复", func() bool {
+		return tt.HasText("第二轮收到修改后的消息")
+	})
+
+	mu.Lock()
+	gotBodies := slices.Clone(bodies)
+	mu.Unlock()
+	if len(gotBodies) < 2 || !strings.Contains(gotBodies[1], "原待发消息一已修改") {
+		t.Fatalf("第二轮请求未包含修改后的待发消息：%v", gotBodies)
+	}
+	assertReactiveHealth(t, tt)
+}

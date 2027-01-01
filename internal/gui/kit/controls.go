@@ -182,13 +182,14 @@ func JumpToLatestButton(size, bottomGap float32, onClick func()) {
 }
 
 // StatusDot 在固定方槽内居中画一个小圆点，便于与同尺寸脉动环中心对齐。
-func StatusDot(boxSize float32, color s.Color) {
-	ui.Row().Style(
+func StatusDot(boxSize float32, color s.Color) ui.Element {
+	dotSize := min(boxSize, max(float32(Space1), boxSize/4))
+	return ui.Row().Style(
 		s.Width(boxSize), s.Height(boxSize), s.NoShrink(true),
 		s.Justify(s.Center), s.Align(s.Center),
 	).Children(func() {
-		ui.Row().Style(
-			s.Width(Space1), s.Height(Space1), s.Radius(RadiusXS), s.Background(color),
+		ui.Box().Style(
+			s.Width(dotSize), s.Height(dotSize), s.Radius(dotSize/2), s.Background(color),
 		)
 	})
 }

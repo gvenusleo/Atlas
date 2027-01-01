@@ -517,9 +517,9 @@ func (a *App) drawerSessionTrail(info protocol.SessionInfo) {
 			Size: mRunningSize, Color: s.Palette.TextMuted,
 		}).Label("运行中")
 	case info.Failed:
-		kit.InlineStatusDot(s.Palette.Danger).Label("异常")
+		kit.StatusDot(mRunningSize, s.Palette.Danger).Label("异常")
 	case info.Unread:
-		kit.InlineStatusDot(s.Palette.Accent).Label("未读")
+		kit.StatusDot(mRunningSize, s.Palette.Accent).Label("未读")
 	case !info.UpdatedAt.IsZero():
 		ui.Text(func() string {
 			a.clockTick.Get()

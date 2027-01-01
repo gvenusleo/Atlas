@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -87,6 +86,7 @@ type chatSession struct {
 	plans        []protocol.PlanState
 
 	lastPrompt    []protocol.ContentBlock
+	queueEditing  *promptQueueEdit
 	failedDrafts  []failedDraft
 	nextDraftID   int
 	pickingImgs   bool
@@ -100,7 +100,7 @@ type chatSession struct {
 
 	rev          *ui.Signal[int]
 	inputSig     *ui.Signal[string]
-	composerEl   ui.Element
+	composerEl   *ui.TextAreaElement
 	sideInputEl  ui.Element
 	attachments  []pendingAttachment
 	attachRev    *ui.Signal[int]
@@ -156,6 +156,9 @@ func (ch *chatSession) resetInFlight() {
 	ch.choosing = false
 	ch.reconnecting = false
 	ch.authenticating = false
+	if ch.queueEditing != nil {
+		ch.queueEditing.saving = false
+	}
 	ch.pending = nil
 	ch.repoProbeGen++
 	if ch.inspector != nil {
@@ -249,7 +252,7 @@ func (a *App) canEvictChat(ch *chatSession) bool {
 		ch.pickingImgs || ch.preparingImgs > 0 {
 		return false
 	}
-	if len(ch.queue.Items) > 0 || len(ch.failedDrafts) > 0 ||
+	if len(ch.queue.Items) > 0 || ch.queueEditing != nil || len(ch.failedDrafts) > 0 ||
 		len(ch.attachments) > 0 || strings.TrimSpace(ch.inputSig.Peek()) != "" ||
 		strings.TrimSpace(ch.side.InputSig.Peek()) != "" {
 		return false
@@ -572,7 +575,6 @@ func (a *App) openSavedChat(ch *chatSession) {
 	ch.paging = false
 	ch.pagingErr = ""
 	ch.ready = false
-	ch.invalidated = false
 	ch.pending = nil
 	ch.err = ""
 	bump(ch.rev)
@@ -994,14 +996,10 @@ func (ch *chatSession) applyPlan(u protocol.PlanUpdate) {
 func (a *App) buildPromptRequest(
 	ch *chatSession, text string, atts []pendingAttachment,
 ) (protocol.SendPromptRequest, bool) {
-	blocks := make([]protocol.ContentBlock, 0, len(atts)+1)
-	if text != "" {
-		blocks = append(blocks, protocol.Text(text))
+	req := protocol.SendPromptRequest{
+		SessionID: ch.id,
+		Prompt:    buildPromptBlocks(text, atts),
 	}
-	for _, att := range atts {
-		blocks = append(blocks, protocol.Image(att.data, att.mimeType))
-	}
-	req := protocol.SendPromptRequest{SessionID: ch.id, Prompt: blocks}
 	if ch.run.Running {
 		req.RunID = ch.run.RunID
 		switch {
@@ -1018,7 +1016,7 @@ func (a *App) buildPromptRequest(
 }
 
 func (a *App) canSendChat(ch *chatSession) bool {
-	if ch == nil || a.client == nil || ch.sending || ch.loading {
+	if ch == nil || a.client == nil || ch.sending || ch.loading || ch.queueEditing != nil {
 		return false
 	}
 	if ch.id != "" {
@@ -1163,18 +1161,13 @@ func (a *App) finishSendError(
 func (a *App) restoreDraftOnError(
 	ch *chatSession, text string, atts []pendingAttachment, msg string,
 ) {
-	if strings.TrimSpace(ch.inputSig.Peek()) == "" && len(ch.attachments) == 0 {
+	if ch.queueEditing == nil && !ch.imageBusy() &&
+		strings.TrimSpace(ch.inputSig.Peek()) == "" && len(ch.attachments) == 0 {
 		ch.inputSig.Set(text)
 		ch.attachments = atts
 		bump(ch.attachRev)
-	} else if text != "" || len(atts) > 0 {
-		ch.nextDraftID++
-		ch.failedDrafts = append(ch.failedDrafts, failedDraft{
-			id:          "fd-" + strconv.Itoa(ch.nextDraftID),
-			text:        text,
-			attachments: atts,
-			reason:      msg,
-		})
+	} else {
+		ch.appendFailedDraft(text, atts, msg)
 	}
 	ch.err = msg
 }
@@ -1212,6 +1205,9 @@ func (a *App) retryFailedRun(ch *chatSession) {
 }
 
 func (a *App) restoreFailedDraft(ch *chatSession, f failedDraft, appendMode bool) {
+	if ch.queueEditing != nil || ch.imageBusy() {
+		return
+	}
 	ch.failedDrafts = slices.DeleteFunc(ch.failedDrafts, func(d failedDraft) bool {
 		return d.id == f.id
 	})
@@ -1231,7 +1227,8 @@ func (a *App) restoreFailedDraft(ch *chatSession, f failedDraft, appendMode bool
 	}
 	bump(ch.attachRev)
 	bump(ch.rev)
-	if ch.composerEl.Valid() {
+	a.decodeDraftThumbnails(ch, f.attachments)
+	if ch.composerEl != nil && ch.composerEl.Valid() {
 		ch.composerEl.Focus()
 	}
 }
@@ -1409,63 +1406,15 @@ func (a *App) sendConfigOption(ch *chatSession, req protocol.SetConfigOptionRequ
 	}()
 }
 
-func (a *App) deleteQueuedPrompt(ch *chatSession, q protocol.QueuedPrompt) {
-	cli := a.client
-	if cli == nil || ch.id == "" {
-		return
-	}
-	cgen, id := a.connGen, ch.id
-	go func() {
-		ctx, cancel := withTimeout()
-		err := cli.DeleteQueuedPrompt(ctx, protocol.DeleteQueuedPromptRequest{
-			SessionID: id,
-			ID:        q.ID,
-			Version:   q.Version,
-		})
-		cancel()
-		a.post(func() {
-			if a.connGen != cgen {
-				return
-			}
-			if err != nil {
-				a.showToast("移除待发消息失败：" + err.Error())
-			}
-		})
-	}()
-}
-
-func (a *App) resumePromptQueue(ch *chatSession) {
-	cli := a.client
-	if cli == nil || ch.id == "" || ch.resuming {
-		return
-	}
-	cgen, id := a.connGen, ch.id
-	ch.resuming = true
-	bump(ch.rev)
-	go func() {
-		ctx, cancel := withTimeout()
-		err := cli.ResumePromptQueue(ctx, protocol.ResumePromptQueueRequest{SessionID: id})
-		cancel()
-		a.post(func() {
-			if a.connGen != cgen {
-				return
-			}
-			ch.resuming = false
-			bump(ch.rev)
-			if err != nil {
-				a.showToast("恢复待发队列失败：" + err.Error())
-			}
-		})
-	}()
-}
-
 // pickImages 调起系统相册选择图片并在本地压缩解码；整个流程不依赖远端连接，
 // 不绑定 connGen，避免后台静默重连递增连接代次导致 pickingImgs 或 preparingImgs 永久卡死。
 func (a *App) pickImages(ch *chatSession) {
-	if ch.pickingImgs {
+	if ch.pickingImgs || ch.queueEditSaving() || ch.loading {
 		return
 	}
 	ch.pickingImgs = true
+	editAtStart := ch.queueEditing
+	bump(ch.attachRev)
 	pick := a.pickChatImages
 	if pick == nil {
 		pick = func(ctx context.Context) ([]string, error) {
@@ -1480,6 +1429,7 @@ func (a *App) pickImages(ch *chatSession) {
 		a.post(func() {
 			ch.pickingImgs = false
 			if err != nil {
+				bump(ch.attachRev)
 				if a.current != ch {
 					return
 				}
@@ -1490,7 +1440,9 @@ func (a *App) pickImages(ch *chatSession) {
 				a.showToast("选择图片失败：" + err.Error())
 				return
 			}
-			if len(paths) == 0 || a.current != ch || !ch.acceptsImages() {
+			if len(paths) == 0 || a.current != ch || !ch.acceptsImages() ||
+				ch.queueEditing != editAtStart {
+				bump(ch.attachRev)
 				return
 			}
 			n := len(paths)
@@ -1500,7 +1452,7 @@ func (a *App) pickImages(ch *chatSession) {
 				added, firstErr := loadPendingAttachments(paths)
 				a.post(func() {
 					ch.preparingImgs = max(0, ch.preparingImgs-n)
-					if a.current == ch && ch.acceptsImages() {
+					if a.current == ch && ch.acceptsImages() && ch.queueEditing == editAtStart {
 						if len(added) > 0 {
 							ch.attachments = append(ch.attachments, added...)
 						}
@@ -1540,7 +1492,7 @@ func loadPendingAttachments(paths []string) ([]pendingAttachment, error) {
 }
 
 func (a *App) removeAttachment(ch *chatSession, idx int) {
-	if idx < 0 || idx >= len(ch.attachments) {
+	if ch.queueEditSaving() || ch.loading || idx < 0 || idx >= len(ch.attachments) {
 		return
 	}
 	ch.attachments = slices.Delete(ch.attachments, idx, idx+1)
