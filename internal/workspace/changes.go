@@ -285,6 +285,8 @@ func loadRepoChanges(
 			ctx, dir, prefix, headID, scope.BaseRef, res.defaultBase, statusFiles, budget)
 	case ScopeCommit:
 		res.files, err = loadCommitChanges(ctx, dir, prefix, scope.Commit)
+	default:
+		return res, fmt.Errorf("不支持的更改范围：%d", scope.Kind)
 	}
 	if err != nil {
 		return res, err

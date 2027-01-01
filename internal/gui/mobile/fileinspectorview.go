@@ -340,22 +340,8 @@ func (a *App) renderInspectorDirRow(
 			s.Hover(s.Background(kit.TokenFillHover)),
 			s.Pressed(s.Background(kit.TokenFillPressed)),
 		).Children(func() {
-			ui.Icon(kit.ChevronIcon).Style(
-				s.FontSize(kit.IconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
-				kit.ChevronAnimAttr,
-				s.Rotate(func() float32 {
-					if isOpen() {
-						return 90
-					}
-					return 0
-				}),
-			)
-			ui.Icon(kit.FolderIcon).Style(
-				s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
-			)
-			ui.Text(path.Base(p)).Style(
-				s.FontSize(mUISize), s.SingleLine(true), s.Grow(1), s.MinWidth(0),
-			)
+			kit.TreeChevron(isOpen, kit.IconSM)
+			kit.TreeDirContent(isOpen, path.Base(p), mTreeRowMetrics)
 		})
 		ui.Show(isOpen, func() {
 			a.renderInspectorDirChildren(ch, ins, p, depth+1)
@@ -373,15 +359,12 @@ func (a *App) renderInspectorFileRow(ch *chatSession, p string, depth int) {
 			a.openInspectorFilePathMenu(ch, p, false)
 		}).Style(
 		s.Width(s.Fill), s.MinHeight(mTreeRowH),
-		s.Padding(kit.Space1, kit.Space2, kit.Space1, kit.Space2+indent+kit.IconSM+kit.Space2),
+		s.Padding(kit.Space1, kit.Space2, kit.Space1, kit.Space2+indent+mTreeArrowSlot),
 		s.Radius(kit.RadiusSM), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),
 		s.Hover(s.Background(kit.TokenFillHover)),
 		s.Pressed(s.Background(kit.TokenFillPressed)),
 	).Children(func() {
-		kit.RenderFileIconSized(kit.FileIcon(p), mIconSM)
-		ui.Text(path.Base(p)).Style(
-			s.FontSize(mUISize), s.SingleLine(true), s.Grow(1), s.MinWidth(0),
-		)
+		kit.TreeFileContent(p, path.Base(p), mTreeRowMetrics)
 	})
 }
 

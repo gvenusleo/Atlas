@@ -68,6 +68,9 @@ const (
 	mLoadingDelay    = 150 * time.Millisecond // 短耗时加载延迟阈值，避免局域网快响应闪现旋转环
 )
 
+// mTreeArrowSlot 是移动端目录折叠箭头与图标间隙的总宽度，供同级文件行补齐左对齐。
+const mTreeArrowSlot = kit.IconSM + kit.Space2
+
 var (
 	mOverlayFadeAnim = ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut}
 	mPageFadeAttr    = s.Of(
@@ -94,6 +97,8 @@ var (
 		s.Enter(s.Opacity(0), s.Y(-8), s.Scale(0.96)),
 		s.Exit(s.Opacity(0), s.Y(-6), s.Scale(0.97)),
 	)
+
+	mTreeRowMetrics = kit.TreeRowMetrics{FontSize: mUISize, IconSize: mIconSM}
 
 	mButtonMetrics = kit.ButtonMetrics{
 		Height:   mButtonHeight,

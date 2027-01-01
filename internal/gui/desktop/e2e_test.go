@@ -387,6 +387,21 @@ func TestGUIHeadlessBranchSwitchMutexAndFilePanelE2E(t *testing.T) {
 
 	homeDir, atlasDir, dbPath := setupGUIEnv(t, server.URL)
 	initGUIGitRepo(t, homeDir)
+	if err := os.MkdirAll(filepath.Join(homeDir, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(homeDir, "pkg", "sub.go"), []byte("package pkg\n"), 0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.WriteFile(
+			filepath.Join(homeDir, `foo\bar.go`), []byte("package demo\n"), 0o600,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
 	_, tt, _ := mountHeadlessGUI(t, atlasDir, dbPath)
 	waitForUI(t, tt, "分支选择器就绪", func() bool {
 		_, ok := tt.Find(composerPlaceholder)
@@ -425,13 +440,56 @@ func TestGUIHeadlessBranchSwitchMutexAndFilePanelE2E(t *testing.T) {
 	}
 
 	tt.Key(ui.Cmd|ui.Shift, ui.KeyE)
-	waitForUI(t, tt, "文件检查器列出工作区文件", func() bool {
-		return tt.HasText("tracked.go") && !tt.HasText("关闭文件")
+	tt.Advance(400 * time.Millisecond)
+	waitForUI(t, tt, "文件检查器列出工作区目录与文件", func() bool {
+		return tt.HasText("pkg") && tt.HasText("tracked.go") && !tt.HasText("关闭文件")
 	})
+	dirRect, okDir := tt.Find("pkg")
+	fileRect, okFile := tt.Find("tracked.go")
+	if !okDir || !okFile || math.Abs(float64(dirRect.X-fileRect.X)) > 1 {
+		t.Fatalf("桌面文件树同级目录与文件应与文件夹图标左对齐：dir=%+v(%v) file=%+v(%v)",
+			dirRect, okDir, fileRect, okFile)
+	}
+	if err := tt.Click("pkg"); err != nil {
+		t.Fatalf("展开 pkg 目录失败：%v", err)
+	}
+	waitForUI(t, tt, "展开 pkg 后显示 sub.go", func() bool {
+		return tt.HasText("sub.go")
+	})
+	if err := tt.Hover("sub.go"); err != nil {
+		t.Fatalf("悬停 sub.go 失败：%v", err)
+	}
+	tt.Advance(800 * time.Millisecond)
+	if tip, ok := tt.AccessByRole(ui.RoleTooltip, "pkg/sub.go"); !ok || tip.Name != "pkg/sub.go" {
+		t.Fatalf("桌面文件树悬停应展示完整相对路径 Tooltip，实际：%v %+v", ok, tip)
+	}
 	if err := tt.Click("tracked.go"); err != nil {
 		t.Fatalf("点击文件树条目失败：%v", err)
 	}
 	waitForUI(t, tt, "文件标签页打开", func() bool { return tt.HasText("关闭文件") })
+
+	// 3. 切到桌面更改面板，校验更改树同级目录与文件对齐及 POSIX 含反斜杠文件名不被误拆。
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyG)
+	waitForUI(t, tt, "桌面更改树列出目录与文件", func() bool {
+		return tt.HasText("pkg") && tt.HasText("sub.go") && tt.HasText("tracked.go")
+	})
+	chgDirRect, okChgDir := tt.Find("pkg")
+	chgFileRect, okChgFile := tt.Find("tracked.go")
+	if !okChgDir || !okChgFile || math.Abs(float64(chgDirRect.X-chgFileRect.X)) > 1 {
+		t.Fatalf("桌面更改树同级目录与文件应与文件夹图标左对齐：dir=%+v(%v) file=%+v(%v)",
+			chgDirRect, okChgDir, chgFileRect, okChgFile)
+	}
+	if runtime.GOOS != "windows" {
+		if !tt.HasExactText(`foo\bar.go`) {
+			t.Fatalf("POSIX 含反斜杠文件名不应在更改树中被拆分为目录，可见文本：%q", tt.Texts())
+		}
+		if err := tt.Click(`foo\bar.go`); err != nil {
+			t.Fatalf("点击含反斜杠文件名失败：%v", err)
+		}
+		waitForUI(t, tt, "含反斜杠文件名可正常载入差异视图", func() bool {
+			return tt.HasText(`foo\bar.go`)
+		})
+	}
 	assertUIReactiveHealth(t, tt)
 }
 

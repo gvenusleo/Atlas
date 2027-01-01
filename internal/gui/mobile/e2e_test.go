@@ -4308,7 +4308,9 @@ func TestMobilePickImagesBlankBeforeSelectE2E(t *testing.T) {
 	// 取消选择后仍保持空白态，且回调回到主线程后可再次打开系统相册。
 	release <- pickResult{}
 	waitForUI(t, tt, "取消选择后可再次打开系统相册", func() bool {
-		if tt.FrameRequested() {
+		// 后台取消回调经 a.post 异步入队会短暂置 pending，不能与并发 FrameRequested 竞态；
+		// 此处直接断言无进度加载动画（RoleProgress）与过渡动画，并在第二次相册就绪后再校验 FrameRequested。
+		if _, ok := tt.AccessByRole(ui.RoleProgress, ""); ok || tt.Animating() {
 			t.Fatal("取消相册选择后不应残留加载占位动画")
 		}
 		if _, ok := tt.AccessByRole(ui.RoleButton, "移除图片"); ok {

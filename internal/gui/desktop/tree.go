@@ -3,16 +3,23 @@ package desktop
 import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 )
 
 var (
-	treeToggleBaseStyle = s.Of(
+	desktopTreeRowMetrics = kit.TreeRowMetrics{FontSize: uiSize, IconSize: iconSM}
+	treeToggleBaseStyle   = s.Of(
 		s.Width(barButton), s.Height(barButton), s.Radius(radiusSM),
 		s.Justify(s.Center), s.Align(s.Center),
 		s.Hover(s.Background(tokenFillHover)),
 		s.Pressed(s.Background(tokenFillPressed)),
 	)
 	outlineRowStyle = s.Of(s.Gap(0), s.Padding(0, 6, 0, 0), quietListRowStyle)
+	treeItemStyle   = s.Of(
+		s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(space1),
+		s.Padding(space1, space2, space1, 0),
+	)
 )
 
 // outlineTree 画一棵用本应用样式的树：children 返回目录的子项、文件为 nil，
@@ -75,13 +82,9 @@ func treeToggle(hidden *ui.Signal[bool]) {
 		})
 }
 
-// treeItem 是树里一行箭头之后的内容的容器，leaf 为真时左移以对齐父级目录箭头位置。
-func treeItem(leaf bool) ui.Element {
-	row := ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Gap(space1))
-	if leaf {
-		row.Style(s.Margin(0, 0, 0, -(space4 + space1)))
-	}
-	return row
+// treeItem 是树里一行箭头之后的内容容器，目录与同级文件共用同一左缘对齐。
+func treeItem() ui.Element {
+	return ui.Row().Style(treeItemStyle)
 }
 
 // filePrefix 将缩进与折叠箭头放在同一个容器里，支持目录与文件树共用。
@@ -96,15 +99,7 @@ func filePrefix(r ui.TreeRow) {
 		)
 		if r.HasChildren() {
 			arrow.Children(func() {
-				ui.Icon(chevronIcon).Style(
-					s.FontSize(iconSM), s.TextColor(s.Palette.TextMuted), chevronAnimAttr,
-					s.Rotate(func() float32 {
-						if r.Expanded() {
-							return 90
-						}
-						return 0
-					}),
-				)
+				kit.TreeChevron(r.Expanded, iconSM)
 			})
 		}
 	})

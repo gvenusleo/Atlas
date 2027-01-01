@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -152,6 +153,31 @@ func verifyMobileChangesFlow(t *testing.T, tt *ui.Tester) float32 {
 		t.Fatalf("更改工具栏高度不符预期，实际：范围=%.1f 平铺=%.1f 筛选=%.1f",
 			scopeRect.H, flatRect.H, changeFilterRect.H)
 	}
+	// 等待抽屉弹簧动画静止后再校验树状模式缩进与平铺还原差值（depth=1: Space4(16) + mTreeArrowSlot(22) = 38）。
+	waitForUI(t, tt, "工作区抽屉弹簧动画静止", func() bool {
+		tt.Advance(50 * time.Millisecond)
+		return !tt.Animating()
+	})
+	treeMainRect, okTreeMain := tt.Find("main.go")
+	if err := tt.Click("切换为平铺列表"); err != nil {
+		t.Fatalf("切换为平铺列表失败：%v", err)
+	}
+	waitForUI(t, tt, "平铺列表展示目录副文本", func() bool {
+		_, ok := tt.Find("切换为目录树")
+		return ok && tt.HasText("main.go")
+	})
+	flatMainRect, okFlatMain := tt.Find("main.go")
+	if !okTreeMain || !okFlatMain || math.Abs(float64((treeMainRect.X-flatMainRect.X)-38)) > 1 {
+		t.Fatalf("移动端更改树子文件应精确包含层级缩进与目录箭头占位（期望差值 38）：tree=%+v(%v) flat=%+v(%v)",
+			treeMainRect, okTreeMain, flatMainRect, okFlatMain)
+	}
+	if err := tt.Click("切换为目录树"); err != nil {
+		t.Fatalf("切回目录树失败：%v", err)
+	}
+	waitForUI(t, tt, "切回更改目录树", func() bool {
+		_, ok := tt.Find("切换为平铺列表")
+		return ok && tt.HasText("src")
+	})
 
 	// 点开 README.md（位于列表末尾）并用底栏「上一个文件」切到 src/main.go，再点返回确认热区不挡住返回按钮。
 	if err := tt.Click("README.md"); err != nil {

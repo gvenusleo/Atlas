@@ -40,6 +40,7 @@ var (
 	ChevronDownIcon      = Icon("lucide/chevron-down")
 	CloseIcon            = Icon("lucide/x")
 	FolderIcon           = Icon("lucide/folder")
+	FolderOpenIcon       = Icon("lucide/folder-open")
 	BranchIcon           = Icon("lucide/git-branch")
 	TerminalIcon         = Icon("lucide/terminal")
 	DiffIcon             = Icon("lucide/file-diff")

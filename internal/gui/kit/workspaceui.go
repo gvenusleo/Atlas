@@ -245,7 +245,8 @@ func buildRawTree(paths []string) (rawKids map[string][]string, rawTop []string)
 	rawKids = map[string][]string{}
 	linked := map[string]bool{}
 	for _, p := range paths {
-		item := path.Clean(strings.ReplaceAll(p, "\\", "/"))
+		// 更改路径由 Git 与工作区引擎统一以 "/" 分隔，不改写反斜杠以保留 POSIX 字面文件名。
+		item := path.Clean(p)
 		if item == "" || item == "." || item == "/" {
 			continue
 		}
