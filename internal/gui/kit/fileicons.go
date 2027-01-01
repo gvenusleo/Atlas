@@ -193,8 +193,11 @@ var fileIcons = func() map[string]*ui.SVG {
 }()
 
 // FileIcon 返回路径对应的图标：目录用 FolderIcon，文件按名称或扩展名匹配 Material 图标。
+// 仅对 Windows 绝对路径归一化反斜杠，保留 POSIX 文件名中的字面反斜杠。
 func FileIcon(p string) *ui.SVG {
-	p = strings.ReplaceAll(p, "\\", "/")
+	if isWindowsRoot(p) {
+		p = strings.ReplaceAll(p, "\\", "/")
+	}
 	if strings.HasSuffix(p, "/") {
 		return FolderIcon
 	}
@@ -209,12 +212,12 @@ func RenderFileIcon(glyph *ui.SVG) {
 }
 
 // RenderFileIconSized 按指定尺寸绘制文件或目录图标：
-// Lucide 文件夹跟随次要文字色，Material 图标保留原色。
+// Lucide 闭合与打开文件夹均跟随次要文字色，Material 图标保留原色。
 func RenderFileIconSized(glyph *ui.SVG, size float32) {
 	if glyph == nil {
 		return
 	}
-	if glyph == FolderIcon {
+	if glyph == FolderIcon || glyph == FolderOpenIcon {
 		ui.Icon(glyph).Style(s.FontSize(size), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
 		return
 	}

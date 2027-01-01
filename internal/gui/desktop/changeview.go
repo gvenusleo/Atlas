@@ -10,6 +10,8 @@ import (
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
+
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 )
 
 const (
@@ -158,18 +160,7 @@ func (a *App) changeEmptyState(ch *chat) {
 	cp := ch.changes
 	ui.Dynamic(func() {
 		cp.rev.Get()
-		title, hint := "没有更改", "工作目录与 HEAD 一致"
-		switch cp.scope.Kind {
-		case scopeStaged:
-			title, hint = "没有已暂存更改", "暂存区与 HEAD 一致"
-		case scopeUnstaged:
-			title, hint = "没有未暂存更改", "工作区与暂存区一致"
-		case scopeBranch:
-			base := cmp.Or(cp.set.ResolvedBase, "基准分支")
-			title, hint = "没有分支更改", fmt.Sprintf("当前工作区相对 %s 没有差异", base)
-		case scopeCommit:
-			title, hint = "此提交没有文件更改", "该提交在当前目录下未修改文件"
-		}
+		title, hint := kit.ChangeEmptyCopy(kitChangeScope(cp.scope.Kind), cp.set.ResolvedBase)
 		if cp.scope.Kind != scopeUncommitted {
 			panelEmpty(diffIcon, title, hint, "查看未提交更改", func() {
 				a.setChangeScope(ch, changeScope{Kind: scopeUncommitted})
@@ -178,6 +169,40 @@ func (a *App) changeEmptyState(ch *chat) {
 		}
 		panelEmpty(diffIcon, title, hint, "", nil)
 	})
+}
+
+func kitChangeScope(k changeScopeKind) kit.ChangeScope {
+	switch k {
+	case scopeUncommitted:
+		return kit.ChangeScopeUncommitted
+	case scopeStaged:
+		return kit.ChangeScopeStaged
+	case scopeUnstaged:
+		return kit.ChangeScopeUnstaged
+	case scopeBranch:
+		return kit.ChangeScopeBranch
+	case scopeCommit:
+		return kit.ChangeScopeCommit
+	default:
+		return kit.ChangeScopeUnknown
+	}
+}
+
+func kitChangeStatus(k changeKind) kit.ChangeStatus {
+	switch k {
+	case changeModified:
+		return kit.ChangeStatusModified
+	case changeAdded:
+		return kit.ChangeStatusAdded
+	case changeDeleted:
+		return kit.ChangeStatusDeleted
+	case changeRenamed:
+		return kit.ChangeStatusRenamed
+	case changeConflict:
+		return kit.ChangeStatusConflict
+	default:
+		return kit.ChangeStatusUnknown
+	}
 }
 
 func (a *App) bindChangeShortcuts(root ui.Element, ch *chat) {
@@ -698,7 +723,7 @@ func (a *App) changeOutline(ch *chat) {
 				}
 			})
 		}
-		a.changeItem(ch, item)
+		a.changeItem(ch, item, r)
 	})
 	tree.OnActivate(func(item string) { a.activateChangeItem(ch, item) }).
 		OnChange(func() { a.showChosen(ch) })
@@ -785,35 +810,32 @@ func (a *App) changeFlatList(ch *chat) {
 	})
 }
 
-func (a *App) changeItem(ch *chat, item string) {
+func (a *App) changeItem(ch *chat, item string, r ui.TreeRow) {
 	cp := ch.changes
 	isFile := !isDirNode(item)
-	row := treeItem(isFile).Style(s.Padding(space1, space2, space1, 0))
 	chgFn := func() fileChange {
 		cp.rev.Get()
 		return cp.files[item]
 	}
-	row.Children(func() {
+	label := func() string {
+		cp.rev.Get()
+		return cp.nodeLabel(item)
+	}
+	tip := func() string {
 		if isFile {
-			renderFileIcon(fileIcon(item))
+			return changeItemTooltip(chgFn())
 		}
-		label := func() string {
-			cp.rev.Get()
-			return cp.nodeLabel(item)
+		return strings.TrimSuffix(item, "/")
+	}
+	treeItem().Children(func() {
+		if !isFile {
+			kit.TreeDirContent(r.Expanded, label, desktopTreeRowMetrics)
+			return
 		}
-		tip := func() string {
-			if isFile {
-				return changeItemTooltip(chgFn())
-			}
-			return strings.TrimSuffix(item, "/")
-		}
-		ui.Text(label).Style(
-			s.FontSize(uiSize), s.SingleLine(true), s.Grow(1), s.MinWidth(0),
-		).Tooltip(tip)
-		if isFile {
-			changeStatusTagReactive(chgFn)
-		}
+		kit.TreeFileContent(item, label, desktopTreeRowMetrics)
+		changeStatusTagReactive(chgFn)
 	})
+	r.Element().Tooltip(tip)
 }
 
 func changeItemTooltip(chg fileChange) string {
@@ -847,20 +869,9 @@ func (a *App) changeMenu(ch *chat, item string) func(*ui.Menu) {
 }
 
 func changeStatusTagReactive(chgFn func() fileChange) {
-	ui.Text(func() string { return chgFn().Kind.Letter() }).Style(
-		s.FontSize(captionSize),
-		s.TextColor(func() s.Color {
-			switch chgFn().Kind {
-			case changeAdded:
-				return s.Palette.Success
-			case changeDeleted, changeConflict:
-				return s.Palette.Danger
-			case changeRenamed:
-				return s.Palette.Accent
-			default:
-				return s.Palette.Warning
-			}
-		}),
-		s.SingleLine(true), s.NoShrink(true),
+	kit.ChangeKindTag(
+		func() string { return chgFn().Kind.Letter() },
+		func() kit.ChangeStatus { return kitChangeStatus(chgFn().Kind) },
+		captionSize, 0,
 	)
 }

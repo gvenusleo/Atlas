@@ -311,18 +311,7 @@ func (a *App) inspectorChangeEmpty(ch *chatSession, ins *mobileInspector) {
 			)
 			return
 		}
-		title, hint := "没有更改", "工作目录与 HEAD 一致"
-		switch ins.scope.Kind {
-		case ws.ScopeStaged:
-			title, hint = "没有已暂存更改", "暂存区与 HEAD 一致"
-		case ws.ScopeUnstaged:
-			title, hint = "没有未暂存更改", "工作区与暂存区一致"
-		case ws.ScopeBranch:
-			base := cmp.Or(ins.set.ResolvedBase, "基准分支")
-			title, hint = "没有分支更改", fmt.Sprintf("当前工作区相对 %s 没有差异", base)
-		case ws.ScopeCommit:
-			title, hint = "此提交没有文件更改", "该提交在当前目录下未修改文件"
-		}
+		title, hint := kit.ChangeEmptyCopy(mobileChangeScope(ins.scope.Kind), ins.set.ResolvedBase)
 		var action func()
 		if ins.scope.Kind != ws.ScopeUncommitted {
 			action = func() {
@@ -335,24 +324,77 @@ func (a *App) inspectorChangeEmpty(ch *chatSession, ins *mobileInspector) {
 	})
 }
 
+type mobileChangeRow struct {
+	key   string
+	rel   string
+	depth int
+	isDir bool
+	flat  bool
+}
+
+func (ins *mobileInspector) visibleChangeRows() []mobileChangeRow {
+	ins.changeListRev.Get()
+	if ins.flatList {
+		rows := make([]mobileChangeRow, len(ins.tree.Order))
+		for i, rel := range ins.tree.Order {
+			rows[i] = mobileChangeRow{key: "p:" + rel, rel: rel, flat: true}
+		}
+		return rows
+	}
+	var rows []mobileChangeRow
+	var walk func(nodes []string, depth int)
+	walk = func(nodes []string, depth int) {
+		for _, node := range nodes {
+			if !kit.IsDirNode(node) {
+				rows = append(rows, mobileChangeRow{key: "f:" + node, rel: node, depth: depth})
+				continue
+			}
+			rows = append(rows, mobileChangeRow{
+				key: "d:" + node, rel: node, depth: depth, isDir: true,
+			})
+			if ins.changeOpenDirs.Has(node) {
+				walk(ins.tree.Kids[node], depth+1)
+			}
+		}
+	}
+	walk(ins.tree.Roots, 0)
+	return rows
+}
+
 func (a *App) inspectorChangeFileList(ch *chatSession, ins *mobileInspector) {
-	ui.ScrollView().
-		KeyboardDismiss().
-		TrackScroll(ins.changeListScroll).
-		PullToRefresh(ins.changesRefreshing, func() {
-			ins.changesRefreshing.Set(true)
-			a.refreshInspectorChanges(ch, true)
-		}).
-		Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).
-		Children(func() {
-			orderMemo := ui.NewMemoFunc(func() []string {
-				ins.changeListRev.Get()
-				return slices.Clone(ins.tree.Order)
-			}, slices.Equal)
-			hasMatches := func() bool { return len(orderMemo.Get()) > 0 }
-			ui.Show(hasMatches, func() {
-				a.inspectorChangeListRows(ch, ins, orderMemo)
-			}, func() {
+	hasMatches := func() bool {
+		ins.changeListRev.Get()
+		return len(ins.tree.Order) > 0
+	}
+	ui.Show(hasMatches, func() {
+		rowsMemo := ui.NewMemoFunc(ins.visibleChangeRows, slices.Equal)
+		list := ui.List(rowsMemo, func(row mobileChangeRow) string { return row.key },
+			func(row mobileChangeRow, _ ui.ListRow) {
+				if row.isDir {
+					a.inspectorChangeDirRow(ch, ins, row)
+					return
+				}
+				a.inspectorChangeRow(ch, ins, row.rel, row.depth, row.flat)
+			}).EstimatedRowHeight(mTreeRowH)
+		list.KeyboardDismiss().
+			TrackScroll(ins.changeListScroll).
+			PullToRefresh(ins.changesRefreshing, func() {
+				ins.changesRefreshing.Set(true)
+				a.refreshInspectorChanges(ch, true)
+			}).
+			Style(
+				s.Grow(1), s.Width(s.Fill), s.MinHeight(0),
+				s.Padding(0, kit.Space2, kit.Space4, kit.Space2),
+			)
+	}, func() {
+		ui.ScrollView().
+			KeyboardDismiss().
+			PullToRefresh(ins.changesRefreshing, func() {
+				ins.changesRefreshing.Set(true)
+				a.refreshInspectorChanges(ch, true)
+			}).
+			Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).
+			Children(func() {
 				kit.PanelEmpty(
 					kit.SearchIcon, "没有匹配的更改", "", mIconLG, mBodySize, mCaptionSize,
 					func() {
@@ -362,82 +404,37 @@ func (a *App) inspectorChangeFileList(ch *chatSession, ins *mobileInspector) {
 					},
 				)
 			})
-		})
-}
-
-func (a *App) inspectorChangeListRows(
-	ch *chatSession, ins *mobileInspector, orderMemo *ui.Memo[[]string],
-) {
-	isFlat := func() bool {
-		ins.changeListRev.Get()
-		return ins.flatList
-	}
-	ui.Column().Style(
-		s.Width(s.Fill),
-		s.Padding(0, kit.Space2, kit.Space4, kit.Space2),
-	).Children(func() {
-		ui.Show(isFlat, func() {
-			ui.For(orderMemo, func(rel string) string { return rel }, func(rel string) {
-				a.inspectorChangeRow(ch, ins, rel, 0, true)
-			})
-		}, func() {
-			ui.Dynamic(func() {
-				ins.changeListRev.Get()
-				a.renderCompactChangeNodes(ch, ins, ins.tree.Roots, 0)
-			})
-		})
 	})
 }
 
-func (a *App) renderCompactChangeNodes(
-	ch *chatSession, ins *mobileInspector, nodes []string, depth int,
-) {
-	for _, node := range nodes {
-		if !kit.IsDirNode(node) {
-			a.inspectorChangeRow(ch, ins, node, depth, false)
-			continue
-		}
-		isOpen := func() bool { return ins.changeOpenDirs.Has(node) }
-		indent := float32(depth) * kit.Space4
-		ui.ButtonBase().Key("chg-dir-"+node).Label(ins.tree.NodeLabel(node)).
-			OnClick(func() {
-				if ins.changeOpenDirs.PeekHas(node) {
-					ins.changeOpenDirs.Delete(node)
-				} else {
-					ins.changeOpenDirs.Add(node)
-				}
-			}).
-			OnLongPress(func() {
-				a.openInspectorChangeMenu(ch, node)
-			}).Style(
-			s.Width(s.Fill), s.MinHeight(mTreeRowH),
-			s.Padding(kit.Space1, kit.Space2, kit.Space1, kit.Space2+indent),
-			s.Radius(kit.RadiusSM), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),
-			s.Hover(s.Background(kit.TokenFillHover)),
-			s.Pressed(s.Background(kit.TokenFillPressed)),
-		).Children(func() {
-			ui.Icon(kit.ChevronIcon).Style(
-				s.FontSize(kit.IconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
-				kit.ChevronAnimAttr,
-				s.Rotate(func() float32 {
-					if isOpen() {
-						return 90
-					}
-					return 0
-				}),
-			)
-			ui.Icon(kit.FolderIcon).Style(
-				s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
-			)
-			ui.Text(ins.tree.NodeLabel(node)).Style(
-				s.FontSize(mUISize), s.TextColor(s.Palette.TextMuted),
-				s.SingleLine(true), s.Grow(1), s.MinWidth(0),
-			)
-		})
-		ui.Show(isOpen, func() {
-			a.renderCompactChangeNodes(ch, ins, ins.tree.Kids[node], depth+1)
-		})
+func (a *App) inspectorChangeDirRow(ch *chatSession, ins *mobileInspector, row mobileChangeRow) {
+	node := row.rel
+	isOpen := func() bool { return ins.changeOpenDirs.Has(node) }
+	labelFn := func() string {
+		ins.changeListRev.Get()
+		return ins.tree.NodeLabel(node)
 	}
+	indent := float32(row.depth) * kit.Space4
+	ui.ButtonBase().Key("chg-dir-"+node).Label(labelFn).
+		OnClick(func() {
+			if ins.changeOpenDirs.PeekHas(node) {
+				ins.changeOpenDirs.Delete(node)
+			} else {
+				ins.changeOpenDirs.Add(node)
+			}
+		}).
+		OnLongPress(func() {
+			a.openInspectorChangeMenu(ch, node)
+		}).Style(
+		s.Width(s.Fill), s.MinHeight(mTreeRowH),
+		s.Padding(kit.Space1, kit.Space2, kit.Space1, kit.Space2+indent),
+		s.Radius(kit.RadiusSM), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),
+		s.Hover(s.Background(kit.TokenFillHover)),
+		s.Pressed(s.Background(kit.TokenFillPressed)),
+	).Children(func() {
+		kit.TreeChevron(isOpen, kit.IconSM)
+		kit.TreeDirContent(isOpen, labelFn, mTreeRowMetrics)
+	})
 }
 
 func (a *App) inspectorChangeRow(
@@ -448,6 +445,10 @@ func (a *App) inspectorChangeRow(
 		return ins.filesByPath[rel]
 	}
 	indent := float32(depth) * kit.Space4
+	padLeft := kit.Space2 + indent
+	if !showDir {
+		padLeft += mTreeArrowSlot
+	}
 	dir, name := path.Split(rel)
 	dir = strings.TrimSuffix(dir, "/")
 	ui.ButtonBase().Key("chg-file-"+rel).Label(rel).
@@ -458,7 +459,7 @@ func (a *App) inspectorChangeRow(
 			a.openInspectorChangeMenu(ch, rel)
 		}).Style(
 		s.Width(s.Fill), s.MinHeight(mTreeRowH),
-		s.Padding(kit.Space1, kit.Space2, kit.Space1, kit.Space2+indent),
+		s.Padding(kit.Space1, kit.Space2, kit.Space1, padLeft),
 		s.Radius(kit.RadiusSM), s.Align(s.Center), s.Justify(s.Start), s.Gap(kit.Space2),
 		s.Hover(s.Background(kit.TokenFillHover)),
 		s.Pressed(s.Background(kit.TokenFillPressed)),
@@ -493,24 +494,45 @@ func (a *App) inspectorChangeRow(
 				return chg.Added, chg.Removed
 			}, mRowBadgeH, kit.CaptionSize)
 		})
-		ui.Text(func() string { return chgFn().Kind.Letter() }).Style(
-			s.FontSize(mCaptionSize), s.FontWeight(s.Semibold),
-			s.TextColor(func() s.Color { return changeKindColor(chgFn().Kind) }),
-			s.NoShrink(true),
+		kit.ChangeKindTag(
+			func() string { return chgFn().Kind.Letter() },
+			func() kit.ChangeStatus { return mobileChangeStatus(chgFn().Kind) },
+			mCaptionSize, s.Semibold,
 		)
 	})
 }
 
-func changeKindColor(k ws.ChangeKind) s.Color {
+func mobileChangeScope(k ws.ChangeScopeKind) kit.ChangeScope {
 	switch k {
-	case ws.ChangeAdded:
-		return s.Palette.Success
-	case ws.ChangeDeleted, ws.ChangeConflict:
-		return s.Palette.Danger
-	case ws.ChangeRenamed:
-		return s.Palette.Accent
+	case ws.ScopeUncommitted:
+		return kit.ChangeScopeUncommitted
+	case ws.ScopeStaged:
+		return kit.ChangeScopeStaged
+	case ws.ScopeUnstaged:
+		return kit.ChangeScopeUnstaged
+	case ws.ScopeBranch:
+		return kit.ChangeScopeBranch
+	case ws.ScopeCommit:
+		return kit.ChangeScopeCommit
 	default:
-		return s.Palette.Warning
+		return kit.ChangeScopeUnknown
+	}
+}
+
+func mobileChangeStatus(k ws.ChangeKind) kit.ChangeStatus {
+	switch k {
+	case ws.ChangeModified:
+		return kit.ChangeStatusModified
+	case ws.ChangeAdded:
+		return kit.ChangeStatusAdded
+	case ws.ChangeDeleted:
+		return kit.ChangeStatusDeleted
+	case ws.ChangeRenamed:
+		return kit.ChangeStatusRenamed
+	case ws.ChangeConflict:
+		return kit.ChangeStatusConflict
+	default:
+		return kit.ChangeStatusUnknown
 	}
 }
 

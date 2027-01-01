@@ -215,7 +215,13 @@ func TestReadChangeRejectsGitOptionInjectionAndRevalidatesWorktree(t *testing.T)
 		t.Fatalf("只读 ReadChange 绝不应创建文件 %s", target)
 	}
 
-	// 2. 磁盘修改后携带旧 FileChange 与旧指纹重读，服务端应现场复算 Lstat 返回新内容。
+	// 2. 未知 ChangeScopeKind 必须明确报错，不得静默返回空更改列表。
+	unknown := workspace.LoadChanges(t.Context(), repo, workspace.ChangeScope{Kind: workspace.ChangeScopeKind(99)})
+	if unknown.Err == "" {
+		t.Fatalf("未知 ChangeScopeKind 应返回错误，实际 %+v", unknown)
+	}
+
+	// 3. 磁盘修改后携带旧 FileChange 与旧指纹重读，服务端应现场复算 Lstat 返回新内容。
 	cs := workspace.LoadChanges(t.Context(), repo, workspace.ChangeScope{})
 	if len(cs.Files) != 1 {
 		t.Fatalf("预期 1 项更改，实际 %+v", cs)

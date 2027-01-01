@@ -8,6 +8,8 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+
+	"github.com/gvenusleo/atlas/internal/gui/kit"
 )
 
 var noKids = []string{}
@@ -100,7 +102,7 @@ func (a *App) fileOutline(ch *chat) {
 	}
 	tree := outlineTree(roots, fp.openDirs, fp.chosen, fp.children, func(item string, r ui.TreeRow) {
 		el := r.Element()
-		el.ContextMenu(a.pathMenu(ch, item))
+		el.ContextMenu(a.pathMenu(ch, item)).Tooltip(item)
 		if fp.isDir[item] {
 			el.OnPointer(func(ev ui.PointerEvent) {
 				if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.Clicks == 1 {
@@ -108,7 +110,7 @@ func (a *App) fileOutline(ch *chat) {
 				}
 			})
 		}
-		a.fileItem(ch, item)
+		a.fileItem(ch, item, r)
 	})
 	tree.OnActivate(func(item string) { a.activateFileItem(ch, item) }).
 		OnChange(func() { a.openChosen(ch) })
@@ -169,16 +171,14 @@ func (a *App) openChosen(ch *chat) {
 	}
 }
 
-func (a *App) fileItem(ch *chat, item string) {
+func (a *App) fileItem(ch *chat, item string, r ui.TreeRow) {
 	isDir := ch.files.isDir[item]
-	row := treeItem(!isDir).Style(s.Padding(space1, space2, space1, 0))
-	row.Children(func() {
-		if !isDir {
-			renderFileIcon(fileIcon(item))
+	treeItem().Children(func() {
+		if isDir {
+			kit.TreeDirContent(r.Expanded, path.Base(item), desktopTreeRowMetrics)
+			return
 		}
-		ui.Text(path.Base(item)).Style(
-			s.FontSize(uiSize), s.SingleLine(true), s.Grow(1), s.MinWidth(0),
-		)
+		kit.TreeFileContent(item, path.Base(item), desktopTreeRowMetrics)
 	})
 }
 
