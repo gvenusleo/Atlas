@@ -176,9 +176,13 @@ func (a *App) sideStreamViewOptions(ch *chatSession) *kit.StreamViewOptions {
 		}
 	}
 	opts.OnRefillReply = func(text string) {
+		if ch.queueEditing != nil {
+			a.showToast("请先结束编辑待发消息")
+			return
+		}
 		ch.inputSig.Set(text)
 		a.closeSideChat()
-		if ch.composerEl.Valid() {
+		if ch.composerEl != nil && ch.composerEl.Valid() {
 			ch.composerEl.Focus()
 		}
 	}

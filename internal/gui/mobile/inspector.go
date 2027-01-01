@@ -660,7 +660,7 @@ func (a *App) inspectorPathCopyActions(cwd, rel string, isDir bool) []menuAction
 // ---- 引用回填输入框 ----
 
 func (a *App) appendRefToComposer(ch *chatSession, ref string) {
-	if ch == nil || ref == "" {
+	if ch == nil || ref == "" || ch.queueEditSaving() {
 		return
 	}
 	cur := ch.inputSig.Peek()
@@ -669,7 +669,7 @@ func (a *App) appendRefToComposer(ch *chatSession, ref string) {
 	}
 	ch.inputSig.Set(cur + ref + " ")
 	a.closeInspector()
-	if ch.composerEl.Valid() {
+	if ch.composerEl != nil && ch.composerEl.Valid() {
 		ch.composerEl.Focus()
 	}
 	a.showToast("已引用到输入框")

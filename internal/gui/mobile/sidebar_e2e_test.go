@@ -1,14 +1,19 @@
 package mobile_test
 
 import (
+	"context"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
+
+	"github.com/gvenusleo/atlas/internal/protocol"
 )
 
 func tapDrawer(t *testing.T, tt *ui.Tester, labels ...string) {
@@ -143,5 +148,82 @@ func TestMobileSidebarOrganizeE2E(t *testing.T) {
 	waitForUI(t, tt, "恢复后归档视图显示空态", func() bool {
 		return !tt.HasText("整理目标-1") && tt.HasText("没有已归档的会话")
 	})
+	assertReactiveHealth(t, tt)
+}
+
+func TestMobileSidebarStatusIndicatorAlignmentE2E(t *testing.T) {
+	var block atomic.Bool
+	blocked := make(chan struct{}, 1)
+	release := make(chan struct{})
+	closeRelease := func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if block.Load() {
+			select {
+			case blocked <- struct{}{}:
+			default:
+			}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		writeSSEText(w, "已完成")
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(closeRelease)
+
+	stack := setupRemoteStack(t, server.URL)
+	seedSessionTurns(t, stack.hub, stack.homeDir, "未读会话", 1)
+
+	block.Store(true)
+	svc := stack.hub.Connect(&turnDoneSubscriber{done: make(chan struct{}, 1)})
+	resp, err := svc.NewSession(t.Context(), protocol.NewSessionRequest{Cwd: stack.homeDir})
+	if err != nil {
+		t.Fatalf("新建运行中会话失败：%v", err)
+	}
+	t.Cleanup(func() {
+		req := protocol.CloseSessionRequest{SessionID: resp.SessionID}
+		_ = svc.CloseSession(context.Background(), req)
+	})
+	if _, err := svc.SendPrompt(t.Context(), protocol.SendPromptRequest{
+		SessionID: resp.SessionID,
+		Prompt:    []protocol.ContentBlock{protocol.Text("运行中会话")},
+	}); err != nil {
+		t.Fatalf("启动运行中会话失败：%v", err)
+	}
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("等待运行中会话进入阻塞超时")
+	}
+
+	_, tt := mountMobileApp(t)
+	pairFromLanding(t, tt, stack.newPairingURI(t))
+	openDrawer(t, tt)
+	var runRect, unreadRect ui.Rect
+	waitForUI(t, tt, "抽屉同时展示运行中脉动与未读圆点", func() bool {
+		r1, ok1 := tt.Find("运行中")
+		r2, ok2 := tt.Find("未读")
+		if ok1 && ok2 && r1.W > 0 && r2.W > 0 {
+			runRect, unreadRect = r1, r2
+			return true
+		}
+		return false
+	})
+
+	runCenterX := runRect.X + runRect.W/2
+	unreadCenterX := unreadRect.X + unreadRect.W/2
+	if math.Abs(float64(runCenterX-unreadCenterX)) > 0.5 {
+		t.Fatalf("抽屉行尾运行中脉动中心 X=%.2f (rect=%+v) 与未读状态点中心 X=%.2f (rect=%+v) 未对齐",
+			runCenterX, runRect, unreadCenterX, unreadRect)
+	}
+	closeRelease()
 	assertReactiveHealth(t, tt)
 }

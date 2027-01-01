@@ -714,26 +714,112 @@ func (a *App) queuedPromptsStrip(ch *chatSession) {
 }
 
 func (a *App) queuedPromptRow(ch *chatSession, q protocol.QueuedPrompt) {
-	ui.Row().Key(q.ID).Style(
-		s.MinHeight(mCompactBtnH), s.Align(s.Center), s.Gap(kit.Space2),
+	editing := ch.queueEditing != nil && ch.queueEditing.item.ID == q.ID
+	rowStyle := s.Of(
+		s.MinHeight(mCompactBtnH), s.Align(s.Center), s.Gap(kit.Space1),
 		s.Padding(kit.Space1, kit.Space2),
 		s.Radius(kit.RadiusSM), s.Background(kit.TokenFillSubtle),
-	).Children(func() {
+	)
+	if editing {
+		rowStyle = s.Of(rowStyle, kit.SelectedFillStyle)
+	}
+	ui.Row().Key(q.ID).Style(rowStyle).Children(func() {
 		ui.Text(cmp.Or(kit.PromptPreviewText(q.Prompt), "待发消息")).Style(
 			s.Grow(1), s.MinWidth(0), s.FontSize(mUISize), s.SingleLine(true),
 		)
-		if q.Sending {
+		switch {
+		case q.Sending:
 			ui.Text("发送中").Style(
 				s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
 			)
 			return
+		case editing:
+			ui.Text("编辑中").Style(
+				s.FontSize(mCaptionSize), s.TextColor(s.Palette.TextMuted), s.NoShrink(true),
+			)
+			return
 		}
+		ui.ButtonBase().Disabled(func() bool {
+			ch.rev.Get()
+			ch.attachRev.Get()
+			return !ch.canEditQueue()
+		}).
+			OnClick(func() { a.editQueuedPrompt(ch, q.ID) }).
+			Label("编辑待发消息").
+			Style(mCompactIconBtnStyle, s.Disabled(s.Opacity(kit.DisabledAlpha))).Children(func() {
+			ui.Icon(kit.PencilIcon).Style(
+				s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted),
+			)
+		})
 		ui.ButtonBase().OnClick(func() { a.deleteQueuedPrompt(ch, q) }).
 			Label("移除待发消息").
 			Style(mCompactIconBtnStyle).Children(func() {
 			ui.Icon(kit.TrashIcon).Style(
 				s.FontSize(mIconSM), s.TextColor(s.Palette.TextMuted),
 			)
+		})
+	})
+}
+
+func (a *App) queueEditActions(ch *chatSession) {
+	ui.Show(func() bool {
+		ch.rev.Get()
+		return ch.queueEditing != nil
+	}, func() {
+		problem := func() string {
+			ch.rev.Get()
+			return ch.queueEditProblem()
+		}
+		status := func() string {
+			return cmp.Or(problem(), "编辑待发消息")
+		}
+		canSave := func() bool {
+			ch.rev.Get()
+			ch.attachRev.Get()
+			ch.inputSig.Get()
+			return !ch.imageBusy() && ch.hasDraft()
+		}
+		cancelDisabled := func() bool {
+			ch.rev.Get()
+			ch.attachRev.Get()
+			return ch.queueEditing == nil || ch.queueEditing.saving ||
+				ch.imageBusy() || ch.loading
+		}
+		ui.Row().Key("m-queue-edit-actions").Style(
+			s.Width(s.Fill), s.Align(s.Center), s.Gap(kit.Space1),
+			s.Padding(kit.Space2, kit.Space2, 0, kit.Space3),
+		).Children(func() {
+			ui.Text(status).Style(
+				s.Grow(1), s.MinWidth(0), s.FontSize(mCaptionSize),
+				s.TextColor(s.Palette.TextMuted), s.SingleLine(true),
+			)
+			mCompactButton(kit.BtnGhost, nil, "取消编辑", cancelDisabled, func() {
+				a.cancelQueueEdit(ch)
+			}).Style(s.NoShrink(true))
+			ui.Show(func() bool { return problem() != "" }, func() {
+				mCompactButton(kit.BtnSecondary, nil, "保留为草稿", func() bool {
+					return !canSave()
+				}, func() {
+					a.keepQueueEdit(ch)
+				}).Style(s.NoShrink(true))
+			}, func() {
+				label := func() string {
+					ch.rev.Get()
+					if ch.queueEditSaving() {
+						return "保存中"
+					}
+					return "保存"
+				}
+				saveDisabled := func() bool {
+					ch.rev.Get()
+					a.connRev.Get()
+					return a.client == nil || ch.loading || !ch.ready || ch.id == "" ||
+						ch.queueEditSaving() || !canSave()
+				}
+				mCompactButton(kit.BtnPrimary, nil, label, saveDisabled, func() {
+					a.saveQueueEdit(ch)
+				}).Style(s.NoShrink(true))
+			})
 		})
 	})
 }
@@ -782,12 +868,17 @@ func (a *App) failedDraftRow(ch *chatSession, f failedDraft) {
 				)
 			})
 		}
+		disabled := func() bool {
+			ch.rev.Get()
+			ch.attachRev.Get()
+			return ch.queueEditing != nil || ch.imageBusy()
+		}
 		ui.Show(hasDraft, func() {
-			mCompactButton(kit.BtnGhost, nil, "追加到输入框", false, func() {
+			mCompactButton(kit.BtnGhost, nil, "追加到输入框", disabled, func() {
 				a.restoreFailedDraft(ch, f, true)
 			}).Style(s.NoShrink(true))
 		}, func() {
-			mCompactButton(kit.BtnGhost, nil, "替换到输入框", false, func() {
+			mCompactButton(kit.BtnGhost, nil, "替换到输入框", disabled, func() {
 				a.restoreFailedDraft(ch, f, false)
 			}).Style(s.NoShrink(true))
 		})
@@ -802,21 +893,24 @@ func (a *App) failedDraftRow(ch *chatSession, f failedDraft) {
 func (a *App) composerCard(ch *chatSession) {
 	canImg := func() bool {
 		ch.rev.Get()
-		return ch.acceptsImages()
+		return ch.acceptsImages() && !ch.queueEditSaving() && !ch.loading
 	}
-	placeholder := func() string {
-		if ch.runSig.Get().Running {
-			return "输入要排队发送的消息…"
-		}
-		return "输入消息…"
+	lockedFn := func() bool {
+		ch.rev.Get()
+		return ch.queueEditSaving() || ch.loading
+	}
+	editingFn := func() bool {
+		ch.rev.Get()
+		return ch.queueEditing != nil
 	}
 	ui.Column().Style(s.Width(s.Fill), kit.ComposerCardStyle).Children(func() {
+		a.queueEditActions(ch)
 		a.composerAttachments(ch)
 		ui.Row().Style(
 			s.Width(s.Fill), s.Align(s.Center), s.Gap(kit.Space2),
 			s.Padding(kit.Space2, kit.Space2),
 		).Children(func() {
-			ui.ButtonBase().OnClick(func() {
+			ui.ButtonBase().Disabled(lockedFn).OnClick(func() {
 				if ch.acceptsImages() {
 					a.pickImages(ch)
 				} else {
@@ -835,22 +929,50 @@ func (a *App) composerCard(ch *chatSession) {
 					s.FontSize(mIconMD), s.TextColor(s.Palette.TextMuted),
 				)
 			})
-			ui.TextAreaBase(ch.inputSig).
-				Placeholder(placeholder).
-				Lines(1, 6).
-				Disabled(func() bool {
-					ch.rev.Get()
-					return ch.loading
-				}).
-				FocusRing(false).
-				Scrollbars(false).
-				Style(
-					s.Grow(1), s.MinWidth(0), s.NoShrink(false), s.Shrink(1),
-					s.Padding(kit.Space1, 0), s.FontSize(mBodySize),
-				).
-				Ref(&ch.composerEl)
+			// 草稿与待发编辑使用独立的 TextArea 实例，隔离两者的撤销栈。
+			ui.DynamicOn(editingFn, func(isEdit bool) {
+				a.composerTextArea(ch, isEdit, lockedFn)
+			})
 			a.composerSendOrStop(ch)
 		})
+	})
+}
+
+func (a *App) composerTextArea(ch *chatSession, isEdit bool, lockedFn func() bool) {
+	placeholder := func() string {
+		ch.rev.Get()
+		if ch.queueEditing != nil {
+			return "编辑待发消息"
+		}
+		if ch.runSig.Get().Running {
+			return "输入要排队发送的消息…"
+		}
+		return "输入消息…"
+	}
+	key := "m-input-" + ch.key
+	if isEdit {
+		key = "m-queue-edit-" + ch.key
+	}
+	input := ui.TextAreaBase(ch.inputSig).
+		Placeholder(placeholder).
+		Lines(1, 6).
+		ReadOnly(lockedFn)
+	input.Key(key).
+		Disabled(func() bool {
+			ch.rev.Get()
+			return ch.loading
+		}).
+		FocusRing(false).
+		Scrollbars(false).
+		Style(
+			s.Grow(1), s.MinWidth(0), s.NoShrink(false), s.Shrink(1),
+			s.Padding(kit.Space1, 0), s.FontSize(mBodySize),
+		)
+	ch.composerEl = input
+	ui.OnCleanup(func() {
+		if ch.composerEl == input {
+			ch.composerEl = nil
+		}
 	})
 }
 
@@ -863,6 +985,10 @@ func (a *App) composerSendOrStop(ch *chatSession) {
 		return kit.RunningSubagents(ch.subagentsSig.Get()) > 0
 	}
 	showSend := func() bool {
+		ch.rev.Get()
+		if ch.queueEditing != nil {
+			return false
+		}
 		active := ch.runSig.Get().Running || hasRunningSub()
 		return !active || hasContent()
 	}
@@ -947,7 +1073,10 @@ func (a *App) composerAttachments(ch *chatSession) {
 						ui.Image(att.bmp).Fit(ui.Cover).
 							Style(s.Width(kit.ThumbSize), s.Height(kit.ThumbSize))
 					}
-					ui.ButtonBase().OnClick(func() { a.removeAttachment(ch, i) }).
+					ui.ButtonBase().Disabled(func() bool {
+						ch.rev.Get()
+						return ch.queueEditSaving() || ch.loading
+					}).OnClick(func() { a.removeAttachment(ch, i) }).
 						Label("移除图片").
 						Style(
 							s.Position(s.Absolute), s.Top(kit.Space1), s.Right(kit.Space1),
